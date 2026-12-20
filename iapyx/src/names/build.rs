@@ -42,6 +42,8 @@ pub(super) struct PendingTarget {
     pub symbol: SymbolId,
     /// The name of the module or interface instantiated.
     pub node: SyntaxNode,
+    /// Shared by all instances of one declaration; collected once.
+    pub parameters: Option<SyntaxNode>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -292,6 +294,10 @@ pub(crate) struct Builder {
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
+    /// Instantiated design elements whose callers can override a type.
+    pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
+    /// Parameter lists resolved before walking function bodies.
+    pub(super) checked_parameters: BTreeSet<resolve::Use>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
     /// The source node elaboration uses for each generated scope. A loop body
@@ -474,6 +480,8 @@ impl Builder {
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
             targets: Vec::new(),
+            modules_with_type_parameters: BTreeSet::new(),
+            checked_parameters: BTreeSet::new(),
             guarded_scopes: BTreeSet::new(),
             generate_sources: BTreeMap::new(),
             loop_indices: BTreeMap::new(),
@@ -1098,6 +1106,18 @@ impl Builder {
                 }
             }
         }
+        if let Some(element) = self.scopes[scope].element {
+            if self.elements[element].kind.is_instantiated()
+                && symbols.iter().any(|&id| {
+                    matches!(
+                        self.symbols[id].kind,
+                        SymbolKind::TypeParam { local: false }
+                    )
+                })
+            {
+                self.modules_with_type_parameters.insert(element);
+            }
+        }
         self.bind_declared_type(scope, file, ty, symbols);
     }
 
@@ -1325,6 +1345,10 @@ impl Builder {
             Item::Instantiation(instantiation) => {
                 let gate = instantiation.is_gate();
                 let target = instantiation.syntax().child_node(PATH_EXPR);
+                let mut parameters = instantiation
+                    .syntax()
+                    .child_node(PARAM_VALUE_ASSIGNMENT)
+                    .and_then(|node| node.child_node(PARAM_VALUE_LIST));
                 for instance in instantiation.instances() {
                     let Some(name) = instance.name().map(str::to_owned) else {
                         continue;
@@ -1344,6 +1368,7 @@ impl Builder {
                             scope,
                             symbol,
                             node: target.clone(),
+                            parameters: parameters.take(),
                         });
                     }
                 }

@@ -18124,6 +18124,52 @@ fn call_result_uses_the_receivers_type_arguments() {
 }
 
 #[test]
+fn call_result_uses_the_module_instances_type_argument() {
+    let program = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "module box #(parameter type T = int) (); T v;\n",
+        "  function automatic T get(); return v; endfunction\n",
+        "  initial $display(get().x); endmodule\n",
+        "module middle #(type U = int); box#(.T(U)) b(); endmodule\n",
+        "module top; middle#(Item) m(); initial $display(m.b.get().x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    assert_eq!(after_call(program, &design, "get().x"), field);
+    assert_eq!(after_call(program, &design, "m.b.get().x"), field);
+}
+
+#[test]
+fn call_result_reports_only_the_module_instance_missing_the_field() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = Item) (); T v;\n",
+        "  function automatic T get(); return v; endfunction\n",
+        "  initial $display(get().x); endmodule\n",
+    );
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let program = format!("{source}module top; {instances} endmodule");
+        let design = resolve(&program);
+        one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+        let sites = &reference(&design, "x").sites;
+        assert_eq!(sites.len(), 2);
+        for site in sites {
+            assert_eq!(
+                site.target.is_some(),
+                site.instance == instance_at(&design, "top.good")
+            );
+        }
+    }
+}
+
+#[test]
 fn call_result_chain_continues_in_each_used_specialization() {
     let program = concat!(
         "class Leaf; int last; endclass\n",

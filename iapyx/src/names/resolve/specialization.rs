@@ -3,9 +3,9 @@
 //! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId,
-    ResultReceiver, ResultTail, ScopeId, ScopeKind, SymbolId, SymbolKind, SyntaxNode, TextRange,
-    TypeName, TypeRef, Use,
+    lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
+    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, SymbolId, SymbolKind,
+    SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
@@ -678,6 +678,62 @@ impl Builder {
         Some((class, self.specialization_bindings(class, &args, enclosing)))
     }
 
+    /// A module function's return type is declared in the instance reached
+    /// by the call. Keep the caller's site for diagnostics on the result.
+    pub(super) fn module_call_receivers(
+        &self,
+        receivers: Vec<ResultReceiver>,
+        scope: ScopeId,
+    ) -> Vec<ResultReceiver> {
+        let Some(plan) = &self.plan else {
+            return receivers;
+        };
+        let mut calls = Vec::new();
+        let mut cache = HashMap::new();
+        for receiver in receivers {
+            let module_function = |id| {
+                self.is_subprogram(id)
+                    && self
+                        .element_of(self.symbols[id].scope)
+                        .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
+            };
+            let function = match receiver.value {
+                Some(Cursor::Member(id)) if module_function(id) => id,
+                _ => {
+                    calls.push(receiver);
+                    continue;
+                }
+            };
+            let declared = self.symbols[function].scope;
+            let reading = receiver.site.map(|site| site.instance);
+            let owner = receiver.callee_instance;
+            for &instance in self.reference_sites(scope, &reading) {
+                let mut contexts = self.site_parameter_bindings(
+                    plan,
+                    declared,
+                    owner.unwrap_or(instance),
+                    &mut cache,
+                );
+                // A bound instance can lack an elaboration plan. Keep its
+                // receiver so the source declaration still supplies defaults.
+                if contexts.is_empty() {
+                    contexts.push(Vec::new());
+                }
+                for bindings in contexts {
+                    let mut call = receiver.clone();
+                    call.bindings.extend(bindings);
+                    call.site = Some(Site {
+                        instance,
+                        descended: owner,
+                        target: Some(Target::Symbol(function)),
+                    });
+                    calls.push(call);
+                }
+            }
+        }
+        calls
+    }
+
     /// Module parameter overrides have already been evaluated by elaboration,
     /// including when an instance forwards a parameter of its own parent.
     fn instance_parameter_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
@@ -700,11 +756,28 @@ impl Builder {
         let mut contexts = Vec::new();
         let mut cache = HashMap::new();
         for &site in self.sites(scope) {
-            for id in self.plan_scopes_in(plan, site, scope) {
-                let bindings = self.plan_parameter_bindings(plan, scope, id, &mut cache);
+            for bindings in self.site_parameter_bindings(plan, scope, site, &mut cache) {
                 if !contexts.contains(&bindings) {
                     contexts.push(bindings);
                 }
+            }
+        }
+        contexts
+    }
+
+    /// A static instance can represent several array elements or loop iterations.
+    fn site_parameter_bindings(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        scope: ScopeId,
+        site: InstanceId,
+        cache: &mut HashMap<(ScopeId, crate::elab::plan::ScopeId), ClassBindings>,
+    ) -> Vec<ClassBindings> {
+        let mut contexts = Vec::new();
+        for id in self.plan_scopes_in(plan, site, scope) {
+            let bindings = self.plan_parameter_bindings(plan, scope, id, cache);
+            if !contexts.contains(&bindings) {
+                contexts.push(bindings);
             }
         }
         contexts
@@ -775,9 +848,7 @@ impl Builder {
                 let Some(&symbol) = self.scopes[lexical].symbols.get(&parameter.name) else {
                     continue;
                 };
-                if !matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. })
-                    || bindings.iter().any(|(id, _)| *id == symbol)
-                {
+                if !matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
                     continue;
                 }
                 let actual = if parameter.origin == crate::design::ParameterOrigin::Default {
@@ -797,7 +868,15 @@ impl Builder {
                     })
                 };
                 if let Some(ty) = actual {
-                    bindings.push((symbol, ClassArgument::Type(ty)));
+                    // Evaluated types carry dimensions and values, but only the
+                    // source type identifies the declaration of an aggregate field.
+                    if let Some((_, bound)) = bindings.iter_mut().find(|(id, _)| *id == symbol) {
+                        if self.denoted(&ty, &[]).is_some() {
+                            *bound = ClassArgument::Type(ty);
+                        }
+                    } else {
+                        bindings.push((symbol, ClassArgument::Type(ty)));
+                    }
                 }
             }
         }
