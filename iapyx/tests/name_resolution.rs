@@ -19540,6 +19540,133 @@ fn parentheses_preserve_the_specialization_of_a_dotted_name() {
 }
 
 #[test]
+fn parentheses_preserve_array_iterator_element_and_key_types() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "typedef S [1:0] Keys; typedef int Map[S];\n",
+        "function automatic Queue make(Queue q); return q; endfunction\n",
+        "function automatic Map make_map(Map m); return m; endfunction\n",
+        "module top; Queue rows, good; Map map; int maps[Keys], keys[$]; int item, n, x;\n",
+    );
+    for (method, iterator) in [("find()", "item"), ("find(n)", "n")] {
+        for (receiver, result, suffix) in [
+            ("rows", "good", ""),
+            ("make(rows)", "good", ""),
+            ("map", "keys", ".index"),
+            ("make_map(map)", "keys", ".index"),
+            ("maps", "keys", ".index[0]"),
+        ] {
+            let mut expressions = vec![
+                format!("({iterator}{suffix}).x"),
+                format!("(({iterator}{suffix})).x"),
+            ];
+            if !suffix.is_empty() {
+                expressions.extend([
+                    format!("({iterator}){suffix}.x"),
+                    format!("(({iterator}){suffix}).x"),
+                ]);
+            }
+            for expression in expressions {
+                let program = format!(
+                    "{head}  initial {result} = {receiver}.{method} with ({expression} > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    after_call(&program, &design, &expression),
+                    Some(Target::Member(members_of(&design, "S")["x"])),
+                    "{expression}"
+                );
+                if expression.contains(&format!("({iterator})")) {
+                    assert_eq!(target(&design, iterator), Target::Builtin);
+                    if !suffix.is_empty() {
+                        assert_eq!(
+                            after_call(&program, &design, &format!("({iterator}).index")),
+                            Some(Target::Builtin)
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        target(&design, &format!("{iterator}{suffix}")),
+                        Target::Builtin
+                    );
+                }
+                one_error_at(
+                    &program.replace(".x >", ".missing >"),
+                    6,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parenthesized_array_iterators_keep_class_specializations() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S Queue[$];\n",
+        "class G #(type T=int, type K=int);\n",
+        "  typedef int Map[K]; function T rows(); endfunction function Map map(); endfunction\n",
+        "  function void f(); T q; int keys[$];\n",
+        "    q = rows().find(n) with ((n).x > 0);\n",
+        "    keys = map().find() with ((item.index).x > 0);\n",
+        "  endfunction endclass\n",
+        "module top; G#(Queue, S) g; endmodule\n",
+    );
+    for key in ["(item.index).x", "(item).index.x", "((item).index).x"] {
+        let program = head.replace("(item.index).x", key);
+        let design = resolve(&program);
+        clean(&design);
+        let field = Some(Target::Member(members_of(&design, "S")["x"]));
+        for expression in ["(n).x", key] {
+            assert_eq!(after_call(&program, &design, expression), field);
+        }
+        one_error_at(
+            &program.replace("G#(Queue, S)", "G#(Queue, int)"),
+            6,
+            "x >",
+            &["the iterator index has no member `x`".into()],
+        );
+    }
+}
+
+#[test]
+fn parentheses_preserve_array_iterator_selects() {
+    let head = concat!(
+        "typedef struct packed { int x, index; } S; typedef S [1:0] Pair;\n",
+        "module top; Pair rows[$], good[$]; int map[Pair]; int keys[$];\n",
+    );
+    for (receiver, result, iterator) in [("rows", "good", "item"), ("map", "keys", "item.index")] {
+        let expression = format!("({iterator}[0]).x");
+        let program = format!(
+            "{head}  initial {result} = {receiver}.find() with ({expression} > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &expression),
+            Some(Target::Member(members_of(&design, "S")["x"]))
+        );
+        let field = format!("({iterator}[0]).index");
+        let program_with_field = program.replace(&expression, &field);
+        let design = resolve(&program_with_field);
+        clean(&design);
+        assert_eq!(
+            after_call(&program_with_field, &design, &field),
+            Some(Target::Member(members_of(&design, "S")["index"]))
+        );
+        let range = format!("({iterator}[0][7:4]).x");
+        one_error_at(
+            &program.replace(&expression, &range),
+            3,
+            "x >",
+            &["has no member `x`".into(), range],
+        );
+    }
+}
+
+#[test]
 fn a_parenthesized_type_name_still_names_no_object() {
     let types = "typedef struct packed {int x;} S; class C; int x; endclass";
     for (name, kind) in [("S", "a type"), ("C", "a class")] {

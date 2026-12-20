@@ -106,7 +106,6 @@ pub(in crate::names) struct DependentMember {
     pub(super) call: bool,
     /// The selects written on the receiver before the member.
     pub(super) selects: super::ReceiverSelects,
-    pub(super) index_dimension: Option<usize>,
     /// Named arguments must bind to the method selected by each specialization.
     pub(super) arguments: Option<SyntaxNode>,
     /// Selections after this member, to read against each concrete target.
@@ -379,12 +378,12 @@ impl Builder {
         let receiver = selected.as_ref().unwrap_or(enclosing);
         let ty = match &member.cast_type {
             Some(ty) => self.cast_type_members(ty, receiver),
-            None => self.value_members(member.handle, receiver, member.index_dimension),
+            None => self.value_members(member.handle, receiver, member.selects.index_dimension),
         };
         // A range select of the bits of the value leaves a vector, which has
         // no member (§11.5.1), whatever the type parameters are given.
         if ty.bits_selected(&member.selects.ranges) {
-            let problem = if member.index_dimension.is_some() {
+            let problem = if member.selects.index_dimension.is_some() {
                 // The handle declares the array, while the selected bits are the key's.
                 self.missing_member(member, receiver, None)
             } else {
@@ -470,7 +469,7 @@ impl Builder {
                 )
             })
             .unwrap_or_default();
-        if member.index_dimension.is_some() {
+        if member.selects.index_dimension.is_some() {
             return format!(
                 "the iterator index has no member `{}`{given}{guidance} ({})",
                 member.name, member.text

@@ -270,6 +270,11 @@ impl ResultReceiver {
 /// The selects written on a receiver before a member of it is read.
 #[derive(Clone, Default)]
 struct ReceiverSelects {
+    /// For an iterator's `index`, the array dimension whose key is read.
+    /// Subsequent selects apply to the key itself.
+    index_dimension: Option<usize>,
+    /// For a bare iterator, the dimension whose key it can query.
+    iterator_dimension: Option<usize>,
     /// The element indices: each selects one element of a dimension.
     indices: usize,
     /// For each range select, the element indices written before it. A range
@@ -304,12 +309,19 @@ impl ReceiverSelects {
     }
 
     fn push(&mut self, select: &SyntaxNode) {
+        // The index query belongs to the iterator, before any explicit select.
+        self.iterator_dimension = None;
         if is_range(select) {
             self.ranges.push(self.indices);
         } else {
             self.indices += 1;
         }
         self.written.push_str(&compact(select));
+    }
+
+    /// The key queried by `index` immediately after the iterator itself.
+    fn iterator_index(&self, member: &str) -> Option<usize> {
+        self.iterator_dimension.filter(|_| member == "index")
     }
 }
 
@@ -325,9 +337,6 @@ struct ResultStep {
     segment: Segment,
     /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
     parenthesized: Option<String>,
-    /// When reading a field of `item.index`, the array dimension being iterated,
-    /// counted from the outside. Subsequent selects apply to the key itself.
-    index_dimension: Option<usize>,
     /// The selects written on the receiver before this member.
     selects: ReceiverSelects,
     call: bool,
@@ -345,6 +354,35 @@ pub(super) struct ArrayIterator {
     receivers: Vec<ResultReceiver>,
     /// Zero-based dimension of the array on which the locator was invoked.
     dimension: usize,
+}
+
+impl ArrayIterator {
+    /// The prefix denoting the iterator's element or its key, and the
+    /// implicit selection of that value before any explicit selects.
+    fn receiver_prefix(&self, path: &Path) -> (usize, ReceiverSelects) {
+        // A selected element or a nested field named `index` uses ordinary
+        // member lookup. Only the iterator itself supplies its index.
+        if matches!(path.segments.as_slice(), [head, member, ..]
+            if head.selects.is_empty() && member.text == "index")
+        {
+            (
+                2,
+                ReceiverSelects {
+                    index_dimension: Some(self.dimension),
+                    ..ReceiverSelects::default()
+                },
+            )
+        } else {
+            (
+                1,
+                ReceiverSelects {
+                    indices: self.dimension + 1,
+                    iterator_dimension: Some(self.dimension),
+                    ..ReceiverSelects::default()
+                },
+            )
+        }
+    }
 }
 
 /// The type on which a member lookup operates. An iterator index has a type
@@ -1572,6 +1610,18 @@ fn only_argument(list: &SyntaxNode) -> Option<SyntaxNode> {
         }
         _ => None,
     }
+}
+
+/// The leading identifier of a path that can name an implicitly bound value.
+fn identifier_head(path: &Path) -> Option<&Segment> {
+    path.segments.first().filter(|head| {
+        !head.system
+            && head.keyword.is_none()
+            && head
+                .node
+                .first_token()
+                .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+    })
 }
 
 /// An array method's `with (expression)` binds an iterator (§7.12). Its
@@ -6738,24 +6788,28 @@ impl Builder {
                 // The member read, with what is written after it, is the
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
+                let name_text = path::identifier_text(name.text());
+                let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
                     parenthesized,
                     segment: Segment {
-                        text: path::identifier_text(name.text()).to_owned(),
+                        text: name_text.to_owned(),
                         node: name.clone(),
                         system: false,
                         keyword: None,
                         selects: Vec::new(),
                         assignment: None,
                     },
-                    index_dimension: None,
                     written: std::mem::take(&mut suffix),
                     selects: std::mem::take(&mut selects),
                     call: arguments.is_some() || filter.is_some(),
-                    arguments: arguments.cloned().filter(|_| iterator.is_none()),
+                    arguments: arguments
+                        .cloned()
+                        .filter(|_| iterator.is_none() && index_dimension.is_none()),
                     filter: filter.cloned().zip(iterator.clone()),
                 });
                 selects = ReceiverSelects::named(&receiver);
+                selects.index_dimension = index_dimension;
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
@@ -6859,6 +6913,23 @@ impl Builder {
                 ReceiverSelects::default(),
             );
         };
+        if let Some(iterator) = self.iterator_at(file, path.text_range().start, &parsed) {
+            let (prefix, mut selects) = iterator.receiver_prefix(&parsed);
+            if parsed.segments.len() == prefix {
+                // The path was recorded as a built-in reference. Its value
+                // still comes from the array being iterated, with the same
+                // implicit selection as in an unparenthesized iterator path.
+                for select in &last.selects {
+                    selects.push(select);
+                }
+                return (
+                    written.to_owned(),
+                    iterator.receivers.clone(),
+                    None,
+                    selects,
+                );
+            }
+        }
         if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
             let value = self.class_context(
                 scope,
@@ -7054,18 +7125,27 @@ impl Builder {
             if self.wildcard_uses.is_some() {
                 continue;
             }
-            self.step_result_receivers(&mut receivers, &step, scope, file, &text);
-            let sites: Vec<_> = receivers
-                .iter()
-                .filter_map(|receiver| receiver.site)
-                .collect();
-            target = if let Some(first) = sites.first() {
-                first.target
+            let sites = if step.selects.iterator_index(&step.segment.text).is_some() {
+                // `(item).index` is the same built-in reference as
+                // `item.index`. Keep the array receivers for the next step,
+                // whose selects describe the key rather than the element.
+                target = Some(Target::Builtin);
+                Vec::new()
             } else {
-                receivers
+                self.step_result_receivers(&mut receivers, &step, scope, file, &text);
+                let sites: Vec<_> = receivers
                     .iter()
-                    .filter_map(|receiver| receiver.value.as_ref())
-                    .find_map(result_target)
+                    .filter_map(|receiver| receiver.site)
+                    .collect();
+                target = if let Some(first) = sites.first() {
+                    first.target
+                } else {
+                    receivers
+                        .iter()
+                        .filter_map(|receiver| receiver.value.as_ref())
+                        .find_map(result_target)
+                };
+                sites
             };
             if path_node.is_none() || steps.len() == 0 {
                 self.references.push(Reference {
@@ -7173,7 +7253,7 @@ impl Builder {
             }
         }
         receiver.previous = Some(segment.clone());
-        let mut selected_type = if let Some(dimension) = step.index_dimension {
+        let mut selected_type = if let Some(dimension) = step.selects.index_dimension {
             let Some(array) = symbol else {
                 // A built-in receiver supplies no declared key type.
                 return;
@@ -7300,6 +7380,7 @@ impl Builder {
         let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
         let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
+            .selects
             .index_dimension
             .and_then(|dimension| self.declared_index_key(symbol, dimension));
         let parameters_read = |bindings: &[(SymbolId, ClassArgument)], scope| {
@@ -7353,7 +7434,6 @@ impl Builder {
                 what,
                 call: step.call,
                 selects: step.selects.clone(),
-                index_dimension: step.index_dimension,
                 arguments: None,
                 tail: None,
                 text: text.to_owned(),
@@ -9476,38 +9556,17 @@ impl Builder {
         // filter of a cross's bin, a coverpoint the cross lists stands for
         // the crossed value (§19.6.1.2). Either is the head of the path:
         // the selects and the members after it are the value's.
-        let head = parsed.segments.first().filter(|head| {
-            !head.system
-                && head.keyword.is_none()
-                && head
-                    .node
-                    .first_token()
-                    .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
-        });
+        let head = identifier_head(&parsed);
         let at = node.text_range().start;
-        // Scope qualifiers refer to lexical declarations, even when a package
-        // or class has the same name as the locator iterator.
-        let iterator = head
-            .filter(|_| !parsed.links.contains(&Link::Scope))
-            .and_then(|head| {
-                self.array_iterators.iter().rev().find(|iterator| {
-                    iterator.file == file
-                        && iterator.range.contains(at)
-                        && iterator.name == head.text
-                })
-            });
+        let iterator = self.iterator_at(file, at, &parsed);
         if let Some(iterator) = iterator {
             if self.wildcard_uses.is_some() {
                 return (None, Vec::new());
             }
-            // The iterator itself supplies its index (§7.12.4). A selected
-            // element or a nested field named `index` uses normal member lookup.
-            let index_query = matches!(parsed.segments.as_slice(), [head, member, ..]
-                if head.selects.is_empty() && member.text == "index");
-            let first_field = if index_query { 2 } else { 1 };
+            let (first_field, mut prefix_selects) = iterator.receiver_prefix(&parsed);
             if parsed.segments.len() > first_field {
                 let iterator = iterator.clone();
-                let text = if index_query {
+                let text = if prefix_selects.index_dimension.is_some() {
                     format!("{}.index", iterator.name)
                 } else {
                     iterator.name
@@ -9515,10 +9574,7 @@ impl Builder {
                 let mut receiver = text.clone();
                 let mut steps = Vec::new();
                 for (index, segment) in parsed.segments.iter().enumerate().skip(first_field) {
-                    let mut selects = ReceiverSelects::default();
-                    if index == first_field && !index_query {
-                        selects.indices = iterator.dimension + 1;
-                    }
+                    let mut selects = std::mem::take(&mut prefix_selects);
                     // Each field uses the selects on the preceding segment,
                     // including those on `index` when the receiver is the key.
                     for select in &parsed.segments[index - 1].selects {
@@ -9532,8 +9588,6 @@ impl Builder {
                     steps.push(ResultStep {
                         parenthesized: None,
                         segment: segment.clone(),
-                        index_dimension: (index_query && index == first_field)
-                            .then_some(iterator.dimension),
                         selects,
                         call: matches!(usage, PathUse::Call | PathUse::ArrayMethod)
                             && index + 1 == parsed.segments.len(),
@@ -9637,6 +9691,15 @@ impl Builder {
             return (target, Vec::new());
         }
         (target, calls)
+    }
+
+    fn iterator_at(&self, file: FileId, at: TextSize, path: &Path) -> Option<&ArrayIterator> {
+        // Scope qualifiers refer to lexical declarations, even when a package
+        // or class has the same name as the locator iterator.
+        let head = identifier_head(path).filter(|_| !path.links.contains(&Link::Scope))?;
+        self.array_iterators.iter().rev().find(|iterator| {
+            iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
+        })
     }
 
     fn lexical_path_use(
@@ -13800,7 +13863,6 @@ impl Builder {
                         what: what.to_owned(),
                         call: is_call,
                         selects: selects.clone(),
-                        index_dimension: None,
                         arguments: None,
                         tail: None,
                         text: text.to_owned(),
