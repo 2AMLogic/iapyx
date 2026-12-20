@@ -415,9 +415,34 @@ the file still parses.
   an error, and Icarus Verilog 13.0 reports a syntax error at each, so
   Verilator is the reference for them, and
   `tests/conformance.rs::every_probe_of_a_suffix_after_a_call_is_read_as_the_references_part`
-  holds both to that verdict. The member of the result of a call is not
-  resolved, and the typing and the elaboration report the expression as
-  one they do not read.
+  holds both to that verdict. The name resolver reads the member in the
+  type the function returns
+  ([`name-resolution-coverage.md`](name-resolution-coverage.md)), and the
+  typing and the elaboration report the expression as one they do not
+  read.
+- A member or a method call may follow a parenthesized expression, `(v).a`,
+  `((v)).b`, `(arr[0]).a`, `(c).m()` and `(make()).x`, and a cast,
+  `s_t'(y).a` and `(s_t'(y)).a`: the parentheses are the expression they
+  enclose, and the cast has the type written before its apostrophe (§6.24).
+  The node is the one a suffix after a call is, a `MEMBER_EXPR` whose first
+  child is the `PAREN_EXPR` or the `CAST_EXPR` it applies to, and a chain
+  nests to the left from there: in `(c).f(1).g()` the result of `(c).f(1)`
+  is the receiver of `g()`. The first suffix is a member: a select is not
+  read after a parenthesized expression or after a cast, `(v)[3:0]` and
+  `s_t'(y)[3:0]`, as neither reference reads one. Nor is a member read
+  after a sequence in parentheses, `(a ##1 b).matched`. In a sequence, a
+  method called through parentheses is a match item. The references part on
+  the forms as they do on the suffixes of a call: Verilator 5.054 lints each
+  probe of `PAREN_AND_CAST_PROBES` without a syntax error, reading
+  `s_t'(y).a` as a member of the cast's type and refusing `s_t'(y).nope`
+  after parsing, and Icarus Verilog 13.0 reports a syntax error at each, so
+  `tests/conformance.rs::every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references_part`
+  holds both to that verdict. Verilator 5.054 refuses a member after a cast
+  to a built-in type, `int'(y).a`, and after a parenthesized operator
+  expression, `(v + v).a`, which this parser reads into the same node; the
+  name resolver reports the one and has no type for the other. Read as
+  Verilog-2005, the `.` after the parentheses and the `'` of the cast are
+  errors where they stand.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or

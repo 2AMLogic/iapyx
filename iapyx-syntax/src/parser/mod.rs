@@ -3763,10 +3763,22 @@ impl<'s> Parser<'s> {
         } else {
             let start = self.events.len();
             self.primary();
-            // The cast `type'(expression)` (§6.24) and the postfix `++` and
-            // `--` of IEEE 1800 (§11.4.1), after any primary.
             if self.is_sv() {
+                // A member or a method call after a parenthesized
+                // expression, `(v).a` and `(c).m()` (§A.8.1): the value is
+                // the one the parentheses enclose.
+                if let Some(open) = self.parenthesized_member(start) {
+                    self.call_suffixes(open);
+                }
+                // The cast `type'(expression)` (§6.24), a member after it
+                // in the type it names, `s_t'(y).a`, and the postfix `++`
+                // and `--` of IEEE 1800 (§11.4.1), after any primary.
                 self.cast_from(start);
+                if self.at(DOT) {
+                    if let Some(open) = self.opened_at(start, CAST_EXPR) {
+                        self.call_suffixes(open);
+                    }
+                }
             }
             if self.is_sv() && self.at_any(&[PLUS2, DASH2]) {
                 self.check_write_target(start, self.range());
@@ -3855,6 +3867,36 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    /// The index in `events` of the node of `kind` that a primary opened at
+    /// or after `start`, past the white space it flushed there; `None` when
+    /// the primary opened another node, or none.
+    fn opened_at(&self, start: usize, kind: SyntaxKind) -> Option<usize> {
+        let index = start
+            + self.events[start..]
+                .iter()
+                .take_while(|event| matches!(event, Event::Token(..)))
+                .count();
+        matches!(self.events.get(index), Some(Event::Start(opened)) if *opened == kind)
+            .then_some(index)
+    }
+
+    /// A parenthesized expression a member may follow (§A.8.1), when the
+    /// current token is the `.` of one: the index in `events` of its node.
+    /// The parentheses are the expression they enclose, so a member is read
+    /// after `(v)`, `(arr[0])` and `(make())` as after a name or a call. A
+    /// sequence or a property in parentheses is not one: `(a ##1 b).matched`
+    /// names no member, as a select is not read after `(v)` either.
+    fn parenthesized_member(&self, start: usize) -> Option<usize> {
+        if !self.at(DOT) {
+            return None;
+        }
+        let open = self.opened_at(start, PAREN_EXPR)?;
+        let inside = self.events[open + 1..]
+            .iter()
+            .find(|event| !matches!(event, Event::Token(..)))?;
+        matches!(inside, Event::Start(EXPR)).then_some(open)
+    }
+
     /// A number: a decimal or real literal, or a based number with its
     /// size (§2.5).
     fn number(&mut self) {
@@ -3937,9 +3979,12 @@ impl<'s> Parser<'s> {
 
     /// The member, the method call and the select that may follow the
     /// argument list of a call in IEEE 1800 (§A.8.1 `primary`): `make().x`,
-    /// `u.f(1).g()` and `f()[3:0]`. Each wraps the expression it applies
-    /// to, the call or the suffix before it, so a chain nests to the left
-    /// and the result of `u.f(1)` is the receiver of `g()`.
+    /// `u.f(1).g()` and `f()[3:0]`, and the member or the method call that
+    /// may follow a parenthesized expression or a cast, `(v).a` and
+    /// `s_t'(y).a` (§6.24), where the first is a member: a select is read
+    /// only after one. Each wraps the expression it applies to, the call or
+    /// the suffix before it, so a chain nests to the left and the result of
+    /// `u.f(1)` is the receiver of `g()`.
     fn call_suffixes(&mut self, call: Mark) {
         // Each suffix closes as it is read, and the nodes are opened before
         // the call once, the first suffix read the innermost: inserting a

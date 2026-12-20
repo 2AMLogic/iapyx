@@ -216,7 +216,8 @@ is made for it beyond these numbers.
   what the parser does to its probe.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
   against Icarus Verilog, the SystemVerilog set of the covered directories
-  against both references, the probes of the checker (§17) against both,
+  against both references, the probes of the checker (§17), of a suffix
+  after a call and of a member after parentheses or a cast against both,
   and the round trip of every file of the suite
   in each language. The tests skip when a simulator is missing or the
   suite has not been fetched. The `pinned-oracles` CI job sets

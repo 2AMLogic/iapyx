@@ -200,6 +200,18 @@ fn compact(node: &SyntaxNode) -> String {
     node.text().replace(char::is_whitespace, "")
 }
 
+/// The expression parentheses enclose, past the `EXPR` that wraps it: `(v)`
+/// and `((v))` are the name `v`, and `(make())` the call.
+fn enclosed(mut node: SyntaxNode) -> SyntaxNode {
+    while matches!(node.kind(), PAREN_EXPR | EXPR) {
+        let Some(inner) = node.children().next() else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 /// The return type the header of a function writes before its name (IEEE
 /// 1800 A.2.7), for a diagnostic.
 struct ReturnType {
@@ -209,8 +221,20 @@ struct ReturnType {
     written: String,
 }
 
-/// A value in a call chain, with the class arguments of its declaration
-/// and the instance in which the original call resolved.
+/// The value a cast produces (IEEE 1800 §6.24), for the first member read
+/// after it: how the type is written, and the declaration of that type
+/// when it is a named one.
+#[derive(Clone)]
+struct CastValue {
+    /// The cast as written, without white space.
+    text: String,
+    written: String,
+    /// `None` for a built-in type or a size, whose values have no member a
+    /// name reads.
+    ty: Option<TypeRef>,
+}
+
+/// A receiver in a member chain, with its class arguments and instance.
 #[derive(Clone, Default)]
 struct ResultReceiver {
     value: Option<Cursor>,
@@ -224,7 +248,14 @@ struct ResultReceiver {
     enclosing: Option<ClassBindings>,
     /// The name that gave `value`, for a member read after a type.
     previous: Option<Segment>,
+    /// The value is the one a cast produces, whose type is its own.
+    cast: Option<CastValue>,
 }
+
+/// What a chain of members starts from: the text of its receiver, the
+/// values the first member is read in, the callee of a deferred member
+/// and the selects the receiver already applies.
+type Receiver = (String, Vec<ResultReceiver>, Option<Use>, ReceiverSelects);
 
 impl ResultReceiver {
     fn callee(id: SymbolId, bindings: ClassBindings) -> Self {
@@ -239,6 +270,11 @@ impl ResultReceiver {
 /// The selects written on a receiver before a member of it is read.
 #[derive(Clone, Default)]
 struct ReceiverSelects {
+    /// For an iterator's `index`, the array dimension whose key is read.
+    /// Subsequent selects apply to the key itself.
+    index_dimension: Option<usize>,
+    /// For a bare iterator, the dimension whose key it can query.
+    iterator_dimension: Option<usize>,
     /// The element indices: each selects one element of a dimension.
     indices: usize,
     /// For each range select, the element indices written before it. A range
@@ -273,12 +309,19 @@ impl ReceiverSelects {
     }
 
     fn push(&mut self, select: &SyntaxNode) {
+        // The index query belongs to the iterator, before any explicit select.
+        self.iterator_dimension = None;
         if is_range(select) {
             self.ranges.push(self.indices);
         } else {
             self.indices += 1;
         }
         self.written.push_str(&compact(select));
+    }
+
+    /// The key queried by `index` immediately after the iterator itself.
+    fn iterator_index(&self, member: &str) -> Option<usize> {
+        self.iterator_dimension.filter(|_| member == "index")
     }
 }
 
@@ -292,9 +335,8 @@ struct ResultTail {
 
 struct ResultStep {
     segment: Segment,
-    /// When reading a field of `item.index`, the array dimension being iterated,
-    /// counted from the outside. Subsequent selects apply to the key itself.
-    index_dimension: Option<usize>,
+    /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
+    parenthesized: Option<String>,
     /// The selects written on the receiver before this member.
     selects: ReceiverSelects,
     call: bool,
@@ -312,6 +354,35 @@ pub(super) struct ArrayIterator {
     receivers: Vec<ResultReceiver>,
     /// Zero-based dimension of the array on which the locator was invoked.
     dimension: usize,
+}
+
+impl ArrayIterator {
+    /// The prefix denoting the iterator's element or its key, and the
+    /// implicit selection of that value before any explicit selects.
+    fn receiver_prefix(&self, path: &Path) -> (usize, ReceiverSelects) {
+        // A selected element or a nested field named `index` uses ordinary
+        // member lookup. Only the iterator itself supplies its index.
+        if matches!(path.segments.as_slice(), [head, member, ..]
+            if head.selects.is_empty() && member.text == "index")
+        {
+            (
+                2,
+                ReceiverSelects {
+                    index_dimension: Some(self.dimension),
+                    ..ReceiverSelects::default()
+                },
+            )
+        } else {
+            (
+                1,
+                ReceiverSelects {
+                    indices: self.dimension + 1,
+                    iterator_dimension: Some(self.dimension),
+                    ..ReceiverSelects::default()
+                },
+            )
+        }
+    }
 }
 
 /// The type on which a member lookup operates. An iterator index has a type
@@ -380,6 +451,8 @@ enum Cursor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathUse {
     Value,
+    /// Preserve the final cursor and its specialization for an expression suffix.
+    Receiver,
     Call,
     /// Keep the declaration and bindings of the array supplying a predicate.
     ArrayMethod,
@@ -405,6 +478,11 @@ impl PathUse {
     /// generate block it resolves through.
     fn records_through(self) -> bool {
         self.is_actual() || self == Self::ConfigValue
+    }
+
+    /// A path whose value supplies the receiver of a later expression.
+    fn retains_receiver(self) -> bool {
+        matches!(self, Self::Receiver | Self::Call | Self::ArrayMethod)
     }
 }
 
@@ -892,7 +970,7 @@ struct Resolved {
     target: Option<Target>,
     instance: Option<InstanceId>,
     sites: Vec<Site>,
-    /// The callee of a function or task, or the array supplying an iterator, at each site.
+    /// The receiver of a suffix: a callee, a parenthesized name or an iterator’s array at each site.
     calls: Vec<ResultReceiver>,
     /// For the actual of an interface port, the first name the path
     /// resolves through that is an arrayed instance or a generate block
@@ -1537,6 +1615,18 @@ fn only_argument(list: &SyntaxNode) -> Option<SyntaxNode> {
         }
         _ => None,
     }
+}
+
+/// The leading identifier of a path that can name an implicitly bound value.
+fn identifier_head(path: &Path) -> Option<&Segment> {
+    path.segments.first().filter(|head| {
+        !head.system
+            && head.keyword.is_none()
+            && head
+                .node
+                .first_token()
+                .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+    })
 }
 
 /// An array method's `with (expression)` binds an iterator (§7.12). Its
@@ -5303,8 +5393,13 @@ impl Builder {
         callee: bool,
         in_parent: &[SyntaxNode],
     ) {
+        let usage = if callee {
+            PathUse::Call
+        } else {
+            PathUse::Value
+        };
         if !in_parent.contains(written) {
-            self.reference_path(scope, file, written.clone(), callee, None);
+            self.reference_path(scope, file, written.clone(), usage, None);
             return;
         }
         let parsed = path::parse(written);
@@ -5314,7 +5409,7 @@ impl Builder {
             file,
             written,
             |this, read_in| {
-                let (target, _) = this.reference_path(read_in, file, written.clone(), callee, None);
+                let (target, _) = this.reference_path(read_in, file, written.clone(), usage, None);
                 let Some(found) = target.filter(|_| !callee) else {
                     return;
                 };
@@ -6443,10 +6538,9 @@ impl Builder {
     ) {
         match child.kind() {
             PATH_EXPR => {
-                self.reference(scope, file, child, false, None);
+                self.reference(scope, file, child, PathUse::Value, None);
             }
-            // A member or a method read after the argument list of a call
-            // (IEEE 1800 A.8.1), read in the type the call returns.
+            // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {
                 self.read_call(scope, file, &child);
@@ -6563,13 +6657,19 @@ impl Builder {
         if let Some((path, filter, iterator)) = array_method_predicate(call) {
             // The argument declares the iterator. Its fields come from the
             // receiver. Other names in the predicate are lexical to the caller.
-            self.reference(scope, file, path, true, Some((filter, iterator)));
+            self.reference(
+                scope,
+                file,
+                path,
+                PathUse::ArrayMethod,
+                Some((filter, iterator)),
+            );
             return Vec::new();
         }
         let mut receivers = Vec::new();
         for inner in call.children() {
             if inner.kind() == PATH_EXPR {
-                receivers = self.reference(scope, file, inner, true, None);
+                receivers = self.reference(scope, file, inner, PathUse::Call, None);
             } else {
                 if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                     let callee = call.child_node(PATH_EXPR);
@@ -6604,14 +6704,17 @@ impl Builder {
 
     /// A member, or a method, read after the argument list of a call (IEEE
     /// 1800 A.8.1: a `select` may follow a `function_subroutine_call`):
-    /// `make().x`, `u.f(1).g()` and `make().x.y`. The first of them is read
-    /// in the type of the value the call returns (§13.4.1) and each one
-    /// after it in the type of the member before it, as a member of a value
-    /// is. Each element index consumes an unpacked or packed dimension.
-    /// The parser nests each member within the one after it, so the chain
-    /// is collected whole and read from the call outward without one stack
-    /// frame per link. If the call names no function of the design, the
-    /// result type is unknown and its members are not read.
+    /// `make().x`, `u.f(1).g()` and `make().x.y`, or after a parenthesized
+    /// expression, `(v).a` and `(make()).x`, or after a cast, `s_t'(y).a`.
+    /// The first of them is read in the type of the value the call returns
+    /// (§13.4.1), of what the parentheses enclose or of the type the cast
+    /// names (§6.24), and each one after it in the type of the member before
+    /// it, as a member of a value is. Each element index consumes an
+    /// unpacked or packed dimension. The parser nests each member within
+    /// the one after it, so the chain is collected whole and read from the
+    /// call outward without one stack frame per link. If the call names no
+    /// function of the design, the result type is unknown and its members
+    /// are not read.
     fn result_member(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         // Each member of the chain, outermost first, with the nodes that
         // follow its receiver in it and the text of all that follows; a
@@ -6638,32 +6741,47 @@ impl Builder {
                 .into_iter()
                 .filter_map(SyntaxElement::into_node)
                 .collect();
-            chain.push((rest, written));
+            // Parentheses around an already resolved chain change only its spelling.
+            // Keep its steps together so deferred lookups also see the outer suffix.
+            let mut parenthesized = None;
+            let inner = inner.map(|node| {
+                if node.kind() == PAREN_EXPR {
+                    let value = enclosed(node.clone());
+                    if matches!(value.kind(), MEMBER_EXPR | SELECT_EXPR) {
+                        parenthesized = Some(compact(&node));
+                        return value;
+                    }
+                }
+                node
+            });
+            chain.push((rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
             }
         };
-        let (text, mut receivers, deferred) = match receiver {
+        let (text, mut receivers, deferred, mut selects) = match receiver {
             Some(call) if call.kind() == CALL => {
-                let callees = self.read_call(scope, file, &call);
-                let receivers = self.module_call_receivers(callees, scope);
-                let callee = call
-                    .child_node(PATH_EXPR)
-                    .and_then(|path| path.child_nodes(PATH_NAME).last())
-                    .map(|name| Use::at(file, &name));
-                (compact(&call), receivers, callee)
+                self.call_receiver(scope, file, &call, &compact(&call))
             }
+            Some(paren) if paren.kind() == PAREN_EXPR => {
+                self.parenthesized_receiver(scope, file, &paren, node)
+            }
+            Some(cast) if cast.kind() == CAST_EXPR => self.cast_receiver(scope, file, &cast),
             Some(other) => {
                 self.walk(scope, file, &other);
-                (String::new(), Vec::new(), None)
+                (String::new(), Vec::new(), None, ReceiverSelects::default())
             }
-            None => (String::new(), Vec::new(), None),
+            None => (String::new(), Vec::new(), None, ReceiverSelects::default()),
         };
         let mut steps = Vec::new();
         let mut suffix = String::new();
-        let mut selects = ReceiverSelects::named(&text);
-        for (rest, written) in chain.into_iter().rev() {
+        selects.written = text.clone();
+        for (rest, written, parenthesized) in chain.into_iter().rev() {
+            if let Some(paren) = &parenthesized {
+                selects.written.clone_from(paren);
+                suffix.clear();
+            }
             suffix.push_str(&written);
             for part in rest.iter().filter(|part| part.kind() == SELECT) {
                 selects.push(part);
@@ -6675,23 +6793,28 @@ impl Builder {
                 // The member read, with what is written after it, is the
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
+                let name_text = path::identifier_text(name.text());
+                let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
+                    parenthesized,
                     segment: Segment {
-                        text: path::identifier_text(name.text()).to_owned(),
+                        text: name_text.to_owned(),
                         node: name.clone(),
                         system: false,
                         keyword: None,
                         selects: Vec::new(),
                         assignment: None,
                     },
-                    index_dimension: None,
                     written: std::mem::take(&mut suffix),
                     selects: std::mem::take(&mut selects),
                     call: arguments.is_some() || filter.is_some(),
-                    arguments: arguments.cloned().filter(|_| iterator.is_none()),
+                    arguments: arguments
+                        .cloned()
+                        .filter(|_| iterator.is_none() && index_dimension.is_none()),
                     filter: filter.cloned().zip(iterator.clone()),
                 });
                 selects = ReceiverSelects::named(&receiver);
+                selects.index_dimension = index_dimension;
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
@@ -6718,6 +6841,250 @@ impl Builder {
         } else {
             self.read_result_steps(scope, file, receivers, tail);
         }
+    }
+
+    /// The call a chain of members follows, `make()` or `(make())`: read
+    /// where it is written, and the values are what it returns (§13.4.1).
+    fn call_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        call: &SyntaxNode,
+        written: &str,
+    ) -> Receiver {
+        let callees = self.read_call(scope, file, call);
+        let path = call.child_node(PATH_EXPR);
+        if let Some(path) = &path {
+            let parsed = path::parse(path);
+            if let Some((receivers, selects)) = self.iterator_receiver(file, path, &parsed) {
+                if selects.index_dimension.is_some() {
+                    return (written.to_owned(), receivers, None, selects);
+                }
+            }
+        }
+        let receivers = self.module_result_receivers(callees, scope);
+        let callee = path
+            .and_then(|path| path.child_nodes(PATH_NAME).last())
+            .map(|name| Use::at(file, &name));
+        (
+            written.to_owned(),
+            receivers,
+            callee,
+            ReceiverSelects::default(),
+        )
+    }
+
+    /// A member after a parenthesized expression (IEEE 1800 A.8.1): the
+    /// parentheses are the expression they enclose, so the chain starts
+    /// from that expression as it does from the same one written alone: a
+    /// call gives the values it returns, a name the value it denotes and a
+    /// cast the type it names. The type of any other expression in
+    /// parentheses is not computed, and a member after it is not read.
+    fn parenthesized_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        paren: &SyntaxNode,
+        chain: &SyntaxNode,
+    ) -> Receiver {
+        let written = compact(paren);
+        let inner = enclosed(paren.clone());
+        match inner.kind() {
+            CALL => self.call_receiver(scope, file, &inner, &written),
+            PATH_EXPR => self.named_receiver(scope, file, &inner, &written, chain),
+            CAST_EXPR => {
+                let (_, receivers, deferred, selects) = self.cast_receiver(scope, file, &inner);
+                (written, receivers, deferred, selects)
+            }
+            _ => {
+                self.walk(scope, file, paren);
+                (written, Vec::new(), None, ReceiverSelects::default())
+            }
+        }
+    }
+
+    /// A name in parentheses, `(v)`, `(arr[0])`, `(u1.v)`, `(this)` or
+    /// `(super)`: read where it is written, as the name alone is, and the
+    /// member after it in the type of the value the name denotes, past the
+    /// element selects the name applies. A name that denotes no value names
+    /// no members.
+    fn named_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        written: &str,
+        chain: &SyntaxNode,
+    ) -> Receiver {
+        let mut receivers = self.reference(scope, file, path.clone(), PathUse::Receiver, None);
+        let parsed = path::parse(path);
+        let Some(last) = parsed.segments.last() else {
+            return (
+                written.to_owned(),
+                receivers,
+                None,
+                ReceiverSelects::default(),
+            );
+        };
+        if let Some((receivers, selects)) = self.iterator_receiver(file, path, &parsed) {
+            return (written.to_owned(), receivers, None, selects);
+        }
+        if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
+            let value = self.class_context(
+                scope,
+                file,
+                last,
+                &compact(chain),
+                last.keyword == Some("super"),
+            );
+            receivers.push(ResultReceiver {
+                value,
+                ..ResultReceiver::default()
+            });
+        }
+        for receiver in &mut receivers {
+            receiver.previous = Some(last.clone());
+        }
+        (
+            written.to_owned(),
+            self.module_result_receivers(receivers, scope),
+            Some(Use::at(file, &last.node)),
+            ReceiverSelects::after(&last.text, &last.selects),
+        )
+    }
+
+    /// A bare locator iterator or its `index` (with or without a call)
+    /// is recorded as a built-in reference. Its value comes from the array
+    /// being iterated, with the implicit selection of the element or key.
+    fn iterator_receiver(
+        &self,
+        file: FileId,
+        path: &SyntaxNode,
+        parsed: &Path,
+    ) -> Option<(Vec<ResultReceiver>, ReceiverSelects)> {
+        let iterator = self.iterator_at(file, path.text_range().start, parsed)?;
+        let (prefix, mut selects) = iterator.receiver_prefix(parsed);
+        if parsed.segments.len() != prefix {
+            return None;
+        }
+        for select in &parsed.segments.last()?.selects {
+            selects.push(select);
+        }
+        Some((iterator.receivers.clone(), selects))
+    }
+
+    /// A member after a cast, `s_t'(y).a` (IEEE 1800 §6.24): the value has
+    /// the type written before the apostrophe, so the member is read in it
+    /// as the member of a value of that type is. A named type gives its
+    /// members. A built-in type and a size have none a name reads, which is
+    /// reported at the member. The constant cast and a signing alone give
+    /// the operand its own type, which is not computed, and a member after
+    /// either is not read.
+    fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
+        let written = compact(cast);
+        let before: Vec<SyntaxElement> = cast
+            .children_with_tokens()
+            .take_while(|element| element.kind() != APOSTROPHE)
+            .filter(|element| !element.is_trivia())
+            .collect();
+        let named = match before.as_slice() {
+            [SyntaxElement::Node(path)] if path.kind() == PATH_EXPR => Some(path.clone()),
+            _ => None,
+        };
+        if let Some(path) = &named {
+            self.actual_uses
+                .insert((file, path.text_range()), PathUse::TypeQuery);
+        }
+        let read = self.references.len();
+        self.walk(scope, file, cast);
+        let cast = if let Some(path) = &named {
+            let spelling = compact(path);
+            if let Some((_, ty)) = self.class_type_uses.get(&source_loc(file, path)) {
+                Some(CastValue {
+                    text: written.clone(),
+                    written: format!("`{spelling}`"),
+                    ty: Some(ty.clone()),
+                })
+            } else {
+                // A constant name before the apostrophe gives the vector width (§6.24.1).
+                let target = self.references[read..]
+                    .iter()
+                    .find(|reference| reference.node == *path)
+                    .and_then(|reference| reference.target);
+                match target {
+                    Some(Target::Symbol(id) | Target::Member(id))
+                        if matches!(
+                            self.symbols[id].kind,
+                            SymbolKind::Param { .. }
+                                | SymbolKind::Specparam
+                                | SymbolKind::EnumLiteral
+                                | SymbolKind::Genvar
+                        ) =>
+                    {
+                        Some(CastValue {
+                            text: written.clone(),
+                            written: format!("a vector of `{spelling}` bits"),
+                            ty: None,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            match before.as_slice() {
+                [SyntaxElement::Token(token), ..] if token.kind().is_data_type_keyword() => {
+                    Some(CastValue {
+                        text: written.clone(),
+                        written: format!(
+                            "`{}`",
+                            before
+                                .iter()
+                                .map(|element| match element {
+                                    SyntaxElement::Node(node) => compact(node),
+                                    SyntaxElement::Token(token) => token.text().to_owned(),
+                                })
+                                .collect::<String>()
+                        ),
+                        ty: None,
+                    })
+                }
+                [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
+                    text: written.clone(),
+                    written: match size.first_token() {
+                        Some(token) => format!("a vector of `{}` bits", token.text()),
+                        None => "a vector type".to_owned(),
+                    },
+                    ty: None,
+                }),
+                [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
+                    text: written.clone(),
+                    written: "a vector type".to_owned(),
+                    ty: None,
+                }),
+                // `const'`, a signing alone or `type ( ... )`: the type of
+                // the operand, which is not computed.
+                _ => None,
+            }
+        };
+        let receivers = cast
+            .map(|cast| ResultReceiver {
+                value: Some(
+                    cast.ty
+                        .as_ref()
+                        .and_then(TypeRef::symbol)
+                        .map_or(Cursor::Builtin, Cursor::Symbol),
+                ),
+                cast: Some(cast),
+                ..ResultReceiver::default()
+            })
+            .into_iter()
+            .collect();
+        (
+            written,
+            self.module_result_receivers(receivers, scope),
+            None,
+            ReceiverSelects::default(),
+        )
     }
 
     fn walk_array_predicate(
@@ -6757,6 +7124,9 @@ impl Builder {
         let mut steps = steps.into_iter();
         let mut target = None;
         while let Some(step) = steps.next() {
+            if let Some(paren) = &step.parenthesized {
+                text.clone_from(paren);
+            }
             text.push_str(&step.written);
             let name = &step.segment.node;
             if let Some((filter, iterator)) = &step.filter {
@@ -6774,18 +7144,27 @@ impl Builder {
             if self.wildcard_uses.is_some() {
                 continue;
             }
-            self.step_result_receivers(&mut receivers, &step, scope, file, &text);
-            let sites: Vec<_> = receivers
-                .iter()
-                .filter_map(|receiver| receiver.site)
-                .collect();
-            target = if let Some(first) = sites.first() {
-                first.target
+            let sites = if step.selects.iterator_index(&step.segment.text).is_some() {
+                // `(item).index` is the same built-in reference as
+                // `item.index`. Keep the array receivers for the next step,
+                // whose selects describe the key rather than the element.
+                target = Some(Target::Builtin);
+                Vec::new()
             } else {
-                receivers
+                self.step_result_receivers(&mut receivers, &step, scope, file, &text);
+                let sites: Vec<_> = receivers
                     .iter()
-                    .filter_map(|receiver| receiver.value.as_ref())
-                    .find_map(result_target)
+                    .filter_map(|receiver| receiver.site)
+                    .collect();
+                target = if let Some(first) = sites.first() {
+                    first.target
+                } else {
+                    receivers
+                        .iter()
+                        .filter_map(|receiver| receiver.value.as_ref())
+                        .find_map(result_target)
+                };
+                sites
             };
             if path_node.is_none() || steps.len() == 0 {
                 self.references.push(Reference {
@@ -6878,11 +7257,6 @@ impl Builder {
             Cursor::Member(symbol) | Cursor::Symbol(symbol) => Some(symbol),
             _ => None,
         };
-        if let Some(symbol) = symbol {
-            if self.defer_result_member(symbol, receiver, step, scope, file, text) {
-                return;
-            }
-        }
         // The name of a type is no object, as after any other dotted name:
         // `make().T.x` reads no field through the typedef `T`.
         if let Some(previous) = receiver.previous.take() {
@@ -6892,17 +7266,25 @@ impl Builder {
                 return;
             }
         }
+        if let Some(symbol) = symbol {
+            if self.defer_result_member(symbol, receiver, step, scope, file, text) {
+                return;
+            }
+        }
         receiver.previous = Some(segment.clone());
-        let key_type = if let Some(dimension) = step.index_dimension {
-            let Some(array) = symbol else {
+        let cast = receiver.cast.take();
+        let mut selected_type = None;
+        let next = if let Some(dimension) = step.selects.index_dimension {
+            let ty = selected_type.insert(if let Some(cast) = &cast {
+                cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                    self.cast_type_members(ty, bindings, Some(dimension))
+                })
+            } else if let Some(array) = symbol {
+                self.value_members(array, bindings, Some(dimension))
+            } else {
                 // A built-in receiver supplies no declared key type.
                 return;
-            };
-            Some(self.value_members(array, bindings, Some(dimension)))
-        } else {
-            None
-        };
-        let next = if let Some(ty) = &key_type {
+            });
             match self.value_member(ty, &segment.text, is_call, step.selects.indices) {
                 Ok(cursor) if !ty.bits_selected(&step.selects.ranges) => Some(cursor),
                 Ok(_) | Err(_) => {
@@ -6917,6 +7299,21 @@ impl Builder {
                     None
                 }
             }
+        } else if let Some(cast) = cast {
+            let ty =
+                selected_type.insert(cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                    self.cast_type_members(ty, bindings, None)
+                }));
+            self.cast_member(
+                &cast,
+                ty,
+                segment,
+                file,
+                text,
+                is_call,
+                step.selects.indices,
+                scope,
+            )
         } else if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
             // A method can omit its argument list (IEEE 1800 A.8.1).
             self.returned_member(
@@ -6941,11 +7338,18 @@ impl Builder {
                 scope,
             )
         };
-        receiver.value = next;
+        receiver.value = match next {
+            // A member read after `this` or `super`, in parentheses, is a
+            // member of the object they name (§8.11, §8.15).
+            Some(Cursor::Symbol(symbol)) if matches!(value, Cursor::Scope(..)) => {
+                Some(Cursor::Member(symbol))
+            }
+            next => next,
+        };
         let Some(Cursor::Member(member)) = receiver.value else {
             return;
         };
-        let given = if let Some(ty) = key_type {
+        let given = if let Some(ty) = selected_type {
             receiver.qualifier = Some(HandlePath {
                 arguments: ty.bindings.clone(),
                 handles: Vec::new(),
@@ -6995,8 +7399,10 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let array_type = self.named_types.get(&symbol);
+        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
+        let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
+            .selects
             .index_dimension
             .and_then(|dimension| self.declared_index_key(symbol, dimension));
         let parameters_read = |bindings: &[(SymbolId, ClassArgument)], scope| {
@@ -7021,13 +7427,18 @@ impl Builder {
             return false;
         }
         let declaration = &self.symbols[symbol];
-        let (owner, what) = if self.is_subprogram(symbol) {
+        let (owner, what) = if let Some(cast) = &receiver.cast {
+            (cast.text.clone(), format!("a cast to {}", cast.written))
+        } else if self.is_subprogram(symbol) {
             (
                 format!("{}()", declaration.name),
-                "the result of a function call",
+                "the result of a function call".to_owned(),
             )
         } else {
-            (declaration.name.clone(), declaration.kind.as_str())
+            (
+                declaration.name.clone(),
+                declaration.kind.as_str().to_owned(),
+            )
         };
         let segment = &step.segment;
         self.dependent_members.insert(
@@ -7038,13 +7449,13 @@ impl Builder {
                 file,
                 node: segment.node.clone(),
                 handle: symbol,
+                cast_type: cast_type.cloned(),
                 qualifier: qualified,
                 name: segment.text.clone(),
                 owner,
-                what: what.to_owned(),
+                what,
                 call: step.call,
                 selects: step.selects.clone(),
-                index_dimension: step.index_dimension,
                 arguments: None,
                 tail: None,
                 text: text.to_owned(),
@@ -7158,6 +7569,68 @@ impl Builder {
             self.symbols[id].kind,
             SymbolKind::Function | SymbolKind::Task
         )
+    }
+
+    /// A cast names the type itself, including any specialization or array dimensions.
+    fn cast_type_members(
+        &self,
+        ty: &TypeRef,
+        enclosing: &ClassBindings,
+        index_dimension: Option<usize>,
+    ) -> ValueMembers {
+        let shape = self.substituted(ty, enclosing, 0).shape;
+        if let Some(dimension) = index_dimension {
+            return self.index_members(shape.unpacked, dimension, enclosing);
+        }
+        let (scope, bindings) = self.denoted(ty, enclosing).unzip();
+        ValueMembers {
+            declaration: ty.symbol(),
+            scope,
+            bindings: bindings.unwrap_or_default(),
+            packed_rank: shape.packed.len(),
+            unpacked_rank: shape.unpacked.len(),
+        }
+    }
+
+    /// The member `segment` of the value a cast produces (IEEE 1800 §6.24):
+    /// a value of the type the cast names, whose members are read as those
+    /// of a value of the type are. A built-in type and a size have no
+    /// member a name reads.
+    #[allow(clippy::too_many_arguments)]
+    fn cast_member(
+        &mut self,
+        cast: &CastValue,
+        ty: &ValueMembers,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+        receiver_indices: usize,
+        written_in: ScopeId,
+    ) -> Option<Cursor> {
+        let name = &segment.text;
+        let members = match self.value_member(ty, name, is_call, receiver_indices) {
+            Ok(cursor) => return Some(cursor),
+            Err(members) => members,
+        };
+        let message = if let Some(enumeration) =
+            members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
+        {
+            let guidance =
+                self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
+            format!(
+                "`{}` casts to a value of {} and has no member `{name}`: {guidance} ({text})",
+                cast.text,
+                self.enum_type_name(enumeration)
+            )
+        } else {
+            format!(
+                "`{}` casts to {}, which has no member `{name}` ({text})",
+                cast.text, cast.written
+            )
+        };
+        self.error(file, segment.node.text_range(), message);
+        None
     }
 
     /// The return type the header of `function` writes before its name (IEEE
@@ -9080,13 +9553,13 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        is_call: bool,
+        usage: PathUse,
         predicate: Option<(SyntaxNode, String)>,
     ) -> Vec<ResultReceiver> {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
-        let (_, calls) = self.reference_path(scope, file, node.clone(), is_call, predicate);
+        let (_, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
         // The specialization check reads type actuals. The ordinary walk
         // reads value actuals and any nested expressions in the caller.
         for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
@@ -9101,7 +9574,7 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        is_call: bool,
+        usage: PathUse,
         mut predicate: Option<(SyntaxNode, String)>,
     ) -> (Option<Target>, Vec<ResultReceiver>) {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
@@ -9118,38 +9591,17 @@ impl Builder {
         // filter of a cross's bin, a coverpoint the cross lists stands for
         // the crossed value (§19.6.1.2). Either is the head of the path:
         // the selects and the members after it are the value's.
-        let head = parsed.segments.first().filter(|head| {
-            !head.system
-                && head.keyword.is_none()
-                && head
-                    .node
-                    .first_token()
-                    .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
-        });
+        let head = identifier_head(&parsed);
         let at = node.text_range().start;
-        // Scope qualifiers refer to lexical declarations, even when a package
-        // or class has the same name as the locator iterator.
-        let iterator = head
-            .filter(|_| !parsed.links.contains(&Link::Scope))
-            .and_then(|head| {
-                self.array_iterators.iter().rev().find(|iterator| {
-                    iterator.file == file
-                        && iterator.range.contains(at)
-                        && iterator.name == head.text
-                })
-            });
+        let iterator = self.iterator_at(file, at, &parsed);
         if let Some(iterator) = iterator {
             if self.wildcard_uses.is_some() {
                 return (None, Vec::new());
             }
-            // The iterator itself supplies its index (§7.12.4). A selected
-            // element or a nested field named `index` uses normal member lookup.
-            let index_query = matches!(parsed.segments.as_slice(), [head, member, ..]
-                if head.selects.is_empty() && member.text == "index");
-            let first_field = if index_query { 2 } else { 1 };
+            let (first_field, mut prefix_selects) = iterator.receiver_prefix(&parsed);
             if parsed.segments.len() > first_field {
                 let iterator = iterator.clone();
-                let text = if index_query {
+                let text = if prefix_selects.index_dimension.is_some() {
                     format!("{}.index", iterator.name)
                 } else {
                     iterator.name
@@ -9157,10 +9609,7 @@ impl Builder {
                 let mut receiver = text.clone();
                 let mut steps = Vec::new();
                 for (index, segment) in parsed.segments.iter().enumerate().skip(first_field) {
-                    let mut selects = ReceiverSelects::default();
-                    if index == first_field && !index_query {
-                        selects.indices = iterator.dimension + 1;
-                    }
+                    let mut selects = std::mem::take(&mut prefix_selects);
                     // Each field uses the selects on the preceding segment,
                     // including those on `index` when the receiver is the key.
                     for select in &parsed.segments[index - 1].selects {
@@ -9172,11 +9621,11 @@ impl Builder {
                     }
                     receiver.push_str(&written);
                     steps.push(ResultStep {
+                        parenthesized: None,
                         segment: segment.clone(),
-                        index_dimension: (index_query && index == first_field)
-                            .then_some(iterator.dimension),
                         selects,
-                        call: is_call && index + 1 == parsed.segments.len(),
+                        call: matches!(usage, PathUse::Call | PathUse::ArrayMethod)
+                            && index + 1 == parsed.segments.len(),
                         written,
                         arguments: None,
                         filter: if index + 1 == parsed.segments.len() {
@@ -9233,14 +9682,13 @@ impl Builder {
             }
             return (None, Vec::new());
         }
-        let usage = if predicate.is_some() {
-            PathUse::ArrayMethod
-        } else if is_call {
-            PathUse::Call
-        } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
-            *usage
+        let usage = if usage == PathUse::Value {
+            *self
+                .actual_uses
+                .get(&(file, node.text_range()))
+                .unwrap_or(&usage)
         } else {
-            PathUse::Value
+            usage
         };
         let Resolved {
             target,
@@ -9278,6 +9726,15 @@ impl Builder {
             return (target, Vec::new());
         }
         (target, calls)
+    }
+
+    fn iterator_at(&self, file: FileId, at: TextSize, path: &Path) -> Option<&ArrayIterator> {
+        // Scope qualifiers refer to lexical declarations, even when a package
+        // or class has the same name as the locator iterator.
+        let head = identifier_head(path).filter(|_| !path.links.contains(&Link::Scope))?;
+        self.array_iterators.iter().rev().find(|iterator| {
+            iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
+        })
     }
 
     fn lexical_path_use(
@@ -9499,6 +9956,12 @@ impl Builder {
                                 .calls
                                 .push(ResultReceiver::callee(symbol, Vec::new()));
                         }
+                        if usage == PathUse::Receiver && resolved.target.is_some() {
+                            resolved.calls.push(ResultReceiver {
+                                value: self.cursor_of(symbol, site),
+                                ..ResultReceiver::default()
+                            });
+                        }
                         resolved.array = resolved.target.and(array);
                         resolved
                     }
@@ -9530,8 +9993,18 @@ impl Builder {
         };
         let text = parsed.text();
         // An instance select is read where the name is written, in each
-        // instance of its element that reads it (§23.6).
-        let sites = self.reference_sites(scope, &site).to_vec();
+        // instance of its element that reads it (§23.6). A receiver's type
+        // arguments can also differ in those instances, including the
+        // instances enclosing a class body.
+        let specialized = usage.retains_receiver()
+            && self.plan.is_some()
+            && !self.modules_with_type_parameters.is_empty();
+        let caller = if specialized {
+            self.scope_outside_classes(scope)
+        } else {
+            scope
+        };
+        let sites = self.reference_sites(caller, &site).to_vec();
         let read_in = ReadIn {
             scope,
             sites: &sites,
@@ -9575,10 +10048,11 @@ impl Builder {
         // Even readers that reach the same declaration can supply different
         // indices. Keep their results separate until the diagnostics are
         // combined.
-        let indexed = parsed
-            .segments
-            .iter()
-            .any(|segment| !segment.selects.is_empty());
+        let indexed = specialized
+            || parsed
+                .segments
+                .iter()
+                .any(|segment| !segment.selects.is_empty());
         if indexed && sites.len() > 1 {
             if let Head::Lexical(Some(cursor)) = &head {
                 head = Head::Downward(
@@ -9637,6 +10111,9 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut iterations: Vec<Iteration> = Vec::new();
+        let specialized = usage.retains_receiver()
+            && self.plan.is_some()
+            && !self.modules_with_type_parameters.is_empty();
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
@@ -9720,6 +10197,31 @@ impl Builder {
                 }
             }
             let link = parsed.links[index - 1];
+            if specialized && link == Link::Member {
+                // Read the type of a module value in the instance reached
+                // by the path before substituting its class arguments. A
+                // later field can be declared in a class outside that module.
+                if let Cursor::Symbol(symbol) = current {
+                    let receiver = ResultReceiver {
+                        value: Some(current.clone()),
+                        site: read_in.sites.first().copied().map(|instance| Site {
+                            instance,
+                            descended: last_instance,
+                            target: Some(Target::Symbol(symbol)),
+                        }),
+                        callee_instance: last_instance,
+                        bindings: bindings.clone(),
+                        ..ResultReceiver::default()
+                    };
+                    if let Some(receiver) = self
+                        .module_result_receivers(vec![receiver], read_in.scope)
+                        .into_iter()
+                        .next()
+                    {
+                        bindings = receiver.bindings;
+                    }
+                }
+            }
             let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod)
                 && index == parsed.segments.len() - 1;
             if call && usage == PathUse::ArrayMethod {
@@ -9925,25 +10427,33 @@ impl Builder {
             Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
             _ => last_instance,
         };
-        let calls = match target {
+        let value = match target {
             Some(Target::Symbol(id) | Target::Member(id))
                 if usage == PathUse::Call && self.is_subprogram(id) =>
             {
-                let qualifier = self.in_generic_class(read_in.scope).then(|| HandlePath {
-                    arguments: if handles.is_empty() {
-                        bindings.clone()
-                    } else {
-                        handle_arguments
-                    },
-                    handles,
-                });
-                vec![ResultReceiver {
-                    qualifier,
-                    callee_instance: instance,
-                    ..ResultReceiver::callee(id, bindings)
-                }]
+                Some(Cursor::Member(id))
             }
-            _ => array_receiver.into_iter().collect(),
+            _ if usage == PathUse::Receiver => cursor,
+            _ => None,
+        };
+        let calls = if let Some(value) = value {
+            let qualifier = self.in_generic_class(read_in.scope).then(|| HandlePath {
+                arguments: if handles.is_empty() {
+                    bindings.clone()
+                } else {
+                    handle_arguments
+                },
+                handles,
+            });
+            vec![ResultReceiver {
+                value: Some(value),
+                bindings,
+                qualifier,
+                callee_instance: instance,
+                ..ResultReceiver::default()
+            }]
+        } else {
+            array_receiver.into_iter().collect()
         };
         Resolved {
             target,
@@ -13411,13 +13921,13 @@ impl Builder {
                         file,
                         node: segment.node.clone(),
                         handle: symbol,
+                        cast_type: None,
                         qualifier: None,
                         name: segment.text.clone(),
                         owner: owner.clone(),
                         what: what.to_owned(),
                         call: is_call,
                         selects: selects.clone(),
-                        index_dimension: None,
                         arguments: None,
                         tail: None,
                         text: text.to_owned(),
@@ -13551,20 +14061,7 @@ impl Builder {
             shape
                 .unpacked
                 .extend(self.declared_dimensions(handle, bindings, 0));
-            let Some(build::UnpackedDimension::IndexType(key)) =
-                shape.unpacked.into_iter().rev().nth(dimension)
-            else {
-                // An ordinary array index is an integer and has no fields.
-                return ValueMembers::default();
-            };
-            let (scope, bindings) = self.denoted(&key, bindings).unzip();
-            return ValueMembers {
-                declaration: None,
-                scope,
-                bindings: bindings.unwrap_or_default(),
-                unpacked_rank: key.shape.unpacked.len(),
-                packed_rank: key.shape.packed.len(),
-            };
+            return self.index_members(shape.unpacked, dimension, bindings);
         }
         let (scope, bindings) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
         ValueMembers {
@@ -13573,6 +14070,29 @@ impl Builder {
             bindings: bindings.unwrap_or_default(),
             unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(handle),
             packed_rank: shape.packed.len(),
+        }
+    }
+
+    /// An associative array's index has the type of its selected key.
+    /// Other array indices are integers and have no fields.
+    fn index_members(
+        &self,
+        dimensions: Vec<build::UnpackedDimension>,
+        dimension: usize,
+        bindings: &[(SymbolId, ClassArgument)],
+    ) -> ValueMembers {
+        let Some(build::UnpackedDimension::IndexType(key)) =
+            dimensions.into_iter().rev().nth(dimension)
+        else {
+            return ValueMembers::default();
+        };
+        let (scope, bindings) = self.denoted(&key, bindings).unzip();
+        ValueMembers {
+            declaration: None,
+            scope,
+            bindings: bindings.unwrap_or_default(),
+            unpacked_rank: key.shape.unpacked.len(),
+            packed_rank: key.shape.packed.len(),
         }
     }
 

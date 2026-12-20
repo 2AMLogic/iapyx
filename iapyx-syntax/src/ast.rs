@@ -2261,7 +2261,8 @@ impl Call {
 
 impl MemberExpr {
     /// The expression whose value has the member, and on which the method is
-    /// called: the call, or the member or select, written before the `.`.
+    /// called: the call, the parenthesized expression or the cast, or the
+    /// member or select, written before the `.`.
     pub fn receiver(&self) -> Option<Expr> {
         self.0.children().next().and_then(expr_of)
     }
