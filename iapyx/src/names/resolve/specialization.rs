@@ -102,7 +102,8 @@ pub(in crate::names) struct DependentMember {
     pub(super) owner: String,
     pub(super) what: String,
     pub(super) call: bool,
-    pub(super) receiver_indices: usize,
+    /// The selects written on the receiver before the member.
+    pub(super) selects: super::ReceiverSelects,
     pub(super) index_dimension: Option<usize>,
     /// Named arguments must bind to the method selected by each specialization.
     pub(super) arguments: Option<SyntaxNode>,
@@ -375,7 +376,22 @@ impl Builder {
             .and_then(|path| self.handle_specialization(path, enclosing));
         let receiver = selected.as_ref().unwrap_or(enclosing);
         let ty = self.value_members(member.handle, receiver, member.index_dimension);
-        match self.value_member(&ty, &member.name, member.call, member.receiver_indices) {
+        // A range select of the bits of the value leaves a vector, which has
+        // no member (§11.5.1), whatever the type parameters are given.
+        if ty.bits_selected(&member.selects.ranges) {
+            let typed = self.value_type_written(member.handle, ty.scope);
+            return (
+                None,
+                Vec::new(),
+                Some(Self::range_select_problem(
+                    &member.selects.written,
+                    &typed,
+                    &member.name,
+                    &member.text,
+                )),
+            );
+        }
+        match self.value_member(&ty, &member.name, member.call, member.selects.indices) {
             Ok(super::Cursor::Member(symbol)) => {
                 let scope = ty.scope.expect("a declared member has a member scope");
                 let given = ty.bindings;

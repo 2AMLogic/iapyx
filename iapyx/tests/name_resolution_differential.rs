@@ -221,6 +221,15 @@
 //! too, naming the instance when the others do not fail, and the generate
 //! block of the first iteration that fails.
 //!
+//! The programs with a member read after a range select (IEEE 1800 §11.5.1)
+//! have Verilator 5.054 for their one reference as well: Icarus Verilog 13.0
+//! aborts with an assertion on `v[7:4].a`, and on `arr[0].a` for an array of
+//! packed structs, and accepts `v.s[7:0].a`. Verilator refuses a range
+//! select written before a dot at parsing, and reads `v.s[7:0]` as a select
+//! of `logic`, which has no member; the resolver reports the member in each
+//! program and reads a range select that no member follows, which
+//! `members_after_a_range_select_agree_with_verilator` holds both to.
+//!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
 //! resolves `l.q` through the instances that enclose it, so one name may
@@ -8432,6 +8441,142 @@ fn members_after_a_call_agree_with_verilator() {
         ),
     ];
     let work = Scratch::new("iapyx-names", "member-after-call");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A range select of a packed value selects bits of it, which have no
+/// member (IEEE 1800 §11.5.1). Icarus Verilog 13.0 aborts with an assertion
+/// on `v[7:4].a`, so Verilator 5.054 is the one reference: it refuses a
+/// range select written before a dot at parsing, `Range ':', '+:' etc are
+/// not allowed in the instance part of a dotted reference`, and reads a
+/// range select of a member as a select of `logic`, on which a member is
+/// unsupported. It reads a range select that no member follows and a member
+/// of a whole value. The resolver reports the member after a range select
+/// of a variable, of an indexed range, of an element, of a member, of the
+/// result of a call, through an instance and of an enum, and reads the
+/// rest, which `members_after_a_range_select_agree_with_verilator` holds
+/// both to.
+#[test]
+fn members_after_a_range_select_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    const RANGE: &str = "are not allowed in the instance part of a dotted reference";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_member_after_a_range_select",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; s_t v; initial $display(v[7:4].a); endmodule\n",
+            ),
+            &[RANGE],
+            &["top.sv:2:44: error: `v[7:4]` is a range select of `s_t` and has no member `a`: a range select selects bits, not members (v[7:4].a)"],
+        ),
+        (
+            "a_member_after_a_range_select_of_the_whole_value",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; s_t v; initial $display(v[7:0].b); endmodule\n",
+            ),
+            &[RANGE],
+            &["`v[7:0]` is a range select of `s_t` and has no member `b`"],
+        ),
+        (
+            "a_member_after_an_indexed_range_select",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; int i; s_t v; initial $display(v[i+:4].a); endmodule\n",
+            ),
+            &[RANGE],
+            &["`v[i+:4]` is a range select of `s_t` and has no member `a`"],
+        ),
+        (
+            "a_member_after_a_range_select_of_an_element",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; s_t arr[2]; initial $display(arr[0][7:4].a); endmodule\n",
+            ),
+            &[RANGE],
+            &["`arr[0][7:4]` is a range select of `s_t` and has no member `a`"],
+        ),
+        (
+            "a_member_after_a_range_select_of_a_member",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "typedef struct packed {s_t s; logic [3:0] c;} t_t;\n",
+                "module top; t_t v; initial $display(v.s[7:0].a); endmodule\n",
+            ),
+            &["Member call on object 'SEL'"],
+            &["top.sv:3:46: error: `s[7:0]` is a range select of `s_t` and has no member `a`"],
+        ),
+        (
+            "a_member_after_a_range_select_of_the_result_of_a_call",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "function s_t f(); return s_t'(0); endfunction\n",
+                "module top; initial $display(f()[7:4].a); endmodule\n",
+            ),
+            &[RANGE],
+            &["top.sv:3:39: error: `f()[7:4]` is a range select of `s_t` and has no member `a`"],
+        ),
+        (
+            "a_member_after_a_range_select_through_an_instance",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module child; s_t v; endmodule\n",
+                "module top; child u(); initial $display(u.v[7:4].a); endmodule\n",
+            ),
+            &[RANGE],
+            &["top.sv:3:50: error: `v[7:4]` is a range select of `s_t` and has no member `a`"],
+        ),
+        (
+            "an_enum_method_after_a_range_select",
+            concat!(
+                "typedef enum logic [3:0] {E0, E1} e_t;\n",
+                "module top; e_t e; initial $display(e[3:0].name()); endmodule\n",
+            ),
+            &[RANGE],
+            &["top.sv:2:44: error: `e[3:0]` is a range select of the enum type `e_t` and has no member `name`"],
+        ),
+        (
+            "a_range_select_that_no_member_follows",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; s_t v; wire [3:0] w = v[7:4]; initial $display(v[3:0], w); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "the_member_of_a_whole_element",
+            concat!(
+                "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+                "module top; s_t v; initial $display(v.a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "member-after-range-select");
     let mut failures = Vec::new();
     for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));

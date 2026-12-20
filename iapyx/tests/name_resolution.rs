@@ -19389,3 +19389,275 @@ fn returned_class_randomization_methods_check_the_receiver() {
         );
     }
 }
+
+// ---- a member read after a range select (§11.5.1)
+
+/// The diagnostic of the member `member` read after the range select
+/// `receiver` of a value whose type is written `typed`, in the expression
+/// `text`.
+fn range_select(receiver: &str, typed: &str, member: &str, text: &str) -> String {
+    format!(
+        "`{receiver}` is a range select of {typed} and has no member `{member}`: a range select selects bits, not members ({text})"
+    )
+}
+
+/// Fails unless the only diagnostic of `program` is at the member `member`
+/// written after a dot in `expression` on line `line`, and it is
+/// `expected`.
+fn member_reported(program: &str, line: usize, expression: &str, member: &str, expected: String) {
+    let text = program.lines().nth(line - 1).expect("the line");
+    let at = text.find(expression).expect("the expression");
+    let column = at + expression.rfind(&format!(".{member}")).expect("the member") + 2;
+    one_error(
+        &resolve(program),
+        &[&format!("t.sv:{line}:{column}: error:"), &expected],
+    );
+}
+
+/// A packed struct with the fields `a` and `b`, a struct holding one, an
+/// enum, a class, functions returning them and a module reading them.
+const PACKED: &str = concat!(
+    "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+    "typedef struct packed {s_t s; logic [3:0] c;} t_t;\n",
+    "typedef enum logic [3:0] {E0, E1} e_t;\n",
+    "class C; int x; function int m(); return 1; endfunction endclass\n",
+    "function s_t f(); return s_t'(0); endfunction\n",
+    "function t_t g(); return t_t'(0); endfunction\n",
+    "function C make(); make = new; endfunction\n",
+    "module top;\n",
+);
+
+#[test]
+fn a_member_after_a_range_select_of_a_value_is_reported_at_the_member() {
+    // A range select of a packed value selects bits of it (IEEE 1800
+    // §11.5.1): what it gives is a vector, and a member is read in a value
+    // of a struct type, not in bits of one. The member is reported at its
+    // name, naming the receiver as it is written, and resolves to nothing.
+    // A constant range, an indexed range, an element of an array and an
+    // assignment to the member are alike.
+    let head = format!("{PACKED}  s_t v;\n  s_t arr[2];\n  int i;\n  initial begin\n");
+    for (statement, receiver, member) in [
+        ("$display(v[7:4].a);", "v[7:4]", "a"),
+        ("$display(v[7:0].b);", "v[7:0]", "b"),
+        ("$display(v[i+:4].a);", "v[i+:4]", "a"),
+        ("$display(v[i-:4].a);", "v[i-:4]", "a"),
+        ("$display(arr[0][7:4].a);", "arr[0][7:4]", "a"),
+        ("v[3:0].b = 1;", "v[3:0]", "b"),
+    ] {
+        let expression = format!("{receiver}.{member}");
+        member_reported(
+            &format!("{head}    {statement}\n  end\nendmodule\n"),
+            13,
+            &expression,
+            member,
+            range_select(receiver, "`s_t`", member, &expression),
+        );
+    }
+    let design = resolve(&format!(
+        "{head}    $display(v[7:4].a);\n  end\nendmodule\n"
+    ));
+    assert_eq!(reference(&design, "v[7:4].a").target, None);
+}
+
+#[test]
+fn the_type_a_range_select_takes_bits_of_is_named_in_the_diagnostic() {
+    // The diagnostic names the type the receiver has: a named type, a class,
+    // an enum whose method is asked of bits of it (§6.19.5), a struct
+    // written in place or a built-in type.
+    for (declarations, expression, text, receiver, typed, member) in [
+        ("s_t v;", "v[7:4].a", "v[7:4].a", "v[7:4]", "`s_t`", "a"),
+        (
+            "e_t e;",
+            "e[3:0].name()",
+            "e[3:0].name",
+            "e[3:0]",
+            "the enum type `e_t`",
+            "name",
+        ),
+        ("C h;", "h[7:0].m()", "h[7:0].m", "h[7:0]", "`C`", "m"),
+        (
+            "struct packed {int a; int b;} w;",
+            "w[7:4].a",
+            "w[7:4].a",
+            "w[7:4]",
+            "a struct written in place",
+            "a",
+        ),
+        (
+            "logic [7:0] w;",
+            "w[3:0].x",
+            "w[3:0].x",
+            "w[3:0]",
+            "a built-in type",
+            "x",
+        ),
+    ] {
+        member_reported(
+            &format!("{PACKED}  {declarations}\n  initial $display({expression});\nendmodule\n"),
+            10,
+            expression,
+            member,
+            range_select(receiver, typed, member, text),
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_range_select_of_the_result_of_a_call_is_reported() {
+    // A select may follow the argument list of a call (IEEE 1800 A.8.1),
+    // and a range select of the result selects bits of it as of any value:
+    // a member, a method called on it and a member of a member read after
+    // it are reported. The range select alone is read.
+    for (expression, receiver, typed, member) in [
+        ("f()[7:4].a", "f()[7:4]", "`s_t`", "a"),
+        ("make()[7:0].m()", "make()[7:0]", "`C`", "m"),
+        ("g().s[7:0].a", "g().s[7:0]", "`s_t`", "a"),
+    ] {
+        member_reported(
+            &format!("{PACKED}  initial $display({expression});\nendmodule\n"),
+            9,
+            expression,
+            member,
+            range_select(receiver, typed, member, expression),
+        );
+    }
+    clean(&resolve(&format!(
+        "{PACKED}  wire [3:0] w = f()[7:4];\n  initial $display(g().s[7:0], f()[1+:4]);\nendmodule\n"
+    )));
+}
+
+#[test]
+fn a_range_select_alone_is_read_and_a_range_of_a_packed_dimension_keeps_it() {
+    // A range select with no member after it names the value it selects
+    // from. A range select of a packed dimension selects a subarray and
+    // keeps the dimension, as Verilator 5.054 reads `pa[3:2][1]` for `logic
+    // [3:0][7:0] pa`, an element of 8 bits, so an index after it selects an
+    // element of it and a member of that element is read; without the
+    // index, the member of an array is reported as it is without the range
+    // select.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "  s_t v;\n",
+        "  s_t [1:0] arr;\n",
+        "  int i;\n",
+        "  wire [3:0] w = v[7:4];\n",
+        "  wire [3:0] x = arr[1:0][i].a;\n",
+        "  initial $display(v[7:4], v[i+:4], arr[1:0][0].b);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let SymbolKind::Typedef {
+        members: Some(fields),
+    } = design.symbol(symbol_of(&design, "top", "s_t")).kind
+    else {
+        panic!("`s_t` is a typedef of a struct");
+    };
+    assert_eq!(
+        target(&design, "arr[1:0][i].a"),
+        Target::Member(design.symbols_of(fields)["a"])
+    );
+    assert_eq!(
+        target(&design, "arr[1:0][0].b"),
+        Target::Member(design.symbols_of(fields)["b"])
+    );
+    assert_eq!(
+        target(&design, "v[7:4]"),
+        Target::Symbol(symbol_of(&design, "top", "v"))
+    );
+    member_reported(
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+            "  s_t [1:0] arr;\n",
+            "  initial $display(arr[1:0].a);\n",
+            "endmodule\n",
+        ),
+        4,
+        "arr[1:0].a",
+        "a",
+        "`arr` is a variable and has no member `a` (arr[1:0].a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_member_after_a_range_select_is_reported_through_each_instance() {
+    // A hierarchical name reads a member of a value in another instance
+    // (IEEE 1800 §23.6) after a range select of it as any other: reported
+    // where the name is written, once for each instance it fails in.
+    let head = concat!(
+        "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "module child; s_t v; endmodule\n",
+        "module top;\n",
+        "  child u1(), u2();\n",
+    );
+    let design = resolve(&format!(
+        "{head}  initial $display(u1.v[7:4].a, u2.v[7:0].b);\nendmodule\n"
+    ));
+    let found = rendered(&design);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(
+        found[0].contains(&range_select("v[7:4]", "`s_t`", "a", "u1.v[7:4].a")),
+        "{found:#?}"
+    );
+    assert!(
+        found[1].contains(&range_select("v[7:0]", "`s_t`", "b", "u2.v[7:0].b")),
+        "{found:#?}"
+    );
+    member_reported(
+        &format!("{head}  initial $display(u1.v[7:4].a, u2.v.a);\nendmodule\n"),
+        5,
+        "u1.v[7:4].a",
+        "a",
+        range_select("v[7:4]", "`s_t`", "a", "u1.v[7:4].a"),
+    );
+}
+
+#[test]
+fn a_member_after_a_range_select_is_reported_once_in_a_generic_class() {
+    // What members a value of a type parameter of a generic class has is
+    // read in each specialization the design uses (§8.25). A range select
+    // of its bits leaves a vector whatever the parameter is given, so the
+    // member is reported once; a class no specialization of which is used
+    // is not read, as for any member of its values.
+    let head = concat!(
+        "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+        "typedef struct packed {logic [3:0] y; logic [3:0] z;} r_t;\n",
+        "class G #(type T = s_t);\n",
+        "  T v;\n",
+        "  function int f(); return v[7:4].b; endfunction\n",
+        "endclass\n",
+    );
+    member_reported(
+        &format!(
+            "{head}module top; G#(s_t) g; G#(r_t) h; G#(int) i; initial $display(g.f(), h.f(), i.f()); endmodule\n"
+        ),
+        5,
+        "v[7:4].b",
+        "b",
+        range_select("v[7:4]", "`T`", "b", "v[7:4].b"),
+    );
+    clean(&resolve(&format!(
+        "{head}module top; initial $display(1); endmodule\n"
+    )));
+}
+
+#[test]
+fn a_member_after_a_range_select_of_an_iterator_is_reported() {
+    // The iterator of an array method's `with` clause denotes an element of
+    // the array (§7.12.2), and a range select of it leaves bits as well.
+    member_reported(
+        concat!(
+            "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",
+            "typedef s_t A[2];\n",
+            "module top;\n",
+            "  A arr;\n",
+            "  initial $display(arr.find with (item[7:4].a > 0));\n",
+            "endmodule\n",
+        ),
+        5,
+        "item[7:4].a",
+        "a",
+        range_select("item[7:4]", "`A`", "a", "item[7:4].a"),
+    );
+}
