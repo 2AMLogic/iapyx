@@ -185,76 +185,58 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
 }
 
 impl Evaluator<'_> {
-    /// Check an untaken constant call's arguments and referenced bodies, then
-    /// determine its return type without executing it.
-    pub(crate) fn constant_call_type(
-        &mut self,
-        call: &ast::Call,
-        function: &ast::FunctionDecl,
-    ) -> Evaluated {
-        if !self.check_constant_expression(call.syntax(), true) {
+    /// Type an unevaluated operand and check the constant functions it references
+    /// without running them (IEEE 1800-2017 §11.4.11, §13.4.3).
+    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
+        let typed = self.eval(operand, SELF, false);
+        if typed.ty == DataType::Error
+            || !self.check_untaken_expression(&SyntaxElement::Node(operand.clone()))
+        {
             return Self::poison();
         }
-        self.call_function(call, function, false)
+        typed
     }
 
-    /// The type and operand state of a branch that a known condition leaves
-    /// in a conditional another layer reads (IEEE 1800-2017 §11.4.11).
-    /// Check referenced constant functions without running them.
-    pub(crate) fn evaluate_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
-        let evaluated = self.eval(operand, SELF, false);
-        if evaluated.ty != DataType::Error && !self.check_constant_expression(operand, true) {
-            return Self::poison();
+    /// Check constant reads after evaluation, permitting type-query operands
+    /// to name variables. The evaluator itself checks conditional operands in
+    /// their selected or unevaluated contexts.
+    pub(crate) fn check_constant_expression(&mut self, node: &SyntaxNode) -> bool {
+        match validate::constant_expression(node, self.scope, self.standalone_operands) {
+            Ok(()) => true,
+            Err(error) => {
+                self.invalid_function_body(error);
+                false
+            }
         }
-        evaluated
     }
 
-    /// Check value reads, including those in skipped branches, while
-    /// permitting type-query operands to name variables. A skipped call's
-    /// body is checked without executing it.
-    pub(crate) fn check_constant_expression(
-        &mut self,
-        node: &SyntaxNode,
-        check_bodies: bool,
-    ) -> bool {
-        self.check_call_bodies(validate::constant_expression(
-            node,
-            self.scope,
-            check_bodies,
-            self.standalone_operands,
-        ))
-    }
-
-    /// A select in an elaboration-time constant expression requires constant
-    /// operands even when the index has a conditional that leaves a branch unread.
-    /// Only a select whose value is needed evaluates a variable-position index.
+    /// Type-check select bounds in either arm. Only a selected operand
+    /// needs a value for a variable-position index (IEEE 1800-2017 §11.4.11).
     pub(crate) fn constant_selection(&mut self, path: &SyntaxNode, want_value: bool) -> Evaluated {
         let mut selected = self
             .with_elaboration_constant(|evaluator| evaluator.value_of_node(path, SELF, want_value));
         if selected.ty == DataType::Error {
             return selected;
         }
-        if !self.check_constant_expression(path, !want_value) {
-            return Self::poison();
-        }
-        if !want_value {
+        if want_value {
+            if !self.check_constant_expression(path) {
+                return Self::poison();
+            }
+        } else if self.check_untaken_expression(&SyntaxElement::Node(path.clone())) {
             selected.value = Value::initial(&selected.ty);
+        } else {
+            return Self::poison();
         }
         selected
     }
 
     /// The conditional has already typed both operands. Check the skipped
-    /// operand's calls and any required constant reads without evaluating it.
+    /// operand's referenced function bodies without evaluating it.
     pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        let bodies = if self.in_elaboration_constant {
-            validate::constant_expression(node, self.scope, true, self.standalone_operands)
-        } else {
-            validate::typed_call_tree(node, self.scope)
-        };
-        self.check_call_bodies(bodies)
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
     }
 
     /// Read a query operand for its type. Elaboration also needs to know

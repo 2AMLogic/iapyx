@@ -19,15 +19,16 @@ use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
 use crate::typing::value::Value;
 
-/// The type of `i ? j : k`: a real when a branch is one, a string when both
-/// are, and else the wider branch with the signedness of both (Table 5-22:
-/// `max(L(j), L(k))`), of a two-state element when the condition and each
-/// branch give a two-state type to the result.
+/// The type of `i ? j : k`: a real when a branch is one, a string when a
+/// branch is one (IEEE 1800-2017 §6.16), and else the wider branch with the
+/// signedness of both (Table 5-22: `max(L(j), L(k))`), of a two-state
+/// element when the condition and each branch give a two-state type to the
+/// result.
 fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) -> DataType {
     if if_true.is_real() || if_false.is_real() {
         return real_result(if_true, if_false);
     }
-    if *if_true == DataType::String && *if_false == DataType::String {
+    if string_branches(if_true, if_false) {
         return DataType::String;
     }
     // Branches of one enum type keep it (IEEE 1800-2017 §11.4.11).
@@ -46,6 +47,19 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) ->
         sign,
         two_state,
     )
+}
+
+/// Whether the branches of `?:` make it a string, as an operand of the
+/// string type makes a concatenation one (IEEE 1800-2017 §6.16): one branch
+/// is of the string type and the other is a string or an integral value,
+/// which the assignment conversion of §6.16.3 reads as a string. A string
+/// literal is the packed constant of its characters (§5.9), so a literal
+/// beside an integral value stays integral.
+fn string_branches(if_true: &DataType, if_false: &DataType) -> bool {
+    let string_or_integral = |ty: &DataType| *ty == DataType::String || ty.is_integral();
+    (*if_true == DataType::String || *if_false == DataType::String)
+        && string_or_integral(if_true)
+        && string_or_integral(if_false)
 }
 
 /// The type of an integral operator's result, `width` bits wide: a `bit`
@@ -85,8 +99,7 @@ fn bits_of(value: &Option<Value>) -> Option<Vec4> {
     value.as_ref().and_then(integral_bits)
 }
 
-/// The real of an evaluated operand of an operator over reals: NaN when
-/// an unknown bit is in it.
+/// The real of an evaluated operand of an operator over reals.
 fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
@@ -835,7 +848,9 @@ impl Evaluator<'_> {
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
     /// are of two-state types, and gives a two-state type to the expression
-    /// it stands in when each of the three gives it one.
+    /// it stands in when each of the three gives it one. A branch of the
+    /// string type makes the result a string (IEEE 1800-2017 §6.16), and the
+    /// other branch is read as a string as an assignment reads it (§6.16.3).
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -850,18 +865,47 @@ impl Evaluator<'_> {
                 "the conditional operator needs a condition and two branches",
             );
         };
-        let condition_operand = self.value_of_element(condition, SELF, false);
+        // A reached operand can still need only its type (for example, a
+        // conditional inside `$bits`). Try that read without running any
+        // call before falling back to values for unavailable return types.
+        if !want && self.call_value_for_type {
+            if let Some(operands) = self.constant_operands {
+                let pending = operands.pending_calls();
+                let diagnostics = self.diags.error_count();
+                self.call_value_for_type = false;
+                let typed = self.conditional(conditional, ctx, false);
+                self.call_value_for_type = true;
+                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
+                    return typed;
+                }
+                operands.discard_pending_calls(pending);
+            }
+        }
+        // Standalone elaboration scopes may only supply a call's type by
+        // running it. When this conditional is reached, read its predicate
+        // before typing the arms, including a predicate within a reached
+        // arm's type pass. An ambiguous predicate reaches both branches.
+        let saved = self.call_value_for_type;
+        let fallback = self.constant_operands.is_some() && (want || saved);
+        self.call_value_for_type = fallback;
+        let condition_operand = self.value_of_element(condition, SELF, fallback);
+        let early_truth = condition_operand.value.as_ref().and_then(truth_of);
+        let reached =
+            fallback && truthful(&condition_operand.ty) && condition_operand.value.is_some();
+        self.call_value_for_type = reached && early_truth != Some(false);
         let true_operand = self.value_of_element(if_true, SELF, false);
+        self.call_value_for_type = reached && early_truth != Some(true);
         let false_operand = self.value_of_element(if_false, SELF, false);
+        self.call_value_for_type = saved;
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
         let (condition_type, true_type, false_type) =
-            (condition_operand.ty, true_operand.ty, false_operand.ty);
-        if [&condition_type, &true_type, &false_type].contains(&&DataType::Error) {
+            (&condition_operand.ty, true_operand.ty, false_operand.ty);
+        if [condition_type, &true_type, &false_type].contains(&&DataType::Error) {
             return Self::poison();
         }
-        if !truthful(&condition_type) {
+        if !truthful(condition_type) {
             return self.error(
                 condition.text_range(),
                 format!("the condition of `?:` shall be integral, real or a string, not `{condition_type}`"),
@@ -886,7 +930,11 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
-        let condition = self.eval_element(condition, SELF, want);
+        let condition = if fallback {
+            condition_operand
+        } else {
+            self.eval_element(condition, SELF, want)
+        };
         if condition.ty == DataType::Error {
             return Self::poison();
         }
@@ -908,7 +956,7 @@ impl Evaluator<'_> {
                     );
                 }
             };
-            let branch = self.value_of_element(selected, SELF, true);
+            let branch = self.branch(selected, SELF, true, true);
             return if branch.ty == DataType::Error {
                 branch
             } else {
@@ -926,6 +974,12 @@ impl Evaluator<'_> {
             // the other may be a call that never ends.
             let left = self.branch(if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            // An integral arm reads as a real by its known bits, an `x` or a
+            // `z` bit reading 0 (IEEE 1364-2005 §4.8.2), as Icarus Verilog
+            // 13.0 and Verilator 5.054 read `1 ? 8'hx1 : 2.0`: 1.0.
             let value = match truth {
                 Some(true) => real_number(&left.value),
                 Some(false) => real_number(&right.value),
@@ -938,13 +992,45 @@ impl Evaluator<'_> {
             .map(Value::Real);
             return Evaluated::new(real_result(&true_type, &false_type), value);
         }
-        if true_type == DataType::String && false_type == DataType::String {
+        if true_type == DataType::String || false_type == DataType::String {
+            if !string_branches(&true_type, &false_type) {
+                return self.error(
+                    node.text_range(),
+                    format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
+                );
+            }
             let left = self.branch(if_true, SELF, want, truth != Some(false));
             let right = self.branch(if_false, SELF, want, truth != Some(true));
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            // Only the evaluated arms can contribute to the result. An `x`
+            // or a `z` bit in an integral arm names no character.
+            let left = left.value.filter(|_| truth != Some(false));
+            let right = right.value.filter(|_| truth != Some(true));
+            if [&left, &right]
+                .iter()
+                .any(|value| matches!(value, Some(Value::Int(bits, _)) if !bits.is_two_state()))
+            {
+                return self.error(
+                    node.text_range(),
+                    "a branch of `?:` read as a string holds an `x` or a `z` bit",
+                );
+            }
+            let left = left.map(|value| value.convert_to(&DataType::String));
+            let right = right.map(|value| value.convert_to(&DataType::String));
             let value = match truth {
-                Some(true) => left.value,
-                Some(false) => right.value,
-                None => Some(Value::Str(Vec::new())),
+                Some(true) => left,
+                Some(false) => right,
+                // Compare the converted strings when both arms can contribute.
+                None if left == right => left,
+                None if left.is_none() || right.is_none() => None,
+                None => {
+                    return self.unsupported(
+                        node.text_range(),
+                        "a string conditional whose branches differ under an ambiguous condition",
+                    );
+                }
             };
             return Evaluated::new(DataType::String, value);
         }
@@ -963,9 +1049,6 @@ impl Evaluator<'_> {
             false_type.sign().unwrap_or_default(),
         );
         let vector = result_vector(width, own_sign, [&true_type, &false_type]);
-        if !want {
-            return Evaluated::new(vector, None).computed(typed_two_state);
-        }
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
@@ -1009,7 +1092,11 @@ impl Evaluator<'_> {
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
     /// branch the condition does not select is never evaluated.
     fn branch(&mut self, node: &SyntaxElement, ctx: Context, want: bool, run: bool) -> Evaluated {
-        self.eval_element(node, ctx, want && run)
+        let saved = self.call_value_for_type;
+        self.call_value_for_type = self.constant_operands.is_some() && want && run;
+        let result = self.eval_element(node, ctx, want && run);
+        self.call_value_for_type = saved;
+        result
     }
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----

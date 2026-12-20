@@ -27,8 +27,9 @@
 //! An operator over two-state operands is two-state, and so is a number
 //! literal inside it when its value holds no unknown bit (§5.7). An unknown
 //! bit produced by an evaluation makes the expression four-state; a
-//! conditional evaluates the branch its condition selects when the condition
-//! is known, so the other branch produces none (§11.4.11). The state of the
+//! conditional is read by the typing layer through [`Constants::conditional`],
+//! which evaluates only the selected branch when the condition is known
+//! (§11.4.11). The state of the
 //! type of an expression is read for the type a parameter with no written
 //! type takes from its value (§6.20.2).
 //!
@@ -70,10 +71,11 @@
 //! typing layer over the scope ([`Constants::string_method`]), as a call of
 //! a constant function is.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use iapyx_syntax::ast::{self, Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
+use iapyx_syntax::ast::{self, Arg, AstNode, BinaryExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
@@ -88,8 +90,8 @@ use crate::typing::system::{
     math_arguments, ArrayQuery, BitQuery, Dimension,
 };
 use crate::typing::{
-    Binding, Diagnostics, Evaluated, Evaluator, PreparedOperand, Resolver, StandaloneOperands,
-    Value as Typed,
+    Binding, ConstantOperands, Diagnostics, Evaluated, EvaluationContext, Evaluator,
+    PreparedOperand, Resolver, StandaloneOperands, Value as Typed, SELF,
 };
 
 /// The constant a name denotes in a scope, with what is read of its
@@ -273,6 +275,60 @@ impl Called {
     }
 }
 
+/// A conditional expression, `c ? a : b`, as the scope reads it through the
+/// typing layer's evaluator.
+#[derive(Clone, Debug)]
+pub struct Conditional {
+    /// The type the typing layer gives the conditional (IEEE 1800-2017
+    /// §11.4.11): an integral type of the wider branch, a real, a string or
+    /// an aggregate; `DataType::Error` once it is reported.
+    pub ty: crate::typing::DataType,
+    /// Its value in the context asked for; `None` when only the type was
+    /// asked for, and after a report.
+    pub value: Option<Value>,
+    /// Whether the conditional gives a two-state type to the expression it
+    /// stands in (IEEE 1800-2017 §6.11.2, §11.3.4).
+    pub operand_two_state: bool,
+}
+
+/// What a scope reads of a conditional expression for the evaluator.
+#[derive(Clone, Copy, Debug)]
+pub enum ConditionalRead {
+    /// Its type and its state as an operand. Check referenced function
+    /// bodies here if no value pass will follow.
+    Type { check_calls: bool },
+    /// Its value in a context of `width` bits and the signedness `sign`,
+    /// each `None` for the conditional's own.
+    Value {
+        width: Option<u32>,
+        sign: Option<Sign>,
+    },
+}
+
+impl ConditionalRead {
+    pub(super) fn evaluate(self, evaluator: &mut Evaluator<'_>, node: &SyntaxNode) -> Evaluated {
+        match self {
+            Self::Type { check_calls: true } => {
+                evaluator.with_elaboration_constant(|evaluator| evaluator.type_of_untaken(node))
+            }
+            Self::Type { check_calls: false } => {
+                evaluator.with_elaboration_constant(|evaluator| evaluator.eval(node, SELF, false))
+            }
+            Self::Value { width, sign } => evaluator.with_elaboration_constant(|evaluator| {
+                evaluator.eval(
+                    node,
+                    EvaluationContext {
+                        width,
+                        sign,
+                        ..SELF
+                    },
+                    true,
+                )
+            }),
+        }
+    }
+}
+
 /// A delegated constant expression's value and the state type of its result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedExpression {
@@ -322,6 +378,88 @@ pub trait Constants {
     /// constants directly, without implementing the typing-layer name reader.
     fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
         None
+    }
+
+    /// Reads the conditional expression `node`, `c ? a : b`, through the
+    /// typing layer's evaluator (IEEE 1364-2005 §5.1.9; IEEE 1800-2017
+    /// §11.4.11) with the names of this scope: the arm a known condition
+    /// selects is evaluated and the other is typed, not run. The default
+    /// adapts a caller-provided constant scope to the typing resolver.
+    fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
+        let mut diagnostics = Diagnostics::new();
+        // Both arms are typed before the value pass. Report each written
+        // escape there once, including when a call requires a second read.
+        let escapes = RefCell::new(std::collections::BTreeMap::new());
+        let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
+            let start = range.start + escape.offset.into();
+            escapes.borrow_mut().insert(start, (range.end, escape));
+        };
+        let on_escape =
+            matches!(read, ConditionalRead::Type { .. }).then_some(&report as &dyn Fn(_, _));
+        let pending;
+        let evaluated = {
+            let calls = conditional_memo(self, node);
+            let resolver = ConstantResolver::with_calls(&mut *self, node, calls);
+            let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+            evaluator.on_undefined_escape = on_escape;
+            evaluator.constant_operands = Some(&resolver);
+            let mut evaluated = read.evaluate(&mut evaluator, node);
+            if !resolver.pending.borrow().is_empty() {
+                if matches!(read, ConditionalRead::Type { check_calls: false }) {
+                    // A scope with no type hook gives a call's type only by
+                    // running it: read again with values, so the call the
+                    // selected arm reads runs once (the value pass finds its
+                    // result) and a skipped call is typed, not run.
+                    resolver.pending.borrow_mut().clear();
+                    let mut again = Diagnostics::new();
+                    let mut second = Evaluator::new(&resolver, &mut again);
+                    second.on_undefined_escape = on_escape;
+                    second.constant_operands = Some(&resolver);
+                    evaluated =
+                        second.with_elaboration_constant(|second| second.eval(node, SELF, true));
+                    drop(second);
+                    diagnostics = again;
+                } else {
+                    evaluated = Evaluated::error();
+                }
+            }
+            pending = resolver.pending.take();
+            evaluated
+        };
+        for (start, (end, escape)) in escapes.into_inner() {
+            let mut literal = node.clone();
+            while let Some(inner) = literal
+                .children()
+                .find(|child| child.text_range().contains(start))
+            {
+                literal = inner;
+            }
+            self.undefined_escape(&literal, TextRange::new(start, end), escape.message());
+        }
+        report_pending(self, pending);
+        for diagnostic in diagnostics
+            .errors()
+            .iter()
+            .chain(diagnostics.unsupported_constructs())
+        {
+            self.report_range(diagnostic.range, diagnostic.message.clone());
+        }
+        let operand_two_state = evaluated.operand_two_state();
+        let value = if diagnostics.has_errors() {
+            None
+        } else {
+            evaluated.value.map(|value| {
+                super::hierarchy::const_fn::value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+                    self.unsupported(node, what);
+                    Value::Error
+                })
+            })
+        };
+        Conditional {
+            ty: evaluated.ty,
+            value,
+            operand_two_state,
+        }
     }
 
     /// The value a parameter or a loop index of this scope denotes, when the
@@ -379,9 +517,9 @@ pub trait Constants {
 
     /// Read a constant expression through the typing evaluator in this scope.
     /// Concatenations, replications, their selects, bit-vector queries, math
-    /// functions and numeric conversions share this entry point. An untaken
-    /// operand is checked without running it. A scope without a typing
-    /// evaluator returns `None`.
+    /// functions, numeric conversions and array queries of nets or variables
+    /// share this entry point. An untaken operand is checked without running
+    /// it. Return `None` when the scope leaves the expression to elaboration.
     fn typed_expression(
         &mut self,
         _node: &SyntaxNode,
@@ -432,7 +570,20 @@ pub trait Constants {
         _call: &iapyx_syntax::ast::Call,
         name: &str,
     ) -> Called {
-        self.unsupported(node, &format!("the return type of the function `{name}`"));
+        // The standalone conditional adapter can obtain the type of a
+        // reached call from its value. Other type-only reads need a diagnostic.
+        let scope = std::ptr::from_ref(self).cast();
+        let probing = TYPE_HOOK_MISSING.with(|probe| {
+            if probe.get().is_some_and(|(target, _)| target == scope) {
+                probe.set(Some((scope, true)));
+                true
+            } else {
+                false
+            }
+        });
+        if !probing {
+            self.unsupported(node, &format!("the return type of the function `{name}`"));
+        }
         Called::error()
     }
 
@@ -628,15 +779,7 @@ impl<'a, C: Constants> Preparation<'a, C> {
     /// where it is given one: an unbased literal takes that width (IEEE
     /// 1800-2017 §5.7.1).
     fn operand_in(&mut self, node: &SyntaxNode, width: Option<u32>) -> Value {
-        let want_value = self.want_value;
-        let prepared = prepare(
-            &mut Preparation {
-                scope: self.scope,
-                want_value,
-            },
-            node,
-        )
-        .0;
+        let (prepared, _) = prepare(self, node);
         prepared.evaluate(width, self.scope)
     }
 
@@ -777,13 +920,6 @@ fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
     }
 }
 
-/// A string literal's value, already read once, as the string it writes, for
-/// a context whose type is `string` (IEEE 1800-2017 §6.16, §6.24.2). The
-/// token is not read again, so an undefined escape is reported once.
-fn string_value(cx: &mut impl Constants, node: &SyntaxNode, value: Value) -> Value {
-    param::to_string(cx, value, node, "a string literal")
-}
-
 /// Whether an integral value holds no `x` or `z`.
 fn known(value: &Value) -> bool {
     matches!(value, Value::Int(bits, _) if bits.is_two_state())
@@ -860,7 +996,7 @@ impl State {
     /// The state of an expression whose type has a two-state element when
     /// each operand is two-state as an operand, whether or not a number
     /// literal is among the operands' own operands: a flag, a comparison, a
-    /// logical operator or a reduction, or a conditional.
+    /// logical operator or a reduction.
     fn of_operands(self) -> Self {
         Self {
             of_type: self.operand,
@@ -905,7 +1041,9 @@ enum IntegralKind {
     Unary(SyntaxKind, Box<Integral>),
     Binary(SyntaxKind, Box<(Integral, Integral)>),
     ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
-    Select(Bit, Box<(Integral, Integral)>),
+    /// A conditional expression, which the scope reads through the typing
+    /// layer's evaluator when the expression is evaluated.
+    Conditional(SyntaxNode, CallMemo),
 }
 
 impl Prepared {
@@ -923,7 +1061,13 @@ impl Prepared {
             Ok(value) => {
                 let width = value.width.max(width.unwrap_or(0));
                 let sign = value.sign;
-                Value::Int(value.bits(width, sign, two_state, cx), sign)
+                match value.bits(width, sign, two_state, cx) {
+                    Some(bits) => Value::Int(bits, sign),
+                    None => {
+                        *two_state = false;
+                        Value::Error
+                    }
+                }
             }
             Err(value) => {
                 *two_state = false;
@@ -948,8 +1092,16 @@ impl Prepared {
 
 impl Integral {
     /// Track unknowns at the width each subexpression is evaluated at,
-    /// including those masked before the final result.
-    fn bits<C: Constants>(self, width: u32, sign: Sign, two_state: &mut bool, cx: &mut C) -> Vec4 {
+    /// including those masked before the final result. `None` when a
+    /// conditional under it failed and was reported: no operator over a
+    /// failed read gives a value, as no four-state data stands for one.
+    fn bits(
+        self,
+        width: u32,
+        sign: Sign,
+        two_state: &mut bool,
+        cx: &mut impl Constants,
+    ) -> Option<Vec4> {
         let bits = match self.kind {
             IntegralKind::Bits(bits) => bits.resized(width, sign),
             IntegralKind::Unbased(node) => {
@@ -965,7 +1117,7 @@ impl Integral {
                 }
             }
             IntegralKind::Unary(op, operand) => {
-                let bits = operand.bits(width, sign, two_state, cx);
+                let bits = operand.bits(width, sign, two_state, cx)?;
                 match op {
                     PLUS => bits,
                     DASH => bits.neg(width, sign),
@@ -977,8 +1129,8 @@ impl Integral {
                 let (lhs, rhs) = *operands;
                 integral_binary(
                     op,
-                    &lhs.bits(width, sign, two_state, cx),
-                    &rhs.bits(width, sign, two_state, cx),
+                    &lhs.bits(width, sign, two_state, cx)?,
+                    &rhs.bits(width, sign, two_state, cx)?,
                     width,
                     sign,
                     sign,
@@ -991,8 +1143,8 @@ impl Integral {
                 let rhs_width = rhs.width;
                 integral_binary(
                     op,
-                    &lhs.bits(width, sign, two_state, cx),
-                    &rhs.bits(rhs_width, rhs_sign, two_state, cx),
+                    &lhs.bits(width, sign, two_state, cx)?,
+                    &rhs.bits(rhs_width, rhs_sign, two_state, cx)?,
                     width,
                     sign,
                     rhs_sign,
@@ -1000,31 +1152,36 @@ impl Integral {
                 .expect("shift or power")
                 .0
             }
-            IntegralKind::Select(condition, arms) => {
-                let (then, otherwise) = *arms;
-                match condition {
-                    Bit::One | Bit::Zero => {
-                        // Only the arm the condition selects is evaluated
-                        // (IEEE 1800-2017 §11.4.11), so an unknown bit that
-                        // only the other would produce is not seen.
-                        if condition == Bit::One {
-                            then.bits(width, sign, two_state, cx)
-                        } else {
-                            otherwise.bits(width, sign, two_state, cx)
-                        }
-                    }
-                    _ => Vec4::select(
-                        &Vec4::from_bits(&[condition]),
-                        &then.bits(width, sign, two_state, cx),
-                        &otherwise.bits(width, sign, two_state, cx),
-                        width,
-                        sign,
-                    ),
-                }
+            // The arms are read in the width and the signedness of the
+            // expression the conditional stands in, its context-determined
+            // operands (IEEE 1800-2017 §11.8.2, Table 11-21), and only the
+            // arm a known condition selects is evaluated (§11.4.11).
+            IntegralKind::Conditional(node, calls) => {
+                let Conditional {
+                    value: Some(Value::Int(bits, _)),
+                    operand_two_state,
+                    ..
+                } = read_conditional(
+                    cx,
+                    &node,
+                    ConditionalRead::Value {
+                        width: Some(width),
+                        sign: Some(sign),
+                    },
+                    &calls,
+                )
+                else {
+                    *two_state = false;
+                    return None;
+                };
+                // An unknown bit produced under the arms stays seen under
+                // the expression even when an operator in them masks it.
+                *two_state = *two_state && operand_two_state;
+                bits
             }
         };
         *two_state = *two_state && bits.is_two_state();
-        bits
+        Some(bits)
     }
 }
 
@@ -1503,8 +1660,13 @@ fn binary_operands(
                 let width = width::binary(lhs.width, rhs.width);
                 let sign = expression_sign([lhs.sign, rhs.sign]);
                 if comparison {
-                    let lhs = Value::Int(lhs.bits(width, sign, &mut state.known, cx), sign);
-                    let rhs = Value::Int(rhs.bits(width, sign, &mut state.known, cx), sign);
+                    let lhs = lhs.bits(width, sign, &mut state.known, cx);
+                    let rhs = rhs.bits(width, sign, &mut state.known, cx);
+                    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+                        *state = State::FOUR_STATE;
+                        return Prepared::Value(Value::Error);
+                    };
+                    let (lhs, rhs) = (Value::Int(lhs, sign), Value::Int(rhs, sign));
                     *state = state.of_operands();
                     return Prepared::Value(binary_value(cx, node, op, lhs, rhs));
                 }
@@ -1654,172 +1816,67 @@ fn real_comparison(truth: bool) -> Value {
     bit(if truth { Bit::One } else { Bit::Zero })
 }
 
-/// `c ? a : b` (IEEE 1364-2005 §5.1.9; IEEE 1800-2017 §11.4.11): the result
-/// is as wide as the wider branch, signed when both branches are, and an
-/// ambiguous condition merges the branches bit by bit. The result is
-/// two-state when the condition and each branch are. Only the branch a known
-/// condition selects is evaluated, so an unknown bit that only the
-/// evaluation of the other would produce is not seen; the other is still
-/// read, for its diagnostics and for the width and the signedness of the
-/// result.
+/// `c ? a : b` (IEEE 1364-2005 §5.1.9; IEEE 1800-2017 §11.4.11) is read by
+/// the typing layer's evaluator, as a call of a constant function is: the
+/// arm a known condition selects is evaluated and the other is typed and
+/// not run, so an unknown bit only the evaluation of the other would produce
+/// is not seen (§11.4.11). An integral conditional stands as an operand of
+/// the expression around it like a name does: its arms are evaluated when
+/// that expression is, in its width and its signedness, the
+/// context-determined operands of the conditional (§11.8.2, Table 11-21).
+/// A real, a string or an aggregate is read when the value is asked for.
 fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    let conditional = ConditionalExpr::from_syntax(node.clone());
-    let (Some(condition), Some(then_at), Some(otherwise_at)) = (
-        conditional.condition(),
-        conditional.then_expr(),
-        conditional.else_expr(),
-    ) else {
-        return (
-            Prepared::Value(unsupported(
-                cx.scope,
-                node,
-                "an incomplete conditional expression",
-            )),
-            State::FOUR_STATE,
-        );
+    let calls = CallMemo::default();
+    let Conditional {
+        ty,
+        operand_two_state,
+        ..
+    } = read_conditional(
+        cx.scope,
+        node,
+        ConditionalRead::Type {
+            check_calls: !cx.want_value,
+        },
+        &calls,
+    );
+    let state = State {
+        of_type: ty.is_integral() && ty.is_two_state(),
+        operand: operand_two_state,
+        known: true,
     };
-    let truth = eval_condition_typed(cx, &condition);
-    let choose_then = matches!(truth, Ok((None | Some(true), _)));
-    let choose_else = matches!(truth, Ok((None | Some(false), _)));
-    let (then, then_state) = prepare(&mut cx.arm(choose_then), &then_at);
-    let (otherwise, otherwise_state) = prepare(&mut cx.arm(choose_else), &otherwise_at);
-    let Ok((truth, condition)) = truth else {
-        return (Prepared::Value(Value::Error), State::FOUR_STATE);
-    };
-    let arms = then_state.both(otherwise_state);
-    let selected = match truth {
-        Some(true) => then_state,
-        Some(false) => otherwise_state,
-        None => arms,
-    };
-    (
-        conditional_branches(
+    if ty == DataType::Error {
+        return (Prepared::Value(Value::Error), state);
+    }
+    if !cx.want_value {
+        // Shape-only operands, including those nested in an array query,
+        // need the type's dimensions without running either branch.
+        let value = crate::typing::Value::initial(&ty)
+            .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
+            .unwrap_or(Value::Error);
+        return (Prepared::Value(value), state);
+    }
+    let (Some(width), Some(sign)) = (ty.bit_width(), ty.sign()) else {
+        let value = read_conditional(
             cx.scope,
             node,
-            (&then_at, &otherwise_at),
-            truth,
-            then,
-            otherwise,
-            cx.want_value,
-        ),
-        State {
-            known: condition.known && selected.known,
-            ..condition.both(arms).of_operands()
-        },
+            ConditionalRead::Value {
+                width: None,
+                sign: None,
+            },
+            &calls,
+        )
+        .value
+        .unwrap_or(Value::Error);
+        return (Prepared::Value(value), state);
+    };
+    (
+        Prepared::Integral(Integral {
+            width,
+            sign,
+            kind: IntegralKind::Conditional(node.clone(), calls),
+        }),
+        state,
     )
-}
-
-fn conditional_branches(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    arms_at: (&SyntaxNode, &SyntaxNode),
-    truth: Option<bool>,
-    then: Prepared,
-    otherwise: Prepared,
-    want_value: bool,
-) -> Prepared {
-    let (then_at, otherwise_at) = arms_at;
-    // A string arm sets the result type (IEEE 1800 §6.16). Convert the
-    // other arm only if it can contribute to the value of the conditional.
-    let (then, otherwise) = match (then, otherwise) {
-        (s @ Prepared::Value(Value::Str(_)), other) if want_value && truth != Some(true) => {
-            (s, string_arm(cx, node, otherwise_at, other))
-        }
-        (other, s @ Prepared::Value(Value::Str(_))) if want_value && truth != Some(false) => {
-            (string_arm(cx, node, then_at, other), s)
-        }
-        arms => arms,
-    };
-    let then = then.into_integral();
-    let otherwise = otherwise.into_integral();
-    if matches!(then, Err(Value::Error)) || matches!(otherwise, Err(Value::Error)) {
-        return Prepared::Value(Value::Error);
-    }
-    let value = match (then, otherwise) {
-        (Ok(then), Ok(otherwise)) => {
-            let width = width::conditional(then.width, otherwise.width);
-            let sign = expression_sign([then.sign, otherwise.sign]);
-            let condition = match truth {
-                Some(true) => Bit::One,
-                Some(false) => Bit::Zero,
-                None => Bit::X,
-            };
-            return Prepared::Integral(Integral {
-                width,
-                sign,
-                kind: IntegralKind::Select(condition, Box::new((then, otherwise))),
-            });
-        }
-        (then, otherwise) => {
-            let then = to_value(then, cx);
-            let otherwise = to_value(otherwise, cx);
-            if then.is_aggregate() || otherwise.is_aggregate() {
-                return Prepared::Value(unsupported(
-                    cx,
-                    node,
-                    "an array or a type parameter as a branch of a conditional expression",
-                ));
-            }
-            let real = matches!(then, Value::Real(_)) || matches!(otherwise, Value::Real(_));
-            if !want_value
-                && !real
-                && (matches!(then, Value::Str(_)) || matches!(otherwise, Value::Str(_)))
-            {
-                return Prepared::Value(Value::Str(Vec::new()));
-            }
-            let selected = match truth {
-                Some(true) => then,
-                Some(false) => otherwise,
-                None if real => Value::Real(0.0),
-                None if then == otherwise => then,
-                None => unsupported(
-                    cx,
-                    node,
-                    "a conditional whose branches differ under an ambiguous condition",
-                ),
-            };
-            if real {
-                real_of(&selected).map_or_else(
-                    || {
-                        unsupported(
-                            cx,
-                            node,
-                            "a real conditional with a non-numeric branch value",
-                        )
-                    },
-                    Value::Real,
-                )
-            } else {
-                selected
-            }
-        }
-    };
-    Prepared::Value(value)
-}
-
-/// The arm of a conditional beside a string arm, as a string when integral.
-/// A string literal is read as the string it writes.
-fn string_arm(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    arm: &SyntaxNode,
-    value: Prepared,
-) -> Prepared {
-    match literal_token(arm) {
-        Some(_) => {
-            let read = value.evaluate(None, cx);
-            Prepared::Value(string_value(cx, arm, read))
-        }
-        None => match value.evaluate(None, cx) {
-            value @ Value::Int(..) => Prepared::Value(param::to_string(
-                cx,
-                value,
-                node,
-                "a conditional string branch",
-            )),
-            value => Prepared::Value(value),
-        },
-    }
 }
 
 /// What a value of a kind a construct cannot read is, for its diagnostic.
@@ -1862,7 +1919,11 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         }
         let Called {
             value, two_state, ..
-        } = read_function_call(cx, node, &call, name);
+        } = if cx.want_value {
+            cx.scope.constant_function(node, &call, name)
+        } else {
+            read_call_type(cx.scope, node, &call, name)
+        };
         return (
             value.clone(),
             State::of_type(two_state.unwrap_or(false), &value),
@@ -1895,18 +1956,90 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     (value.clone(), State::of_type(two_state, &value))
 }
 
-/// Read a simple user function using the caller's value or type callback.
-fn read_function_call(
-    cx: &mut Preparation<'_, impl Constants>,
+/// The values a standalone scope supplied for one conditional expression.
+type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
+
+/// Carry a memo across the two trait calls for one prepared conditional.
+/// The default implementation takes the memo before invoking any scope hooks,
+/// so a reentrant evaluation has its own memo. A direct trait call also owns
+/// its own memo, and a scope overriding the trait method need not use it.
+struct ConditionalMemo {
+    scope: *const (),
+    node: SyntaxNode,
+    calls: CallMemo,
+}
+
+thread_local! {
+    static NEXT_CALL_MEMO: RefCell<Option<ConditionalMemo>> = const { RefCell::new(None) };
+    static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
+}
+
+fn read_conditional(
+    scope: &mut impl Constants,
     node: &SyntaxNode,
-    call: &ast::Call,
+    read: ConditionalRead,
+    calls: &CallMemo,
+) -> Conditional {
+    struct Restore(Option<ConditionalMemo>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NEXT_CALL_MEMO.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let memo = ConditionalMemo {
+        scope: std::ptr::from_ref(scope).cast(),
+        node: node.clone(),
+        calls: Rc::clone(calls),
+    };
+    let _restore = Restore(NEXT_CALL_MEMO.with(|slot| slot.replace(Some(memo))));
+    scope.conditional(node, read)
+}
+
+fn conditional_memo(scope: &(impl Constants + ?Sized), node: &SyntaxNode) -> CallMemo {
+    NEXT_CALL_MEMO.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|memo| {
+            memo.scope == std::ptr::from_ref(scope).cast() && memo.node == *node
+        }) {
+            slot.take().unwrap().calls
+        } else {
+            CallMemo::default()
+        }
+    })
+}
+
+/// Probe the return type without reporting a missing type hook. Preserve the
+/// probe state if a caller reenters the evaluator from its own hook.
+fn probe_call_type(
+    scope: &mut (impl Constants + ?Sized),
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+) -> Option<Called> {
+    struct Restore(Option<(*const (), bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TYPE_HOOK_MISSING.with(|missing| missing.set(self.0));
+        }
+    }
+    let target = std::ptr::from_ref(scope).cast();
+    let _restore = Restore(TYPE_HOOK_MISSING.with(|probe| probe.replace(Some((target, false)))));
+    let called = scope.constant_function_type(node, call, name);
+    (!TYPE_HOOK_MISSING.with(|probe| probe.get().is_some_and(|(_, missing)| missing)))
+        .then_some(called)
+}
+
+/// A type-only read outside the conditional adapter cannot run the function.
+fn read_call_type(
+    scope: &mut (impl Constants + ?Sized),
+    node: &SyntaxNode,
+    call: &iapyx_syntax::ast::Call,
     name: &str,
 ) -> Called {
-    if cx.want_value {
-        cx.scope.constant_function(node, call, name)
-    } else {
-        cx.scope.constant_function_type(node, call, name)
-    }
+    probe_call_type(scope, node, call, name).unwrap_or_else(|| {
+        scope.unsupported(node, &format!("the return type of the function `{name}`"));
+        Called::error()
+    })
 }
 
 /// Adapt the public constant evaluator's standalone scopes to the typing
@@ -1915,16 +2048,127 @@ struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
     checked_operands: RefCell<HashSet<TextRange>>,
+    calls: CallMemo,
+    /// Calls whose return type the scope has no hook to read, in a read
+    /// that runs nothing.
+    pending: RefCell<Vec<(SyntaxNode, String)>>,
+}
+
+/// Report each call whose return type no hook reads.
+fn report_pending(scope: &mut (impl Constants + ?Sized), mut pending: Vec<(SyntaxNode, String)>) {
+    pending.sort_by_key(|(node, _)| node.text_range().start);
+    pending.dedup();
+    for (node, name) in pending {
+        scope.unsupported(&node, &format!("the return type of the function `{name}`"));
+    }
+}
+
+impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
+    fn call(
+        &self,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+        want: bool,
+        selected: bool,
+    ) -> Evaluated {
+        let mut scope = self.scope.borrow_mut();
+        let run = |scope: &mut C| {
+            let key = (call.syntax().text_range(), name.to_string());
+            let cached = self.calls.borrow().get(&key).cloned();
+            match cached {
+                Some(called) => called,
+                None => {
+                    let called = scope.constant_function(call.syntax(), call, name);
+                    self.calls.borrow_mut().insert(key, called.clone());
+                    called
+                }
+            }
+        };
+        let called = if want {
+            run(&mut scope)
+        } else if let Some(called) = {
+            // A type read of the same call by another pass of the same
+            // conditional is answered from the first.
+            let key = (call.syntax().text_range(), format!("type {name}"));
+            let cached = self.calls.borrow().get(&key).cloned();
+            cached.or_else(|| {
+                let probed = probe_call_type(&mut **scope, call.syntax(), call, name)?;
+                self.calls.borrow_mut().insert(key, probed.clone());
+                Some(probed)
+            })
+        } {
+            called
+        } else if selected {
+            // No hook gives the return type: the reached call runs once,
+            // and its value pass finds the result.
+            run(&mut scope)
+        } else {
+            self.pending
+                .borrow_mut()
+                .push((call.syntax().clone(), name.to_string()));
+            return Evaluated::error();
+        };
+        let dimensions = called.dimensions.unwrap_or_default();
+        let Some(ty) = constant_type(
+            &called.value,
+            &dimensions.ranges,
+            dimensions.unpacked,
+            called.two_state.unwrap_or(false),
+        ) else {
+            return Evaluated::error();
+        };
+        let value = if want {
+            super::hierarchy::const_fn::typed_value(&called.value)
+        } else {
+            None
+        };
+        Evaluated::new(ty, value)
+    }
+
+    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        // Another pass of the same conditional asks for the same operand.
+        let key = (operand.text_range(), "bits".to_owned());
+        let cached = self
+            .calls
+            .borrow()
+            .get(&key)
+            .and_then(|called| match &called.value {
+                Value::Int(bits, _) => u32::try_from(bits.to_u128()?).ok(),
+                _ => None,
+            });
+        if let Some(width) = cached {
+            return Some(Ok(width));
+        }
+        let read = self.scope.borrow_mut().operand_bits(operand)?;
+        if let Ok(width) = &read {
+            self.calls.borrow_mut().insert(
+                key,
+                Called {
+                    value: Value::integer(i128::from(*width)),
+                    two_state: None,
+                    dimensions: None,
+                },
+            );
+        }
+        Some(read)
+    }
+
+    fn pending_calls(&self) -> usize {
+        self.pending.borrow().len()
+    }
+
+    fn discard_pending_calls(&self, from: usize) {
+        self.pending.borrow_mut().truncate(from);
+    }
 }
 
 impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
-    fn function(&self, _: &[&str]) -> Option<ast::FunctionDecl> {
-        // Standalone scopes implement calls through callbacks, without syntax declarations.
-        None
-    }
-
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
         !self.scope.borrow().has_value_name(name)
+    }
+
+    fn function(&self, _path: &[&str]) -> Option<iapyx_syntax::ast::FunctionDecl> {
+        None
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -2092,7 +2336,31 @@ impl<C: Constants> ConstantResolver<'_, C> {
                 value,
                 two_state,
                 dimensions,
-            } = read_function_call(&mut cx, &inner, &call, &name);
+            } = {
+                // One conditional reads its arms in more than one pass: a
+                // call is read once per kind, whichever pass reaches it.
+                let key = (
+                    call.syntax().text_range(),
+                    if cx.want_value {
+                        name.clone()
+                    } else {
+                        format!("type {name}")
+                    },
+                );
+                let cached = self.calls.borrow().get(&key).cloned();
+                match cached {
+                    Some(called) => called,
+                    None => {
+                        let called = if cx.want_value {
+                            cx.scope.constant_function(&inner, &call, &name)
+                        } else {
+                            read_call_type(cx.scope, &inner, &call, &name)
+                        };
+                        self.calls.borrow_mut().insert(key, called.clone());
+                        called
+                    }
+                }
+            };
             let state = State::of_type(two_state.unwrap_or(false), &value);
             Some(((value, state), dimensions.unwrap_or_default()))
         } else if inner.kind() == PATH_EXPR {
@@ -2170,10 +2438,16 @@ fn read_standalone_expression(
 
 impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
     fn new(scope: &'a mut C, expression: &'a SyntaxNode) -> Self {
+        Self::with_calls(scope, expression, CallMemo::default())
+    }
+
+    fn with_calls(scope: &'a mut C, expression: &'a SyntaxNode, calls: CallMemo) -> Self {
         Self {
             scope: RefCell::new(scope),
             expression,
             checked_operands: RefCell::default(),
+            calls,
+            pending: RefCell::new(Vec::new()),
         }
     }
 
@@ -2222,6 +2496,7 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
             let mut evaluator = Evaluator::new(self, &mut diagnostics);
             evaluator.literal_reader = Some(&read_literal);
             evaluator.standalone_operands = operands;
+            evaluator.constant_operands = Some(self);
             let evaluated = match target {
                 Some(ty) if want_value => {
                     Evaluated::new(ty.clone(), evaluator.evaluate(node, Some(ty)))
@@ -2232,12 +2507,13 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
             let value = if want_value {
                 evaluated
                     .value
-                    .filter(|_| evaluator.check_constant_expression(node, false))
+                    .filter(|_| evaluator.check_constant_expression(node))
             } else {
                 Typed::initial(&evaluated.ty)
             };
             (evaluated.ty, value, operand_two_state)
         };
+        report_pending(&mut **self.scope.borrow_mut(), self.pending.take());
         for diagnostic in diagnostics
             .errors()
             .iter()
@@ -2532,6 +2808,11 @@ fn array_query(
             &format!("`{name}` takes one argument, no dimension number"),
         );
     }
+    // Queries whose operand names a net or variable use the same declared
+    // shape as a query in a conditional or a constant function.
+    if let Some(read) = cx.scope.typed_expression(node, None, cx.want_value) {
+        return read.value;
+    }
     let Some(found) = queried_dimensions(cx, value) else {
         return Value::Error;
     };
@@ -2543,28 +2824,21 @@ fn array_query(
     let number = match rest {
         [] => None,
         [argument] => {
-            let Some((at, number)) = argument_value(cx, argument) else {
+            // Check a static dimension even when only the query's type is
+            // needed. As in typing, defer a dimension that calls a function.
+            let want_number = cx.want_value || !Evaluator::calls_a_function(argument);
+            let mut dimension = Preparation {
+                scope: cx.scope,
+                want_value: want_number,
+            };
+            let Some((at, number)) = argument_value(&mut dimension, argument) else {
                 return invalid(
                     cx.scope,
                     argument.syntax(),
                     "the dimension shall be a positive constant",
                 );
             };
-            // In an untaken arm, an integral argument that reads a
-            // function's result may be only the shape of that value. The
-            // query's type does not depend on which dimension it reads, and
-            // any other dimension is checked as in a taken arm.
-            if !cx.want_value
-                && matches!(number, Value::Int(..))
-                && std::iter::once(at.clone())
-                    .chain(at.descendants())
-                    .any(|inner| {
-                        inner.kind() == CALL
-                            && iapyx_syntax::ast::Call::from_syntax(inner)
-                                .callee()
-                                .is_some_and(|callee| !callee.is_system())
-                    })
-            {
+            if !want_number && matches!(number, Value::Int(..)) {
                 return Value::int32(0);
             }
             match number.to_i128() {
@@ -2630,6 +2904,7 @@ fn queried_dimensions(
     }
     let declared = declared_dimensions(cx.scope, &node)
         .or_else(|| call_dimensions(cx, &node))
+        .or_else(|| conditional_dimensions(cx, &node))
         .or_else(|| cast_dimensions(cx, &node));
     let dimensions = match declared {
         Some(mut dimensions) => {
@@ -2667,9 +2942,31 @@ fn call_dimensions(
     let name = callee.name()?;
     // A call that reported an error gave `Value::Error` and never reaches
     // here, so reading its type again reports nothing a second time.
-    cx.scope
-        .constant_function_type(&node, &call, name)
-        .dimensions
+    read_call_type(cx.scope, &node, &call, name).dimensions
+}
+
+/// The declared dimensions of the type a conditional gives (IEEE 1800-2017
+/// §11.4.11), read without running either arm; `None` for any other
+/// expression. The value is rebuilt from the type alone, so the packed
+/// bounds come from the declaration and not from the width of the value.
+fn conditional_dimensions(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+) -> Option<Dimensions> {
+    let node = unwrapped(node);
+    if node.kind() != CONDITIONAL_EXPR {
+        return None;
+    }
+    let ty = cx
+        .scope
+        .conditional(&node, ConditionalRead::Type { check_calls: false })
+        .ty;
+    if !matches!(ty, crate::typing::DataType::Array(_)) {
+        return None;
+    }
+    let value = crate::typing::Value::initial(&ty)
+        .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())?;
+    Some(dimensions_of(&ty, &value))
 }
 
 /// The dimensions of the type a cast to a named type gives its operand.

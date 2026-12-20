@@ -61,16 +61,21 @@
 //! refuses it at the name. A sixteenth pins where they disagree on one: a
 //! range bound and a generate condition, which Icarus Verilog 13.0 refuses
 //! and Verilator 5.054 reads, and a call through a hierarchy, the other way
-//! round; elaboration refuses each. A seventeenth pins a `string` parameter
+//! round; elaboration refuses each. A seventeenth holds the conditional
+//! expression: one program both references print alike, and five Verilator
+//! alone reads, a string arm, a string arm beside an integral one, a net in
+//! the arm a known condition leaves, a conditional nested with bit-vector
+//! queries and two array arms, each disagreement recorded in
+//! `elaboration-coverage.md`.
+//! An eighteenth pins a `string` parameter
 //! and a real given to the mathematical functions and the conversions: Icarus
 //! Verilog reads the bytes of the string and rounds the real, Verilator
 //! stops with an internal error, and elaboration reports each at the
 //! argument, as the standard reads it.
-//! An eighteenth pins the methods of a
-//! string that `len` leaves in a parameter initializer: Verilator reads
-//! each as the standard gives it, Icarus Verilog 13.0 refuses the program,
-//! and elaboration reads them as Verilator does.
-//! An eighteenth pins the default of an input port: both references read
+//! A nineteenth holds the string methods beyond `len` in a parameter
+//! initializer. Verilator reads the methods, and elaboration matches its
+//! results. Icarus Verilog 13.0 refuses the program.
+//! A twentieth pins the default of an input port: both references read
 //! it, Verilator 5.054 as the standard does, and the forms in which Icarus
 //! Verilog 13.0 leaves the port at `z` are pinned beside the assignments
 //! elaboration lowers. A nineteenth pins an initializer of a port declared
@@ -118,6 +123,23 @@ use differential_common::references;
 use oracle_scratch::Scratch;
 
 const PROGRAMS: &[(&str, &str, Language)] = &[
+    (
+        "conditional expressions",
+        concat!(
+            "module top;\n",
+            "  parameter P = 8;\n",
+            "  localparam [7:0] V = 8'hA5;\n",
+            "  localparam real R = 2.5, NAN = 0.0 / 0.0;\n",
+            "  localparam X = 4'bx010;\n",
+            "  localparam A = P ? V : 8'h0F, B = !P ? V : 8'h0F;\n",
+            "  localparam N = NAN ? 1 : 2, F = (NAN ? 1.5 : 2.5) == 1.5;\n",
+            "  localparam bit [7:0] C = X ? 8'h0F : 8'hF0;\n",
+            "  localparam [15:0] E = (P ? (V + V + V) : 8'd0) + 16'd0;\n",
+            "  initial $display(\"%m A=%0d B=%0d N=%0d F=%0d C=%0d E=%0d\", A, B, N, F, C, E);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
     (
         "hierarchy",
         concat!(
@@ -1117,6 +1139,69 @@ endmodule"#,
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
 /// program or produces a different value.
 const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "a conditional with a string arm",
+        r#"module top;
+  localparam string S = "AB";
+  localparam T = 1 ? {"A","B"} : S;
+  localparam U = 0 ? S : {"A","B"};
+  localparam V = 1 ? S : 16'hxx42, W = 0 ? 16'hzz42 : S;
+  localparam [0:127] Q = {66'd0, 2'b11, 60'd0};
+  localparam A = Q[T[1]+:2], B = Q[U[1]+:2], C = Q[V[1]+:2], D = Q[W[1]+:2];
+  initial $display("%m A=%0d B=%0d C=%0d D=%0d", A, B, C, D);
+endmodule"#,
+        "Icarus Verilog 13.0 reads each conditional as a 16-bit integral, so `[1]` is a bit and prints 0 for all four; Verilator 5.054 reads byte 1 and prints 3 (IEEE 1800 §6.16, §11.4.11).",
+    ),
+    (
+        "a conditional of a string arm and an integral arm",
+        r#"module top;
+  parameter P = 8;
+  localparam string S = "abc";
+  localparam string T = P ? S : 66, U = P ? 66 : S, V = !P ? S : 66, W = !P ? 66 : S;
+  localparam N = T.len(), M = U.len(), O = V.len(), Q = W.len();
+  initial $display("%m %0d %0d %0d %0d", N, M, O, Q);
+endmodule"#,
+        "Icarus Verilog 13.0 refuses the string parameters: it reads the conditional as a 32-bit integral; Verilator 5.054 reads a string and converts the integral arm as an assignment does (IEEE 1800 §6.16, §6.16.3).",
+    ),
+    (
+        "a net in the arm a known condition leaves",
+        r#"module top;
+  parameter P = 8;
+  wire [7:0] w = 8'h77;
+  localparam T = P ? 1 : w, U = !P ? w : 1;
+  localparam [7:0] V = P ? 8'h5A : w[3:0];
+  localparam string S = "abc";
+  int signal;
+  localparam G = P ? 42 : S.getc(signal), H = P ? 42 : S[signal];
+  initial $display("%m %0d %0d %0d %0d %0d", T, U, V, G, H);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects a reference to a net or variable in a constant expression even in the untaken arm and does not implement `getc`. Verilator 5.054 evaluates only the selected arm, including when the untaken arm contains a string method or subscript (IEEE 1800 §11.4.11).",
+    ),
+    (
+        "a conditional nested with bit-vector queries",
+        r#"module top;
+  logic v;
+  localparam P = 3;
+  localparam int A = 1 ? 7 : $countones(v);
+  localparam int B = $onehot(1 ? 1 : v);
+  localparam int C = 1 ? 7 : $countbits(3, v);
+  localparam int D = $countbits(3, 1 ? 1 : v);
+  localparam int E = 1 ? 7 : $isunknown(P[v]);
+  localparam int F = {1 ? 7 : $countones(v), 1'b0};
+  initial $display("%m %0d %0d %0d %0d %0d %0d", A, B, C, D, E, F);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects the variable reference in every skipped arm; Verilator 5.054 prints 7 1 7 2 7 14 (IEEE 1800 §11.4.11, §20.9).",
+    ),
+    (
+        "a conditional of two array arms",
+        r#"module top;
+  parameter P = 8;
+  localparam int A[4] = '{1, 2, 3, 4};
+  localparam int AR[4] = P ? A : A;
+  initial $display("%m %0d %0d", AR[0], AR[3]);
+endmodule"#,
+        "Icarus Verilog 13.0 does not read an unpacked array parameter; Verilator 5.054 reads the array the conditional of two arms of one type gives (IEEE 1800 §11.4.11).",
+    ),
     (
         "array query of a fixed-size recursive function return",
         r#"module top;

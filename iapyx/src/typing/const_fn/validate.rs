@@ -95,14 +95,14 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check a constant expression's operands. For a call that will not execute,
-/// also check its referenced bodies and defaults without running them.
+/// Check constant reads after evaluation. Called bodies and skipped
+/// conditional operands have already been checked by the evaluator. An operand
+/// a standalone caller checked in its own scope is not read again.
 pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
-    check_bodies: bool,
     standalone: Option<&dyn StandaloneOperands>,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+) -> Result<(), BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
@@ -112,11 +112,7 @@ pub(super) fn constant_expression(
         Some(&mut calls),
         standalone,
     )?;
-    if check_bodies {
-        referenced_bodies(calls, site)
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(())
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -255,6 +251,11 @@ fn walk(
             return Err(BodyError::Invalid(node.text_range(), message.into()));
         }
         match node.kind() {
+            // After evaluating a constant expression, the conditional's
+            // own evaluator has checked both types and the value reads in
+            // the selected arm (or both arms for an ambiguous predicate).
+            // A second value-only walk would reject legitimate skipped reads.
+            CONDITIONAL_EXPR if access == Access::Constant => continue,
             SEQ_BLOCK => {
                 pending.push(Visit::LeaveScope(locals.len()));
                 if let Some(name) = node.child_text(NAME) {
