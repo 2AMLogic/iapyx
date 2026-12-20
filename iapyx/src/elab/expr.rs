@@ -8,14 +8,14 @@ use iapyx_syntax::ast::{self, AstNode, Expr as Written};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
-use iapyx_value::Bit;
+use iapyx_value::{Bit, Sign};
 
 use super::{Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit,
     Type, UnaryOp,
 };
-use crate::typing::literal::{digits, MAX_WIDTH};
+use crate::typing::literal::{self, digits, MAX_WIDTH};
 use crate::typing::system::{string_operand, BitQuery};
 
 impl Elaborator<'_> {
@@ -483,15 +483,18 @@ impl Elaborator<'_> {
                 .iter()
                 .find(|token| token.kind() == INT_NUMBER)
                 .map_or("0", |token| token.text());
-            let bits = digits::decimal(text, MAX_WIDTH).unwrap_or_else(|ch| {
-                self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
-                vec![Bit::Zero]
-            });
-            // Keep a clear sign bit on an unsized decimal's magnitude.
-            let width = (bits.len() as u32 + 1).max(32);
-            return Const::Int {
-                value: digits::fit(&bits, width),
-                signed: true,
+            // An unsized decimal is 32 signed bits whatever its value, read
+            // by the typing layer's reader as the constant evaluators read
+            // it (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE 1800 §5.7.1).
+            return match literal::decimal(text) {
+                Ok(read) => Const::Int {
+                    value: read.value,
+                    signed: read.sign == Sign::Signed,
+                },
+                Err(error) => {
+                    self.error(Code::Literal, loc, error.message());
+                    Const::int(0, 32, true)
+                }
             };
         };
         let text = base.text();

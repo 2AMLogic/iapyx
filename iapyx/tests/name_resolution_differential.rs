@@ -2816,8 +2816,13 @@ fn interface_ports_agree_with_verilator() {
 /// static property of the outer class read by name and on an instance
 /// property read through a handle (§8.23), and on a type written in the scope
 /// of the class in the header of the definition, `function C::T C::f()`: each
-/// accepts it, and each refuses `C::T` when the class declares no `T`. Where
-/// they differ is the next test.
+/// accepts it, and each refuses `C::T` when the class declares no `T`. They
+/// agree on a nested class named through the class that declares it,
+/// `function int C::D::m()` in `C`, which each accepts, and on a class named
+/// through its package, `function int pk::G::f()`: each refuses it outside
+/// the package, before the class, with no prototype, with a second body and
+/// through a name the package does not declare as a class. Where they
+/// differ is the next test and `a_method_named_through_its_package_follows_the_standard`.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -2970,6 +2975,78 @@ fn out_of_block_methods_agree_with_verilator() {
             ),
             &["Can't find typedef/interface: 'T'"],
         ),
+        // A nested class is named through the class that declares it, in
+        // that class after its `endclass` (§8.23, §8.24).
+        (
+            "body_of_a_nested_class_method_named_through_its_outer_class",
+            concat!(
+                "class C; static int q = 1; class D; int r = 2; extern function int m(); endclass\n",
+                "  function int C::D::m(); return q + r; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        // A class is named through its package, `function int pk::G::f()`
+        // (A.1.4, A.2.2.2). Verilator 5.054 reads no package there and
+        // refuses every such declaration, `Extern declaration's scope is
+        // not a defined class`. It refuses the programs below as the
+        // resolver does; the one the resolver accepts is in
+        // `a_method_named_through_its_package_follows_the_standard`.
+        (
+            "body_named_through_its_package_outside_the_package",
+            concat!(
+                "package pk; class G; int p = 1; extern function int f(int i); endclass endpackage\n",
+                "function int pk::G::f(int i); return i + p; endfunction\n",
+                "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule\n",
+            ),
+            &["Extern declaration's scope is not a defined class"],
+        ),
+        (
+            "body_named_through_its_package_with_no_prototype",
+            concat!(
+                "package pk; class G; extern function int f(); endclass\n",
+                "  function int pk::G::none(); return 1; endfunction endpackage\n",
+                "module top; initial begin automatic pk::G h = new; end endmodule\n",
+            ),
+            &["Definition not found for extern prototype 'f'"],
+        ),
+        (
+            "second_body_named_through_its_package",
+            concat!(
+                "package pk; class G; function int f(); return 1; endfunction endclass\n",
+                "  function int pk::G::f(); return 2; endfunction endpackage\n",
+                "module top; initial begin automatic pk::G h = new; end endmodule\n",
+            ),
+            &["Extern declaration's scope is not a defined class"],
+        ),
+        (
+            "body_named_through_a_name_the_package_does_not_declare_as_a_class",
+            concat!(
+                "package pk; class G; extern function int f(); endclass\n",
+                "  function int pk::Nope::f(); return 1; endfunction endpackage\n",
+                "module top; initial begin automatic pk::G h = new; end endmodule\n",
+            ),
+            &["Package/class for ':: reference' not found: 'Nope'"],
+        ),
+        (
+            "body_before_the_class_named_through_its_package",
+            concat!(
+                "package pk;\n",
+                "  function int pk::G::f(); return 1; endfunction\n",
+                "  class G; extern function int f(); endclass endpackage\n",
+                "module top; initial begin automatic pk::G h = new; end endmodule\n",
+            ),
+            &["Extern declaration's scope is not a defined class"],
+        ),
+        (
+            "a_package_alone_before_the_method",
+            concat!(
+                "package pk; class G; extern function int f(); endclass\n",
+                "  function int pk::f(); return 1; endfunction endpackage\n",
+                "module top; initial begin automatic pk::G h = new; end endmodule\n",
+            ),
+            &["Extern declaration's scope is not a defined class"],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "out-of-block");
     let mut failures = Vec::new();
@@ -2988,6 +3065,72 @@ fn out_of_block_methods_agree_with_verilator() {
         }
         let verdict = verilator(&source);
         if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Verilator 5.054 reads no package name in a declaration outside the
+/// class: `function int pk::G::f()`, written in the package `pk` where
+/// IEEE 1800 §8.24 puts it, is refused as `Extern declaration's scope is not
+/// a defined class`. The class is named through its package as any other
+/// name is (§26.2, A.1.4, A.2.2.2), so the resolver reads the declaration
+/// there, and this test holds each to its own verdict. A nested class named
+/// through its package inside the class that declares it makes Verilator
+/// report an internal fault, so that form is in `name_resolution.rs` alone.
+#[test]
+fn a_method_named_through_its_package_follows_the_standard() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let refused = "Extern declaration's scope is not a defined class";
+    let programs: &[(&str, &str)] = &[
+        (
+            "function_named_through_its_package_in_the_package",
+            concat!(
+                "package pk;\n",
+                "  class G;\n",
+                "    int p = 1;\n",
+                "    extern function int f(int i);\n",
+                "  endclass\n",
+                "  function int pk::G::f(int i); return i + p; endfunction\n",
+                "endpackage\n",
+                "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule\n",
+            ),
+        ),
+        (
+            "task_named_through_its_package_in_the_package",
+            concat!(
+                "package pk;\n",
+                "  class G;\n",
+                "    int p;\n",
+                "    extern task t();\n",
+                "  endclass\n",
+                "  task pk::G::t(); $display(p); endtask\n",
+                "endpackage\n",
+                "module top; initial begin automatic pk::G h = new; h.t(); end endmodule\n",
+            ),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "package-out-of-block");
+    let mut failures = Vec::new();
+    for (index, &(name, program)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        match &ours {
+            Ok(diagnostics) if diagnostics.is_empty() => {}
+            _ => failures.push(format!("case {index} ({name}): iapyx {ours:?}")),
+        }
+        let verdict = verilator(&source);
+        if !matches!(&verdict, Err(error) if error.contains(refused)) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
