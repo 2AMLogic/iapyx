@@ -1502,6 +1502,181 @@ fn processes_and_statements_of_ieee_1800() {
 }
 
 #[test]
+fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
+    let parsed = ok(concat!(
+        "int x;\n",
+        "module m;\n",
+        "  initial begin\n",
+        "    $unit::x = 1;\n",
+        "    $unit::x <= 2;\n",
+        "    $unit::x[3] = 1;\n",
+        "    $unit::x = $unit::x + 1;\n",
+        "    $unit::t();\n",
+        "    $display(\"x\", $unit::x);\n",
+        "    $finish;\n",
+        "    $stop;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "nonblocking",
+            "blocking",
+            "blocking",
+            "task",
+            "task",
+            "task",
+            "task"
+        ]
+    );
+    let assignments: Vec<(SyntaxKind, String, String)> = statements[..4]
+        .iter()
+        .map(|stmt| {
+            let (kind, target, value) = match stmt.kind() {
+                StmtKind::Blocking(assign) => (
+                    BLOCKING_ASSIGN,
+                    assign.lvalue().unwrap(),
+                    assign.value().unwrap(),
+                ),
+                StmtKind::Nonblocking(assign) => (
+                    NONBLOCKING_ASSIGN,
+                    assign.lvalue().unwrap(),
+                    assign.value().unwrap(),
+                ),
+                kind => panic!("{kind:?}"),
+            };
+            (
+                kind,
+                target.syntax().text().to_string(),
+                value.text().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(kind, _, _)| *kind)
+            .collect::<Vec<_>>(),
+        [
+            BLOCKING_ASSIGN,
+            NONBLOCKING_ASSIGN,
+            BLOCKING_ASSIGN,
+            BLOCKING_ASSIGN
+        ]
+    );
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(_, target, _)| target.as_str())
+            .collect::<Vec<_>>(),
+        ["$unit::x", "$unit::x", "$unit::x[3]", "$unit::x"]
+    );
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|(_, _, value)| value.as_str())
+            .collect::<Vec<_>>(),
+        ["1", "2", "1", "$unit::x + 1"]
+    );
+    let StmtKind::Blocking(plain) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let target = ast::PathExpr::cast(plain.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(target.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(target.is_system());
+    assert_eq!(target.selects().count(), 0);
+    let StmtKind::Blocking(selected) = statements[2].kind() else {
+        panic!("{:?}", statements[2].kind());
+    };
+    let target = ast::PathExpr::cast(selected.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        target
+            .selects()
+            .map(|node| node.text().to_string())
+            .collect::<Vec<_>>(),
+        ["[3]"]
+    );
+    let StmtKind::Blocking(read) = statements[3].kind() else {
+        panic!("{:?}", statements[3].kind());
+    };
+    let value = read.value().unwrap();
+    let path = ast::PathExpr::cast(value.descendant(PATH_EXPR).unwrap()).unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(path.is_system());
+    let calls: Vec<(String, Vec<String>)> = statements[4..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => {
+                let call = task.call().expect("the task enable is a call");
+                let callee = call.callee().unwrap();
+                let args = call
+                    .args()
+                    .map(|args| args.exprs().map(|arg| arg.text().to_string()).collect())
+                    .unwrap_or_default();
+                (callee.syntax().text().to_string(), args)
+            }
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("$unit::t".to_string(), vec![]),
+            (
+                "$display".to_string(),
+                vec!["\"x\"".to_string(), "$unit::x".to_string()],
+            ),
+            ("$finish".to_string(), vec![]),
+            ("$stop".to_string(), vec![]),
+        ]
+    );
+    let parsed = ok(concat!(
+        "int x;\n",
+        "module m;\n",
+        "  initial $unit::x = 1;\n",
+        "  initial step: (* keep *) $unit::x += 3;\n",
+        "  initial $unit::x++;\n",
+        "  initial if (x) $unit::x <= #1 0;\n",
+        "endmodule\n",
+    ));
+    let outer: Vec<Stmt> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == INITIAL)
+        .filter_map(ast::Initial::cast)
+        .filter_map(|initial| initial.statement())
+        .collect();
+    assert_eq!(
+        outer
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        ["blocking", "blocking", "increment", "if"]
+    );
+    let targets: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .map(|node| node.text().to_string())
+        .collect();
+    assert_eq!(targets, ["$unit::x"; 4]);
+    assert!(!Language::Verilog2005
+        .parse("module m; initial $unit::x = 1; endmodule")
+        .is_ok());
+    for (statement, found) in [("$foo::x = 1;", "found `::`"), ("$unit = 1;", "found `=`")] {
+        let source = format!("module m; initial {statement} endmodule");
+        let parsed = round_trip(&source);
+        assert!(parsed.render("test.sv").contains(found), "{statement}");
+    }
+}
+
+#[test]
 fn a_fork_reports_its_own_join_kind() {
     let parsed = ok("module dut; initial fork begin end fork ; join_any join_none endmodule");
     let block = ast::ParBlock::cast(node(&parsed, PAR_BLOCK)).unwrap();

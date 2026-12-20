@@ -86,6 +86,13 @@ impl<'s> Parser<'s> {
             }
     }
 
+    /// Whether `$unit ::` stands here: the compilation-unit scope named as
+    /// a `package_scope` (§A.1.9, §3.12.1). `$unit` is lexed as a system
+    /// identifier.
+    pub(super) fn at_unit_scope(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
+    }
+
     // ---- the compilation unit ----------------------------------------------
 
     /// A description of IEEE 1800 that Verilog-2005 has no form of, or an

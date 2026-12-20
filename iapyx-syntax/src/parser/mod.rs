@@ -1655,7 +1655,7 @@ impl<'s> Parser<'s> {
     fn lvalue(&mut self) {
         let target = self.range();
         let mark = self.start(LVALUE);
-        self.lvalue_expr();
+        self.lvalue_expr(false);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
@@ -3090,6 +3090,7 @@ impl<'s> Parser<'s> {
                 self.expect(SEMI);
                 self.complete(mark);
             }
+            SYSTEM_IDENT if self.at_unit_scope() => self.assignment_or_enable(),
             SYSTEM_IDENT => self.system_task_enable(),
             MACRO_CALL => self.macro_stmt(),
             IDENT | ESCAPED_IDENT | LBRACE => self.assignment_or_enable(),
@@ -3460,13 +3461,13 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// A statement that starts with a name or a `{`: a blocking or a
-    /// nonblocking assignment, or a call of a task (§9.2).
+    /// A statement that starts with a name, a `$unit ::` scope or a `{`:
+    /// a blocking or a nonblocking assignment, or a call of a task (§9.2).
     fn assignment_or_enable(&mut self) {
         let mark = self.start(TASK_ENABLE);
         self.flush_trivia();
         let start = self.events.len();
-        self.lvalue_expr();
+        self.lvalue_expr(self.at_unit_scope());
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
@@ -3518,13 +3519,15 @@ impl<'s> Parser<'s> {
     /// nonblocking assignment, never the operator. A task called as a
     /// statement takes an attribute instance before its arguments in
     /// IEEE 1800 only (A.6.9, A.8.2 `tf_call`); IEEE 1364 has none there.
-    fn lvalue_expr(&mut self) {
+    /// `system` lets a system identifier be the first name of the path,
+    /// which the `$unit ::` scope of a `variable_lvalue` is (A.1.9).
+    fn lvalue_expr(&mut self, system: bool) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
             self.concat(ConcatContext::Bare);
         } else {
-            self.path_from(false, self.is_sv());
+            self.path_from(system, self.is_sv());
         }
     }
 
