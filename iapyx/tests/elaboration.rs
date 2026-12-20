@@ -2535,6 +2535,37 @@ fn instance_arrays_split_literals_in_declared_bit_order() {
 }
 
 #[test]
+fn instance_arrays_keep_the_slots_of_unsupported_string_actuals() {
+    let found = plain(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top; wire [7:0] y;\n",
+        "  buf b[7:0](y, \"A\");\n",
+        "  leaf u[7:0](\"B\");\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    for (error, (location, literal)) in errors.iter().zip([("3:17", "\"A\""), ("4:15", "\"B\"")]) {
+        assert!(error.starts_with(&format!("top.v:{location}: ")), "{error}");
+        assert!(
+            error.contains(literal) && error.contains("not elaborated yet"),
+            "{error}"
+        );
+    }
+    assert!(!found.design.is_complete());
+    for index in 0..8 {
+        assert_eq!(
+            connected(&found, &format!("top.b[{index}]")),
+            [format!("y[{index}]"), "<unconnected>".to_owned()]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.u[{index}]")),
+            ["<unconnected>"]
+        );
+    }
+}
+
+#[test]
 fn gate_arrays_reject_a_literal_in_any_driven_terminal() {
     for gate in [
         "buf b[1:0](y, 2'b01, a);",
@@ -2692,16 +2723,25 @@ fn instance_arrays_require_sized_operands_in_a_concatenation() {
          module top;
            leaf bad[1:0]({1, 2});
            leaf rep[1:0]({2{1}});
-           leaf good[1:0]({32'd1, 32'd2});
+           leaf grouped[1:0]({(1), ((2))});
+           leaf rep_grouped[1:0]({2{(1)}});
+           leaf rep_sized[1:0]({2{(32'd3)}});
+           leaf good[1:0]({(32'd1), ((32'd2))});
          endmodule",
     );
     let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 3, "{}", found.render());
+    assert_eq!(errors.len(), 6, "{}", found.render());
     assert!(
         errors.iter().all(|error| error.contains("shall be sized")),
         "{}",
         found.render()
     );
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.rep_sized[{index}]")),
+            ["32'd3"]
+        );
+    }
     assert_eq!(connected(&found, "top.good[1]"), ["32'd1"]);
     assert_eq!(connected(&found, "top.good[0]"), ["32'd2"]);
 }

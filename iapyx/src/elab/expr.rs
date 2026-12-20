@@ -174,19 +174,16 @@ impl Elaborator<'_> {
     /// process expression says so; the actual is split here, so it is said
     /// while the written form is still known.
     fn require_sized(&mut self, ctx: Ctx, written: &Written) {
-        if !ctx.array_actual {
-            return;
-        }
-        if let Written::Node(kind) = written {
-            let operand = iapyx_syntax::SyntaxElement::Node(kind.syntax().clone());
-            if crate::typing::is_unsized_literal(&operand) {
-                let loc = self.loc(kind.syntax());
-                self.error(
-                    Code::Connection,
-                    loc,
-                    "an operand of a concatenation shall be sized".to_owned(),
-                );
-            }
+        if ctx.array_actual
+            && written
+                .node()
+                .is_some_and(crate::typing::is_unsized_literal)
+        {
+            self.error(
+                Code::Connection,
+                self.range(written.text_range()),
+                "an operand of a concatenation shall be sized".to_owned(),
+            );
         }
     }
 
