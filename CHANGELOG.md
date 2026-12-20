@@ -49,6 +49,14 @@ The entry format and the release steps are in
   pull-request gates before it packages the crates, and a check that the tag,
   the crates and this changelog agree on a version.
 
+### Removed
+
+- `iapyx::elab::eval`, the elaborator's own constant-expression evaluator with
+  its `Constants` trait. A constant expression is read by the typing layer's
+  `Evaluator` over the scope of the instance, in a parameter initializer, a
+  range bound, a generate condition, an instance override, a defparam value, a
+  declaration bound and a `$display` probe alike (IEEE 1800-2017 clause 11).
+
 ### Fixed
 
 - A statement that starts with `$unit::`, such as `$unit::x = 1;`, is read as

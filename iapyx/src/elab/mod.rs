@@ -23,7 +23,7 @@ pub(crate) mod plan;
 pub use crate::design::ParameterOrigin as Origin;
 pub use plan::param::{Declared, ParamType};
 pub use plan::value::Value;
-pub use plan::{eval, param, value};
+pub use plan::{param, value};
 
 use std::collections::HashMap;
 

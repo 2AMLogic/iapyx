@@ -1,6 +1,5 @@
 //! Resolve instance and generate scopes before lowering them into the design tables.
 
-pub mod eval;
 pub mod param;
 pub(super) mod probe;
 pub mod value;
@@ -11,10 +10,8 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    call_resolved, conditional_resolved, data_type, evaluate_literal_resolved, expression_resolved,
-    expression_type_resolved, lookup_resolved, name_resolved, operator_resolved,
-    selection_resolved, string_index_resolved, string_method_resolved, CallResult, Declaration,
-    Site,
+    data_type, expression_resolved, expression_type_resolved, in_width_resolved, lookup_resolved,
+    token_resolved, Declaration, ExpressionResult, Site,
 };
 
 use std::collections::{BTreeMap, HashSet};
