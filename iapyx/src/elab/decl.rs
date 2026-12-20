@@ -230,6 +230,23 @@ impl Elaborator<'_> {
         let scan = self.scan(node);
         let view = self.view(ctx, node, &scan, Some(net));
         let props = self.net_props(ctx, node);
+        // `vectored` and `scalared` stand only in a declaration with a range
+        // (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax
+        // 6-2 note 16: at least one packed dimension). A named data type may
+        // carry its own packed dimensions, so it is not judged here.
+        if let Some(kind) = node.child_node(VECTOR_KIND) {
+            if !view.ranged && !view.typed {
+                let keyword = kind.first_token_text().unwrap_or_default();
+                self.error(
+                    Code::Syntax,
+                    self.loc(&kind),
+                    format!(
+                        "`{keyword}` needs a range: a net declared `{keyword}` has at least one \
+                         packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+                    ),
+                );
+            }
+        }
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -609,7 +626,7 @@ impl Elaborator<'_> {
             return None;
         };
         let select_loc = self.loc(select);
-        if self.is_vectored_net(object) {
+        if ty.unpacked.is_empty() && self.is_vectored_net(object) {
             self.refuse_vectored_select(name, select_loc);
             return None;
         }

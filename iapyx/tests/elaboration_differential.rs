@@ -3590,14 +3590,16 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
     }
 }
 
-/// A `vectored` net has no bit or part select, and a `scalared` net and a
-/// net with no keyword have them (IEEE 1364-2005 §3.3; IEEE 1800 clause 6).
-/// Icarus Verilog 13.0 and Verilator 5.054 read a select of a `vectored`
+/// Elaboration refuses a bit or part select of a `vectored` net, which the
+/// standards permit an implementation to do, and reads a `scalared` net and
+/// a net with no keyword. Icarus Verilog 13.0 and Verilator 5.054 read a select of a `vectored`
 /// net without a diagnostic, which is the disagreement
 /// `docs/elaboration-coverage.md` records: elaboration refuses the select
-/// where it is written. Icarus Verilog refuses the keywords on a net with
-/// no range; Verilator reads it as a scalar, as the grammar admits and
-/// elaboration does.
+/// where it is written, as an implementation choice the standards permit
+/// (IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2). Icarus Verilog refuses
+/// the keywords on a net with no range, as the grammar requires a range
+/// (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7), and elaboration does;
+/// Verilator reads it as a scalar.
 #[test]
 fn a_select_of_a_vectored_net_is_rejected_where_the_references_read_it() {
     let references = references();
@@ -3659,8 +3661,8 @@ fn a_select_of_a_vectored_net_is_rejected_where_the_references_read_it() {
     let error = ours(vectored, Language::SystemVerilog).unwrap_err();
     assert!(
         error.contains(
-            "top.sv:4:19: error: `v` is declared `vectored`: it has no bit or part select \
-             (IEEE 1364-2005 §3.3; IEEE 1800 clause 6)"
+            "top.sv:4:19: error: `v` is declared `vectored`: iapyx does not read a bit or part \
+             select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)"
         ),
         "{error}"
     );
@@ -3673,11 +3675,16 @@ fn a_select_of_a_vectored_net_is_rejected_where_the_references_read_it() {
         "  initial #1 $display(\"v=%b s=%b\", v, s);\n",
         "endmodule\n",
     );
-    assert_eq!(
-        continuous(scalar),
-        ["v = 1'd1", "s = 1'd0"],
-        "a `vectored` or `scalared` net with no range is a scalar"
-    );
+    let error = ours(scalar, Language::SystemVerilog).unwrap_err();
+    for (line, keyword) in [(2, "vectored"), (3, "scalared")] {
+        assert!(
+            error.contains(&format!(
+                "top.sv:{line}:8: error: `{keyword}` needs a range: a net declared `{keyword}` has \
+                 at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+            )),
+            "{error}"
+        );
+    }
     let cases = [
         (read, ["w=10 z=1 u=10"]),
         (vectored, ["y=10 v=1010"]),

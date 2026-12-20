@@ -13229,8 +13229,7 @@ fn disable_of_an_escaped_block_name_round_trips() {
 
 /// A `vectored` or `scalared` net is declared as the net it is, its type,
 /// range and kind kept, and nothing of it is reported (IEEE 1364-2005
-/// §3.3; IEEE 1800 clause 6). A net with the keyword and no range is a
-/// scalar, as the grammar admits.
+/// §3.3; IEEE 1800 clause 6). A one-bit range such as `[0:0]` is a range.
 #[test]
 fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
     let found = plain(concat!(
@@ -13238,8 +13237,8 @@ fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
         "  wire vectored [3:0] v1;\n",
         "  wire scalared [3:0] v2;\n",
         "  wire [3:0] plain_net;\n",
-        "  wire vectored v3;\n",
-        "  tri1 (small) scalared [1:0] #1 v4;\n",
+        "  wire vectored [0:0] v3;\n",
+        "  trireg (small) scalared [1:0] #1 v4;\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -13274,8 +13273,56 @@ fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
     assert!(v4.delay.is_some());
     assert!(matches!(
         found.design.object(object(&found, "m.v4")).kind,
-        ObjKind::Net(NetType::Tri1)
+        ObjKind::Net(NetType::Trireg)
     ));
+}
+
+/// `vectored` and `scalared` stand only in a declaration with a range
+/// (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax 6-2
+/// note 16): a net without one is reported at the keyword, and the net is
+/// still declared.
+#[test]
+fn a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored v;\n",
+        "  wire scalared s;\n",
+        "  wire vectored [0:0] ok;\n",
+        "endmodule\n",
+    ));
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            "top.v:2:8: `vectored` needs a range: a net declared `vectored` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+            "top.v:3:8: `scalared` needs a range: a net declared `scalared` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+        ]
+    );
+    assert_eq!(names(&found, "m"), ["v", "s", "ok"]);
+}
+
+/// A select of an unpacked array of `vectored` nets reads a whole word
+/// before the packed dimension; only a select of the word is refused, once,
+/// at the first packed select.
+#[test]
+fn a_select_of_an_array_of_vectored_nets_is_refused_only_past_the_unpacked_dimensions() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored [3:0] words [0:1];\n",
+        "  wire [3:0] a = words[0];\n",
+        "  wire b = words[1][2];\n",
+        "  wire c = words[1][2][0];\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:4:20: `words` {rule}"),
+            format!("top.v:5:20: `words` {rule}"),
+        ]
+    );
 }
 
 /// A select of a port of a non-ANSI header that names a `vectored` net is
@@ -13288,7 +13335,7 @@ fn a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused() {
         "  output y;\n",
         "endmodule\n",
     ));
-    let rule = "is declared `vectored`: it has no bit or part select (IEEE 1364-2005 §3.3; IEEE 1800 clause 6)";
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
     let reported: Vec<String> = problems(&found, Severity::Error)
         .into_iter()
         .filter(|problem| problem.ends_with(rule))
@@ -13326,7 +13373,7 @@ fn a_select_of_a_vectored_net_is_an_error_at_the_select() {
         "  initial t[1] = v[1:0][1];\n",
         "endmodule\n",
     ));
-    let rule = "is declared `vectored`: it has no bit or part select (IEEE 1364-2005 §3.3; IEEE 1800 clause 6)";
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
     let reported = problems(&found, Severity::Error);
     assert_eq!(
         reported,
