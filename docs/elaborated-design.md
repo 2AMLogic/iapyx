@@ -208,9 +208,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   evaluation produces an unknown bit that a later operation may mask, or if
   the scope reports its call, since its type is then not read. A
   conditional evaluates the branch its condition selects when the condition
-  is known, so the branch left produces no unknown bit (IEEE 1800 §11.4.11);
-  it is still read for its diagnostics and for the width and the signedness
-  of the result. A parameter with no written type has the state of its
+  is known (IEEE 1800 §11.4.11). The untaken branch is checked for type
+  errors and contributes to the width and signedness of the result.
+  A parameter with no written type has the state of its
   value's type (IEEE 1800 §6.20.2), two-state when that type is and the
   value holds no unknown bit, and four-state otherwise. A concatenation, a
   replication and the select after them are read by the typing layer's
@@ -298,9 +298,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a real by reading `x` and `z` bits as zero and rounding the whole
   magnitude once. This applies to real operators, real conditionals, a
   cast to `real` and arguments to system functions, in each layer. The
-  array query functions are of IEEE 1800 alone, the conversions of a
-  `shortreal` are not read, and neither are array queries of a net or a
-  variable outside a constant function. The references disagree on the
+  array query functions are of IEEE 1800 alone. An array query of a net or
+  variable reads its declared shape. A query that needs the current runtime
+  length of a dynamic array is rejected in a constant expression. The
+  conversions of a `shortreal` are not read. The references disagree on the
   value of a real beyond the range of an `integer`, on a `string`
   parameter and on a real given to the mathematical functions and the
   conversions, on `$dimensions` of a packed vector and on the size of a

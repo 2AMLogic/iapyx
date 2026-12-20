@@ -32,6 +32,7 @@ use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
+use crate::typing::system::is_array_query;
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{Diagnostics, Evaluated, EvaluationContext, Evaluator, Value as Typed, SELF};
 
@@ -1542,7 +1543,7 @@ pub(super) fn expression(
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-) -> super::TypedExpression {
+) -> Option<super::TypedExpression> {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -1552,14 +1553,14 @@ pub(super) fn expression(
         allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
-    let result = read(scopes, cx.scope, node, target, want_value);
+    let result = read(scopes, cx.scope, node, target, want_value)?;
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    super::TypedExpression {
+    Some(super::TypedExpression {
         value: result.value,
         two_state: result.two_state,
-    }
+    })
 }
 
 /// [`expression`] in a finished plan. `site_declaration` names what the
@@ -1575,7 +1576,7 @@ pub(in crate::elab) fn expression_resolved(
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
     in_specparam: bool,
-) -> ExpressionResult {
+) -> Option<ExpressionResult> {
     read(
         Scopes {
             plan,
@@ -1590,6 +1591,13 @@ pub(in crate::elab) fn expression_resolved(
         target,
         want_value,
     )
+}
+
+fn array_query_call(node: &SyntaxNode) -> Option<ast::Call> {
+    let call = ast::Call::cast(node.clone())?;
+    let callee = call.callee()?;
+    let name = callee.name()?.strip_prefix('$')?;
+    (callee.is_system() && is_array_query(name)).then_some(call)
 }
 
 /// A delegated constant expression evaluated by the typing layer over the scope `id`.
@@ -1611,7 +1619,30 @@ fn read(
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-) -> ExpressionResult {
+) -> Option<ExpressionResult> {
+    if let Some(call) = array_query_call(node) {
+        // Leave the other array queries to the existing elaboration reader.
+        // The typing evaluator can read the type of a net or a variable
+        // without requiring a value for the name.
+        let expression = call.args()?.args().next()?.expr()?;
+        let operand = expression.node()?;
+        let names_object = std::iter::once(operand.clone())
+            .chain(operand.descendants())
+            .filter(|path| path.kind() == PATH_EXPR)
+            .filter_map(|path| first_name(&path))
+            .any(|name| {
+                matches!(
+                    scopes.declaration(id, &name),
+                    Some((
+                        _,
+                        Declaration::Object { .. } | Declaration::LoweredVariable(_)
+                    ))
+                )
+            });
+        if !names_object {
+            return None;
+        }
+    }
     let file = scopes.with_scope(id, |scope| scope.file);
     let location = loc(file, node.text_range());
     let evaluation = Evaluation::default();
@@ -1669,12 +1700,12 @@ fn read(
             Value::Error
         }
     };
-    ExpressionResult {
+    Some(ExpressionResult {
         value,
         two_state: ty.is_integral() && ty.is_two_state(),
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
-    }
+    })
 }
 
 fn run(

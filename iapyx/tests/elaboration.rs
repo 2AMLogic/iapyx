@@ -11694,6 +11694,103 @@ fn array_queries_keep_the_declared_bounds_of_returns_and_casts() {
     }
 }
 
+/// An array query of a net or variable can read a statically known
+/// dimension in an initializer or in a constant function (§20.7).
+#[test]
+fn array_queries_of_objects_agree_inside_and_outside_conditionals() {
+    for (declaration, dimension, expected) in [
+        ("int a[4]", 2, 32),
+        ("int a[]", 2, 32),
+        ("wire [7:0] a", 1, 8),
+    ] {
+        for index in [dimension.to_string(), "dim()".to_owned()] {
+            let dim_fn = if index == "dim()" {
+                format!("function automatic int dim(); return {dimension}; endfunction")
+            } else {
+                String::new()
+            };
+            let found = systemverilog(&format!(
+                "module top;
+                   {declaration};
+                   {dim_fn}
+                   function automatic int bare_fn(); return $size(a, {index}); endfunction
+                   function automatic int selected_fn(); return 1 ? $size(a, {index}) : 0; endfunction
+                   localparam int BARE = $size(a, {index});
+                   localparam int SELECTED = 1 ? $size(a, {index}) : 0;
+                   localparam int BARE_FN = bare_fn(), SELECTED_FN = selected_fn();
+                 endmodule"
+            ));
+            // The hierarchy reads the shape even when full design lowering
+            // reports the dynamic array declaration as unsupported.
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .all(|d| d.section == Some(Section::DynamicArrays)),
+                "{declaration}, $size(a, {index}): {}",
+                found.render()
+            );
+            for name in ["BARE", "SELECTED", "BARE_FN", "SELECTED_FN"] {
+                assert_eq!(
+                    top_parameter(&found, name),
+                    Some(Const::int(expected, 32, true)),
+                    "{declaration}, {name}: $size(a, {index})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn array_queries_of_objects_need_a_runtime_length_only_when_evaluated() {
+    for (query, dim_fn) in [
+        ("$size(a)", ""),
+        (
+            "$size(a, dim())",
+            "function automatic int dim(); return 1; endfunction",
+        ),
+    ] {
+        for expression in [query.to_owned(), format!("1 ? {query} : 0")] {
+            let found = systemverilog(&format!(
+                "module top; int a[];
+                   {dim_fn}
+                   localparam int P = {expression};
+                 endmodule"
+            ));
+            assert_eq!(top_parameter(&found, "P"), None, "{expression}");
+            let diagnostics: Vec<_> = found
+                .diagnostics
+                .iter()
+                .filter(|d| d.section != Some(Section::DynamicArrays))
+                .collect();
+            let [error] = diagnostics.as_slice() else {
+                panic!("{expression}: {}", found.render());
+            };
+            assert!(
+                error.message.contains("is not constant"),
+                "{}",
+                found.render()
+            );
+            assert_eq!(found.design.sources().text(error.loc.unwrap()), Some("a"));
+        }
+        let found = systemverilog(&format!(
+            "module top; int a[];
+               {dim_fn}
+               localparam int P = 1 ? 42 : {query};
+             endmodule"
+        ));
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .all(|d| d.section == Some(Section::DynamicArrays)),
+            "{}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+    }
+}
+
 /// The array queries need only the shape of a fixed-width expression (IEEE
 /// 1800-2017 §20.7), even when a conditional is nested inside an operator.
 #[test]

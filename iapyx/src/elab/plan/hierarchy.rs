@@ -423,7 +423,7 @@ impl Constants for Context<'_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
-        Some(const_fn::expression(self, node, target, want_value))
+        const_fn::expression(self, node, target, want_value)
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {

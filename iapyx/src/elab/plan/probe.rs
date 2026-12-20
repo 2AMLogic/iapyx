@@ -585,7 +585,7 @@ impl Constants for ScopeConstants<'_> {
             None,
             &|_| None,
             false,
-        );
+        )?;
         Some(TypedExpression {
             value: read.value,
             two_state: read.two_state,
@@ -742,7 +742,7 @@ impl Constants for Probe<'_> {
             &|name| self.site(name),
             // A probe is a process expression: it reads the value of a specparam.
             true,
-        );
+        )?;
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }

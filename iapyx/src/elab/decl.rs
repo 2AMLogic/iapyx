@@ -1360,7 +1360,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             &|name| self.site_declaration(name),
             // A declaration range reads no specparam value (IEEE 1800 §6.20.5).
             false,
-        );
+        )?;
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);

@@ -113,6 +113,10 @@ reported as not elaborated yet and the typing evaluator reads as a string
 expression, 80 probes, 65 agree, 8 both reject, 7 differ (t 4, e 3),
 settling the differences in string and aggregate arms, NaN predicates
 and the untaken arm (IEEE 1800-2017 §11.4.11).
+It also moved array queries whose operand names a net or variable to the
+typing evaluator, so their bare and conditional forms use the same declared
+shape. The counts in the array-query row describe the original measurement.
+The rest of that family is tracked in #523.
 [#524](https://github.com/2AMLogic/iapyx/issues/524) moved mathematical
 functions and conversions. Of their 126 probes, 89 agreed, both evaluators
 rejected 20, and 17 differed (t 5, e 5).

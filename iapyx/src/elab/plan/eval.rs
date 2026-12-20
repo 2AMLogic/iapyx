@@ -409,9 +409,9 @@ pub trait Constants {
 
     /// Read a constant expression through the typing evaluator in this scope.
     /// Concatenations, replications, their selects, bit-vector queries, math
-    /// functions and numeric conversions share this entry point. An untaken
-    /// operand is checked without running it. A scope without a typing
-    /// evaluator returns `None`.
+    /// functions, numeric conversions and array queries of nets or variables
+    /// share this entry point. An untaken operand is checked without running
+    /// it. Return `None` when the scope leaves the expression to elaboration.
     fn typed_expression(
         &mut self,
         _node: &SyntaxNode,
@@ -2902,6 +2902,11 @@ fn array_query(
             node,
             &format!("`{name}` takes one argument, no dimension number"),
         );
+    }
+    // Queries whose operand names a net or variable use the same declared
+    // shape as a query in a conditional or a constant function.
+    if let Some(read) = cx.scope.typed_expression(node, None, cx.want_value) {
+        return read.value;
     }
     let Some(found) = queried_dimensions(cx, value) else {
         return Value::Error;
