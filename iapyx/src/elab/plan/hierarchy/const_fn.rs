@@ -16,8 +16,8 @@
 //! cast, a call of a constant function, a system function, an `inside`
 //! expression or a streaming concatenation, and reports each construct it
 //! does not read where it stands. After grouping parentheses are removed,
-//! [`read_name`] handles a bare name, including one that names no value,
-//! and [`run`] handles a bare constant function call.
+//! [`read_name`] handles a bare name, including one that names no value; a
+//! call of a constant function goes to the evaluator whole.
 //!
 //! A method or an index of a string (IEEE 1800-2017 §6.16) is read the
 //! same way, through the typing layer's evaluator over the scope.
@@ -44,9 +44,7 @@ use crate::typing::data_type::{
 };
 use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
-use crate::typing::{
-    Diagnostics, Evaluated, EvaluationContext, Evaluator, LookupSite, Value as Typed, SELF,
-};
+use crate::typing::{Diagnostics, EvaluationContext, Evaluator, LookupSite, Value as Typed, SELF};
 
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
@@ -1336,9 +1334,9 @@ pub(in crate::elab) fn expression_type_resolved(
 /// the walk (§11.4.11), the constant functions it calls checked without
 /// running.
 ///
-/// After grouping parentheses are removed, a bare name goes to [`read_name`]
-/// and a bare constant function call to [`run`]. A `min:typ:max` goes to the
-/// evaluator whole, including when its typical arm is a bare name or call.
+/// After grouping parentheses are removed, a bare name goes to [`read_name`].
+/// A call of a constant function goes to the evaluator whole, as a
+/// `min:typ:max` does, including when its typical arm is a bare name.
 fn read(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1351,9 +1349,9 @@ fn read(
 }
 
 /// [`read`] with the two readings of a construct on its own kept for it:
-/// a name by [`read_name`], a call of a constant function or of a `shortreal`
-/// conversion by [`run`] or [`unread_function`], anything else by `typed`,
-/// which the two readers of a scope give for the evaluator's own walk.
+/// a name by [`read_name`] and a call of a `shortreal` conversion by
+/// [`unread_function`], anything else by `typed`, which the two readers of
+/// a scope give for the evaluator's own walk.
 fn dispatch(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1362,7 +1360,6 @@ fn dispatch(
 ) -> ExpressionResult {
     match bare(node) {
         Bare::Name(path) => read_name(scopes, id, &path, None).into(),
-        Bare::Call { call, name } => run(scopes, id, call.syntax(), &call, &name),
         Bare::Expression(top) => match shortreal_conversion(&top) {
             Some(name) => unread_function(scopes, id, &top, &name),
             None => typed(top),
@@ -1600,10 +1597,9 @@ fn finish(
 enum Bare {
     /// A path of one name and no select.
     Name(SyntaxNode),
-    /// A call of a function the callee names by one identifier, with that name.
-    Call { call: ast::Call, name: String },
-    /// Anything else, which the evaluator reads whole: the node through the
-    /// wrapper and grouping parentheses.
+    /// Anything else, a call of a constant function included, which the
+    /// evaluator reads whole: the node through the wrapper and grouping
+    /// parentheses.
     Expression(SyntaxNode),
 }
 
@@ -1641,25 +1637,13 @@ pub(in crate::elab::plan) fn through_paren(node: &SyntaxNode) -> SyntaxNode {
 
 fn bare(node: &SyntaxNode) -> Bare {
     let node = through_paren(node);
-    let call = (node.kind() == CALL)
-        .then(|| ast::Call::from_syntax(node.clone()))
-        .filter(|call| {
-            call.callee()
-                .is_some_and(|callee| !callee.is_system() && callee.segments().count() == 1)
-        })
-        .and_then(|call| {
-            let name = call.callee()?.name()?.to_owned();
-            Some(Bare::Call { call, name })
-        });
-    match call {
-        Some(call) => call,
-        None if node.kind() == PATH_EXPR
-            && node.child_nodes(PATH_NAME).count() == 1
-            && node.child_node(SELECT).is_none() =>
-        {
-            Bare::Name(node)
-        }
-        None => Bare::Expression(node),
+    if node.kind() == PATH_EXPR
+        && node.child_nodes(PATH_NAME).count() == 1
+        && node.child_node(SELECT).is_none()
+    {
+        Bare::Name(node)
+    } else {
+        Bare::Expression(node)
     }
 }
 
@@ -1685,99 +1669,4 @@ impl From<Named> for ExpressionResult {
             ran: named.ran,
         }
     }
-}
-
-/// A call of the constant function `name`, on its own in a constant
-/// expression: the pass-through a call still takes until the typing
-/// evaluator reads the call site itself. The function is declared in the
-/// scope the call stands in, and the evaluator runs it with the arguments
-/// read there (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4).
-fn run(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    node: &SyntaxNode,
-    call: &ast::Call,
-    name: &str,
-) -> ExpressionResult {
-    let name = simple_name(name);
-    let file = scopes.with_scope(id, |scope| scope.file);
-    let location = loc(file, node.text_range());
-    let error = |message| ExpressionResult {
-        value: Value::Error,
-        two_state: false,
-        diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
-        ran: HashSet::new(),
-    };
-    let function = match scopes.declaration(id, &name) {
-        Some((
-            _,
-            Declaration::Function {
-                function,
-                in_generate: false,
-            },
-        )) => function,
-        Some((
-            _,
-            Declaration::Function {
-                in_generate: true, ..
-            },
-        )) => {
-            return error("a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)".to_owned());
-        }
-        Some(_) => {
-            return error(format!(
-                "`{name}` names a declaration that is not a function"
-            ))
-        }
-        None => {
-            return error(format!(
-                "`{name}` does not name a function declared in this scope"
-            ))
-        }
-    };
-    read_call(
-        scopes,
-        id,
-        node,
-        &format!("the call of `{name}`"),
-        |evaluator| evaluator.call_function(call, &function, true),
-    )
-}
-
-/// What the typing evaluator reads of the expression `node` in the scope
-/// `id`: its value in the words of elaboration, with the state of its type
-/// where it is read; the diagnostics it reported, an error under the
-/// parameters and an unread construct in the words of elaboration; and the
-/// constant functions it ran. `subject` names the expression in the report
-/// of one that gives no value and reports nothing.
-fn read_call(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    node: &SyntaxNode,
-    subject: &str,
-    evaluate: impl FnOnce(&mut Evaluator<'_>) -> Evaluated,
-) -> ExpressionResult {
-    let file = scopes.with_scope(id, |scope| scope.file);
-    let location = loc(file, node.text_range());
-    let evaluation = Evaluation::default();
-    let mut diagnostics = Diagnostics::new();
-    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, evaluate);
-    let mut read = finish(
-        scopes,
-        id,
-        node.text_range(),
-        evaluated.ty,
-        evaluated.value,
-        &evaluation,
-        &mut diagnostics,
-    );
-    if matches!(read.value, Value::Error) && read.diagnostics.is_empty() {
-        read.diagnostics.push(Diagnostic::error(
-            Code::Parameter,
-            location,
-            format!("{subject} gave no value"),
-        ));
-    }
-    read.two_state &= !matches!(read.value, Value::Error);
-    read
 }
