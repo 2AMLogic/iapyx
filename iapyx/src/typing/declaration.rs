@@ -596,7 +596,7 @@ impl Evaluator<'_> {
 
     /// Apply the signing and packed dimensions written around a type. A
     /// typedef can supply the element type and any inner dimensions.
-    fn resign(
+    pub(crate) fn resign(
         &mut self,
         ty: DataType,
         signing: Option<Sign>,
@@ -681,7 +681,7 @@ impl Evaluator<'_> {
     }
 
     /// The range of a `[msb:lsb]` dimension, which shall be constant.
-    fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
+    pub(crate) fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
         let exprs: Vec<SyntaxNode> = ast::exprs(dimension).collect();
         let has_colon = dimension
             .children_with_tokens()
@@ -709,7 +709,7 @@ impl Evaluator<'_> {
     }
 
     /// One dimension after a declared name (§7.4.2, §7.5, §7.8, §7.10).
-    fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
+    pub(crate) fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
         // Read as Verilog-2005, the range of a memory after its name is a
         // `SELECT` node, and is fixed (IEEE 1364-2005 §3.10).
         if dimension.kind() == SyntaxKind::SELECT {
