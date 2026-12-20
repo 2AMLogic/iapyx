@@ -2960,7 +2960,7 @@ fn unpacked_dimensions_use_the_outer_index_tokens() {
     let parsed = ok(concat!(
         "module m;\n",
         "  localparam N = 3;\n",
-        "  logic fixed_size[2*N], any_index[ * ], pending[$:2*N], typed_index[logic [2*N:0]];\n",
+        "  logic fixed_size[2*N], any_index[ * ], pending[$:2*N], typed_index[logic [2*N:0]], by_record[struct packed { int x; }];\n",
         "endmodule\n",
     ));
     let declaration = ast::VarDecl::cast(node(&parsed, VAR_DECL)).unwrap();
@@ -2975,6 +2975,7 @@ fn unpacked_dimensions_use_the_outer_index_tokens() {
     assert!(dims[2].is_queue() && !dims[2].is_associative());
     assert_eq!(dims[2].queue_bound().unwrap().text(), "2*N");
     assert!(dims[3].is_associative() && !dims[3].is_wildcard());
+    assert!(dims[4].is_associative() && dims[4].size().is_none());
 }
 
 #[test]

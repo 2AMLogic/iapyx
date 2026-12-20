@@ -392,7 +392,7 @@ impl ArrayDimension {
         bound.saturating_add(1).clamp(0, usize::MAX as i128) as usize
     }
 
-    fn matches_dimension(&self, other: &Self) -> bool {
+    pub(crate) fn matches_dimension(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Associative(a), Self::Associative(b)) => a.matches_type(b),
             (Self::Queue { .. }, Self::Queue { .. }) => true,
