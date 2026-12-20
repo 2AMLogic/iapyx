@@ -87,6 +87,9 @@ pub(super) enum OrderedUse {
 /// Each distinct base in an `extends` list and the first name that binds it.
 type BaseList = BTreeMap<ElementId, TextRange>;
 
+/// Enum methods can be called with no arguments and no parentheses (§6.19.5).
+const ENUM_METHODS: &[&str] = &["first", "last", "next", "prev", "num", "name"];
+
 /// The methods every value of a built-in type has, the array methods of
 /// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
 /// one of them names nothing a scope declares.
@@ -121,12 +124,6 @@ const BUILTIN_METHODS: &[&str] = &[
     "min",
     "max",
     "exists",
-    "num",
-    "name",
-    "first",
-    "last",
-    "next",
-    "prev",
     "atoi",
     "atohex",
     "atooct",
@@ -7399,10 +7396,8 @@ impl Builder {
             None => {
                 let scopes = self.scopes.len();
                 let types = self.types[scope].len();
-                let declared = DataType::cast(node.clone())
+                let members = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
-                let members =
-                    declared.filter(|&members| self.scopes[members].kind == ScopeKind::Struct);
                 self.inline_aggregates.insert(at, members);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
@@ -8222,7 +8217,15 @@ impl Builder {
                     scope_arguments.clear();
                     explicit_scope_assignment = false;
                     if self.wildcard_uses.is_none()
-                        && self.member_after_type(&current, previous, segment, file, text)
+                        && self.member_after_type(
+                            &current,
+                            previous,
+                            segment,
+                            file,
+                            text,
+                            read_in.scope,
+                            &bindings,
+                        )
                     {
                         return Resolved::single(None, last_instance);
                     }
@@ -10454,6 +10457,7 @@ impl Builder {
     /// object either: a member is read through an object of the class or,
     /// for one that is static, after `::` (§8.7). `this` and `super` name
     /// an object. Returns whether the member was reported.
+    #[allow(clippy::too_many_arguments)]
     fn member_after_type(
         &mut self,
         cursor: &Cursor,
@@ -10461,31 +10465,48 @@ impl Builder {
         segment: &Segment,
         file: FileId,
         text: &str,
+        written_in: ScopeId,
+        bindings: &[(SymbolId, ClassArgument)],
     ) -> bool {
-        let (names, read_through) = match cursor {
-            Cursor::Symbol(symbol) => match &self.symbols[*symbol].kind {
-                SymbolKind::Typedef { .. } => ("a type", "a value of the type"),
-                SymbolKind::Covergroup => ("a covergroup type", "an instance of the covergroup"),
+        let (names, members) = match *cursor {
+            Cursor::Symbol(id) | Cursor::Member(id) => match self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
+                    let ty = TypeRef {
+                        name: TypeName::Symbol(id),
+                        arguments: Vec::new(),
+                    };
+                    let members = self
+                        .denoted(&ty, bindings)
+                        .map(|(scope, _)| scope)
+                        .or(self.symbols[id].members);
+                    (self.symbols[id].kind.as_str(), members)
+                }
+                SymbolKind::Covergroup => ("a covergroup type", self.symbols[id].members),
+                SymbolKind::Element(id) if self.elements[id].kind == ElementKind::Class => {
+                    ("a class", Some(self.elements[id].scope))
+                }
                 _ => return false,
             },
-            Cursor::Scope(scope, _) if previous.keyword.is_none() => {
-                match self.scopes[*scope].kind {
-                    ScopeKind::Class => (
-                        "a class",
-                        "an object of the class, or after `::` for a member that is static",
-                    ),
-                    ScopeKind::Struct | ScopeKind::Enum => ("a type", "a value of the type"),
-                    _ => return false,
-                }
-            }
+            Cursor::Scope(id, _) if previous.keyword.is_none() => match self.scopes[id].kind {
+                ScopeKind::Class => ("a class", Some(id)),
+                ScopeKind::Struct | ScopeKind::Enum => ("a type", Some(id)),
+                _ => return false,
+            },
             _ => return false,
+        };
+        let guidance = match members.map(|id| (id, self.scopes[id].kind)) {
+            Some((id, ScopeKind::Enum)) => self.enum_literal_guidance(id, segment, file, written_in),
+            Some((_, ScopeKind::Class)) => "a member is read through an object of the class, or after `::` for a member that is static".into(),
+            Some((_, ScopeKind::Covergroup)) => "a member is read through an instance of the covergroup".into(),
+            Some((_, ScopeKind::Struct)) => "a member is read through a value of the type".into(),
+            _ => "a dotted member requires a value or an instance".into(),
         };
         let prefix = &previous.text;
         self.error(
             file,
             segment.node.text_range(),
             format!(
-                "`{}` is not read after `{prefix}`, which names {names} and no object: a member is read through {read_through} ({text})",
+                "`{}` is not read after `{prefix}`, which names {names} and no object: {guidance} ({text})",
                 segment.text
             ),
         );
@@ -11371,7 +11392,7 @@ impl Builder {
                 None
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
-                self.member_of_value(symbol, segment, file, text, is_call, bindings)
+                self.member_of_value(symbol, segment, file, text, is_call, bindings, written_in)
             }
             // The members of a built-in member, `option.weight`, are
             // built-in too (§19.10).
@@ -11443,7 +11464,7 @@ impl Builder {
     /// parameters the reference is written against denote (IEEE 1800
     /// §8.25): a typedef names what its own type names, a type parameter
     /// what the specialization gives it, and an aggregate written in place
-    /// its own members. `None` for a built-in type, an enum and a type
+    /// its own members. `None` for a built-in type and a type
     /// parameter nothing gives a type.
     fn denoted(
         &self,
@@ -11676,10 +11697,39 @@ impl Builder {
         }
     }
 
+    /// Look up a possible correction without recording a wildcard import for
+    /// a name the source did not actually use (§6.19, §26.3).
+    fn enum_literal_guidance(
+        &self,
+        members: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        written_in: ScopeId,
+    ) -> String {
+        let name = &segment.text;
+        let Some(&literal) = self.scopes[members].symbols.get(name) else {
+            return format!("the enum declares no literal `{name}`");
+        };
+        let used = self.used(file, &segment.node);
+        if segment
+            .node
+            .first_token()
+            .is_some_and(|token| token.kind() == IDENT)
+            && lookup(&self.tables(), written_in, name, used).is_ok_and(|(id, _)| id == literal)
+        {
+            return format!("use `{name}` from its declaring scope");
+        }
+        format!(
+            "read the enum literal in its declaring {}",
+            self.describe_scope(self.symbols[literal].scope)
+        )
+    }
+
     /// A member of a value, through the type its declaration names, read
     /// in the specialization of its class that `bindings` denotes (IEEE
-    /// 1800 §8.25). A value of an enum type declared outside a class has
-    /// no member: its names are declared in the scope of the enum (§6.19).
+    /// 1800 §8.25). An enum value provides its built-in methods. Its literals
+    /// belong to the scope that declares the enum (§6.19).
+    #[allow(clippy::too_many_arguments)]
     fn member_of_value(
         &mut self,
         symbol: SymbolId,
@@ -11688,6 +11738,7 @@ impl Builder {
         text: &str,
         is_call: bool,
         bindings: &[(SymbolId, ClassArgument)],
+        written_in: ScopeId,
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
@@ -11724,21 +11775,25 @@ impl Builder {
                             && matches!(name, "sample" | "set_inst_name"))
                     }))
         };
-        // The names of an enum are declared in the scope of the enum, not
-        // in a value of its type (§6.19). A class lets an instance of it
-        // qualify the names of an enum declared in it (§8.5), which is
-        // read as before.
-        let enum_value = members.filter(|&members| {
-            self.scopes[members].kind == ScopeKind::Enum
-                && !self.scopes[members]
-                    .parent
-                    .is_some_and(|parent| self.scopes[parent].kind == ScopeKind::Class)
-        });
+        let enumeration = members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum);
+        let enum_method = ENUM_METHODS.contains(&segment.text.as_str());
+        if enumeration.is_some() && enum_method {
+            return Some(Cursor::Builtin);
+        }
         let member = members.and_then(|members| {
-            if enum_value.is_some() {
-                return None;
-            }
             match self.scopes[members].kind {
+                ScopeKind::Enum => {
+                    // Keep the existing lookup for declarations of a class-local enum type.
+                    let class_enum = self.symbols[symbol].members == Some(members)
+                        && self.scopes[members]
+                            .parent
+                            .is_some_and(|p| self.scopes[p].kind == ScopeKind::Class);
+                    self.scopes[members]
+                        .symbols
+                        .get(&segment.text)
+                        .copied()
+                        .filter(|_| class_enum)
+                }
                 ScopeKind::Class => self.scopes[members]
                     .element
                     .and_then(|element| self.tables().class_member(element, &segment.text)),
@@ -11748,44 +11803,39 @@ impl Builder {
                 _ => self.scopes[members].symbols.get(&segment.text).copied(),
             }
         });
-        match member {
-            Some(member) => Some(Cursor::Member(member)),
-            None if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
+        match (member, enumeration) {
+            (Some(member), _) => Some(Cursor::Member(member)),
+            (None, _) if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
                 ("option" | "type_option", Some(level)) => {
                     Some(Cursor::CoverageOption(segment.text == "type_option", level))
                 }
                 _ => Some(Cursor::Builtin),
             },
-            None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
+            (None, _)
+                if is_call && (enum_method || BUILTIN_METHODS.contains(&segment.text.as_str())) =>
+            {
                 Some(Cursor::Builtin)
             }
-            None if enum_value.is_some() => {
-                let r#type = self
-                    .named_types
-                    .get(&symbol)
-                    .and_then(|reference| reference.symbol())
-                    .map(|named| self.symbols[named].name.clone());
-                let (declared, written) = match r#type {
-                    Some(r#type) => (
-                        format!("the enum type `{}`", r#type),
-                        format!(
-                            "by name there or as `{}::{}` through the type",
-                            r#type, segment.text
-                        ),
-                    ),
-                    None => ("an enum type".to_owned(), "by name there".to_owned()),
-                };
+            (None, Some(members)) => {
+                let declared = self.scopes[members]
+                    .owner
+                    .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
+                    .map_or_else(
+                        || "an enum type".to_owned(),
+                        |id| format!("the enum type `{}`", self.symbols[id].name),
+                    );
+                let guidance = self.enum_literal_guidance(members, segment, file, written_in);
                 self.error(
                     file,
                     segment.node.text_range(),
                     format!(
-                        "`{owner}` is a value of {declared} and has no member `{member}`: the names of an enum are declared in the scope of the enum, so `{member}` is written {written} ({text})",
+                        "`{owner}` is a value of {declared} and has no member `{member}`: {guidance} ({text})",
                         member = segment.text
                     ),
                 );
                 None
             }
-            None => {
+            (None, None) => {
                 self.error(
                     file,
                     segment.node.text_range(),

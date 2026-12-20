@@ -240,6 +240,14 @@ use oracle_scratch::Scratch;
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
     (
+        "enum_methods_with_same_named_literals",
+        concat!(
+            "module top; typedef enum {idle, first, last, next, prev, num, name} E; E e;\n",
+            "initial $display(e.first, e.first(), e.last, e.last(), e.next, e.next(), ",
+            "e.prev, e.prev(), e.num, e.num(), e.name, e.name()); endmodule\n",
+        ),
+    ),
+    (
         "two_parents",
         concat!(
             "module leaf; wire q; endmodule\n",
@@ -4973,7 +4981,7 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
         (
             "name_after_an_enum_typedef",
             "module top; typedef enum {RED, GREEN} E; int r = E.RED; endmodule\n".to_owned(),
-            refused("as a TYPEDEF but expected a scope/variable", type_dot("E", "RED", "E.RED")),
+            refused("as a TYPEDEF but expected a scope/variable", "use `RED` from its declaring scope (E.RED)".to_owned()),
         ),
         (
             "member_after_a_typedef_at_the_unit",
@@ -5031,7 +5039,7 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
                 "module top; int r = C::E.RED; endmodule\n",
             )
             .to_owned(),
-            (Vec::new(), vec![type_dot("E", "RED", "C::E.RED")]),
+            (Vec::new(), vec!["read the enum literal in its declaring class `C` (C::E.RED)".to_owned()]),
         ),
         (
             "member_after_a_covergroup_type",
@@ -5099,6 +5107,20 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
             )
             .to_owned(),
             refused(method, class_dot("D", "s", "C::D.s")),
+        ),
+        (
+            "nested_class_after_a_handle",
+            "class C; class D; static int x; endclass endclass\nmodule top; C h; int r = h.D.x; endmodule\n".to_owned(),
+            refused("Member 'D' not found in class 'C'", class_dot("D", "x", "h.D.x")),
+        ),
+        (
+            "field_after_a_type_parameter",
+            concat!(
+                "typedef struct packed {int x;} S;\n",
+                "class C #(type T=S); function int f(); return T.x; endfunction endclass\n",
+                "module top; C c; endmodule\n",
+            ).to_owned(),
+            refused("as a PARAMTYPEDTYPE but expected a scope/variable", "which names a type parameter and no object".to_owned()),
         ),
         (
             "members_through_values_and_objects",

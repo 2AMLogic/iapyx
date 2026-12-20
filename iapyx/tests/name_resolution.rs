@@ -2838,13 +2838,6 @@ fn a_member_is_not_read_after_the_name_of_a_type() {
             "b; endmodule",
             "U.b",
         ),
-        // An enum.
-        (
-            "module top; typedef enum {RED, GREEN} E; int r = E.RED; endmodule\n",
-            1,
-            "RED; endmodule",
-            "E.RED",
-        ),
         // Through `$unit::`.
         (
             concat!(
@@ -2909,20 +2902,26 @@ fn a_member_is_not_read_after_the_name_of_a_type() {
             "C::S.a",
         ),
         (
-            concat!(
-                "class C; typedef enum {RED} E; endclass\n",
-                "module top; int r = C::E.RED; endmodule\n",
-            ),
+            "class C; typedef struct packed {int a;} T; endclass\nmodule top; C h; int r = h.T.a; endmodule\n",
             2,
-            "RED; endmodule",
-            "C::E.RED",
+            "a; endmodule",
+            "h.T.a",
         ),
     ] {
-        let prefix = path.split('.').next().unwrap();
+        let (prefix, member) = path.rsplit_once('.').unwrap();
+        let prefix = prefix.rsplit('.').next().unwrap();
         let prefix = prefix.rsplit("::").next().unwrap();
-        let member = path.rsplit('.').next().unwrap();
         error_at(program, line, at, &[&not_read(prefix, member, path)]);
     }
+    error_at(
+        concat!(
+            "typedef struct packed {int x;} S;\n",
+            "class C #(type T=S); function int f(); return T.x; endfunction endclass\n",
+        ),
+        2,
+        "x; endfunction",
+        &["`x` is not read after `T`, which names a type parameter and no object"],
+    );
     error_at(
         concat!(
             "covergroup cg; cp: coverpoint 1; endgroup\n",
@@ -3048,6 +3047,11 @@ fn a_member_is_not_read_after_the_name_of_a_class() {
         "s; endmodule",
         &[&property("s", "C::D.s")],
     );
+    error_at(
+        "class C; class D; static int x; endclass endclass\nmodule top; C h; int r = h.D.x; endmodule\n",
+        2, "x; endmodule",
+        &["`x` is not read after `D`, which names a class and no object", "(h.D.x)"],
+    );
     // Through an object, after `::`, after `this` and `super`, the members
     // are read; an object of a class qualifies the names of an enum the
     // class declares (§8.5).
@@ -3077,7 +3081,7 @@ fn a_member_is_not_read_after_the_name_of_a_class() {
 fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
     let no_member = |value: &str, member: &str, path: &str| {
         format!(
-            "`{value}` is a value of the enum type `E` and has no member `{member}`: the names of an enum are declared in the scope of the enum, so `{member}` is written by name there or as `E::{member}` through the type ({path})"
+            "`{value}` is a value of the enum type `E` and has no member `{member}`: use `{member}` from its declaring scope ({path})"
         )
     };
     error_at(
@@ -3142,7 +3146,7 @@ fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
         ),
         2,
         "RED;",
-        &[&no_member("e", "RED", "b.e.RED")],
+        &["read the enum literal in its declaring interface `bus` (b.e.RED)"],
     );
     // An enum written without a name.
     error_at(
@@ -3158,7 +3162,7 @@ fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
         4,
         "RED;",
         &[
-            "`e` is a value of an enum type and has no member `RED`: the names of an enum are declared in the scope of the enum, so `RED` is written by name there (e.RED)",
+            "`e` is a value of an enum type and has no member `RED`: use `RED` from its declaring scope (e.RED)",
         ],
     );
     // The names by name and through the type, the built-in methods on the
@@ -3174,6 +3178,88 @@ fn a_value_of_an_enum_type_declared_outside_a_class_has_no_member() {
         "class C; typedef enum {RED, GREEN} color_t; color_t c; int r = c.RED; endclass\n",
         "module top; initial begin C k = new; $display(k.c.RED, k.RED, C::RED); end endmodule\n",
     )));
+}
+
+#[test]
+fn enum_diagnostics_only_suggest_visible_literals() {
+    for (declarations, path, guidance) in [
+        (
+            "typedef enum {RED} E;",
+            "E.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "typedef enum {RED} E; typedef E Alias;",
+            "Alias.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "class C; typedef enum {RED} E; endclass",
+            "C::E.RED",
+            "read the enum literal in its declaring class `C`",
+        ),
+        (
+            "typedef enum {RED} E; class C #(type T=int); endclass C #(E) c;",
+            "c.T.RED",
+            "use `RED` from its declaring scope",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage",
+            "p::E.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+        (
+            "typedef enum {RED} E; E e; int BLUE;",
+            "e.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "typedef enum {RED} E;",
+            "E.BLUE",
+            "the enum declares no literal `BLUE`",
+        ),
+        (
+            "package p; typedef enum {RED} E; endpackage p::E e; int RED;",
+            "e.RED",
+            "read the enum literal in its declaring package `p`",
+        ),
+    ] {
+        let program = format!("{declarations}\nmodule top; int r = {path}; endmodule");
+        let member = path.rsplit_once('.').unwrap().1;
+        error_at(
+            &program,
+            2,
+            &format!("{member};"),
+            &[&format!(": {guidance} ({path})")],
+        );
+    }
+}
+
+#[test]
+fn enum_methods_with_and_without_parentheses_resolve_to_builtins() {
+    for method in ["first", "last", "next", "prev", "num", "name"] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "typedef enum {{idle, {method}}} E;
+                 class C #(type T=E); T val; typedef enum {{other, {method}}} F; F f; endclass
+                 module top; E e; C h; initial $display(e.{method}{suffix}, h.val.{method}{suffix},
+                     h.f.{method}{suffix}, h.{method}, {method}); endmodule"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, &format!("e.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.val.{method}")), Target::Builtin);
+            assert_eq!(target(&design, &format!("h.f.{method}")), Target::Builtin);
+            assert!(matches!(
+                target(&design, &format!("h.{method}")),
+                Target::Member(_)
+            ));
+            let Target::Symbol(literal) = target(&design, method) else {
+                panic!("expected enum literal {method}");
+            };
+            assert_eq!(design.symbol(literal).kind, SymbolKind::EnumLiteral);
+        }
+    }
 }
 
 #[test]
@@ -14515,11 +14601,15 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
         "class C #(type T = int); T x; endclass\n",
         "typedef enum {RED, GREEN} E;\n",
     );
-    for (argument, member) in [
-        ("int", "m"),
-        ("bit [7:0]", "m"),
-        ("enum {RED, GREEN}", "RED"),
-        ("E", "GREEN"),
+    for (argument, member, expected) in [
+        ("int", "m", "`x` is a variable and has no member `m`"),
+        ("bit [7:0]", "m", "`x` is a variable and has no member `m`"),
+        (
+            "enum {RED, GREEN}",
+            "RED",
+            "use `RED` from its declaring scope",
+        ),
+        ("E", "GREEN", "use `GREEN` from its declaring scope"),
     ] {
         let program = format!(
             "{classes}module top; C #({argument}) a; initial $display(a.x.{member}); endmodule\n"
@@ -14528,9 +14618,7 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
             &program,
             3,
             &format!("{member})"),
-            &[&format!(
-                "`x` is a variable and has no member `{member}` (a.x.{member})"
-            )],
+            &[&format!("{expected} (a.x.{member})")],
         );
     }
     error_at(
@@ -14542,7 +14630,7 @@ fn a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member
         ),
         4,
         "RED);",
-        &["`x` is a variable and has no member `RED` (e.x.RED)"],
+        &["use `RED` from its declaring scope (e.x.RED)"],
     );
     clean(&resolve(concat!(
         "class C #(type T = int); T x; endclass\n",
