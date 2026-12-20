@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 29] = [
+const PROBES: [Probe; 30] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -97,8 +97,13 @@ const PROBES: [Probe; 29] = [
     },
     Probe {
         section: "§10.9",
-        construct: "associative array",
-        source: "localparam int A[*] = '{1, 2};",
+        construct: "default",
+        source: "localparam int A[string] = '{\"x\": 1, default: 0};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "a data type as its key",
+        source: "localparam int A[string] = '{int: 1, \"x\": 2};",
     },
     Probe {
         section: "§10.9",

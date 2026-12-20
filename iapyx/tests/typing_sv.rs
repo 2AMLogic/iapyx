@@ -10423,9 +10423,15 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "a type as the key of an assignment pattern, written with a select or a qualifier",
         ),
         (
-            "localparam int A[*] = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern for an associative array",
+            "localparam int A[string] = '{\"x\": 1, default: 0};",
+            "default: 0",
+            "a `default` entry of an assignment pattern for an associative array",
+        ),
+        (
+            "localparam int A[string] = '{int: 1, \"x\": 2};",
+            "int",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
         ),
         (
             "localparam int A[] = '{0: 1, default: 0};",
@@ -21566,8 +21572,8 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
 /// not integral for the wildcard `*`, an index of another type, a method of
 /// another kind of array, and a write to a `const` array. What is not read
 /// is unsupported where it is written: `first`, `last`, `next` and `prev`
-/// and a `foreach` for the index type `*`, `size`, a `delete` without
-/// parentheses and an assignment pattern.
+/// and a `foreach` for the index type `*`, `size` and a `delete` without
+/// parentheses.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -21829,35 +21835,6 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             &parse.source()[start..end],
             construct,
             "{body}: the range is not `{construct}`"
-        );
-    }
-    // An assignment pattern for an associative array is not read.
-    for (declarations, construct, message) in [(
-        "int a[string] = '{\"x\": 1};",
-        "'{\"x\": 1}",
-        "an assignment pattern for an associative array",
-    )] {
-        let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        let [reported] = diagnostics.all()[..] else {
-            panic!("{declarations}: {:?}", diagnostics.all());
-        };
-        assert!(
-            reported.message.contains(message),
-            "{declarations}: {}",
-            reported.message
-        );
-        let (start, end) = reported.range.as_usize();
-        assert_eq!(
-            &source[start..end],
-            construct,
-            "{declarations}: the range is not `{construct}`"
         );
     }
 }
@@ -22392,5 +22369,373 @@ fn associative_array_exists_observes_its_argument_side_effects() {
         ("selected_receiver()", 1111),
     ] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+// ---- assignment patterns for an associative array (IEEE 1800-2017 §10.9.2, §7.8) ----
+
+/// An assignment pattern gives an associative array its entries (IEEE
+/// 1800-2017 §10.9.2, §7.8): each `key: value` entry gives its key an
+/// entry, in the order the entries are written, the key read as an index of
+/// the array is, in the index type of a declared one and integral for the
+/// wildcard `*`, and the value in the element type, by an assignment and in
+/// the initializer of a local, over a member of a struct and an element of
+/// an array, for `int`, string and struct elements, and an empty pattern
+/// gives none. A later write, `delete`, `first`, `next`, `foreach` and an
+/// `input` argument read the entries as they read the entries of a write.
+/// Verilator 5.050 reads the same function bodies at run time, as
+/// `typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`
+/// compares.
+#[test]
+fn assignment_patterns_give_an_associative_array_its_entries() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_PATTERNS);
+    for (call, expected) in [
+        ("ap_strings()", 212),
+        ("ap_initialized()", 212),
+        ("ap_ints()", 257),
+        ("ap_bytes()", 256),
+        ("ap_enums()", 51),
+        ("ap_wildcard()", 257),
+        ("ap_empty()", 0),
+        ("ap_structs()", 41),
+        ("ap_member()", 22),
+        ("ap_through_call()", 272),
+        ("ap_then_written()", 123),
+        ("ap_looped()", 12),
+        ("ap_converted()", 38),
+        ("ap_replaced()", 19),
+        ("ap_in_a_branch(1)", 21),
+        ("ap_in_a_branch(0)", 19),
+        ("ap_in_a_loop()", 31),
+        ("ap_element()", 223),
+        ("ap_string_elements()", 221),
+        ("ap_deleted()", 213),
+        ("ap_parameter_key()", 256),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// What an assignment pattern for an associative array reads that Verilator
+/// 5.050 does not read (IEEE 1800-2017 §10.9.2, §7.8), checked against the
+/// standard alone: an entry that is an array of a fixed size, keys of the
+/// wildcard index type that keep the width they are written with, an
+/// element of `real`, `shortint` and `bit` that takes its conversion, and a
+/// local parameter of the type, which holds the entries a pattern gives it,
+/// read by key, the default value of the element type where no entry is,
+/// alone, inside a struct and inside an array.
+#[test]
+fn assignment_patterns_for_an_associative_array_read_what_verilator_does_not() {
+    let scope = scope_of_sv(
+        r#"typedef struct { int a[string]; int z; } lp_rec_t;
+           localparam int A[string] = '{"x": 5, "y": 6};
+           localparam int B = A["x"] * 10 + A["y"] + A["z"];
+           localparam lp_rec_t R = '{a: '{"x": 3}, z: 7};
+           localparam int C = R.a["x"] * 10 + R.z;
+           localparam int D[2][string] = '{'{"x": 1, "y": 2}, '{"z": 3}};
+           localparam int E = D[0]["y"] * 10 + D[1]["z"] + D[1]["x"];
+           localparam int F[string] = '{}; localparam int G = F["x"];
+           function automatic int rows_of_a_fixed_size();
+             int a[string][2];
+             a = '{"x": '{1, 2}, "y": '{3, 4}};
+             return a.num() * 100 + a["y"][1] * 10 + a["x"][0];
+           endfunction
+           function automatic int wildcard_widths();
+             int a[*];
+             a = '{8'd3: 30, 8'shFF: 40, 16'd9: 50};
+             return a.num() * 1000 + a[3] * 10 + a[9];
+           endfunction
+           function automatic int real_elements();
+             real a[string];
+             a = '{"x": 1.5, "y": 2};
+             return int'(a["x"] * 10 + a["y"]);
+           endfunction
+           function automatic int shortint_elements();
+             shortint a[string];
+             a = '{"x": 70000, "y": -1};
+             return a["x"] + a["y"];
+           endfunction
+           function automatic int bit_elements();
+             bit a[string];
+             a = '{"x": 1'b1, "y": 'x};
+             return a["x"] * 10 + a["y"];
+           endfunction"#,
+    );
+    for (constant, expected) in [("B", 56), ("C", 37), ("E", 23), ("G", 0)] {
+        assert_eq!(
+            scope.get(constant).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{constant}"
+        );
+    }
+    for (call, expected) in [
+        ("rows_of_a_fixed_size()", 241),
+        ("wildcard_widths()", 3350),
+        ("real_elements()", 17),
+        ("shortint_elements()", 4463),
+        ("bit_elements()", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// An assignment pattern for an associative array reports where it is
+/// written what breaks a rule (IEEE 1800-2017 §10.9.2, §7.8): a pattern
+/// with a value that has no key, a key that is not known, a key two entries
+/// give a value, a key of another type than the index type, a key that is
+/// not integral for the wildcard `*`, and a value that cannot take the
+/// element type. A `default` entry and a data type as a key are not read
+/// yet, and a pattern that mixes values without a key and entries with one
+/// is unsupported, as it is for any array.
+#[test]
+fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
+    for (locals, body, construct, message, unsupported) in [
+        (
+            "int a[string];",
+            "a = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "int b[string]; b = '{}; a = '{3}; a = b;",
+            "'{3}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": 1, 2};",
+            "2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+            true,
+        ),
+        (
+            "int a[integer];",
+            "a = '{5: 1, 'x: 2};",
+            "'x",
+            "the key `'x` of an entry of an assignment pattern has an `x` or a `z`",
+            false,
+        ),
+        (
+            "int a[integer];",
+            "a = '{5: 1, 4'bz100: 2};",
+            "4'bz100",
+            "the key `4'bz100` of an entry of an assignment pattern has an `x` or a `z`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": 1, \"x\": 2};",
+            "\"x\"",
+            "two entries of the assignment pattern give a value to the key `\"x\"` of \
+             `int $ [string]`",
+            false,
+        ),
+        (
+            "int a[byte];",
+            "a = '{200: 1, -56: 2};",
+            "-56",
+            "two entries of the assignment pattern give a value to the key `-56` of \
+             `int $ [byte]`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": 1, default: 2};",
+            "default: 2",
+            "a `default` entry of an assignment pattern for an associative array",
+            true,
+        ),
+        (
+            "int a[string];",
+            "a = '{default: 2};",
+            "default: 2",
+            "a `default` entry of an assignment pattern for an associative array",
+            true,
+        ),
+        (
+            "int a[string];",
+            "a = '{int: 5, \"x\": 1};",
+            "int",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
+            true,
+        ),
+        (
+            "typedef int t_t; int a[string];",
+            "a = '{t_t: 5, \"x\": 1};",
+            "t_t",
+            "a data type as the key of an entry of an assignment pattern for an associative \
+             array",
+            true,
+        ),
+        (
+            "parameter string S = \"k\"; int a[int];",
+            "a = '{S: 1};",
+            "S",
+            "`S` is a value of type `string`, and the target has type `int`",
+            false,
+        ),
+        (
+            "parameter string S = \"k\"; int w[*];",
+            "w = '{S: 1};",
+            "S",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+            false,
+        ),
+        (
+            "int w[*];",
+            "w = '{1.5: 1};",
+            "1.5",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `real`",
+            false,
+        ),
+        (
+            "parameter string S = \"s\"; int a[string];",
+            "a = '{\"x\": 1, \"y\": S};",
+            "S",
+            "`S` is a value of type `string`, and this element of the assignment pattern has \
+             type `int`",
+            false,
+        ),
+        (
+            "int a[string];",
+            "a = '{\"x\": '{1, 2}};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int` has 32 elements",
+            false,
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+        let reported = diagnostics.all();
+        assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
+        assert!(
+            reported[0].message.contains(message),
+            "{body}: {}",
+            reported[0].message
+        );
+        assert_eq!(
+            diagnostics.unsupported_constructs().len() == 1,
+            unsupported,
+            "{body}: {:?}",
+            reported
+        );
+        let (start, end) = reported[0].range.as_usize();
+        assert_eq!(
+            &parse.source()[start..end],
+            construct,
+            "{body}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// An assignment pattern for an associative array is typed where no value is
+/// read: in an untaken call and in the initializer of a runtime variable,
+/// each key in the index type and each value in the element type, and a key
+/// or a value of another type is an error where it is written, as where the
+/// function runs.
+#[test]
+fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int b[string] = '{{\"z\": 3}}; \
+             a = '{{\"x\": 1, \"y\": 2}}; return a.num() + b.num(); endfunction \
+             {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (declaration, construct, message) in [
+        ("int a[string] = '{\"x\": 1, \"y\": 2};", "", ""),
+        ("int a[string] = '{};", "", ""),
+        (
+            "parameter string S = \"k\"; int a[int] = '{S: 1};",
+            "S",
+            "`S` is a value of type `string`, and the target has type `int`",
+        ),
+        (
+            "string a[string] = '{\"x\": 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has \
+             type `string`",
+        ),
+        (
+            "parameter string S = \"k\"; int w[*] = '{S: 1};",
+            "S",
+            "the index of an associative array with the index type `*` shall be an integral \
+             value, not a `string`",
+        ),
+        (
+            "int a[string] = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for an associative array gives each entry its key, as \
+             `key: value`",
+        ),
+    ] {
+        let source = format!("module m;\n{declaration}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let reported = diagnostics.all();
+        if message.is_empty() {
+            assert!(reported.is_empty(), "{declaration}: {:?}", reported);
+            continue;
+        }
+        let [reported] = reported[..] else {
+            panic!("{declaration}: {:?}", reported);
+        };
+        assert!(
+            reported.message.contains(message),
+            "{declaration}: {}",
+            reported.message
+        );
+        let (start, end) = reported.range.as_usize();
+        assert_eq!(
+            &source[start..end],
+            construct,
+            "{declaration}: the range is not `{construct}`"
+        );
     }
 }

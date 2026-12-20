@@ -518,6 +518,131 @@ function automatic int temporary_key();
 endfunction
 "#;
 
+/// The functions that give an associative array its entries by an
+/// assignment pattern (IEEE 1800-2017 §10.9.2, §7.8), in a constant
+/// function: each entry `key: value` gives its key an entry, the key read in
+/// the index type as an index is and the value in the element type, and a
+/// `default` gives no entry. Verilator 5.050 reads the same bodies at run
+/// time. Each key is a literal, an enum member or a parameter: Verilator
+/// 5.050 parses no other expression before a key's colon. It gives an
+/// entry to the last of two entries of one key, refuses a type key, reads
+/// a `default` as the value a key no entry names reads, and does not
+/// compile an entry that is an array of a fixed size; none of those is
+/// written here, and `tests/typing_sv.rs` and `docs/typing-coverage.md`
+/// record what this crate does with each.
+pub const ASSOCIATIVE_PATTERNS: &str = r#"typedef struct { int x; int y; } ap_rec_t;
+typedef struct { int a[string]; int z; } ap_holder_t;
+typedef enum int { AP_E0, AP_E1 } ap_e_t;
+function automatic int ap_strings();
+  int a[string];
+  a = '{"x": 1, "y": 2};
+  return a.num() * 100 + a["x"] * 10 + a["y"];
+endfunction
+function automatic int ap_initialized();
+  int a[string] = '{"x": 1, "y": 2};
+  return a.num() * 100 + a["x"] * 10 + a["y"];
+endfunction
+function automatic int ap_ints();
+  int a[int];
+  a = '{5: 50, -3: 7};
+  return a.num() * 100 + a[5] + a[-3];
+endfunction
+function automatic int ap_bytes();
+  int a[byte];
+  a = '{200: 5, -1: 6};
+  return a.num() * 100 + a[-56] * 10 + a[-1];
+endfunction
+function automatic int ap_enums();
+  int a[ap_e_t];
+  a = '{AP_E1: 5};
+  return a[AP_E1] * 10 + a.num();
+endfunction
+function automatic int ap_wildcard();
+  int a[*];
+  a = '{8'd200: 5, -1: 7};
+  return a.num() * 100 + a[200] * 10 + a[32'd4294967295];
+endfunction
+function automatic int ap_empty();
+  int a[string];
+  a = '{"x": 1};
+  a = '{};
+  return a.num() * 10 + a["x"];
+endfunction
+function automatic int ap_structs();
+  ap_rec_t a[string];
+  a = '{"x": '{1, 2}, "y": '{3, 4}};
+  return a["y"].y * 10 + a["x"].x;
+endfunction
+function automatic int ap_member();
+  ap_holder_t h;
+  h.a = '{"y": 2, "x": 1};
+  return h.a.num() * 10 + h.a["y"];
+endfunction
+function automatic int ap_argument(input int a[string]);
+  return a.num() * 10 + a["k"];
+endfunction
+function automatic int ap_through_call();
+  int a[string];
+  a = '{"k": 7, "j": 6};
+  return ap_argument(a) * 10 + a.num();
+endfunction
+function automatic int ap_then_written();
+  int a[string]; string k; int n = 0;
+  a = '{"x": 1, "y": 2}; a["z"] = 3;
+  if (a.first(k)) n = n * 10 + a[k];
+  if (a.next(k)) n = n * 10 + a[k];
+  if (a.next(k)) n = n * 10 + a[k];
+  return n;
+endfunction
+function automatic int ap_looped();
+  int a[string]; int n = 0;
+  a = '{"x": 1, "y": 2};
+  foreach (a[i]) n = n * 10 + a[i];
+  return n;
+endfunction
+function automatic int ap_converted();
+  int a[string];
+  a = '{"x": 1.9, "y": 8'h12};
+  return a["x"] * 10 + a["y"];
+endfunction
+function automatic int ap_replaced();
+  int a[string];
+  a = '{"x": 1, "y": 2}; a = '{"z": 9};
+  return a.num() * 10 + a["z"];
+endfunction
+function automatic int ap_in_a_branch(input int c);
+  int a[string];
+  if (c) a = '{"x": 1, "y": 2}; else a = '{"z": 9};
+  return a.num() * 10 + a["x"] + a["z"];
+endfunction
+function automatic int ap_in_a_loop();
+  int a[int]; int b[string];
+  for (int i = 0; i < 3; i++) begin b = '{"k": 1}; a[i] = b.num(); end
+  return a.num() * 10 + a[2];
+endfunction
+function automatic int ap_element();
+  int a[2][string];
+  a[0] = '{"x": 1, "y": 2}; a[1] = '{"z": 3};
+  return a[0].num() * 100 + a[0]["y"] * 10 + a[1]["z"];
+endfunction
+function automatic int ap_string_elements();
+  string a[string];
+  a = '{"x": "ab", "y": "c"};
+  return a.num() * 100 + a["x"].len() * 10 + a["y"].len();
+endfunction
+function automatic int ap_deleted();
+  int a[string];
+  a = '{"x": 1, "y": 2, "z": 3}; a.delete("y");
+  return a.num() * 100 + a["x"] * 10 + a["z"];
+endfunction
+function automatic int ap_parameter_key();
+  parameter int K = 3;
+  int a[byte];
+  a = '{K: 5, 303: 6};
+  return a.num() * 100 + a[K] * 10 + a[47];
+endfunction
+"#;
+
 /// A constant of two dynamic dimensions and the functions of a `foreach`
 /// whose loop variable takes the elements of a dynamic array or a queue
 /// nested in another dimension of its array (IEEE 1800-2017 §12.7.5). A
