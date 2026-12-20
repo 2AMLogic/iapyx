@@ -228,17 +228,26 @@ impl Elaborator<'_> {
         let Some(net) = decl.net_type().and_then(net_type) else {
             return;
         };
-        if let Some(kind) = node.child_node(VECTOR_KIND) {
-            let keyword = kind.first_token_text().unwrap_or_default();
-            self.unsupported(
-                Section::Nets,
-                self.loc(&kind),
-                &format!("a `{keyword}` net modifier"),
-            );
-        }
         let scan = self.scan(node);
         let view = self.view(ctx, node, &scan, Some(net));
         let props = self.net_props(ctx, node);
+        // `vectored` and `scalared` stand only in a declaration with a range
+        // (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax
+        // 6-2 note 16). A type parameter can supply the packed dimension.
+        if let Some(kind) = node.child_node(VECTOR_KIND) {
+            let ty = self.design().r#type(view.ty);
+            if !ty.is_error() && ty.packed.is_empty() {
+                let keyword = kind.first_token_text().unwrap_or_default();
+                self.error(
+                    Code::Syntax,
+                    self.loc(&kind),
+                    format!(
+                        "`{keyword}` needs a range: a net declared `{keyword}` has at least one \
+                         packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+                    ),
+                );
+            }
+        }
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -618,6 +627,10 @@ impl Elaborator<'_> {
             return None;
         };
         let select_loc = self.loc(select);
+        if ty.unpacked.is_empty() && self.is_vectored_net(object) {
+            self.refuse_vectored_select(name, select_loc);
+            return None;
+        }
         if select
             .children_with_tokens()
             .any(|part| matches!(part.kind(), PLUS_COLON | DASH_COLON))

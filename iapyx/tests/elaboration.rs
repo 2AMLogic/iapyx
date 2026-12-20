@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
-    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp,
+    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1887,10 +1887,10 @@ fn a_port_declaration_of_the_body_is_reported_once_per_module() {
 #[test]
 fn an_unread_location_is_recorded_once_for_a_repeated_module() {
     let found = plain(concat!(
-        "module leaf; wire scalared [1:0] v; endmodule\n",
+        "module leaf; wire [1:0] w [2]; endmodule\n",
         "module top; leaf a(); leaf b(); endmodule\n",
     ));
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Nets]);
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Arrays]);
     assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
 }
 
@@ -13818,31 +13818,215 @@ fn disable_of_an_escaped_block_name_round_trips() {
     );
 }
 
+/// A `vectored` or `scalared` declaration preserves the net's type, range
+/// and access modifier (IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2).
+/// A one-bit range such as `[0:0]` satisfies the packed dimension requirement.
 #[test]
-fn vectored_and_scalared_net_modifiers_are_reported() {
+fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
     let found = plain(concat!(
         "module m;\n",
         "  wire vectored [3:0] v1;\n",
         "  wire scalared [3:0] v2;\n",
         "  wire [3:0] plain_net;\n",
+        "  wire vectored [0:0] v3;\n",
+        "  trireg (small) scalared [1:0] #1 v4;\n",
         "endmodule\n",
     ));
-    assert!(!found.design.is_complete());
-    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
-    for (diagnostic, (keyword, position)) in found
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net", "v3", "v4"]);
+    let vector = |name: &str| {
+        found
+            .design
+            .object(object(&found, &format!("m.{name}")))
+            .net
+            .as_ref()
+            .and_then(|props| props.vector)
+    };
+    assert_eq!(vector("v1"), Some(VectorKind::Vectored));
+    assert_eq!(vector("v2"), Some(VectorKind::Scalared));
+    assert_eq!(vector("v3"), Some(VectorKind::Vectored));
+    assert_eq!(vector("v4"), Some(VectorKind::Scalared));
+    assert_eq!(vector("plain_net"), None);
+    for (name, width) in [("v1", 4), ("v2", 4), ("v3", 1), ("v4", 2)] {
+        let ty = found
+            .design
+            .r#type(found.design.object(object(&found, &format!("m.{name}"))).ty);
+        assert_eq!(ty.width(), Some(width), "{name}");
+    }
+    let v4 = found
+        .design
+        .object(object(&found, "m.v4"))
+        .net
+        .clone()
+        .unwrap();
+    assert_eq!(v4.charge, Some(iapyx::design::Charge::Small));
+    assert!(v4.delay.is_some());
+    assert!(matches!(
+        found.design.object(object(&found, "m.v4")).kind,
+        ObjKind::Net(NetType::Trireg)
+    ));
+}
+
+/// `vectored` and `scalared` stand only in a declaration with a range
+/// (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax 6-2
+/// note 16): a net without one is reported at the keyword, and the net is
+/// still declared.
+#[test]
+fn a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored v;\n",
+        "  wire scalared s;\n",
+        "  wire vectored [0:0] ok;\n",
+        "endmodule\n",
+    ));
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            "top.v:2:8: `vectored` needs a range: a net declared `vectored` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+            "top.v:3:8: `scalared` needs a range: a net declared `scalared` has at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)",
+        ]
+    );
+    assert_eq!(names(&found, "m"), ["v", "s", "ok"]);
+}
+
+#[test]
+fn a_typed_vectored_or_scalared_net_requires_a_packed_dimension() {
+    let found = systemverilog(concat!(
+        "module top #(parameter type T = logic, parameter type Word = logic [3:0]);\n",
+        "  wire vectored logic v;\n",
+        "  wire scalared bit s;\n",
+        "  wire vectored T t;\n",
+        "  wire vectored logic [0:0] one;\n",
+        "  wire vectored Word word_net;\n",
+        "endmodule\n",
+    ));
+    let expected = [(2, "vectored"), (3, "scalared"), (4, "vectored")].map(|(line, keyword)| {
+        format!(
+            "top.sv:{line}:8: `{keyword}` needs a range: a net declared `{keyword}` has at least one \
+             packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+        )
+    });
+    assert_eq!(problems(&found, Severity::Error), expected);
+    for (name, range) in [("one", Dim::new(0, 0)), ("word_net", Dim::new(3, 0))] {
+        let net = found.design.object(object(&found, &format!("top.{name}")));
+        assert_eq!(found.design.r#type(net.ty).packed, [range]);
+    }
+}
+
+/// A select of an unpacked array of `vectored` nets reads a whole word
+/// before the packed dimension; only a select of the word is refused, once,
+/// at the first packed select.
+#[test]
+fn a_select_of_an_array_of_vectored_nets_is_refused_only_past_the_unpacked_dimensions() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored [3:0] words [0:1];\n",
+        "  wire [3:0] a = words[0];\n",
+        "  wire b = words[1][2];\n",
+        "  wire c = words[1][2][0];\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:4:20: `words` {rule}"),
+            format!("top.v:5:20: `words` {rule}"),
+        ]
+    );
+}
+
+/// A select of a port of a non-ANSI header that names a `vectored` net is
+/// refused as a select in an expression is, and the port binds nothing.
+#[test]
+fn a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused() {
+    let found = plain(concat!(
+        "module leaf(v[1], .SEL(v[2:1]), y);\n",
+        "  wire vectored [3:0] v;\n",
+        "  output y;\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported: Vec<String> = problems(&found, Severity::Error)
+        .into_iter()
+        .filter(|problem| problem.ends_with(rule))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:1:14: `v` {rule}"),
+            format!("top.v:1:25: `v` {rule}"),
+        ]
+    );
+    assert_eq!(selects(&found, "leaf"), [None, None, None]);
+}
+
+/// iapyx chooses to reject packed selects of a `vectored` net, as permitted
+/// by IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2. Packed selects of
+/// `scalared` nets and nets with no modifier are accepted.
+/// The select is reported once at each place it is written, in a continuous
+/// assignment, a gate terminal, a port connection and a process statement,
+/// and the expression keeps it.
+#[test]
+fn a_select_of_a_vectored_net_is_an_error_at_the_select() {
+    let found = plain(concat!(
+        "module leaf(input [1:0] a, output y); assign y = ^a; endmodule\n",
+        "module top(input [3:0] a, output [1:0] q, output r, output [3:0] s, output [1:0] t);\n",
+        "  wire vectored [3:0] v;\n",
+        "  wire scalared [3:0] c;\n",
+        "  wire [3:0] p;\n",
+        "  assign v = a;\n",
+        "  assign c = a;\n",
+        "  assign p = a;\n",
+        "  assign q = v[1:0];\n",
+        "  assign r = c[2] ^ p[1] ^ v[3];\n",
+        "  buf g1 (s[3], v[2]);\n",
+        "  leaf u(.a(v[1:0]), .y(t[0]));\n",
+        "  initial t[1] = v[1:0][1];\n",
+        "endmodule\n",
+    ));
+    let rule = "is declared `vectored`: iapyx does not read a bit or part select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)";
+    let reported = problems(&found, Severity::Error);
+    assert_eq!(
+        reported,
+        [
+            format!("top.v:9:15: `v` {rule}"),
+            format!("top.v:10:29: `v` {rule}"),
+            format!("top.v:11:18: `v` {rule}"),
+            format!("top.v:12:14: `v` {rule}"),
+            format!("top.v:13:19: `v` {rule}"),
+        ]
+    );
+    assert!(found
         .diagnostics
         .iter()
-        .zip([("vectored", "top.v:2:8"), ("scalared", "top.v:3:8")])
-    {
-        assert_eq!(diagnostic.code, Code::Unsupported);
-        assert_eq!(diagnostic.section, Some(Section::Nets));
-        assert!(diagnostic.message.contains(keyword));
-        let loc = diagnostic.loc.unwrap();
-        assert!(found.design.unread().contains(&loc));
-        assert_eq!(found.design.sources().text(loc), Some(keyword));
-        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
-    }
-    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
+        .all(|diagnostic| diagnostic.code == Code::Syntax));
+    assert!(found.unsupported().next().is_none(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u"), ["v[1:0]", "t[0]"]);
+    let kept: Vec<String> = assigns(&found, "top")
+        .iter()
+        .map(|(lhs, rhs)| {
+            format!(
+                "{} = {}",
+                found.design.expr_text(*lhs),
+                found.design.expr_text(*rhs)
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "v = a",
+            "c = a",
+            "p = a",
+            "q = v[1:0]",
+            "r = c[2] ^ p[1] ^ v[3]",
+        ]
+    );
 }
 
 #[test]

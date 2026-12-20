@@ -3595,6 +3595,136 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
     }
 }
 
+/// Elaboration refuses a bit or part select of a `vectored` net, which the
+/// standards permit an implementation to do, and reads a `scalared` net and
+/// a net with no keyword. Icarus Verilog 13.0 and Verilator 5.054 read a select of a `vectored`
+/// net without a diagnostic, which is the disagreement
+/// `docs/elaboration-coverage.md` records: elaboration refuses the select
+/// where it is written, as an implementation choice the standards permit
+/// (IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2). Icarus Verilog refuses
+/// the keywords on a net with no range, as the grammar requires a range
+/// (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7), and elaboration does;
+/// Verilator reads it as a scalar.
+#[test]
+fn a_select_of_a_vectored_net_is_rejected_where_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "vectored-nets");
+    let continuous = |source: &str| {
+        let parsed = Language::SystemVerilog.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        found
+            .design
+            .processes_of(top)
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Continuous { assigns, .. } => Some(assigns),
+                _ => None,
+            })
+            .flatten()
+            .map(|assign| {
+                format!(
+                    "{} = {}",
+                    found.design.expr_text(assign.lhs),
+                    found.design.expr_text(assign.rhs)
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let read = concat!(
+        "module top;\n",
+        "  wire scalared [3:0] s;\n",
+        "  wire [3:0] p;\n",
+        "  assign s = 4'b0101;\n",
+        "  assign p = 4'b1010;\n",
+        "  wire [1:0] w = s[2:1];\n",
+        "  wire z = s[0];\n",
+        "  wire [1:0] u = p[3:2];\n",
+        "  initial #1 $display(\"w=%b z=%b u=%b\", w, z, u);\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        continuous(read),
+        [
+            "s = 4'd5",
+            "p = 4'd10",
+            "w = s[2:1]",
+            "z = s[0]",
+            "u = p[3:2]",
+        ]
+    );
+    let vectored = concat!(
+        "module top;\n",
+        "  wire vectored [3:0] v;\n",
+        "  assign v = 4'b1010;\n",
+        "  wire [1:0] y = v[1:0];\n",
+        "  initial #1 $display(\"y=%b v=%b\", y, v);\n",
+        "endmodule\n",
+    );
+    let error = ours(vectored, Language::SystemVerilog).unwrap_err();
+    assert!(
+        error.contains(
+            "top.sv:4:19: error: `v` is declared `vectored`: iapyx does not read a bit or part \
+             select of it (an implementation choice, IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2)"
+        ),
+        "{error}"
+    );
+    let scalar = concat!(
+        "module top;\n",
+        "  wire vectored v;\n",
+        "  wire scalared s;\n",
+        "  assign v = 1'b1;\n",
+        "  assign s = 1'b0;\n",
+        "  initial #1 $display(\"v=%b s=%b\", v, s);\n",
+        "endmodule\n",
+    );
+    let error = ours(scalar, Language::SystemVerilog).unwrap_err();
+    for (line, keyword) in [(2, "vectored"), (3, "scalared")] {
+        assert!(
+            error.contains(&format!(
+                "top.sv:{line}:8: error: `{keyword}` needs a range: a net declared `{keyword}` has \
+                 at least one packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+            )),
+            "{error}"
+        );
+    }
+    let cases = [
+        (read, ["w=10 z=1 u=10"]),
+        (vectored, ["y=10 v=1010"]),
+        (scalar, ["v=1 s=0"]),
+    ];
+    for (index, (source, expected)) in cases.iter().enumerate() {
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" && index == 2 {
+                let model = work.path().join("case2.vvp");
+                let (accepted, printed) =
+                    reference_stderr(simulator, &["-g2012", "-s", "top"], &path, &model);
+                assert!(
+                    !accepted && printed.contains("syntax error"),
+                    "{simulator} {version} reads a `vectored` net with no range otherwise than \
+                     docs/elaboration-coverage.md records: {printed}"
+                );
+                continue;
+            }
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&path, work.path(), index)
+            } else {
+                run_verilator(&path, work.path(), index)
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                *expected,
+                "{simulator} {version}, case {index}"
+            );
+        }
+    }
+}
+
 /// A real operand of a size cast is rounded to the nearest integer, away
 /// from zero at a half, and the result is signed (IEEE 1364-2005 §4.8.2;
 /// IEEE 1800 §6.24.1). Icarus Verilog 13.0 refuses a real operand and
