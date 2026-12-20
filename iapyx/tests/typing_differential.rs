@@ -6045,3 +6045,277 @@ fn associative_arrays_match_verilator_at_runtime() {
         mismatches.len()
     );
 }
+
+/// The functions that find a key of an associative array with `first`,
+/// `last`, `next` and `prev`, and iterate one with `foreach` (IEEE 1800-2017
+/// §7.8, §12.7.5), for Verilator: every key is nonnegative and `next` and
+/// `prev` are called on a key the array holds or where no key follows or
+/// precedes, since Verilator 5.050 reads none from an index that is not a
+/// key and misorders an array that holds a negative key, and the variable
+/// the key is written into is a local, an argument or a member of a struct,
+/// since Verilator 5.050 does not write one into an element of an array.
+const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s; } holder_t;
+  typedef enum int { E0, E1, E2, E3 } e_t;
+  function automatic int first_last_strings();
+    int a[string]; string k = "zz"; int r;
+    r = a.first(k) * 10 + k.len();
+    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
+    r = r * 10 + a.first(k);
+    r = r * 100 + a[k] * 10 + k.len();
+    r = r * 10 + a.last(k);
+    r = r * 10 + a[k];
+    return r * 10 + k.len();
+  endfunction
+  function automatic int next_prev_strings();
+    int a[string]; string k; int r;
+    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
+    r = a.last(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + k.len();
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    r = r * 100 + a[k] * 10 + k.len();
+    r = r * 10 + a.prev(k);
+    return r * 100 + k.len() * 10 + a.num();
+  endfunction
+  function automatic int ints();
+    int a[int]; int k = 100; int r;
+    a[9] = 90; a[1] = 10; a[5] = 50;
+    r = a.first(k) * 10 + k;
+    r = r * 100 + a.next(k) * 10 + k;
+    r = r * 100 + a.next(k) * 10 + k;
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    return r * 10 + a.prev(k);
+  endfunction
+  function automatic int bytes();
+    int a[byte]; byte k; int r;
+    a[120] = 9; a[3] = 7;
+    r = a.first(k);
+    r = r * 100 + a[k] * 10 + k;
+    r = r * 10 + a.next(k);
+    r = r * 100 + a[k] * 10 + k;
+    r = r * 10 + a.last(k);
+    r = r * 10 + a.prev(k);
+    return r * 100 + a[k] * 10 + k;
+  endfunction
+  function automatic int enums();
+    int a[e_t]; e_t k; int r;
+    a[E3] = 3; a[E1] = 1;
+    r = a.first(k);
+    r = r * 10 + int'(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.next(k);
+    r = r * 10 + a.last(k);
+    r = r * 10 + a.prev(k);
+    r = r * 10 + a.prev(k);
+    return r * 100 + int'(k) * 10 + a[k];
+  endfunction
+  function automatic int member();
+    holder_t h; int r;
+    h.a["y"] = 2; h.a["x"] = 1;
+    r = h.a.first(h.s);
+    r = r * 100 + h.a[h.s] * 10 + h.s.len();
+    r = r * 10 + h.a.next(h.s);
+    r = r * 100 + h.a[h.s] * 10 + h.s.len();
+    return r * 10 + h.s[0];
+  endfunction
+  function automatic int through(input int a[string], input string from);
+    string k = from; int r;
+    r = a.next(k);
+    return r * 10 + k.len();
+  endfunction
+  function automatic int through_call();
+    int a[string];
+    a["a"] = 1; a["b"] = 2;
+    return through(a, "a");
+  endfunction
+  function automatic int statement();
+    int a[int]; int k; int r;
+    a[4] = 4; a[8] = 8;
+    a.first(k);
+    r = k;
+    void'(a.last(k));
+    return r * 10 + k;
+  endfunction
+  function automatic int walked();
+    int a[string]; string k; int n = 0; string t = "";
+    a["c"] = 3; a["a"] = 1; a["b"] = 2;
+    if (a.first(k)) do begin n++; t = {t, k}; end while (a.next(k));
+    return n * 100 + t.len() * 10 + a.last(k);
+  endfunction
+  function automatic int fe_strings();
+    int a[string]; int n = 0; string t = "";
+    foreach (a[i]) n++;
+    a["b"] = 2; a["a"] = 1; a["c"] = 3;
+    foreach (a[i]) begin n = n * 10 + a[i]; t = {t, i}; end
+    foreach (a[i]) n = n * 10 + i.len();
+    return n * 10 + t.len();
+  endfunction
+  function automatic int fe_ints();
+    int a[int]; int n = 0;
+    a[30] = 3; a[3] = 1; a[100] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_assigned();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin n = n * 10 + i; if (i == 2) i = 3; end
+    return n;
+  endfunction
+  function automatic int fe_break();
+    int a[int]; int n = 0;
+    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
+    foreach (a[i]) begin if (i == 3) break; n = n * 10 + i; end
+    foreach (a[i]) begin if (i == 2) continue; n = n * 10 + i; end
+    return n;
+  endfunction
+  function automatic int fe_nested();
+    int a[string][2]; int n = 0;
+    a["x"][0] = 1; a["x"][1] = 2; a["y"][0] = 3; a["y"][1] = 4;
+    foreach (a[i, j]) n = n * 10 + a[i][j];
+    return n;
+  endfunction
+  function automatic int fe_member();
+    holder_t h; int n = 0;
+    h.a["y"] = 2; h.a["x"] = 1;
+    foreach (h.a[i]) n = n * 10 + h.a[i];
+    return n;
+  endfunction
+  function automatic int fe_bytes();
+    int a[byte]; int n = 0;
+    a[100] = 5; a[7] = 7; a[2] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_enums();
+    int a[e_t]; int n = 0;
+    a[E3] = 3; a[E1] = 1;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_argument(input int a[string]);
+    int n = 0;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_call();
+    int a[string];
+    a["k"] = 7; a["j"] = 6;
+    return fe_argument(a) * 10 + a.num();
+  endfunction
+  function automatic int fe_shadow();
+    int a[string]; string i = "outer"; int n = 0;
+    a["k"] = 4;
+    foreach (a[i]) n = i.len();
+    return n * 10 + i.len();
+  endfunction"#;
+
+/// `first`, `last`, `next` and `prev` of an associative array in a constant
+/// function (IEEE 1800-2017 §7.8): the key each finds is written into the
+/// variable that is its argument and the call gives whether one was found,
+/// for a string, an `int`, a `byte` and an enum index type, over a local, an
+/// argument and a member of a struct, into a local, an argument and a
+/// member, as a statement, as `void'( ... )` and in a condition. Verilator
+/// 5.050 reads the same function bodies at run time; it gives 0 for `next`
+/// and `prev` called on an index that is not a key, where §7.8 finds the
+/// next key, so the calls here start from a key the array holds. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn associative_array_iterators_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare associative array iterators") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_ITERATORS,
+    };
+    let cases = cases_of(&[
+        "first_last_strings()",
+        "next_prev_strings()",
+        "ints()",
+        "bytes()",
+        "enums()",
+        "member()",
+        "through_call()",
+        "statement()",
+        "walked()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "associative-iterators");
+    let output = run_verilator(&dir, "associative_iterators", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that find a key of an associative array, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// A `foreach` over an associative array in a constant function (IEEE
+/// 1800-2017 §12.7.5, §7.8): the body runs once for each key in the order
+/// of the index type, the loop variable having the index type, for a
+/// string, an `int`, a `byte` and an enum index type, over a local, an
+/// argument and a member of a struct, with a second loop variable over the
+/// element's dimension, `break` and `continue`, a loop variable the body
+/// assigns and one that shadows a local. Verilator 5.050 reads the same
+/// function bodies at run time; it ends the loop after a pass that deletes
+/// an entry, which this crate still visits, so that case is in
+/// `tests/typing_sv.rs` alone.
+#[test]
+fn foreach_over_associative_arrays_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare a foreach over an associative array") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_ITERATORS,
+    };
+    let cases = cases_of(&[
+        "fe_strings()",
+        "fe_ints()",
+        "fe_assigned()",
+        "fe_break()",
+        "fe_nested()",
+        "fe_member()",
+        "fe_bytes()",
+        "fe_enums()",
+        "fe_call()",
+        "fe_shadow()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "foreach-associative");
+    let output = run_verilator(&dir, "foreach_associative", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that iterate an associative array, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
