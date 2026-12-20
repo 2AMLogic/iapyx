@@ -640,7 +640,7 @@ impl Elaborator<'_> {
                 _ => output,
             };
             let writable = !driven || self.check_writable_target(expr);
-            if output && writable && !self.is_lvalue(expr) {
+            if driven && writable && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(
                     Code::Connection,

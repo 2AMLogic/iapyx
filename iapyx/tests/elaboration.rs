@@ -2496,6 +2496,62 @@ fn instance_arrays_bind_their_ports_by_bit() {
 }
 
 #[test]
+fn instance_arrays_split_literals_in_declared_bit_order() {
+    // A literal actual splits like a vector: the left element takes the
+    // most significant bits (IEEE 1800 §23.3.3), and an unbased literal in a
+    // concatenation, replication or select operand is one self-determined bit
+    // (§5.7.1).
+    let found = systemverilog(concat!(
+        "module leaf(input [1:0] a); endmodule\n",
+        "module bit1(input a); endmodule\n",
+        "module top;\n",
+        "  wire [3:0] x = 4'b1010;\n",
+        "  leaf u[1:0](4'b1001);\n",
+        "  leaf v[1:0]({2{2'b10}});\n",
+        "  leaf w[1:0]({2'b10, 2'b01});\n",
+        "  bit1 f[1:0]({'1, '0});\n",
+        "  bit1 g[1:0]({2{'1}});\n",
+        "  leaf h[1:0](x['1:'0]);\n",
+        "  leaf i[1:0]({'1{2'b10}});\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["2'd1"]);
+    assert_eq!(connected(&found, "top.v[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.v[0]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.w[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.w[0]"), ["2'd1"]);
+    assert_eq!(connected(&found, "top.f[1]"), ["1'd1"]);
+    assert_eq!(connected(&found, "top.f[0]"), ["1'd0"]);
+    assert_eq!(connected(&found, "top.g[1]"), ["1'd1"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["1'd1"]);
+    // A select as wide as the port is whole to each element.
+    assert_eq!(connected(&found, "top.h[1]"), ["x['1:'0]"]);
+    assert_eq!(connected(&found, "top.h[0]"), ["x['1:'0]"]);
+    assert_eq!(connected(&found, "top.i[0]"), ["{'1{2'd2}}"]);
+    assert_eq!(connected(&found, "top.i[1]"), ["{'1{2'd2}}"]);
+}
+
+#[test]
+fn gate_arrays_reject_a_literal_in_any_driven_terminal() {
+    for gate in [
+        "buf b[1:0](y, 2'b01, a);",
+        "tran t[1:0](y, 2'b01);",
+        "pullup p[1:0](2'b01);",
+    ] {
+        let found = systemverilog(&format!("module top; wire [1:0] y, a; {gate} endmodule\n"));
+        assert!(!found.diagnostics.is_empty(), "{gate}: accepted");
+        assert!(
+            found.render().contains("cannot take the output"),
+            "{gate}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
 fn instance_arrays_preserve_the_direction_of_packed_slices() {
     let found = systemverilog(concat!(
         "module pair(input [1:0] a, output [1:0] y); assign y = a; endmodule\n",

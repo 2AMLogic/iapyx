@@ -5,7 +5,7 @@
 //! written takes the most significant bits. An actual of another width is
 //! an error.
 
-use iapyx_value::{Sign, Vec4};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use super::plan::{self, ArrayElement};
 use super::{Ctx, DefId, Elaborator};
@@ -117,6 +117,9 @@ impl Elaborator<'_> {
         let design = self.design();
         match &design.expr(expr).kind {
             ExprKind::Const(Const::Int { value, .. }) => Some(u64::from(value.width())),
+            // An unbased literal inside a concatenation or replication is
+            // self-determined: one bit (IEEE 1800 §5.7.1).
+            ExprKind::Const(Const::Fill(_)) => Some(1),
             ExprKind::Ref(object) => {
                 let ty = design.r#type(design.object(*object).ty);
                 (!ty.is_error() && ty.unpacked.is_empty())
@@ -174,6 +177,8 @@ impl Elaborator<'_> {
             )
             .to_i128(),
             ExprKind::Ref(object) => constant_of(self.design(), *object)?.value.to_i128(),
+            ExprKind::Const(Const::Fill(Bit::Zero)) => Some(0),
+            ExprKind::Const(Const::Fill(Bit::One)) => Some(1),
             _ => self.array_constants.get(&expr).copied(),
         }
     }
@@ -218,13 +223,23 @@ impl Elaborator<'_> {
             }
             ExprKind::Const(Const::Int { value, .. }) => {
                 let mut bits = Vec::with_capacity(usize::try_from(width).ok()?);
-                for index in low..low + width {
+                // `Vec4::from_bits` takes the most significant bit first.
+                for index in (low..low + width).rev() {
                     bits.push(value.bit(u32::try_from(index).ok()?));
                 }
                 let value = Vec4::from_bits(&bits);
                 Some(self.builder.add_expr(Expr {
                     kind: ExprKind::Const(Const::Int {
                         value,
+                        signed: false,
+                    }),
+                    loc,
+                }))
+            }
+            ExprKind::Const(Const::Fill(bit)) if low == 0 && width == 1 => {
+                Some(self.builder.add_expr(Expr {
+                    kind: ExprKind::Const(Const::Int {
+                        value: Vec4::from_bits(&[bit]),
                         signed: false,
                     }),
                     loc,
