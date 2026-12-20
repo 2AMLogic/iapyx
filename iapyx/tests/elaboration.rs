@@ -19212,6 +19212,183 @@ fn a_for_header_that_declares_opens_a_scope_for_the_loop() {
     assert_eq!(after, [module_s, module_s, module_j]);
 }
 
+/// A `for` header lists two or more assignments in its initialization and
+/// in its step (IEEE 1800 Annex A.6.8). Each is lowered in order, and two
+/// or more of a clause are the statements of a block without a name, as
+/// the initializers of a header that declares are. A step is an operator
+/// assignment or an increment among the assignments, each as the blocking
+/// assignment it stands for. A header with one assignment in a clause is
+/// as it was.
+#[test]
+fn a_for_header_with_two_assignments_in_a_clause_lowers_each() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j, k, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (int a = 0, b = 3; a < b; a++, b--) c = c + 1;\n",
+        "    for (i = 0, j = 10, k = 5; i < j; i++, j -= 1, k = k + 2) c = c + 1;\n",
+        "    for (i = 0; i < 3; i = i + 1) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        statements_of(&found, body),
+        [
+            "for (begin i = 0; j = 10; end; i < j; begin i = i + 1; j = j - 1; end) c = c + 1;",
+            "for (begin a = 0; b = 3; end; a < b; begin a = a + 1; b = b - 1; end) c = c + 1;",
+            "for (begin i = 0; j = 10; k = 5; end; i < j; \
+             begin i = i + 1; j = j - 1; k = k + 2; end) c = c + 1;",
+            "for (i = 0; i < 3; i = i + 1) c = c + 1;",
+        ]
+    );
+    // The block of a clause opens no scope: its assignments name the
+    // objects of the instance, and the block stands where its first
+    // statement does.
+    assert_eq!(names(&found, "top"), ["i", "j", "k", "c"]);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let StmtKind::For { init, step, .. } = &stmt(&found, stmts[0]).kind else {
+        panic!("a for statement");
+    };
+    let (init, step) = (init.unwrap(), step.unwrap());
+    for (block, left, right) in [(init, "i", "j"), (step, "i", "j")] {
+        let StmtKind::Block {
+            name: None,
+            stmts: parts,
+        } = &stmt(&found, block).kind
+        else {
+            panic!("a block without a name: {}", found.design.stmt_text(block));
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(stmt(&found, block).loc, stmt(&found, parts[0]).loc);
+        for (part, name) in parts.iter().zip([left, right]) {
+            let StmtKind::Assign { lhs, .. } = &stmt(&found, *part).kind else {
+                panic!("an assignment: {}", found.design.stmt_text(*part));
+            };
+            assert_eq!(refers(&found, *lhs), name);
+        }
+    }
+    // The assignments are those the header writes: the constants of the
+    // initialization and the operations of the step.
+    let StmtKind::Block { stmts: inits, .. } = &stmt(&found, init).kind else {
+        unreachable!();
+    };
+    for (part, value) in inits.iter().zip([0u32, 10]) {
+        let StmtKind::Assign { rhs, .. } = &stmt(&found, *part).kind else {
+            unreachable!();
+        };
+        assert_eq!(integer(&found, *rhs), (32, format!("{value:032b}"), true));
+    }
+    let StmtKind::Block { stmts: steps, .. } = &stmt(&found, step).kind else {
+        unreachable!();
+    };
+    for (part, op) in steps.iter().zip([BinaryOp::Add, BinaryOp::Sub]) {
+        let StmtKind::Assign { rhs, .. } = &stmt(&found, *part).kind else {
+            unreachable!();
+        };
+        let Binary {
+            op: written, lhs, ..
+        } = &expr(&found, *rhs).kind
+        else {
+            panic!("an operator: {}", found.design.expr_text(*rhs));
+        };
+        assert_eq!(*written, op);
+        assert!(matches!(expr(&found, *lhs).kind, Ref(_)));
+    }
+
+    // The steps of a header that declares advance the variables of the loop.
+    let StmtKind::For { step, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("a for statement");
+    };
+    let mut stepped = Vec::new();
+    references(&found, step.unwrap(), &mut stepped);
+    // Each step reads and writes its own variable: `a`, `a`, `b`, `b`.
+    assert_eq!(stepped.len(), 4);
+    assert_eq!(stepped[0], stepped[1]);
+    assert_eq!(stepped[2], stepped[3]);
+    assert_ne!(stepped[0], stepped[2]);
+    let loop_scope = found.design.object(stepped[0]).scope;
+    assert!(found.design.scope(loop_scope).name.is_empty());
+
+    // Three assignments of a clause keep their order: each initializer
+    // names its variable, and each step reads and writes its own.
+    let StmtKind::For { init, step, .. } = &stmt(&found, stmts[2]).kind else {
+        panic!("a for statement");
+    };
+    let mut order = Vec::new();
+    references(&found, init.unwrap(), &mut order);
+    references(&found, step.unwrap(), &mut order);
+    let written: Vec<String> = order
+        .iter()
+        .map(|object| found.design.object(*object).name.clone())
+        .collect();
+    assert_eq!(written, ["i", "j", "k", "i", "i", "j", "j", "k", "k"]);
+}
+
+/// IEEE 1364-2005 gives each clause of a `for` header one assignment
+/// (Annex A.6.8). Read as Verilog-2005, a second assignment in the
+/// initialization or in the step is an error at the comma before it, as
+/// Icarus Verilog 13.0 refuses the header under `-g2005`. The assignments
+/// are lowered as they are read as IEEE 1800, and a header with one
+/// assignment in each clause is as it was.
+#[test]
+fn a_second_assignment_in_a_for_header_requires_systemverilog() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer i, j, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1) c = c + 1;\n",
+        "    for (i = 0; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (i = 0; i < 3; i = i + 1) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:15: a second assignment in the initialization of a `for` header requires SystemVerilog",
+            "top.v:5:33: a second assignment in the step of a `for` header requires SystemVerilog",
+            "top.v:6:15: a second assignment in the initialization of a `for` header requires SystemVerilog",
+            "top.v:6:41: a second assignment in the step of a `for` header requires SystemVerilog",
+        ],
+        "{}",
+        found.render()
+    );
+    for diagnostic in found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        assert_eq!(diagnostic.code, Code::Syntax);
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(",")
+        );
+    }
+    assert!(found
+        .design
+        .stmt_text(procedural(&found, "top", 0).1)
+        .contains(
+            "for (begin i = 0; j = 10; end; i < j; begin i = i + 1; j = j - 1; end) c = c + 1;"
+        ));
+
+    // Read as IEEE 1800, the same header is read.
+    let read = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j, c;\n",
+        "  initial for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "endmodule\n",
+    ));
+    assert!(read.diagnostics.is_empty(), "{}", read.render());
+    assert!(read.design.is_complete());
+}
+
 /// A variable a `for` header declares, or a block without a name
 /// declares, is not a name after the loop or the block, as both references
 /// refuse each; a name a block declares twice is an error, as each refuses.
