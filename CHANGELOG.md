@@ -44,3 +44,8 @@ The entry format and the release steps are in
 - Release plumbing: this changelog, a release workflow that runs the
   pull-request gates before it packages the crates, and a check that the tag,
   the crates and this changelog agree on a version.
+
+### Fixed
+
+- The size of a size cast is read as a constant expression, so an input of a
+  constant function no longer gives a cast its width (IEEE 1800-2017 §6.24.1).
