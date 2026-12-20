@@ -16,6 +16,7 @@ use std::path::{Component, Path, PathBuf};
 
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CHANGELOG: &str = "CHANGELOG.md";
 const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
@@ -25,9 +26,10 @@ const BENCHMARKS_TABLE: &str = "tools/bench/benchmarks.toml";
 const DENY: &str = "deny.toml";
 const LICENCE_LIST_END: &str = "; the list deny.toml enforces)";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
-const LINKED_DOCS: [&str; 6] = [
+const LINKED_DOCS: [&str; 7] = [
     README,
     CONTRIBUTING,
+    CHANGELOG,
     ARCHITECTURE,
     BENCHMARKS,
     SOURCES,
@@ -578,6 +580,61 @@ fn licence_boundary_problems(md: &str) -> Vec<String> {
     }
 }
 
+/// A version is `X.Y.Z`, optionally followed by a pre-release or build part.
+fn is_version(text: &str) -> bool {
+    let core = text
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Vec<_>>();
+    core.len() == 3 && core.iter().all(|part| part.is_ok())
+}
+
+/// Entries the changelog format does not allow (CONTRIBUTING.md, "Releases"):
+/// `## [Unreleased]` must come first and every other entry must be
+/// `## [X.Y.Z] - YYYY-MM-DD`, with or without a link after the bracket.
+fn changelog_problems(md: &str) -> Vec<String> {
+    let headings: Vec<&str> = unfenced(md)
+        .into_iter()
+        .filter(|line| line.starts_with("## ["))
+        .collect();
+    let mut problems = Vec::new();
+    match headings.first() {
+        Some(heading) if heading.starts_with("## [Unreleased") => {}
+        Some(_) => problems.push("the first entry is not `## [Unreleased]`".to_string()),
+        None => problems.push("no `## [` entry heading".to_string()),
+    }
+    for heading in headings
+        .iter()
+        .filter(|heading| !heading.starts_with("## [Unreleased"))
+    {
+        let Some((entry, rest)) = heading[4..].split_once(']') else {
+            problems.push(format!("{heading}: the bracket never closes"));
+            continue;
+        };
+        if !is_version(entry) {
+            problems.push(format!("{heading}: the entry is not X.Y.Z"));
+        }
+        let rest = match rest.trim_start().strip_prefix('(') {
+            Some(link) => link.split_once(')').map_or("", |(_, after)| after),
+            None => rest,
+        };
+        if !rest
+            .trim()
+            .strip_prefix('-')
+            .map(str::trim)
+            .is_some_and(is_date)
+        {
+            problems.push(format!(
+                "{heading}: a released entry is `## [X.Y.Z] - YYYY-MM-DD`"
+            ));
+        }
+    }
+    problems
+}
+
 /// Read the licence identifiers from `licenses.allow` in file order.
 fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
     let config = toml_edit::Document::parse(deny).map_err(|err| format!("{DENY}: {err}"))?;
@@ -599,6 +656,89 @@ fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
             })
         })
         .collect()
+}
+
+/// Whether a dependency entry names a path and no version, once a
+/// `workspace = true` entry is resolved against the root's
+/// `[workspace.dependencies]`.
+fn is_unversioned_path(
+    entry: &toml_edit::Item,
+    root: &toml_edit::Document<&str>,
+    name: &str,
+) -> bool {
+    let Some(table) = entry.as_table_like() else {
+        return false;
+    };
+    let inherited = table
+        .get("workspace")
+        .and_then(toml_edit::Item::as_bool)
+        .unwrap_or(false);
+    if inherited {
+        return root
+            .get("workspace")
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|workspace| workspace.get("dependencies"))
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|dependencies| dependencies.get(name))
+            .is_some_and(|shared| is_unversioned_path(shared, root, name));
+    }
+    table.contains_key("path") && !table.contains_key("version")
+}
+
+/// The path dependencies of publishable workspace members that carry no
+/// version requirement. `cargo package` refuses such a dependency, so the
+/// release workflow could not package the crate. `members` pairs each member's
+/// directory with its manifest text; a member with `publish = false` is never
+/// packaged and is skipped.
+fn unversioned_path_dependencies(root: &str, members: &[(String, String)]) -> Vec<String> {
+    let Ok(root) = toml_edit::Document::parse(root) else {
+        return vec![format!("{CARGO_MANIFEST}: not valid TOML")];
+    };
+    let mut problems = Vec::new();
+    for (dir, text) in members {
+        let manifest = format!("{dir}/{CARGO_MANIFEST}");
+        let Ok(member) = toml_edit::Document::parse(text.as_str()) else {
+            problems.push(format!("{manifest}: not valid TOML"));
+            continue;
+        };
+        let unpublished = member
+            .get("package")
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|package| package.get("publish"))
+            .and_then(toml_edit::Item::as_bool)
+            == Some(false);
+        if unpublished {
+            continue;
+        }
+        let mut tables = Vec::new();
+        for kind in ["dependencies", "build-dependencies"] {
+            tables.push((kind.to_string(), member.get(kind)));
+        }
+        if let Some(targets) = member
+            .get("target")
+            .and_then(toml_edit::Item::as_table_like)
+        {
+            for (target, body) in targets.iter() {
+                for kind in ["dependencies", "build-dependencies"] {
+                    let found = body.as_table_like().and_then(|body| body.get(kind));
+                    tables.push((format!("target.{target}.{kind}"), found));
+                }
+            }
+        }
+        for (kind, table) in tables {
+            let Some(table) = table.and_then(toml_edit::Item::as_table_like) else {
+                continue;
+            };
+            for (name, entry) in table.iter() {
+                if is_unversioned_path(entry, &root, name) {
+                    problems.push(format!(
+                        "{manifest}: [{kind}] `{name}` is a path dependency with no version requirement"
+                    ));
+                }
+            }
+        }
+    }
+    problems
 }
 
 /// The parenthesised licence list that the dependency rule of `md` calls the
@@ -748,6 +888,63 @@ fn the_crate_table_matches_the_workspace() {
 }
 
 #[test]
+fn every_published_path_dependency_carries_a_version() {
+    let root = read(CARGO_MANIFEST);
+    let members: Vec<(String, String)> = workspace_members(&root)
+        .into_iter()
+        .map(|dir| {
+            let text = read(&format!("{dir}/{CARGO_MANIFEST}"));
+            (dir, text)
+        })
+        .collect();
+    let problems = unversioned_path_dependencies(&root, &members);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_path_dependency_without_a_version_is_reported() {
+    let root = "\
+[workspace]
+members = [\"a\", \"b\", \"c\"]
+
+[workspace.dependencies]
+shared = { path = \"shared\", version = \"0.0.0\" }
+bare = { path = \"bare\" }
+";
+    let member = |manifest: &str| manifest.to_string();
+    let members = [
+        (
+            "a".to_string(),
+            member(
+                "[package]\nname = \"a\"\n\n[dependencies]\n\
+                 direct = { path = \"../direct\" }\n\
+                 versioned = { path = \"../versioned\", version = \"0.0.0\" }\n\
+                 shared.workspace = true\n\
+                 bare.workspace = true\n\
+                 external = \"1\"\n\n\
+                 [target.'cfg(unix)'.build-dependencies]\n\
+                 gated = { path = \"../gated\" }\n\n\
+                 [dev-dependencies]\n\
+                 dev-only = { path = \"../dev-only\" }\n",
+            ),
+        ),
+        (
+            "b".to_string(),
+            member("[package]\nname = \"b\"\npublish = false\n\n[dependencies]\nlocal = { path = \"../local\" }\n"),
+        ),
+        ("c".to_string(), member("[package]\nname = \"c\"\n")),
+    ];
+    assert_eq!(
+        unversioned_path_dependencies(root, &members),
+        [
+            "a/Cargo.toml: [dependencies] `direct` is a path dependency with no version requirement",
+            "a/Cargo.toml: [dependencies] `bare` is a path dependency with no version requirement",
+            "a/Cargo.toml: [target.cfg(unix).build-dependencies] `gated` is a path dependency with no version requirement",
+        ]
+    );
+}
+
+#[test]
 fn every_stage_names_a_listed_crate() {
     let problems = stage_problems(&read(ARCHITECTURE));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -756,6 +953,12 @@ fn every_stage_names_a_listed_crate() {
 #[test]
 fn every_result_carries_every_listed_field() {
     let problems = results_problems(&read(BENCHMARKS));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_changelog_opens_with_unreleased_and_dates_every_release() {
+    let problems = changelog_problems(&read(CHANGELOG));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -999,6 +1202,42 @@ fn a_result_with_an_empty_field_is_reported() {
     assert_eq!(
         results_problems(md),
         ["result row 1 (A core): Hardware is empty"]
+    );
+}
+
+#[test]
+fn a_changelog_entry_out_of_form_is_reported() {
+    let md = "\
+# Changelog
+
+## [0.1.0] - 2026-12-15
+
+## [Unreleased]
+
+## [next] - 2026-12-15
+
+## [0.0.1]
+
+## [0.0.2](https://example.invalid/compare) - 2026-13-40
+
+## [0.0.3 - never closed
+
+## [0.0.4-rc.1](https://example.invalid/compare) - 2026-02-28
+";
+    assert_eq!(
+        changelog_problems(md),
+        [
+            "the first entry is not `## [Unreleased]`",
+            "## [next] - 2026-12-15: the entry is not X.Y.Z",
+            "## [0.0.1]: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.2](https://example.invalid/compare) - 2026-13-40: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.3 - never closed: the bracket never closes",
+        ]
+    );
+    assert!(changelog_problems("# Changelog\n\n## [Unreleased]\n").is_empty());
+    assert_eq!(
+        changelog_problems("# Changelog\n"),
+        ["no `## [` entry heading"]
     );
 }
 
