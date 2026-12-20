@@ -64,6 +64,40 @@ impl From<ArrayDimension> for UnpackedDimension {
     }
 }
 
+/// Whether two sites of one static instance give a parameter the same thing.
+/// A type given to a type parameter is the same type when it names the same
+/// declaration, the constants its fields captured from the enclosing scope
+/// aside: a loop index is another value in each iteration, which does not
+/// change the type (§27.4).
+fn same_given(left: &ClassArgument, right: &ClassArgument) -> bool {
+    match (left, right) {
+        (ClassArgument::Type(left), ClassArgument::Type(right)) => {
+            type_named(left) == type_named(right)
+        }
+        _ => left == right,
+    }
+}
+
+/// The type a reference names, without the constants captured into it.
+fn type_named(reference: &TypeRef) -> TypeRef {
+    fn without(named: &TypeRef, depth: usize) -> TypeRef {
+        if depth > 32 {
+            return named.clone();
+        }
+        let mut named = named.clone();
+        named
+            .arguments
+            .retain(|(_, argument)| !matches!(argument, ClassArgument::Constant(_)));
+        for (_, argument) in &mut named.arguments {
+            if let ClassArgument::Type(inner) = argument {
+                *inner = without(inner, depth + 1);
+            }
+        }
+        named
+    }
+    without(reference, 0)
+}
+
 /// Declarations whose types select a member, starting at the first handle's qualifier.
 #[derive(Clone, Default)]
 pub(super) struct HandlePath {
@@ -805,6 +839,76 @@ impl Builder {
             }
         }
         contexts
+    }
+
+    /// What the parameters of the element of `instance` denote at `scope`,
+    /// which the instance or a scope within it is, that every elaborated
+    /// site of the instance agrees on. A static instance can stand for
+    /// several array elements or loop iterations, and a parameter a loop
+    /// index gives another value in each of them names no one thing there.
+    fn common_parameter_bindings(&self, instance: InstanceId, scope: ScopeId) -> ClassBindings {
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let mut cache = HashMap::new();
+        let mut common: Option<ClassBindings> = None;
+        for id in self.plan_scopes_in(plan, instance, scope) {
+            let bindings = self.plan_parameter_bindings(plan, scope, id, &mut cache);
+            common = Some(match common {
+                None => bindings,
+                Some(previous) => previous
+                    .into_iter()
+                    .filter(|(parameter, argument)| {
+                        bindings
+                            .iter()
+                            .any(|(other, given)| other == parameter && same_given(argument, given))
+                    })
+                    .collect(),
+            });
+        }
+        common.unwrap_or_default()
+    }
+
+    /// What the type parameters of a value of an instance are given where a
+    /// hierarchical name enters it (IEEE 1800 §6.20.3, §23.6): a value of a
+    /// module, an interface or a program is declared against the parameters
+    /// of its element, and each instance reads the declaration with the
+    /// arguments its own instantiation gives them. Nothing for a cursor that
+    /// entered no instance, or an element without an overridable type
+    /// parameter.
+    pub(super) fn entered_bindings(&self, cursor: &Cursor) -> ClassBindings {
+        let (instance, scope) = match cursor {
+            Cursor::Instance(instance) | Cursor::Modport(_, Some(instance)) => {
+                let Some(element) = self.instances[*instance].element else {
+                    return Vec::new();
+                };
+                (*instance, self.elements[element].scope)
+            }
+            Cursor::Scope(scope, Some(instance)) => (*instance, *scope),
+            Cursor::Interface {
+                port,
+                site,
+                binding,
+            } => {
+                // The view is read as the name steps into the interface.
+                let view = binding
+                    .as_ref()
+                    .and_then(|binding| binding.instance.map(|id| (id, binding.interface)))
+                    .or_else(|| self.port_instances.get(&(*port, *site)).copied());
+                let Some((instance, interface)) = view else {
+                    return Vec::new();
+                };
+                (instance, self.elements[interface].scope)
+            }
+            _ => return Vec::new(),
+        };
+        if !self
+            .element_of(scope)
+            .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
+        {
+            return Vec::new();
+        }
+        self.common_parameter_bindings(instance, scope)
     }
 
     /// Read the parameters at a particular elaborated site. Class type

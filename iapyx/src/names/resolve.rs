@@ -9852,6 +9852,11 @@ impl Builder {
                 scope_arguments.clone()
             } else if matches!(stepped, Some(Cursor::Member(_))) {
                 self.type_bindings(&current, &bindings)
+            } else if matches!(stepped, Some(Cursor::Symbol(_))) {
+                // A value of an instance the name entered is declared
+                // against the parameters of its element, read with the
+                // arguments of that instance (§6.20.3, §23.6).
+                self.entered_bindings(&current)
             } else {
                 Vec::new()
             };
@@ -9859,8 +9864,13 @@ impl Builder {
         }
         // A member read through a handle is declared against what the
         // handle's type gives the class's parameters (§8.25): a `new` that
-        // assigns it constructs the class that specialization names.
-        if let (Some(Cursor::Member(_)), Some(last)) = (&cursor, parsed.segments.last()) {
+        // assigns it constructs the class that specialization names. A value
+        // of an instance is declared against the type arguments of that
+        // instance (§6.20.3), which a `new` assigning it constructs the
+        // same way.
+        if let (Some(Cursor::Member(_) | Cursor::Symbol(_)), Some(last)) =
+            (&cursor, parsed.segments.last())
+        {
             if bindings.is_empty() {
                 self.member_bindings.remove(&Use::at(file, &last.node));
             } else {
@@ -12832,6 +12842,10 @@ impl Builder {
                     modport,
                     instance,
                 } = binding;
+                if let Some(connected) = instance {
+                    self.port_instances
+                        .insert((port, site), (connected, interface));
+                }
                 let interface_name = self.elements[interface].name.clone();
                 let body = self.elements[interface].scope;
                 let declaration = match &modport {

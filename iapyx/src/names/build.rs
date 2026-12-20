@@ -325,6 +325,11 @@ pub(crate) struct Builder {
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
+    /// The instance of the interface an interface port is connected to in
+    /// the instance that reads the port, and that interface, as the last
+    /// connection read found them (§25.3): a member of the interface is
+    /// declared against the parameters of that instance.
+    pub(super) port_instances: HashMap<(SymbolId, Option<InstanceId>), (InstanceId, ElementId)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
     /// Member reads through a value whose type a type parameter of an
@@ -498,6 +503,7 @@ impl Builder {
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
+            port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
