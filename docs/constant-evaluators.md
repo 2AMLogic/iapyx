@@ -97,7 +97,7 @@ issue deletes the row once the family has moved.
 | Parentheses, min:typ:max and attribute instances | the `PAREN_EXPR` and `MIN_TYP_MAX` arms of `prepare_expr` | 24 | 22 | 2 | 0 |  | agree (#526) | [#526](https://github.com/2AMLogic/iapyx/issues/526) |
 | **8 families** | | **635** | **501** | **78** | **56** | t 36, e 5 | 2 families agree, 6 differ | |
 
-Ten families have left the table after moving to the typing evaluator.
+Eleven families have left the table after moving to the typing evaluator.
 Their counts are excluded from the totals.
 The names, [#514](https://github.com/2AMLogic/iapyx/issues/514), were 23
 probes: 14 agree and 9 both reject. A rejected name now takes the typing
