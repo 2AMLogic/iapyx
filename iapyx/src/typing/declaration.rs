@@ -108,7 +108,7 @@ impl Evaluator<'_> {
                 .ty,
             );
         }
-        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (parts, started) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         if !started {
             return None;
         }
@@ -118,21 +118,21 @@ impl Evaluator<'_> {
         Some(self.type_of_parts(parts, node.text_range()))
     }
 
-    /// The elements of `node` that are part of a type, up to the first that
+    /// The elements that are part of a type, up to the first that
     /// is not, or to the element `end` names, as the apostrophe of a cast.
     /// The keyword that opens the declaration is skipped.
     fn scan_type(
         &mut self,
-        node: &SyntaxNode,
-        end: impl Fn(SyntaxKind) -> bool,
+        elements: impl Iterator<Item = SyntaxElement>,
+        end: SyntaxKind,
     ) -> (TypeParts, bool) {
         let mut parts = TypeParts::default();
         let mut started = false;
-        for element in node.children_with_tokens() {
+        for element in elements {
             if element.is_trivia() {
                 continue;
             }
-            if end(element.kind()) {
+            if element.kind() == end {
                 break;
             }
             if !started && is_declaration_keyword(element.kind()) {
@@ -212,7 +212,8 @@ impl Evaluator<'_> {
                 return (DataType::vector(width, sign), None);
             }
         }
-        let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (mut parts, started) =
+            self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         if !started || const_cast {
             return (operand.clone(), None);
         }
@@ -711,13 +712,14 @@ impl Evaluator<'_> {
             return Some(ArrayDimension::Queue { bound });
         }
         if dimension.is_associative() {
-            return Some(ArrayDimension::Associative(Box::new(
-                self.index_type(dimension.syntax()),
-            )));
+            let index = self.index_type(dimension.syntax());
+            let index = self.assoc_index(index, dimension.syntax().text_range());
+            return Some(ArrayDimension::Associative(Box::new(index)));
         }
         if let Some(size) = dimension.size() {
             if let Some(ty) = self.type_named_by(&size) {
-                return Some(ArrayDimension::Associative(Box::new(ty)));
+                let index = self.assoc_index(ty, dimension.syntax().text_range());
+                return Some(ArrayDimension::Associative(Box::new(index)));
             }
             return match self.index(&size) {
                 Index::Known { number, .. } if number > 0 => {
@@ -738,31 +740,44 @@ impl Evaluator<'_> {
 
     /// The index type of an associative array: the data type in brackets.
     fn index_type(&mut self, dimension: &SyntaxNode) -> DataType {
-        let Some(token) = dimension.descendant_tokens().find(|token| {
-            !token.is_trivia() && !matches!(token.kind(), SyntaxKind::LBRACKET | SyntaxKind::STAR)
-        }) else {
-            return DataType::int();
-        };
-        match ElementType::from_keyword(token.text()) {
-            Some(element) => DataType::Vector(VectorType::scalar(element)),
-            None if token.kind() == SyntaxKind::KW_string => DataType::String,
-            None if matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) => {
-                self.named_type(&[token.text().to_owned()], dimension.text_range())
-            }
-            None => DataType::int(),
+        let inside = dimension
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != SyntaxKind::LBRACKET)
+            .skip(1);
+        let (parts, _) = self.scan_type(inside, SyntaxKind::RBRACKET);
+        self.type_of_parts(parts, dimension.text_range())
+    }
+
+    /// The index type an associative array declares (IEEE 1800-2017 §7.8):
+    /// an integral type or `string`. Another is an error at the dimension.
+    fn assoc_index(&mut self, index: DataType, range: TextRange) -> DataType {
+        if index.is_integral()
+            || index == DataType::String
+            || matches!(index, DataType::Named(_) | DataType::Error)
+        {
+            index
+        } else {
+            self.error(
+                range,
+                format!(
+                    "the index type of an associative array shall be an integral type or \
+                     `string`, not `{index}`"
+                ),
+            )
+            .ty
         }
     }
 
     /// The type a single expression in brackets names, when it names a type.
     fn type_named_by(&mut self, expr: &SyntaxNode) -> Option<DataType> {
-        let path = iapyx_syntax::ast::PathExpr::cast(expr.clone())?;
-        let segments: Vec<String> = path.segments().collect();
-        if path.selects().next().is_some() {
+        let Unwrapped::Node(inner) = Self::unwrap(expr) else {
             return None;
-        }
+        };
+        let path = iapyx_syntax::ast::PathExpr::cast(inner)?;
+        let segments: Vec<String> = path.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         match self.scope.lookup(&names) {
-            Some(Binding::Type(ty)) => Some(ty),
+            Some(Binding::Type(ty)) => Some(self.referenced_named_type(ty, &path)),
             _ => None,
         }
     }
@@ -1327,7 +1342,7 @@ impl MapScope {
             let mut evaluator = Evaluator::new(self, diags);
             let item_type = evaluator.with_dimensions(&ty, &item);
             if let Some(value) = item.value() {
-                evaluator.check_assignment(&value, &item_type);
+                evaluator.check_variable_initializer(&value, &item_type);
             }
             if let Some(text) = name_of(item.syntax()) {
                 self.insert(&text, Binding::variable(item_type));
