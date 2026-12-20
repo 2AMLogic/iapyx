@@ -135,7 +135,11 @@ the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
 entry names. For a dynamic array or a queue a positional pattern gives as
 many elements as the pattern has values, and the empty pattern `'{}`
-none; a keyed pattern for one of the two is not read. The declared element type applies to every entry, including
+none; a keyed pattern for one of the two is not read. For an associative
+array a keyed pattern gives each `key: value` entry's key an entry, in the
+order the entries are written, the key a constant read as an index is
+(§7.8) and the value in the element type, and the empty pattern no entry;
+a `default` entry and a data type as a key are not read. The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
 (§10.8). A key must be a known constant within the declared range. An
@@ -229,7 +233,11 @@ lookup reads its current entries using the receiver selectors already
 evaluated. A constant function calls `delete` as a
 statement or as `void'( ... )`, and `Frame::delete_entries` removes the
 entry its key names or every entry and gives their bits back. An
-assignment pattern for one is reported as unsupported where it is written.
+assignment pattern gives the array its entries: `Evaluator::assoc_pattern`
+in [`constructs.rs`](../iapyx/src/typing/constructs.rs) reads each `key:
+value` entry through `assoc_key`, as a constant key, and charges it as a
+write by key charges an entry; a `default` entry and a data type as a key
+are reported as unsupported where they are written.
 
 The methods that find a key, `first`, `last`, `next` and `prev`, and a
 `foreach` over the array take the keys in the order of the index type (IEEE
@@ -421,7 +429,8 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue, a pattern for an associative array), `first`,
+dynamic array or a queue, a `default` entry or a data type as the key of
+a pattern for an associative array), `first`,
 `last`, `next` and `prev` of an associative array with the wildcard index
 type, `new` as an operand of an expression or as an argument of a call, a
 slice of a queue on the left-hand side of an assignment with out-of-range
