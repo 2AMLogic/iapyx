@@ -573,7 +573,10 @@ impl Evaluator<'_> {
             };
         }
         if let Some(path) = receiver_path {
-            receiver.value = path.read(self.scope);
+            receiver = path.read(self);
+            if receiver.ty == DataType::Error {
+                return receiver;
+            }
         }
         let result = match method {
             Method::String(string) => receiver
@@ -638,9 +641,13 @@ impl Evaluator<'_> {
         }
         let mut values = Vec::with_capacity(args.len());
         for (argument, &(formal, _)) in args.iter().zip(&formals) {
+            let errors = self.diags.error_count();
             let Some(value) = self.method_argument(method, receiver, formal, argument, want) else {
                 return Err(Self::poison());
             };
+            if formal == Formal::Index && want && value.is_none() {
+                return Err(self.missing_assoc_key(argument.syntax().text_range(), errors));
+            }
             values.push(value);
         }
         Ok(values)
@@ -747,10 +754,8 @@ fn array_result(
                 return None;
             };
             // A key that is not known names no entry.
-            let found = args
-                .first()
-                .and_then(Option::as_ref)
-                .is_some_and(|key| !key.is_unknown() && Value::entry(entries, key).is_some());
+            let key = args.first()?.as_ref()?;
+            let found = !key.is_unknown() && Value::entry(entries, key).is_some();
             count(usize::from(found))
         }
         // The methods that write the array give their element in

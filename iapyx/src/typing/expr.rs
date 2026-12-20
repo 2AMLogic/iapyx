@@ -19,7 +19,7 @@ use crate::typing::literal;
 use crate::typing::methods::{
     dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
 };
-use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
+use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -167,25 +167,35 @@ pub(super) fn contains_call(node: &SyntaxNode) -> bool {
 /// The binding and already evaluated selections of a path into a function frame.
 pub(super) struct ReadPath<'a> {
     names: Vec<&'a str>,
-    steps: Vec<Selected>,
+    steps: Vec<(Selected, TextRange)>,
 }
 
 impl ReadPath<'_> {
-    pub(super) fn read(&self, scope: &dyn Resolver) -> Option<Value> {
-        let Binding::Value { ty, value } = scope.lookup(&self.names)? else {
-            return None;
+    pub(super) fn read(&self, evaluator: &mut Evaluator<'_>) -> Evaluated {
+        let Some(Binding::Value { ty, value }) = evaluator.scope.lookup(&self.names) else {
+            return Evaluated::error();
         };
         let mut receiver = Evaluated::new(ty, value);
-        for step in &self.steps {
-            receiver = step.read(&receiver.ty, receiver.value, true);
+        for (step, range) in &self.steps {
+            receiver = step.read(evaluator, &receiver.ty, receiver.value, true, *range);
+            if receiver.ty == DataType::Error {
+                break;
+            }
         }
-        receiver.value
+        receiver
     }
 }
 
 impl Selected {
     /// Apply the resolved selection to the receiver without evaluating an index again.
-    fn read(&self, ty: &DataType, value: Option<Value>, want: bool) -> Evaluated {
+    fn read(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        ty: &DataType,
+        value: Option<Value>,
+        want: bool,
+        range: TextRange,
+    ) -> Evaluated {
         match self {
             Self::Bits(selection, ty) => {
                 let selected = value
@@ -194,34 +204,29 @@ impl Selected {
                     .map(|bits| selection.read(bits));
                 Evaluated::new(ty.clone(), selected)
             }
-            Self::Element(position) => {
+            // A select that names no element of an array reads the element
+            // type's default (§7.5.1, §7.8, §7.10.1, §11.5.1). This also
+            // applies to the last element of an empty queue.
+            Self::Element(_) | Self::Last | Self::Key(_) => {
                 let element = ty.array().expect("an array").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => position
-                        .and_then(|position| elements.get(position).cloned())
-                        // An index outside the range, one with an `x` or a
-                        // `z`, or one past the elements a dynamic array or a
-                        // queue holds, reads the default value of the
-                        // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
-                        // §11.5.1).
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
+                let entry = match (self, &value) {
+                    (Self::Element(position), Some(Value::Array(elements))) => {
+                        position.and_then(|position| elements.get(position))
+                    }
+                    (Self::Last, Some(Value::Array(elements))) => elements.last(),
+                    (Self::Key(key), Some(Value::Assoc(entries))) => {
+                        key.as_ref().and_then(|key| Value::entry(entries, key))
+                    }
+                    _ => return Evaluated::new(element, None),
                 };
-                Evaluated::new(element, selected)
-            }
-            // The last element of a queue; a queue that holds none reads the
-            // default value of the element type (IEEE 1800-2017 §7.10.1,
-            // §7.10.2).
-            Self::Last => {
-                let element = ty.array().expect("a queue").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => elements
-                        .last()
-                        .cloned()
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
+                if let Some(entry) = entry {
+                    return Evaluated::new(element, Some(entry.clone()));
+                }
+                match Value::checked_initial(&element) {
+                    Ok(default) => Evaluated::new(element, Some(default)),
+                    Err(message) if want => evaluator.error(range, message),
+                    Err(_) => Evaluated::new(element, None),
+                }
             }
             // A member of an unpacked struct is a value of its own.
             Self::Member(index, ty) => Evaluated::new(
@@ -269,21 +274,6 @@ impl Selected {
                     _ => None,
                 };
                 Evaluated::new(ty.clone(), selected.map(Value::Array))
-            }
-            // The entry an associative array's key names (IEEE 1800-2017
-            // §7.8); a key no write has given an element, or one that is
-            // not known, reads the default value of the element type.
-            Self::Key(key) => {
-                let element = ty.array().expect("an array").element_type();
-                let selected = match value {
-                    Some(Value::Assoc(entries)) => key
-                        .as_ref()
-                        .and_then(|key| Value::entry(&entries, key))
-                        .cloned()
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
             }
         }
     }
@@ -1426,15 +1416,21 @@ impl Evaluator<'_> {
             Err(reported) => return reported,
         };
         let value = match holder {
-            Some(path) if contains_call(select) => path.read(self.scope),
+            Some(path) if contains_call(select) => {
+                let receiver = path.read(self);
+                if receiver.ty == DataType::Error {
+                    return receiver;
+                }
+                receiver.value
+            }
             _ => value,
         };
-        let result = selected.read(ty, value, want);
+        let result = selected.read(self, ty, value, want, select.text_range());
         if matches!(selected, Selected::Slice(..)) {
             // A slice produces an independent queue.
             *holder = None;
         } else if let Some(path) = holder {
-            path.steps.push(selected);
+            path.steps.push((selected, select.text_range()));
         }
         result
     }
@@ -1690,6 +1686,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
         let range = expr.text_range();
+        let errors = self.diags.error_count();
         let value = match array.dims.first() {
             Some(ArrayDimension::Associative(index)) => {
                 let index = (**index).clone();
@@ -1722,7 +1719,28 @@ impl Evaluator<'_> {
             }
             _ => return Err(Self::poison()),
         };
+        // A read that failed has no key value. Only a successfully read
+        // X/Z key selects the element default or makes a write a no-op.
+        if want && value.is_none() {
+            return Err(self.missing_assoc_key(range, errors));
+        }
         Ok(value.filter(|value| !value.is_unknown()))
+    }
+
+    /// Preserve a key expression's diagnostic, or report the missing constant
+    /// at the index when the expression supplied only a type.
+    pub(super) fn missing_assoc_key(
+        &mut self,
+        range: TextRange,
+        errors_before: usize,
+    ) -> Evaluated {
+        if self.diags.error_count() == errors_before {
+            self.diags.error(
+                range,
+                "the index of an associative array has no constant value",
+            );
+        }
+        Self::poison()
     }
 
     /// An indexed slice allows a variable base. Try its declaration-time value

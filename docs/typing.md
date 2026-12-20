@@ -212,7 +212,11 @@ equality in a declared index type, and for the wildcard `*` equality of
 the unsigned bit patterns after zero extension (§7.8.1). For example,
 `8'shff` and `8'hff` name the same entry, while `32'shffffffff` names
 a separate entry. A read adds no entry, so `num` counts the keys
-written. On the left-hand side of an assignment a key is a `Part::Key` of
+written. Reading a missing entry constructs its whole default element. If
+that element exceeds the constant width limit, the evaluator reports the
+limit at the select and stops evaluating the constant.
+
+On the left-hand side of an assignment a key is a `Part::Key` of
 the target: `Frame::store` gives the key an entry if it has none, with the
 default value of the element type, charging the key and the element as an
 appended element is charged, and then writes the element, a member of it or

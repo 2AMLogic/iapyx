@@ -19257,6 +19257,64 @@ fn associative_arrays_count_their_entries_against_the_width_limit() {
     assert_eq!(eval_sv(&scope, "again()").to_i128(), Some(8192));
 }
 
+#[test]
+fn associative_array_missing_row_reports_its_width_at_the_select() {
+    for (body, expected) in [
+        ("return KEY;", 0),
+        ("return present.exists(KEY);", 1),
+        ("return present[KEY];", 7),
+        ("present[KEY] = 9; return present[0];", 9),
+        ("present.delete(KEY); return present.num();", 0),
+    ] {
+        for length in [32768, 32769] {
+            // A failed function call still has its declared return type.
+            for (key, select) in [
+                ("rows[5][0]", "[5]"),
+                ("read_key()", "[5]"),
+                ("queues[5][2][0]", "[2]"),
+                ("queues[5][$][0]", "[$]"),
+            ] {
+                let source = format!(
+                    "module m;
+                       function automatic int read_key();
+                         bit [31:0] rows[int][{length}]; return rows[5][0];
+                       endfunction
+                       function automatic int f();
+                         bit [31:0] rows[int][{length}];
+                         bit [31:0] queues[int][$][{length}];
+                         int present[int];
+                         present[0] = 7; {}
+                       endfunction
+                       localparam int R = f();
+                     endmodule",
+                    body.replace("KEY", key)
+                );
+                let parse = Language::SystemVerilog.parse(&source);
+                assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+                let mut scope = MapScope::new();
+                let mut diagnostics = Diagnostics::new();
+                for item in common::module_items(&parse) {
+                    scope.add_item(&item, &mut diagnostics);
+                }
+                let result = scope.get("R").and_then(Binding::value);
+                if length == 32768 {
+                    assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+                    assert_eq!(result.and_then(Value::to_i128), Some(expected), "{source}");
+                } else {
+                    assert!(result.is_none(), "{source}: {result:?}");
+                    let errors = diagnostics.all();
+                    let [error] = errors.as_slice() else {
+                        panic!("{source}: {errors:?}");
+                    };
+                    assert_eq!(error.message, "the default value would be 1048608 bits wide: the widest a value may be is 1048576", "{source}");
+                    let (start, end) = error.range.as_usize();
+                    assert_eq!(&source[start..end], select, "{source}");
+                }
+            }
+        }
+    }
+}
+
 /// The index type an associative array declares is the keyword or the
 /// typedef name in brackets (IEEE 1800-2017 §7.8), and shall be an integral
 /// type or `string`: another is an error at the dimension.

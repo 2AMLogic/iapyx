@@ -9,6 +9,7 @@
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, RealType, StructType};
+use crate::typing::evaluator::checked_total;
 use crate::typing::literal::MAX_WIDTH;
 
 /// A constant value.
@@ -543,57 +544,58 @@ impl Value {
     /// `None` where no value of the type is read: a type that is none, or
     /// an aggregate wider than [`MAX_WIDTH`], which is not allocated.
     pub(crate) fn initial(ty: &DataType) -> Option<Value> {
+        Self::checked_initial(ty).ok()
+    }
+
+    /// Construct a default when a read requires it, preserving the allocation
+    /// limit diagnostic for the caller to report at the select.
+    pub(crate) fn checked_initial(ty: &DataType) -> Result<Value, String> {
         if let Some(width) = ty.bit_width() {
             let bit = if ty.is_two_state() { Bit::Zero } else { Bit::X };
-            return Some(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+            return Ok(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+        }
+        let no_default = || format!("the type `{ty}` has no representable default constant value");
+        if ty.is_aggregate() {
+            let bits = ty
+                .value_bits()
+                .or_else(|| initial_stored_bits(ty))
+                .ok_or_else(no_default)?;
+            checked_total(bits, "the default value")?;
+            if allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH)) {
+                return Err(format!(
+                    "the default value exceeds the allocation limit of {MAX_WIDTH} parts"
+                ));
+            }
         }
         match ty {
-            DataType::Real(_) => Some(Value::Real(0.0)),
-            DataType::String => Some(Value::Str(Vec::new())),
-            DataType::Array(_)
-            | DataType::Struct(StructType {
-                packed: false,
-                union: false,
-                ..
-            }) => {
-                if ty
-                    .value_bits()
-                    .or_else(|| initial_stored_bits(ty))
-                    .is_none_or(|bits| bits > u128::from(MAX_WIDTH))
-                    || allocated_parts(ty).is_none_or(|parts| parts > u128::from(MAX_WIDTH))
-                {
-                    return None;
+            DataType::Real(_) => Ok(Value::Real(0.0)),
+            DataType::String => Ok(Value::Str(Vec::new())),
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    let count = range
+                        .checked_len()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(no_default)?;
+                    let element = Self::checked_initial(&array.element_type())?;
+                    Ok(Value::Array(vec![element; count]))
                 }
-                match ty {
-                    DataType::Array(array) => match array.dims.first() {
-                        Some(ArrayDimension::Fixed(range)) => Some(Value::Array(vec![
-                            Value::initial(&array.element_type())?;
-                            usize::try_from(range.checked_len()?).ok()?
-                        ])),
-                        // A dynamic array or a queue that nothing has given
-                        // an element holds none (IEEE 1800-2017 §7.5.1,
-                        // §7.10.1).
-                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
-                            Some(Value::Array(Vec::new()))
-                        }
-                        // An associative array that nothing has given an
-                        // entry holds none (IEEE 1800-2017 §7.8).
-                        Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
-                            Some(Value::Assoc(Vec::new()))
-                        }
-                        _ => None,
-                    },
-                    DataType::Struct(record) => Some(Value::Struct(
-                        record
-                            .members
-                            .iter()
-                            .map(|member| Value::initial(&member.ty))
-                            .collect::<Option<Vec<_>>>()?,
-                    )),
-                    _ => None,
+                // A variable-size dimension starts empty (§7.5.1, §7.8, §7.10.1).
+                Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                    Ok(Value::Array(Vec::new()))
                 }
-            }
-            _ => None,
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
+                    Ok(Value::Assoc(Vec::new()))
+                }
+                _ => Err(no_default()),
+            },
+            DataType::Struct(record) if !record.packed && !record.union => Ok(Value::Struct(
+                record
+                    .members
+                    .iter()
+                    .map(|member| Self::checked_initial(&member.ty))
+                    .collect::<Result<_, _>>()?,
+            )),
+            _ => Err(no_default()),
         }
     }
 
