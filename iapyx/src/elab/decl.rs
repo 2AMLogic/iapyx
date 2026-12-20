@@ -16,8 +16,8 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::{eval, param, Value};
 use super::{
-    direction_of, element_of, header_port, interface_port, net_type, Ctx, DefId, Elaborator,
-    HeaderPort, LexicalDeclaration,
+    concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
+    DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
@@ -42,6 +42,9 @@ pub(crate) struct View {
     pub reg: bool,
     /// Whether the declaration named a net type.
     pub net_named: bool,
+    /// Whether the declaration named a data type, `int`, `logic`, a struct
+    /// or a type name, rather than a range or signing alone.
+    pub typed: bool,
     /// A net's strength, charge and delay.
     pub props: Option<NetProps>,
     pub loc: Loc,
@@ -119,6 +122,7 @@ impl Elaborator<'_> {
                         signing: None,
                         reg: false,
                         net_named: false,
+                        typed: false,
                         props: None,
                         loc: self.loc(&path),
                     });
@@ -128,13 +132,11 @@ impl Elaborator<'_> {
                     self.declare(object);
                     continue;
                 }
-                PORT => {
-                    if node.child_node(CONCAT).is_some() {
-                        let loc = self.loc(&node);
-                        self.unsupported(Section::Ports, loc, "a concatenated port expression");
-                    }
-                    continue;
-                }
+                // A port of a header that lists names, a concatenation of
+                // references included, declares nothing here:
+                // `finish_ports` declares its objects from the declarations
+                // of the body.
+                PORT => continue,
                 _ => continue,
             }
             let decl = ast::PortDecl::from_syntax(node.clone());
@@ -283,6 +285,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: false,
                 net_named: false,
+                typed: false,
                 props: None,
                 loc,
             };
@@ -399,60 +402,165 @@ impl Elaborator<'_> {
     /// their declarations gave, and reports a port nothing declares.
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
-        for port in &ports {
+        for (index, port) in ports.iter().enumerate() {
+            if let Some(PortExpression::Concatenation { references, .. }) =
+                self.port_selects.get(&(def, index)).cloned()
+            {
+                let called = concatenation_called(port);
+                for (name, reference) in port.members.iter().zip(references) {
+                    let undirected = format!(
+                        "the port reference `{name}` of the concatenation port `{called}` has no input, output or inout declaration"
+                    );
+                    self.finish_port_object(
+                        ctx,
+                        name,
+                        self.loc(&reference.path),
+                        reference.direction,
+                        &undirected,
+                    );
+                }
+                continue;
+            }
             // A port a non-ANSI header names apart from its object binds
             // that object (IEEE 1364-2005 §12.3.2).
             let name = port.object_name();
             if name.is_empty() {
                 continue;
             }
-            if let Some(id) = self.design().lookup(ctx.scope, name) {
-                let object = self.design().object(id);
-                if object.port.is_some() {
-                    continue;
-                }
-                if port.direction.is_some() || matches!(object.kind, ObjKind::Specparam { .. }) {
-                    self.duplicate_object(name, object.loc, port.loc);
-                    continue;
-                }
-            }
-            let key = (ctx.instance, identifier_key(name).to_owned());
-            let view = self.port_views.remove(&key);
-            let data = self.port_data.remove(&key);
-            let Some(direction) = port.direction else {
-                let loc = data.as_ref().map_or(port.loc, |data| data.loc);
-                // A port bound to a select has no name of its own.
-                let called = if port.name.is_empty() {
-                    name
-                } else {
-                    port.name.as_str()
-                };
-                self.error(
-                    Code::Port,
-                    loc,
-                    format!("the port `{called}` has no input, output or inout declaration"),
-                );
-                if let Some(data) = data {
-                    let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
-                    self.declare(Object {
-                        name: name.to_owned(),
-                        scope: ctx.scope,
-                        kind,
-                        ty: data.ty,
-                        port: None,
-                        implicit: false,
-                        net: data.props.clone(),
-                        loc,
-                    });
-                }
-                continue;
+            // A port bound to a select has no name of its own.
+            let called = if port.name.is_empty() {
+                name
+            } else {
+                port.name.as_str()
             };
-            let object =
-                self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
-            self.declare(object);
+            let undirected =
+                format!("the port `{called}` has no input, output or inout declaration");
+            self.finish_port_object(ctx, name, port.loc, port.direction, &undirected);
         }
         self.bind_ports(ctx, def, &ports);
         self.builder.sort_scope(ctx.scope);
+    }
+
+    /// Declares the object a port of a header that lists names binds,
+    /// `name`, from the views of its declarations and the direction of the
+    /// port, or reports a port nothing gives a direction with `undirected`.
+    fn finish_port_object(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        loc: Loc,
+        direction: Option<Direction>,
+        undirected: &str,
+    ) {
+        if let Some(id) = self.design().lookup(ctx.scope, name) {
+            let object = self.design().object(id);
+            if object.port.is_some() {
+                return;
+            }
+            if direction.is_some() || matches!(object.kind, ObjKind::Specparam { .. }) {
+                self.duplicate_object(name, object.loc, loc);
+                return;
+            }
+        }
+        let key = (ctx.instance, identifier_key(name).to_owned());
+        let view = self.port_views.remove(&key);
+        let data = self.port_data.remove(&key);
+        let Some(direction) = direction else {
+            let loc = data.as_ref().map_or(loc, |data| data.loc);
+            self.error(Code::Port, loc, undirected.to_owned());
+            if let Some(data) = data {
+                let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
+                self.declare(Object {
+                    name: name.to_owned(),
+                    scope: ctx.scope,
+                    kind,
+                    ty: data.ty,
+                    port: None,
+                    implicit: false,
+                    net: data.props.clone(),
+                    loc,
+                });
+            }
+            return;
+        };
+        let object = self.port_object(ctx, name, loc, Some(direction), view.as_ref(), data);
+        self.declare(object);
+    }
+
+    /// Gives the instance the concatenation its port binds, `.CX({b, c})`
+    /// or `{b, c[1]}` (IEEE 1364-2005 §12.3.2): each reference as an
+    /// lvalue in the scope of the instance, a select of it as
+    /// [`Self::bind_selected_port`] reads one. The port binds nothing when
+    /// a select of a reference is reported. A concatenation in a `ref`
+    /// port is reported as a select in one is, and leaves the connection
+    /// unbound.
+    pub(super) fn bind_concatenated_port(
+        &mut self,
+        ctx: Ctx,
+        index: usize,
+        port: &Port,
+        references: &[PortReference],
+        bindable: bool,
+    ) {
+        if bindable && port.direction == Some(Direction::Ref) {
+            self.unsupported(
+                Section::Ports,
+                port.loc,
+                "a concatenation in a ref port of the header",
+            );
+            let connected = index < self.design().instance(ctx.instance).connections.len();
+            if let Some(first) = self
+                .design()
+                .lookup(ctx.scope, &port.members[0])
+                .filter(|_| connected)
+            {
+                self.builder.bind_ref_port(ctx.instance, index, first, None);
+            }
+            return;
+        }
+        let mut parts = Vec::with_capacity(references.len());
+        let mut complete = bindable;
+        for (name, reference) in port.members.iter().zip(references) {
+            let path = &reference.path;
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            // A member binds only as the object of a port this instance
+            // declared; a parameter or a conflicting declaration is not.
+            let object = self
+                .design()
+                .lookup(ctx.scope, name)
+                .filter(|&id| {
+                    let object = self.design().object(id);
+                    object.port.is_some() && !self.design().r#type(object.ty).is_error()
+                })
+                .filter(|_| !self.port_conflicts.contains(&key));
+            let Some(object) = object else {
+                complete = false;
+                continue;
+            };
+            let loc = self.loc(path);
+            let written = path.child_nodes(SELECT).collect::<Vec<_>>();
+            if written.is_empty() {
+                parts.push(self.builder.add_expr(Expr {
+                    kind: ExprKind::Ref(object),
+                    loc,
+                }));
+                continue;
+            }
+            // Every select is read, so each bad one is reported.
+            match self.port_select(ctx, name, object, &written, loc) {
+                Some(select) => parts.push(select),
+                None => complete = false,
+            }
+        }
+        if !complete {
+            return;
+        }
+        let concatenation = self.builder.add_expr(Expr {
+            kind: ExprKind::Concat(parts.into_boxed_slice()),
+            loc: port.loc,
+        });
+        self.builder
+            .bind_port_select(ctx.instance, index, concatenation);
     }
 
     /// Binds the selected part after the instance has declared the whole object.
@@ -648,8 +756,14 @@ impl Elaborator<'_> {
         view: View,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-            self.port_data
-                .insert((ctx.instance, identifier_key(name).to_owned()), view);
+            let key = (ctx.instance, identifier_key(name).to_owned());
+            if let Some(first) = self.port_data.get(&key).map(|first| first.loc) {
+                // The first declaration stays; the port binds nothing.
+                self.duplicate_object(name, view.loc, first);
+                self.port_conflicts.insert(key);
+            } else {
+                self.port_data.insert(key, view);
+            }
         } else {
             self.declare(Object {
                 name: name.to_owned(),
@@ -684,10 +798,27 @@ impl Elaborator<'_> {
         let (net, ty, props) = match (view, data) {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
+            (Some(view), Some(data))
+                if (view.typed && view.net.is_some() && data.net.is_some())
+                    || ((view.net_named || view.net.is_none()) && view.net == data.net) =>
+            {
+                // An explicitly typed net port already declares its object,
+                // even if another declaration specifies a different net kind.
+                // Keep the first declaration for recovery.
+                let (first, second) = if view.loc < data.loc {
+                    (view, &data)
+                } else {
+                    (&data, view)
+                };
+                self.duplicate_object(name, second.loc, first.loc);
+                self.port_conflicts
+                    .insert((ctx.instance, identifier_key(name).to_owned()));
+                (first.net, first.ty, first.props.clone())
+            }
             (Some(view), Some(data)) => {
-                let net = self.agreeing_net(name, keyword, view, &data);
-                let ty = self.agreeing_type(name, keyword, view, &data);
-                (net, ty, data.props.or_else(|| view.props.clone()))
+                self.check_port_net(ctx, name, keyword, view, &data);
+                let ty = self.agreeing_type(ctx, name, keyword, view, &data);
+                (data.net, ty, data.props.or_else(|| view.props.clone()))
             }
             (None, None) => (Some(NetType::Wire), self.scalar(Element::Logic), None),
         };
@@ -697,29 +828,33 @@ impl Elaborator<'_> {
                 !view.net_named && self.directives_at(view.loc.start).default_nettype.is_none()
             })
         {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the port `{name}` requires a net type under `default_nettype none`"),
             );
         }
         if net.is_none() && direction == Some(Direction::Inout) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the inout port `{name}` must be a net"),
             );
         }
         if net.is_some() && direction == Some(Direction::Ref) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the ref port `{name}` must be a variable"),
             );
         }
         if reg == Some(true) && direction == Some(Direction::Input) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the input port `{name}` is declared as a `reg`"),
             );
@@ -736,54 +871,45 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The net type two views agree on. An `output` port declared without
-    /// a net type may be declared a variable in the other declaration; an
-    /// `input` or `inout` port, or a port declared with a net type or with
-    /// `reg`, may not (IEEE 1364-2005 §12.3.3).
-    fn agreeing_net(
-        &mut self,
-        name: &str,
-        keyword: &str,
-        view: &View,
-        data: &View,
-    ) -> Option<NetType> {
-        let variable = view.net.is_none();
-        match data.net {
-            None if variable || keyword == "output" => None,
-            None => {
-                self.error(
-                    Code::Port,
-                    data.loc,
-                    format!("the {keyword} port `{name}` is also declared as a variable"),
-                );
-                None
+    /// Retain the member for name lookup, but prevent concatenation ports
+    /// from binding it in this instance, even if the diagnostic was already
+    /// reported for another instance.
+    fn port_declaration_error(&mut self, ctx: Ctx, name: &str, loc: Loc, message: String) {
+        self.port_conflicts
+            .insert((ctx.instance, identifier_key(name).to_owned()));
+        self.error(Code::Port, loc, message);
+    }
+
+    /// Only an output with an implicit net kind can take its variable
+    /// kind from a separate declaration (IEEE 1364-2005 §12.3.3).
+    fn check_port_net(&mut self, ctx: Ctx, name: &str, keyword: &str, view: &View, data: &View) {
+        let message = match (view.net, data.net) {
+            (Some(_), None) if keyword != "output" || view.net_named => {
+                format!("the {keyword} port `{name}` is also declared as a variable")
             }
-            Some(net) => {
-                if variable {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!("the {keyword} port `{name}` is also declared as a net"),
-                    );
-                } else if view.net_named && view.net != Some(net) {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!(
-                            "the port `{name}` is declared as a `{}` net and as a `{}` net",
-                            view.net.map_or("", NetType::name),
-                            net.name()
-                        ),
-                    );
-                }
-                Some(net)
+            (None, Some(_)) => format!("the {keyword} port `{name}` is also declared as a net"),
+            (Some(port_net), Some(data_net)) if view.net_named && port_net != data_net => {
+                format!(
+                    "the port `{name}` is declared as a `{}` net and as a `{}` net",
+                    port_net.name(),
+                    data_net.name()
+                )
             }
-        }
+            _ => return,
+        };
+        self.port_declaration_error(ctx, name, data.loc, message);
     }
 
     /// The type two views agree on: a range in one declaration and not in
     /// the other is a disagreement, as are two different ranges.
-    fn agreeing_type(&mut self, name: &str, keyword: &str, view: &View, data: &View) -> TypeId {
+    fn agreeing_type(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        keyword: &str,
+        view: &View,
+        data: &View,
+    ) -> TypeId {
         let port_ty = self.design().r#type(view.ty);
         let data_ty = self.design().r#type(data.ty);
         if port_ty.is_error() {
@@ -793,7 +919,9 @@ impl Elaborator<'_> {
             return data.ty;
         }
         let other = format!("its {keyword} declaration");
-        let report = |this: &mut Self, message: String| this.error(Code::Port, data.loc, message);
+        let report = |this: &mut Self, message: String| {
+            this.port_declaration_error(ctx, name, data.loc, message)
+        };
         match (view.ranged, data.ranged) {
             (true, false) => report(
                 self,
@@ -879,6 +1007,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: scan.reg,
                 net_named: scan.net.is_some(),
+                typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
                 props: None,
                 loc,
             };
@@ -907,6 +1036,7 @@ impl Elaborator<'_> {
             signing: scan.signing,
             reg: scan.reg,
             net_named: scan.net.is_some(),
+            typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
             props: None,
             loc,
         }
@@ -964,7 +1094,7 @@ impl Elaborator<'_> {
             .def(def)
             .ports
             .iter()
-            .any(|port| identifier_key(port.object_name()) == key)
+            .any(|port| port.objects().any(|object| identifier_key(object) == key))
     }
 
     /// Reads the tokens of a declaration before its names.
