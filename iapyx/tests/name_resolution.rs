@@ -1916,8 +1916,7 @@ fn an_index_is_compared_with_the_declaration_its_own_instance_reaches() {
 
 #[test]
 fn an_index_reads_the_name_a_named_block_declares() {
-    // `N` is the local parameter of the block, which the plan has no scope
-    // for: the index is not compared.
+    // The local parameter of the block supplies the legal index 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 2; child u[1:0]();\n",
@@ -2085,9 +2084,7 @@ fn an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
         )),
         &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "c.g[1].u[1].z").as_str()],
     );
-    // An index of the loop that reads a name a named block declares is not
-    // compared, as no instance select is: the plan has no scope for the
-    // block, and the value of the name in the scope around it is not its.
+    // The block-local N selects iteration 2, whose array has element 1.
     clean(&resolve(concat!(
         "module child; wire z; endmodule\n",
         "module top; localparam N = 1; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
@@ -19921,4 +19918,635 @@ fn iterator_index_selects_apply_to_the_associative_key() {
         target(&design, expression),
         Target::Member(design.symbols_of(fields)["x"])
     );
+}
+
+// ---- a member read through an instance with type arguments (§6.20.3, §23.6, §8.25)
+
+/// A packed struct with the fields `a` and `b`, and an element with the
+/// parameters `params` in its header, the type parameter `T` among them,
+/// whose value `v` has that type.
+fn typed_leaf(params: &str) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #({params}); T v; endmodule\n"
+    )
+}
+
+/// The member `name` of `s_t` declared at the compilation unit.
+fn field(design: &Design, name: &str) -> Target {
+    let item = design.symbols_of(design.unit())["s_t"];
+    let fields = design.symbol(item).members.unwrap();
+    Target::Member(design.symbols_of(fields)[name])
+}
+
+#[test]
+fn a_member_of_a_value_of_an_instance_is_read_in_the_type_the_instantiation_gives() {
+    // A value of a module is declared against the parameters of the module
+    // (IEEE 1800 §6.20.3), and each instance reads the declaration with the
+    // arguments its own instantiation gives (§23.3.2.1): a hierarchical name
+    // that enters the instance (§23.6) reads a member of the value in the
+    // type the instance gives the type parameter, by position as by name,
+    // through a typedef, through an import, from `$root` and as the left
+    // side of an assignment. Before, the member was read in the default of
+    // the parameter, whatever the instantiation gave.
+    for (params, declaration, read) in [
+        ("type T = int", "leaf #(s_t) u()", "u.v.a"),
+        ("type T = int", "leaf #(.T(s_t)) u()", "u.v.a"),
+        ("type T = int", "leaf #(s_t) u[2]()", "u[1].v.a"),
+        (
+            "type T = int, parameter W = 3",
+            "leaf #(.T(s_t)) u()",
+            "u.v.a",
+        ),
+        (
+            "parameter W = 3, type T = int",
+            "leaf #(2, s_t) u()",
+            "u.v.a",
+        ),
+        ("parameter type T = int", "leaf #(.T(s_t)) u()", "u.v.a"),
+    ] {
+        let program = format!(
+            "{}module top; {declaration}; int y = {read}; endmodule\n",
+            typed_leaf(params)
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, read), field(&design, "a"), "{declaration}");
+    }
+    for declarations in [
+        "typedef struct packed {int a; int b;} s_t; typedef s_t alias_t;\nmodule top; leaf #(alias_t) u(); int y = u.v.a;",
+        "package pk; typedef struct packed {int a; int b;} s_t; endpackage\nimport pk::*;\nmodule top; leaf #(s_t) u(); int y = u.v.a;",
+    ] {
+        let program = format!(
+            "module leaf #(type T = int); T v; endmodule\n{declarations} endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let Target::Member(member) = target(&design, "u.v.a") else {
+            panic!("expected the member `a`");
+        };
+        assert_eq!(design.symbol(member).name, "a");
+    }
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); int y = $root.top.u.v.a;\n  initial begin u.v.a = 1; $display(u.v.b); end endmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "$root.top.u.v.a"), field(&design, "a"));
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    assert_eq!(target(&design, "u.v.b"), field(&design, "b"));
+}
+
+#[test]
+fn each_instance_is_read_with_the_type_arguments_of_its_own_instantiation() {
+    // The type the instantiation gives is read in that instance alone: an
+    // instance given the struct reads its member, and one given `int`, or
+    // one given nothing, reports the member at its name, naming that
+    // instance.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u();\n  leaf #(int) w();\n  leaf d();\n  int x = u.v.a;\n  int y = w.v.a;\n  int z = d.v.a;\nendmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:8:15: error: `v` is a variable and has no member `a` (w.v.a)",
+            "t.sv:9:15: error: `v` is a variable and has no member `a` (d.v.a)",
+        ]
+    );
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    assert_eq!(reference(&design, "w.v.a").target, None);
+    assert_eq!(reference(&design, "d.v.a").target, None);
+}
+
+#[test]
+fn a_type_parameter_is_read_through_the_instance_that_forwards_it() {
+    // A type parameter of the instance may be given a type parameter of the
+    // element that instantiates it: the member is read in the type the
+    // outer instantiation gives that one, in each outer instance, and in its
+    // default where the outer instantiation gives none.
+    let program = |instantiations: &str, read: &str| {
+        format!(
+            "{}module middle #(type U = int); leaf #(U) u(); endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n",
+            typed_leaf("type T = int")
+        )
+    };
+    for (instantiations, read) in [
+        ("middle #(s_t) m();", "m.u.v.a"),
+        ("middle #(s_t) m(); middle n();", "m.u.v.a"),
+        ("middle n(); middle #(.U(s_t)) m();", "m.u.v.a"),
+    ] {
+        let design = resolve(&program(instantiations, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            field(&design, "a"),
+            "{instantiations}"
+        );
+    }
+    for (instantiations, read) in [
+        ("middle m();", "m.u.v.a"),
+        ("middle #(s_t) m(); middle n();", "n.u.v.a"),
+        ("middle #(int) m();", "m.u.v.a"),
+    ] {
+        let program = program(instantiations, read);
+        member_reported(
+            &program,
+            4,
+            read,
+            "a",
+            format!("`v` is a variable and has no member `a` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_member_the_type_the_instance_gives_lacks_is_reported_at_the_member() {
+    // A member the type of the instance lacks is reported as it is for a
+    // value of that type written directly: naming the value, the member and
+    // the hierarchical name. An enum given to the parameter keeps its
+    // methods (§6.19.5) and its names are read by name (§6.19).
+    let program = format!(
+        "{}module top; leaf #(s_t) u(); int y = u.v.c; endmodule\n",
+        typed_leaf("type T = int")
+    );
+    member_reported(
+        &program,
+        3,
+        "u.v.c",
+        "c",
+        "`v` is a variable and has no member `c` (u.v.c)".to_owned(),
+    );
+
+    let enumeration = |member: &str| {
+        format!(
+            "typedef enum {{RED, BLUE}} e_t;\nmodule leaf #(type T = int); T v; endmodule\nmodule top; leaf #(e_t) u(); initial $display(u.v.{member}); endmodule\n"
+        )
+    };
+    member_reported(
+        &enumeration("RED"),
+        3,
+        "u.v.RED",
+        "RED",
+        "`v` is a value of the enum type `e_t` and has no member `RED`: use `RED` from its declaring scope (u.v.RED)".to_owned(),
+    );
+    member_reported(
+        &enumeration("nope()"),
+        3,
+        "u.v.nope()",
+        "nope()",
+        "`v` is a value of the enum type `e_t` and has no member `nope`: the enum declares no literal `nope` (u.v.nope)".to_owned(),
+    );
+    for method in ["name()", "next()", "prev()", "first()", "last()", "num()"] {
+        let design = resolve(&enumeration(method));
+        clean(&design);
+        assert!(
+            matches!(
+                target(&design, &format!("u.v.{}", method.trim_end_matches("()"))),
+                Target::Builtin
+            ),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance(
+) {
+    // A class handle of the instance is a value of the specialization its
+    // declared type names with the arguments of the instance (§8.25): its
+    // members are read there, its methods are called with their named
+    // arguments checked against their formals (§13.5.2.1), a member that is
+    // `local` is reported as read outside the class (§8.18), and a member
+    // the type lacks is reported naming the value.
+    let source = concat!(
+        "class C #(type T = int); T x; local int secret = 1;\n",
+        "  function int f(int i = 0); return i; endfunction endclass\n",
+        "module leaf #(type T = int); C #(T) c; endmodule\n",
+        "module top; leaf #(s_t) u(); initial $display(u.c.x.a, u.c.f(.i(1))); endmodule\n",
+    );
+    let program = format!("typedef struct packed {{int a; int b;}} s_t;\n{source}");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "u.c.x.a"), field(&design, "a"));
+    let Target::Member(method) = target(&design, "u.c.f") else {
+        panic!("expected the method `f` of `C`");
+    };
+    assert_eq!(design.symbol(method).name, "f");
+    error_at(
+        &program.replace("u.c.f(.i(1))", "u.c.f(.nope(1))"),
+        5,
+        "nope",
+        &["argument `nope` is not declared by `f`"],
+    );
+    for (replacement, member, expected) in [
+        (
+            "u.c.x.a, u.c.secret,",
+            "secret",
+            "`secret` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (u.c.secret)",
+        ),
+        (
+            "u.c.x.c,",
+            "c",
+            "`x` is a variable and has no member `c` (u.c.x.c)",
+        ),
+    ] {
+        let program = program.replace("u.c.x.a,", replacement);
+        member_reported(&program, 5, &replacement[..replacement.len() - 1], member, expected.to_owned());
+    }
+    member_reported(
+        &program.replace("leaf #(s_t) u()", "leaf u()"),
+        5,
+        "u.c.x.a",
+        "a",
+        "`x` is a variable and has no member `a` (u.c.x.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_class_declared_in_the_element_is_read_through_its_instance() {
+    // A class declared in the element captures the parameters of the element
+    // (§8.25): a handle of that class in the instance is read with the
+    // arguments of the instance, its properties and the result of its
+    // methods alike, and in their default where the instantiation gives
+    // none.
+    let source = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module leaf #(type T = int);\n",
+        "  class C; T v; function T f(); return v; endfunction endclass\n",
+        "  C c;\n",
+        "endmodule\n",
+        "module top; INSTANCES initial $display(READ); endmodule\n",
+    );
+    let program =
+        |instances: &str, read: &str| source.replace("INSTANCES", instances).replace("READ", read);
+    let typed = |read: &str| program("leaf #(s_t) u();", read);
+    for read in ["u.c.v.a", "u.c.v.b"] {
+        let design = resolve(&typed(read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            field(&design, read.rsplit('.').next().unwrap()),
+            "{read}"
+        );
+    }
+    let call = "u.c.f().a";
+    let design = resolve(&typed(call));
+    clean(&design);
+    assert_eq!(
+        after_call(&typed(call), &design, call),
+        Some(field(&design, "a"))
+    );
+    member_reported(
+        &program("leaf #(s_t) u(); leaf w();", "w.c.v.a"),
+        6,
+        "w.c.v.a",
+        "a",
+        "`v` is a variable and has no member `a` (w.c.v.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_class_given_to_a_type_parameter_is_read_through_the_instance() {
+    // A class the instantiation gives the type parameter is the class of the
+    // value in that instance: its members are read, one that is `local` is
+    // reported (§8.18), and a `new` assigning the value through the instance
+    // calls that class's constructor, which shall be one the place it is
+    // written in may call (§8.7, §8.18).
+    let classes = concat!(
+        "class Open; int x = 1; function new(); endfunction endclass\n",
+        "class Hidden; local int x = 1; local function new(); endfunction endclass\n",
+        "module leaf #(type T = int); T d; endmodule\n",
+    );
+    let program = |argument: &str, statement: &str| {
+        format!("{classes}module top; leaf #({argument}) u(); initial {statement} endmodule\n")
+    };
+    for statement in ["$display(u.d.x);", "u.d = new;"] {
+        let design = resolve(&program("Open", statement));
+        clean(&design);
+    }
+    error_at(
+        &program("Hidden", "u.d = new;"),
+        4,
+        "new",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone, and this `new` is written in module `top` (u.d = new)",
+        ],
+    );
+    member_reported(
+        &program("Hidden", "$display(u.d.x);"),
+        4,
+        "u.d.x",
+        "x",
+        "`x` is `local` in the class `Hidden`, so it is read in that class alone, and this name is written in module `top` (u.d.x)".to_owned(),
+    );
+    let design = resolve(&program("Open", "u.d = new;"));
+    let Target::Symbol(handle) = target(&design, "u.d") else {
+        panic!("expected the handle `d`");
+    };
+    assert_eq!(design.symbol(handle).name, "d");
+}
+
+#[test]
+fn an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instance() {
+    // An aggregate given to the type parameter at the instantiation declares
+    // its members where it is written (§7.2), and a member of the value is
+    // read in it through the instance; an instance given nothing reads the
+    // default.
+    let program = concat!(
+        "module leaf #(type T = int); T v; endmodule\n",
+        "module top; leaf #(struct packed {int a; int b;}) u(); int y = u.v.a;\n",
+        "  leaf w(); int z = w.v.a; endmodule\n",
+    );
+    let design = resolve(program);
+    one_error(
+        &design,
+        &["t.sv:3:25: error: `v` is a variable and has no member `a` (w.v.a)"],
+    );
+    let Target::Member(member) = target(&design, "u.v.a") else {
+        panic!("expected the member `a`");
+    };
+    assert_eq!(design.symbol(member).name, "a");
+}
+
+#[test]
+fn an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way() {
+    // An element of an instance array, an instance a loop generate block
+    // repeats and a generate block of the instance are each entered with
+    // the arguments of the instantiation (§23.6, §27.4). The index of a loop
+    // gives a value parameter another value in each iteration, which does
+    // not change what the type parameter denotes.
+    let program = format!(
+        "{}module top;\n  leaf #(s_t) u[2]();\n  for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) w(); end\n  int a = u[1].v.a;\n  int b = g[0].w.v.a;\n  int c = g[1].w.v.b;\nendmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, name) in [("u[1].v.a", "a"), ("g[0].w.v.a", "a"), ("g[1].w.v.b", "b")] {
+        assert_eq!(target(&design, read), field(&design, name), "{read}");
+    }
+
+    let inside = |declarations: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int);\n  {declarations}\nendmodule\nmodule top; leaf #(s_t) u();\n  READS\nendmodule\n"
+        )
+    };
+    for (declarations, reads) in [
+        (
+            "if (1) begin : g if (1) begin : h T v; end end",
+            vec![("u.g.h.v.a", "a")],
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : g T v; end",
+            vec![("u.g[0].v.a", "a"), ("u.g[1].v.b", "b")],
+        ),
+        (
+            "case (1) 1: begin : g T v; end endcase",
+            vec![("u.g.v.a", "a")],
+        ),
+    ] {
+        let reads_text = reads
+            .iter()
+            .enumerate()
+            .map(|(index, (read, _))| format!("int x{index} = {read};"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let program = inside(declarations).replace("READS", &reads_text);
+        let design = resolve(&program);
+        clean(&design);
+        for (read, name) in reads {
+            assert_eq!(target(&design, read), field(&design, name), "{read}");
+        }
+    }
+    let program = inside("for (genvar i = 0; i < 2; i++) begin : g T v; end")
+        .replace("READS", "int y = u.g[1].v.c;");
+    member_reported(
+        &program,
+        6,
+        "u.g[1].v.c",
+        "c",
+        "`v` is a variable and has no member `c` (u.g[1].v.c)".to_owned(),
+    );
+}
+
+#[test]
+fn an_interface_and_a_program_are_read_through_their_instances_the_same_way() {
+    // An interface and a program are instantiated elements as a module is:
+    // a member of a value of one is read with the type arguments of the
+    // instance.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "interface ib #(type T = int); T v; endinterface\n",
+        "program pg #(type T = int); T v; endprogram\n",
+        "module top; ib #(s_t) i(); pg #(s_t) p(); ib j();\n",
+        "  int x = i.v.a; int y = p.v.a; int z = j.v.a; endmodule\n",
+    );
+    let design = resolve(program);
+    one_error(
+        &design,
+        &["t.sv:5:45: error: `v` is a variable and has no member `a` (j.v.a)"],
+    );
+    for read in ["i.v.a", "p.v.a"] {
+        assert!(matches!(target(&design, read), Target::Member(_)), "{read}");
+    }
+}
+
+#[test]
+fn an_interface_port_is_read_in_the_interface_its_connection_gives_it_in_that_instance() {
+    // A generic interface port has, in each instance of the element that
+    // declares it, the interface its connection gives it there (§25.3.3):
+    // a member of a value of that interface is read with the type arguments
+    // of the interface instance connected in that instance, for a port that
+    // names a modport as for one that does not, and for one forwarded
+    // through a port of the instantiating element; it is reported in the
+    // instance whose connection gives a type that lacks it.
+    let source = |connections: &str| {
+        format!(
+            concat!(
+                "typedef struct packed {{int a; int b;}} s_t;\n",
+                "interface ib #(type T = int); T v; modport m(output v); endinterface\n",
+                "module leaf(ib p); int y = p.v.a; endmodule\n",
+                "module typed(ib.m p); int y = p.v.a; endmodule\n",
+                "module mid(ib q); leaf u(.p(q)); endmodule\n",
+                "module top; {connections}\n",
+                "  typed c(.p(i)); mid m(.q(i)); endmodule\n",
+            ),
+            connections = connections,
+        )
+    };
+    let program = source("ib #(s_t) i(); ib j(); leaf a(.p(i)); leaf b(.p(j));");
+    let design = resolve(&program);
+    one_error(
+        &design,
+        &["`v` is a variable and has no member `a` (p.v.a in the instance `top.b`)"],
+    );
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "p.v.a")
+        .collect();
+    assert_eq!(reads.len(), 2);
+    for read in reads {
+        assert!(read.target.is_some(), "{}", design.render());
+    }
+    let design = resolve(&source("ib i(); leaf a(.p(i)); leaf b(.p(i));"));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert_eq!(
+        rendered,
+        [
+            "t.sv:3:32: error: `v` is a variable and has no member `a` (p.v.a)",
+            "t.sv:4:35: error: `v` is a variable and has no member `a` (p.v.a)",
+        ]
+    );
+}
+
+#[test]
+fn a_member_is_read_through_an_instance_from_the_instances_that_enclose_the_name() {
+    // An upward name reaches the instance through the instances that enclose
+    // the name (§23.8): a sibling module reading the instance reads the
+    // member with the arguments of its instantiation there.
+    let program = format!(
+        "{}module peek; int y = u.v.a; endmodule\nmodule top; leaf #(s_t) u(); peek p(); endmodule\n",
+        typed_leaf("type T = int")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "u.v.a"), field(&design, "a"));
+    let program = program.replace("leaf #(s_t) u();", "leaf u();");
+    member_reported(
+        &program,
+        3,
+        "u.v.a",
+        "a",
+        "`v` is a variable and has no member `a` (u.v.a)".to_owned(),
+    );
+}
+
+#[test]
+fn a_new_assigned_through_an_interface_port_is_checked_for_each_instance_that_runs_it() {
+    // One `new` is executed in every instance of its module (§23.3), and
+    // each gives the type parameter of the interface another class: the
+    // constructor is checked in each (§8.18, §8.25), in either order of the
+    // connections, and by a module instance as by an interface port.
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for tops in [
+        "ib #(Hidden) i(); ib #(Open) j(); leaf a(i); leaf b(j);",
+        "ib #(Open) j(); ib #(Hidden) i(); leaf a(j); leaf b(i);",
+    ] {
+        let program = format!(
+            "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    for tops in [
+        "parent #(Hidden) a(); parent #(Open) b();",
+        "parent #(Open) b(); parent #(Hidden) a();",
+    ] {
+        let program = format!(
+            "{classes}module leaf #(type T = Open); T d; endmodule\nmodule parent #(type U = Open); leaf #(U) u(); initial u.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    // Every instance may construct the class.
+    let program = format!(
+        "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; ib #(Open) i(); ib #(Open) j(); leaf a(i); leaf b(j); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_new_checks_the_field_declaration_selected_in_each_instance() {
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for (declarations, open, hidden, connections, assignment) in [
+        (
+            concat!(
+                "class A; Open d; endclass\nclass B; Hidden d; endclass\n",
+                "module leaf #(type T = A); T v; endmodule\n",
+                "module parent #(type U = A); leaf #(U) u(); initial u.v.d = new; endmodule\n",
+            ),
+            "parent #(A)",
+            "parent #(B)",
+            "",
+            "u.v.d = new",
+        ),
+        (
+            concat!(
+                "interface ia; Open d; endinterface\ninterface ib; Hidden d; endinterface\n",
+                "module leaf(interface p); initial p.d = new; endmodule\n",
+            ),
+            "ia",
+            "ib",
+            "leaf l(a); leaf r(b);",
+            "p.d = new",
+        ),
+    ] {
+        for (first, second) in [(open, hidden), (hidden, open), (open, open)] {
+            let program = format!(
+                "{classes}{declarations}module top; {first} a(); {second} b(); {connections} endmodule\n"
+            );
+            if first == hidden || second == hidden {
+                let line = program
+                    .lines()
+                    .position(|line| line.contains(assignment))
+                    .unwrap()
+                    + 1;
+                one_error_at(
+                    &program,
+                    line,
+                    "new;",
+                    &[
+                        "`new` is `local` in the class `Hidden`".into(),
+                        assignment.into(),
+                    ],
+                );
+            } else {
+                clean(&resolve(&program));
+            }
+        }
+    }
+    // Both fields use a different formal. Only their own override makes
+    // the constructor public; mixing either field with the other bindings
+    // would spuriously check the hidden default.
+    clean(&resolve(&format!(
+        "{classes}class A #(type X=Hidden); X d; endclass\n\
+         class B #(type Y=Hidden); Y d; endclass\n\
+         module leaf #(type T=A); T v; endmodule\n\
+         module parent #(type U=A); leaf #(U) u(); initial u.v.d = new; endmodule\n\
+         module top; parent #(A#(Open)) a(); parent #(B#(Open)) b(); endmodule"
+    )));
+}
+
+#[test]
+fn a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives() {
+    // An index written in D reads D's IDX even when the module declares
+    // the opposite value. Only the selected C specialization grants D
+    // access to its protected member (§8.18, §8.25, §23.6, §27.4).
+    for base in [0, 1] {
+        for index in [0, 1] {
+            for select in [index.to_string(), "IDX".into(), "IDX + 0".into()] {
+                let outer = 1 - index;
+                let program = format!(
+                    "module leaf #(type T = int); T v; endmodule\nmodule top; localparam int IDX = {outer};\n  class C #(int P); protected int x; endclass\n  class D extends C#({base});\n    localparam int IDX = {index};\n    function int f(); return $root.top.g[{select}].u.v.x; endfunction\n  endclass\n  for (genvar i=0; i<2; i++) begin : g\n    leaf #(C#(i)) u();\n  end\n  D d; initial $display(d.f());\nendmodule\n"
+                );
+                if base == index {
+                    clean(&resolve(&program));
+                } else {
+                    one_error_at(
+                        &program,
+                        6,
+                        "x;",
+                        &["this access selects a different specialization".into()],
+                    );
+                }
+            }
+        }
+    }
 }

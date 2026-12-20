@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 mod specialization;
+use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
 pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
-use specialization::{HandlePath, MemberPrefix};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -7256,101 +7256,106 @@ impl Builder {
         if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
             return;
         }
-        // What the handle's type gives the parameters the member's type is
-        // declared against.
-        let mut arguments = ClassBindings::new();
-        let declared = match context.kind() {
-            DECL_ITEM => context
-                .child_node(NAME)
-                .and_then(|name| path::identifier(&name))
-                .and_then(|name| self.scopes[scope].symbols.get(&name).copied()),
-            _ => {
-                // The walk has read the left side before this check.
-                let path = context
-                    .child_node(LVALUE)
-                    .and_then(|lvalue| lvalue.child_node(PATH_EXPR));
-                let target = path.as_ref().and_then(|path| {
-                    self.references
-                        .iter()
-                        .rev()
-                        .find(|reference| reference.node == *path)?
-                        .target
-                });
-                arguments = path
-                    .as_ref()
-                    .and_then(|path| {
-                        path::parse(path)
-                            .segments
-                            .last()
-                            .map(|s| Use::at(file, &s.node))
-                    })
-                    .and_then(|at| self.member_bindings.get(&at).cloned())
-                    .unwrap_or_default();
-                match target {
-                    Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
-                    _ => None,
+        let read_in = self.enclosing_classes(scope, file, &allocated);
+        let mut deferred = Vec::new();
+        let mut hidden = BTreeSet::new();
+        for (declared, bindings) in self.new_targets(scope, file, context) {
+            let Some(reference) = self.named_types.get(&declared) else {
+                continue;
+            };
+            // A type parameter of the enclosing class is known only once
+            // the specializations used by the design are known (§8.25).
+            let reader = if self
+                .type_parameters_read(reference, &bindings, scope, 0)
+                .is_empty()
+            {
+                let Some((class, qualifier, _)) = self.hidden_constructor_of(declared, &bindings)
+                else {
+                    continue;
+                };
+                let Some(&reader) = read_in.iter().find(|&&reader| {
+                    reader == class
+                        || (qualifier == "protected" && self.derives_from(reader, class))
+                }) else {
+                    hidden.insert((class, qualifier));
+                    continue;
+                };
+                if !self.in_generic_class(self.elements[class].scope) {
+                    continue;
                 }
-            }
-        };
-        let Some(reference) = declared
-            .and_then(|symbol| self.named_types.get(&symbol))
-            .cloned()
-        else {
-            return;
-        };
-        // The class constructed depends on what a type parameter of the
-        // generic class is given (§8.25): the check waits for the
-        // specializations the design uses.
-        if !self
-            .type_parameters_read(&reference, &arguments, scope, 0)
-            .is_empty()
-        {
+                // The reader may hold the constructor for one specialization only.
+                self.elements[reader].scope
+            } else {
+                scope
+            };
+            deferred.push(ConstructorTarget {
+                declared,
+                bindings,
+                reader,
+            });
+        }
+        for (class, qualifier) in hidden {
+            self.error(
+                file,
+                new.text_range(),
+                self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
+            );
+        }
+        if !deferred.is_empty() {
             self.dependent_news.insert(
                 Use::at(file, &allocated),
                 DependentNew {
                     range: new.text_range(),
                     scope,
                     file,
-                    allocated: allocated.clone(),
-                    declared: declared.expect("a declaration names the type"),
+                    allocated,
+                    targets: deferred,
                     text: Self::context_text(context),
                 },
             );
-            return;
         }
-        let Some((class, constructor, qualifier, given)) =
-            declared.and_then(|symbol| self.hidden_constructor_of(symbol, &arguments))
-        else {
-            return;
-        };
-        let read_in = self.enclosing_classes(scope, file, &allocated);
-        if let Some(receiver) = read_in.iter().copied().find(|&written| {
-            written == class || (qualifier == "protected" && self.derives_from(written, class))
-        }) {
-            // The class that reads the constructor may hold it for one
-            // specialization of a parameterized class and not another
-            // (§8.18, §8.25): the specialization built is compared with the
-            // reader's once the receivers are known.
-            if self.in_generic_class(self.elements[class].scope) {
-                self.scoped_members.insert(
-                    Use::at(file, &allocated),
-                    ScopedMember {
-                        range: new.text_range(),
-                        receiver,
-                        qualifier: MemberPrefix::Class(class, given),
-                        visibility: Some(qualifier),
-                        symbol: constructor,
-                        path: "new".to_owned(),
-                    },
-                );
+    }
+
+    /// A declaration initializer has one target. An assignment path can
+    /// reach a distinct declaration or specialization in each instance (§23.6).
+    fn new_targets(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        context: &SyntaxNode,
+    ) -> Vec<(SymbolId, ClassBindings)> {
+        let declared = if context.kind() == DECL_ITEM {
+            context
+                .child_node(NAME)
+                .and_then(|name| path::identifier(&name))
+                .and_then(|name| self.scopes[scope].symbols.get(&name).copied())
+        } else {
+            let Some(path) = context
+                .child_node(LVALUE)
+                .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+            else {
+                return Vec::new();
+            };
+            if let Some(targets) = path::parse(&path)
+                .segments
+                .last()
+                .and_then(|last| self.member_bindings.get(&Use::at(file, &last.node)))
+            {
+                return targets.clone();
             }
-            return;
-        }
-        self.error(
-            file,
-            new.text_range(),
-            self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
-        );
+            self.references
+                .iter()
+                .rev()
+                .find(|reference| reference.node == path)
+                .and_then(|reference| match reference.target {
+                    Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
+                    _ => None,
+                })
+        };
+        declared
+            .into_iter()
+            .map(|symbol| (symbol, Vec::new()))
+            .collect()
     }
 
     /// The declaration or the assignment a `new` is written in, on one line.
@@ -7365,7 +7370,7 @@ impl Builder {
     }
 
     /// The class whose object a `new` in the context of the declared type
-    /// of `symbol` constructs, its constructor, the access qualifier of
+    /// of `symbol` constructs, the access qualifier of
     /// that constructor and what the type parameters of the class denote
     /// there, read against `arguments` (§8.7, §8.25). `None` when no class
     /// is named, or its constructor is not declared `local` or `protected`.
@@ -7373,7 +7378,7 @@ impl Builder {
         &self,
         symbol: SymbolId,
         arguments: &ClassBindings,
-    ) -> Option<(ElementId, SymbolId, &'static str, ClassBindings)> {
+    ) -> Option<(ElementId, &'static str, ClassBindings)> {
         let reference = self.named_types.get(&symbol)?;
         let (members, given) = self.denoted(reference, arguments)?;
         if self.scopes[members].kind != ScopeKind::Class {
@@ -7382,7 +7387,7 @@ impl Builder {
         let class = self.scopes[members].element?;
         let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
         let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
-        Some((class, constructor, qualifier, given))
+        Some((class, qualifier, given))
     }
 
     /// The diagnostic of a `new` written outside the classes that may call
@@ -9852,21 +9857,21 @@ impl Builder {
                 scope_arguments.clone()
             } else if matches!(stepped, Some(Cursor::Member(_))) {
                 self.type_bindings(&current, &bindings)
+            } else if matches!(stepped, Some(Cursor::Symbol(_))) {
+                // A value of an instance the name entered is declared
+                // against the parameters of its element, read with the
+                // arguments of that instance (§6.20.3, §23.6).
+                self.entered_bindings(
+                    &current,
+                    ReadIn {
+                        iterations: &iterations,
+                        ..read_in
+                    },
+                )
             } else {
                 Vec::new()
             };
             cursor = stepped;
-        }
-        // A member read through a handle is declared against what the
-        // handle's type gives the class's parameters (§8.25): a `new` that
-        // assigns it constructs the class that specialization names.
-        if let (Some(Cursor::Member(_)), Some(last)) = (&cursor, parsed.segments.last()) {
-            if bindings.is_empty() {
-                self.member_bindings.remove(&Use::at(file, &last.node));
-            } else {
-                self.member_bindings
-                    .insert(Use::at(file, &last.node), bindings.clone());
-            }
         }
         // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
@@ -9878,6 +9883,24 @@ impl Builder {
                 let (range, message) = problem.diagnostic(last);
                 self.error(file, range, message);
                 return Resolved::single(None, last_instance);
+            }
+        }
+        // A member read through a handle is declared against what the
+        // handle's type gives the class's parameters (§8.25): a `new` that
+        // assigns it constructs the class that specialization names. A value
+        // of an instance is declared against the type arguments of that
+        // instance (§6.20.3), which a `new` assigning it constructs the
+        // same way.
+        if let (None, Some(Cursor::Member(symbol) | Cursor::Symbol(symbol)), Some(last)) =
+            (&self.wildcard_uses, &cursor, parsed.segments.last())
+        {
+            let seen = self
+                .member_bindings
+                .entry(Use::at(file, &last.node))
+                .or_default();
+            let target = (*symbol, bindings.clone());
+            if !seen.contains(&target) {
+                seen.push(target);
             }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
@@ -10410,10 +10433,11 @@ impl Builder {
             }
             _ => return None,
         };
-        for &site in read_in.sites {
+        let (written, sites) = self.select_sites(read_in);
+        for &site in sites {
             let declared = self.declared_in(plan, &selected, site);
             let mut failure = None;
-            for reference in self.plan_scopes_in(plan, site, read_in.scope) {
+            for reference in self.plan_scopes_in(plan, site, written) {
                 let declared = self.in_iterations(plan, &declared, site, reference, read_in);
                 let legal = self.legal_values(
                     plan,
@@ -10429,12 +10453,8 @@ impl Builder {
                     let Some(index) = ast::exprs(select).next() else {
                         continue;
                     };
-                    // A name the index reads that a named block or a
-                    // subprogram declares is no name of the plan.
-                    if self.declared_locally(read_in.scope, &index) {
-                        continue;
-                    }
-                    let Some(value) = plan.constant(reference, &index) else {
+                    let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                    else {
                         continue;
                     };
                     if values.contains(value) {
@@ -10468,29 +10488,6 @@ impl Builder {
             }
         }
         None
-    }
-
-    /// Whether the expression `index` reads a name that a block or a
-    /// subprogram around `scope` declares: the plan has no scope for it, so
-    /// the value it would give is that of an outer name.
-    fn declared_locally(&self, scope: ScopeId, index: &SyntaxNode) -> bool {
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            if !matches!(
-                self.scopes[id].kind,
-                ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
-            ) {
-                break;
-            }
-            if index
-                .descendant_tokens()
-                .any(|token| self.scopes[id].symbols.contains_key(token.text()))
-            {
-                return true;
-            }
-            current = self.scopes[id].parent;
-        }
-        false
     }
 
     /// The plan scopes that elaborate the declaration in the instance the
@@ -10541,15 +10538,10 @@ impl Builder {
         // The plan scope of the iteration the path has selected so far.
         let mut reached = None;
         for iteration in read_in.iterations {
-            // A name the index reads that a named block or a subprogram
-            // declares is no name of the plan, as in `outside`.
-            let Some(index) = ast::exprs(&iteration.index).next() else {
-                return declared.to_vec();
-            };
-            if self.declared_locally(read_in.scope, &index) {
-                return declared.to_vec();
-            }
-            let Some(value) = plan.constant(reference, &index) else {
+            let Some(value) = ast::exprs(&iteration.index)
+                .next()
+                .and_then(|index| self.select_index(plan, reference, read_in.scope, &index))
+            else {
                 return declared.to_vec();
             };
             let mut blocks =
@@ -12832,6 +12824,10 @@ impl Builder {
                     modport,
                     instance,
                 } = binding;
+                if let Some(connected) = instance {
+                    self.port_instances
+                        .insert((port, site), (connected, interface));
+                }
                 let interface_name = self.elements[interface].name.clone();
                 let body = self.elements[interface].scope;
                 let declaration = match &modport {
