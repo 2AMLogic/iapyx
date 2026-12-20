@@ -7151,6 +7151,7 @@ module top;
   initial begin
     a = 4'b1010; b = 4'b0110; en = 1;
     #1 $display("%m y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b z=%b", y1, y2, y3, y4, y5, y6, y7, z);
+    $display("y4[0]=%b y4[3]=%b", y4[0], y4[3]);
   end
 endmodule"#;
     let parsed = Language::Verilog2005.parse(program);
@@ -7161,7 +7162,7 @@ endmodule"#;
     // `top y1=1010 y2=0010 y3=0101 y4=1010 y5=1111 y6=1010 y7=1010
     // z=10011010`: the element of the left bound as written takes the most
     // significant bit of each actual, and the most significant bit of
-    // `[0:3] y4` is `y4[3]`.
+    // `[0:3] y4` is `y4[0]`.
     assert_eq!(connections_of(&found, "top.b1[3]"), ["y1[3]", "a[3]"]);
     assert_eq!(connections_of(&found, "top.b1[0]"), ["y1[0]", "a[0]"]);
     assert_eq!(
@@ -7174,7 +7175,8 @@ endmodule"#;
     );
     assert_eq!(connections_of(&found, "top.n1[0]"), ["y3[3]", "a[3]"]);
     assert_eq!(connections_of(&found, "top.n1[3]"), ["y3[0]", "a[0]"]);
-    assert_eq!(connections_of(&found, "top.b2[0]"), ["y4[3]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.b2[0]"), ["y4[0]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.b2[3]"), ["y4[3]", "a[0]"]);
     assert_eq!(connections_of(&found, "top.b3[4]"), ["y6[4]", "a[3]"]);
     assert_eq!(connections_of(&found, "top.b3[1]"), ["y6[1]", "a[0]"]);
     assert_eq!(connections_of(&found, "top.b4[2]"), ["y5[2]", "en"]);
@@ -7203,9 +7205,68 @@ endmodule"#;
         .unwrap_or_else(|error| panic!("{simulator} {version} reads an instance array: {error}"));
         assert_eq!(
             lines(&printed),
-            ["top y1=1010 y2=0010 y3=0101 y4=1010 y5=1111 y6=1010 y7=1010 z=10011010"],
+            [
+                "top y1=1010 y2=0010 y3=0101 y4=1010 y5=1111 y6=1010 y7=1010 z=10011010",
+                "y4[0]=1 y4[3]=0",
+            ],
             "{simulator} {version} binds an instance array otherwise; make the record in \
              docs/elaboration-coverage.md again"
+        );
+    }
+}
+
+/// Probe individual module inputs and ascending vector indices, so a
+/// reversed binding cannot pass by printing a whole vector alone.
+#[test]
+fn instance_arrays_preserve_declared_bit_order_at_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-bit-order");
+    let program = r#"module leaf(input a); initial #1 $display("%m a=%b", a); endmodule
+module pair(input [1:0] a, output [1:0] y);
+  assign y = a;
+  initial #1 $display("%m a=%b", a);
+endmodule
+module top;
+  reg [1:0] a;
+  reg [2:7] asc;
+  wire [1:0] y;
+  wire [2:7] z;
+  leaf u[2](a);
+  buf b[2](y, a);
+  pair p[1:0](asc[3:6], z[3:6]);
+  initial begin
+    a = 2'b10; asc = 6'b010110;
+    #1 $display("y=%b z[3]=%b z[6]=%b", y, z[3], z[6]);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connections_of(&found, "top.u[0]"), ["a[1]"]);
+    assert_eq!(connections_of(&found, "top.u[1]"), ["a[0]"]);
+    assert_eq!(connections_of(&found, "top.b[0]"), ["y[1]", "a[1]"]);
+    assert_eq!(connections_of(&found, "top.b[1]"), ["y[0]", "a[0]"]);
+    assert_eq!(connections_of(&found, "top.p[1]"), ["asc[3:4]", "z[3:4]"]);
+    assert_eq!(connections_of(&found, "top.p[0]"), ["asc[5:6]", "z[5:6]"]);
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&source, work.path(), 0),
+            _ => run_verilator(&source, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            [
+                "top.p[0] a=11",
+                "top.p[1] a=10",
+                "top.u[0] a=1",
+                "top.u[1] a=0",
+                "y=10 z[3]=1 z[6]=1",
+            ],
+            "{simulator} {version}"
         );
     }
 }

@@ -292,8 +292,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   port, to every element whole, or as wide as the port times the elements,
   split between them: the element of the left bound as written takes the
   most significant bits, whichever bound is the larger and whichever way
-  the actual is declared, be it a name, a select of a name, a
-  concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
+  the actual is declared. The declared right bound of a packed vector
+  is its least significant bit; a size-only instance array `[N]` has
+  the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
+  a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
   §28.3.6, numbered as Verilator 5.054 cites them). The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
   another width is an error at the connection, reported once for the
@@ -302,9 +304,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   width 4 or 1.` and Verilator 5.054 with `requires 1 or 4 bits`. An
   operator expression or a call as the actual is read by both references
   and reported here as not elaborated yet: the bits a process expression
-  holds are not known until it is typed. An array of several dimensions is
-  a syntax error read as Verilog-2005, as Icarus Verilog 13.0 refuses it
-  under `-g2005`, and is reported as not supported read as IEEE 1800.
+  holds are not known until it is typed. Selects of unpacked array words
+  or multidimensional packed values, and part selects with reversed or
+  out-of-range bounds, are reported and left unconnected. An array of
+  several dimensions is a syntax error read as Verilog-2005, as Icarus
+  Verilog 13.0 refuses it under `-g2005`, and is reported as not supported
+  read as IEEE 1800.
 - **Type parameters.** A type parameter's value is a data type (IEEE 1800
   §6.20.3): the default of its declaration, a data type written in an
   override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another

@@ -2069,7 +2069,7 @@ impl Builder {
                 Some(size) if size > 0 => Some(Extent {
                     low: 0,
                     high: size - 1,
-                    left: size - 1,
+                    left: 0,
                 }),
                 Some(_) => {
                     self.report(

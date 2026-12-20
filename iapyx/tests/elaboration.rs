@@ -2394,11 +2394,11 @@ fn gate_arrays_bind_their_terminals_by_bit() {
     assert_eq!(connected(&found, "top.a1[3]"), ["y2[3]", "a[3]", "b[0]"]);
     assert_eq!(connected(&found, "top.a1[0]"), ["y2[0]", "a[0]", "b[3]"]);
     // `n1[0]` is the left bound of `[0:3]`: it takes the most significant
-    // bit, and the most significant bit of `[0:3] y3` is `y3[3]`.
+    // bit of each descending vector. For ascending `y4`, that bit is `y4[0]`.
     assert_eq!(connected(&found, "top.n1[0]"), ["y3[3]", "a[3]"]);
     assert_eq!(connected(&found, "top.n1[3]"), ["y3[0]", "a[0]"]);
-    assert_eq!(connected(&found, "top.b2[0]"), ["y4[3]", "a[3]"]);
-    assert_eq!(connected(&found, "top.b2[3]"), ["y4[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b2[0]"), ["y4[0]", "a[3]"]);
+    assert_eq!(connected(&found, "top.b2[3]"), ["y4[3]", "a[0]"]);
     assert_eq!(connected(&found, "top.b3[4]"), ["y6[4]", "a[3]"]);
     assert_eq!(connected(&found, "top.b3[2]"), ["y6[2]", "a[1]"]);
     assert_eq!(connected(&found, "top.b3[1]"), ["y6[1]", "a[0]"]);
@@ -2480,7 +2480,7 @@ fn instance_arrays_bind_their_ports_by_bit() {
     assert_eq!(connected(&found, "top.p[1]"), ["a[3:2]", "y[3:2]"]);
     assert_eq!(connected(&found, "top.p[0]"), ["a[1:0]", "y[1:0]"]);
     assert_eq!(connected(&found, "top.q[0]"), ["a", "y"]);
-    // An array written as a size, `[2]`, is `[1:0]` (IEEE 1800 §7.4.2), and
+    // An array written as a size, `[2]`, is `[0:1]` (IEEE 1800 §7.4.2), and
     // binds as one does.
     let found = systemverilog(concat!(
         "module top; wire [1:0] a, y;\n",
@@ -2489,10 +2489,87 @@ fn instance_arrays_bind_their_ports_by_bit() {
         "module leaf(input a, output y); assign y = ~a; endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert_eq!(connected(&found, "top.u[1]"), ["a[1]", "y[1]"]);
-    assert_eq!(connected(&found, "top.u[0]"), ["a[0]", "y[0]"]);
-    assert_eq!(connected(&found, "top.b[1]"), ["y[1]", "a[1]"]);
-    assert_eq!(connected(&found, "top.b[0]"), ["y[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.u[1]"), ["a[0]", "y[0]"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["a[1]", "y[1]"]);
+    assert_eq!(connected(&found, "top.b[1]"), ["y[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["y[1]", "a[1]"]);
+}
+
+#[test]
+fn instance_arrays_preserve_the_direction_of_packed_slices() {
+    let found = systemverilog(concat!(
+        "module pair(input [1:0] a, output [1:0] y); assign y = a; endmodule\n",
+        "module top;\n",
+        "  wire [2:7] a, y, z, w;\n",
+        "  wire [7:2] d;\n",
+        "  pair u[1:0] (a[3:6], y[3:6]);\n",
+        "  pair v[0:1] (a[3 +: 4], z[6 -: 4]);\n",
+        "  pair x[1:0] (d[3 +: 4], w[3:6]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, input, output) in [
+        ("top.u[1]", "a[3:4]", "y[3:4]"),
+        ("top.u[0]", "a[5:6]", "y[5:6]"),
+        ("top.v[0]", "a[3:4]", "z[3:4]"),
+        ("top.v[1]", "a[5:6]", "z[5:6]"),
+        ("top.x[1]", "d[6:5]", "w[3:4]"),
+        ("top.x[0]", "d[4:3]", "w[5:6]"),
+    ] {
+        assert_eq!(connected(&found, path), [input, output], "{path}");
+    }
+}
+
+#[test]
+fn instance_arrays_report_selects_they_cannot_split() {
+    let found = systemverilog(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top;\n",
+        "  reg [1:0] words[0:1];\n",
+        "  logic [1:0][1:0] packed_words;\n",
+        "  reg [3:0] a;\n",
+        "  wire [2:0] y;\n",
+        "  leaf word[1:0](words[0]);\n",
+        "  leaf packed_word[1:0](packed_words[0]);\n",
+        "  leaf outside[2:0](a[1:-1]);\n",
+        "  leaf reversed[3:0](a[0:3]);\n",
+        "  buf g[2:0](y, a[1 -: 3]);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 5, "{}", found.render());
+    for (error, actual) in errors.iter().zip([
+        "words[0]",
+        "packed_words[0]",
+        "a[1:-1]",
+        "a[0:3]",
+        "a[1 -: 3]",
+    ]) {
+        assert!(
+            error.contains(actual) && error.contains("not elaborated yet"),
+            "{error}"
+        );
+    }
+    assert!(!found.design.is_complete());
+    for (name, count) in [
+        ("word", 2),
+        ("packed_word", 2),
+        ("outside", 3),
+        ("reversed", 4),
+    ] {
+        for index in 0..count {
+            assert_eq!(
+                connected(&found, &format!("top.{name}[{index}]")),
+                ["<unconnected>"]
+            );
+        }
+    }
+    for index in 0..3 {
+        assert_eq!(
+            connected(&found, &format!("top.g[{index}]")),
+            [format!("y[{index}]"), "<unconnected>".to_owned()]
+        );
+    }
 }
 
 #[test]

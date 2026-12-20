@@ -92,17 +92,28 @@ impl Elaborator<'_> {
                     .then_some(ty.width())
                     .flatten()
             }
-            ExprKind::Select { select, .. } => match select {
-                Select::Bit(_) => Some(1),
-                Select::Part { left, right } => {
-                    let left = self.design_constant(*left)?;
-                    let right = self.design_constant(*right)?;
-                    Some(u64::try_from(left.abs_diff(right) + 1).ok()?)
+            ExprKind::Select { base, select } => {
+                // Only a single packed bit vector has one bit at each index.
+                // An array word or a select of a multidimensional value needs
+                // the remaining dimensions to determine its width.
+                let ExprKind::Ref(object) = design.expr(*base).kind else {
+                    return None;
+                };
+                self.bit_range(object)?;
+                match select {
+                    Select::Bit(_) => Some(1),
+                    Select::Up { base, width } | Select::Down { base, width }
+                        if self.design_constant(*base).is_none() =>
+                    {
+                        // A variable base can still be used when the port
+                        // takes the entire indexed part select.
+                        u64::try_from(self.design_constant(*width)?)
+                            .ok()
+                            .filter(|width| *width > 0)
+                    }
+                    _ => self.select_offset(object, select).map(|(_, width)| width),
                 }
-                Select::Up { width, .. } | Select::Down { width, .. } => {
-                    u64::try_from(self.design_constant(*width)?).ok()
-                }
-            },
+            }
             ExprKind::Concat(parts) => parts.iter().try_fold(0u64, |width, part| {
                 width.checked_add(self.connection_width(*part)?)
             }),
@@ -165,8 +176,16 @@ impl Elaborator<'_> {
                 let ExprKind::Ref(object) = self.design().expr(base).kind else {
                     return None;
                 };
-                let (select_low, _) = self.select_offset(object, &select)?;
-                self.vector_part(object, base, select_low + low, width, loc)
+                // A complete select already names the share, even if its
+                // index is a process expression.
+                if low == 0 && self.connection_width(actual) == Some(width) {
+                    return Some(actual);
+                }
+                let (select_low, select_width) = self.select_offset(object, &select)?;
+                if low.checked_add(width)? > select_width {
+                    return None;
+                }
+                self.vector_part(object, base, select_low.checked_add(low)?, width, loc)
             }
             ExprKind::Concat(parts) => self.parts_share(&parts, low, width, loc),
             ExprKind::Replicate { parts, .. } => {
@@ -241,23 +260,28 @@ impl Elaborator<'_> {
 
     /// Where a select of `object` starts, in bits above the object's least
     /// significant bit, and how many it takes; `None` for a select whose
-    /// operands are not known integers or an object of several packed
-    /// dimensions or of an unpacked array.
+    /// operands are not known integers, whose bounds are outside the
+    /// declaration or in the wrong direction, or whose object is not a
+    /// single packed bit vector.
     fn select_offset(&self, object: ObjectId, select: &Select) -> Option<(u64, u64)> {
         let range = self.bit_range(object)?;
-        // The least significant bit is the smaller of the two bounds,
-        // whichever of them is written on the left.
-        let lsb = i128::from(*range.range().start());
-        // Where a declared index stands above the least significant bit.
-        let above = |index: i128| -> u64 { u64::try_from(index - lsb).unwrap_or(u64::MAX) };
+        // The declared right bound is the least significant bit. Reject
+        // out-of-range indices before converting them to unsigned offsets;
+        // otherwise a slice could silently name unrelated bits.
+        let above = |index: i128| -> Option<u64> {
+            let index = i64::try_from(index).ok()?;
+            range
+                .range()
+                .contains(&index)
+                .then_some(index.abs_diff(range.right))
+        };
         match select {
-            Select::Bit(index) => Some((above(self.design_constant(*index)?), 1)),
+            Select::Bit(index) => Some((above(self.design_constant(*index)?)?, 1)),
             Select::Part { left, right } => {
-                let (left, right) = (
-                    above(self.design_constant(*left)?),
-                    above(self.design_constant(*right)?),
-                );
-                Some((left.min(right), left.abs_diff(right) + 1))
+                let left = above(self.design_constant(*left)?)?;
+                let right = above(self.design_constant(*right)?)?;
+                // A part select must run in the declaration's direction.
+                Some((right, left.checked_sub(right)?.checked_add(1)?))
             }
             Select::Up { base, width } | Select::Down { base, width } => {
                 let (base, width) = (self.design_constant(*base)?, self.design_constant(*width)?);
@@ -267,7 +291,7 @@ impl Elaborator<'_> {
                 } else {
                     base.checked_sub(i128::from(width - 1))?
                 };
-                let (near, far) = (above(base), above(far));
+                let (near, far) = (above(base)?, above(far)?);
                 Some((near.min(far), width))
             }
         }
@@ -283,10 +307,15 @@ impl Elaborator<'_> {
             return None;
         }
         let bits = ty.width()?;
-        ty.packed.first().copied().or_else(|| match ty.element {
+        if let Some(range) = ty.packed.first() {
+            // A packed array of atoms may still have multiple bits per
+            // index, even when it has only one explicit dimension.
+            return (range.size() == u128::from(bits)).then_some(*range);
+        }
+        match ty.element {
             Element::Logic | Element::Bit => Some(Dim::new(0, 0)),
-            _ => Some(Dim::new(i64::try_from(bits - 1).ok()?, 0)),
-        })
+            _ => Some(Dim::new(i64::try_from(bits.checked_sub(1)?).ok()?, 0)),
+        }
     }
 
     /// The `width` bits of the net or the variable `object`, written as
@@ -311,18 +340,24 @@ impl Elaborator<'_> {
         if width == 0 || low.checked_add(width)? > bits {
             return None;
         }
-        // Where a bit above the least significant one stands in the
-        // declaration: the smaller bound is the least significant bit.
-        let index = |above: u64| -> i64 {
-            let above = i64::try_from(above).unwrap_or(i64::MAX);
-            range.range().start().saturating_add(above)
+        // Step from the declared right bound towards the left, preserving
+        // the declaration's direction even for a multi-bit share.
+        let index = |above: u64| -> Option<i64> {
+            let right = i128::from(range.right);
+            let above = i128::from(above);
+            i64::try_from(if range.is_ascending() {
+                right - above
+            } else {
+                right + above
+            })
+            .ok()
         };
         let select = if width == 1 {
-            Select::Bit(self.index_expr(index(low), loc))
+            Select::Bit(self.index_expr(index(low)?, loc))
         } else {
             Select::Part {
-                left: self.index_expr(index(low + width - 1), loc),
-                right: self.index_expr(index(low), loc),
+                left: self.index_expr(index(low + width - 1)?, loc),
+                right: self.index_expr(index(low)?, loc),
             }
         };
         Some(self.builder.add_expr(Expr {
