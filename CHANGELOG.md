@@ -11,6 +11,10 @@ The entry format and the release steps are in
 
 ### Added
 
+- Module and gate arrays accept packed string literals on their inputs. Each
+  element receives the whole literal or its share of the bits according to
+  the port width.
+
 - `iapyx-value`, the four-state value library: two-plane vectors, the IEEE
   1364 and 1800 expression operators, net strength resolution and a two-state
   fast path, with differential tests against the pinned references.

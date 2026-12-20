@@ -277,6 +277,23 @@ impl Elaborator<'_> {
         Some(expr)
     }
 
+    /// Validate an output or inout before distributing it across an array.
+    /// Single instances retain the written expression for error recovery.
+    fn driven_actual(&mut self, ctx: Ctx, expr: ExprId, port_name: Option<&str>) -> Option<ExprId> {
+        if self.check_writable_target(expr) {
+            if self.is_lvalue(expr) {
+                return Some(expr);
+            }
+            let text = self.design().expr_text(expr);
+            let message = match port_name {
+                Some(name) => format!("`{text}` cannot take the value of the port `{name}`"),
+                None => format!("`{text}` cannot take the output of the gate"),
+            };
+            self.error(Code::Connection, self.design().expr(expr).loc, message);
+        }
+        (!ctx.array_actual).then_some(expr)
+    }
+
     /// The terminals of an instance of a user-defined primitive, in
     /// order, as they are written.
     fn terminals(&mut self, ctx: Ctx, instance: &ast::Instance) -> Vec<Connection> {
@@ -424,20 +441,11 @@ impl Elaborator<'_> {
                 }
                 None => None,
             };
-            if let Some(expr) = expr {
-                if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
-                    let name = ports[index].name.clone();
-                    let text = self.design().expr_text(expr);
-                    let at = self.design().expr(expr).loc;
-                    self.error(
-                        Code::Connection,
-                        at,
-                        format!("`{text}` cannot take the value of the port `{name}`"),
-                    );
-                }
-            }
-            found[index] = expr;
             located[index] = Some(loc);
+            found[index] = match expr {
+                Some(expr) if driven => self.driven_actual(ctx, expr, Some(&ports[index].name)),
+                _ => expr,
+            };
         }
         if let Some(loc) = star {
             for (index, port) in ports.iter().enumerate() {
@@ -449,10 +457,11 @@ impl Elaborator<'_> {
                         kind: ExprKind::Ref(object),
                         loc,
                     });
-                    if port.direction.is_some_and(Direction::is_driven) {
-                        self.check_writable_target(expr);
-                    }
-                    found[index] = Some(expr);
+                    found[index] = if port.direction.is_some_and(Direction::is_driven) {
+                        self.driven_actual(ctx, expr, Some(&port.name))
+                    } else {
+                        Some(expr)
+                    };
                     located[index] = Some(loc);
                 }
             }
@@ -714,15 +723,11 @@ impl Elaborator<'_> {
             "requires positional terminals"
         } else if let Some(written) = connection.expr() {
             let expr = self.connection_expr(ctx, &written, driven)?;
-            if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
-                let text = self.design().expr_text(expr);
-                self.error(
-                    Code::Connection,
-                    self.design().expr(expr).loc,
-                    format!("`{text}` cannot take the output of the gate"),
-                );
-            }
-            return Some(expr);
+            return if driven {
+                self.driven_actual(ctx, expr, None)
+            } else {
+                Some(expr)
+            };
         } else {
             "requires an expression for each terminal"
         };

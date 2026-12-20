@@ -240,9 +240,7 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the program, Icarus Verilog 13.0 holds that character for `\d` and `\q`,
   and the two disagree on `\x` and `\r`
   ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
-  Expression elaboration also reports a string holding a null character
-  written as an octal `\0`; the plan, the typing layer and both references
-  accept it.
+  A packed literal keeps embedded zero bytes, including octal `\0`.
 - **Selects of a constant.** An out-of-range bit-select or one with an
   `x` or `z` in its index reads `0` for a two-state constant and `x` for
   a four-state constant (IEEE 1800-2017 §11.5.1). A genvar is four-state.
