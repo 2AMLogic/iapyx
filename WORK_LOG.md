@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #579**: test: remove uncalled test helpers sv_position and succeed
+- **PR #574**: fix(elab): report an ANSI-style port named apart from its object
+- **PR #541**: fix(elab): read literals in constant expressions via the typing layer
+- **PR #569**: fix(parser): read integer and time output ports in Verilog-2005
+- **Issue #577** (closed): Remove unused test helpers sv_position and succeed
+- **Issue #568** (closed): elab: an ANSI header port written `input .EXT(sig)` is accepted silently
+- **Issue #513** (closed): Retire the elaborator evaluator: number and string literals (#481)
+- **Issue #567** (closed): parse: a Verilog-2005 non-ANSI `output integer` or `output time` port declaration is refused
 - **PR #564**: feat(elab): bind a non-ANSI port named apart from its object
 - **PR #544**: refactor(elab): read constant selects through the typing evaluator
 - **PR #560**: fix: read member uses of a generic class per used specialization

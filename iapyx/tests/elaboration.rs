@@ -10347,6 +10347,173 @@ fn a_select_in_a_non_ansi_port_header_is_reported() {
     }
 }
 
+/// A header of port declarations takes, where a port stands, a name that
+/// inherits the declaration before it, the `b` of `input a, b`, and nothing
+/// else (IEEE 1800-2017 §23.2.2, A.2.1.2). A concatenation, a select and
+/// `.EXT(sig)` are ports of a header of names (IEEE 1364-2005 §12.3.2);
+/// written in a header of declarations, each is reported where it stands
+/// and the design is incomplete, where it used to be dropped without a
+/// report. Icarus Verilog 13.0 refuses each with a syntax error and
+/// Verilator 5.054 reads a concatenation alone, which
+/// `elaboration-coverage.md` records:
+/// `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it`.
+#[test]
+fn a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported() {
+    let cited = "(IEEE 1364-2005 §12.3; IEEE 1800 clause 23) is not elaborated yet";
+    let ports = |found: &Elaborated, path: &str| -> Vec<(String, Option<Direction>)> {
+        let def = found.design.instance(instance(found, path)).def;
+        found
+            .design
+            .def(def)
+            .ports
+            .iter()
+            .map(|port| (port.name.clone(), port.direction))
+            .collect()
+    };
+    let both = |header: &str, body: &str| {
+        let source = format!("module m({header});\n{body}endmodule\n");
+        [
+            (plain(&source), "top.v"),
+            (systemverilog(&source), "top.sv"),
+        ]
+    };
+    // A concatenation, before or after a declaration.
+    for (header, at) in [
+        ("input a, {b, c}", 19),
+        ("{b, c}, input a", 10),
+        ("input a, {b}", 19),
+    ] {
+        for (found, file) in both(header, "") {
+            assert_eq!(
+                lines(&found),
+                [format!(
+                    "{file}:1:{at}: error: a concatenated port expression {cited}"
+                )],
+                "{header}"
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // A select before the first declaration is reported at the port, which
+    // keeps its name.
+    for (found, file) in both("bus[1], input a", "") {
+        assert_eq!(
+            lines(&found),
+            [format!(
+                "{file}:1:10: error: a bit or part select in a port of the header {cited}"
+            )]
+        );
+        assert!(!found.design.is_complete());
+        assert_eq!(
+            ports(&found, "m")
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["bus", "a"]
+        );
+    }
+    // After a declaration, `bus[1]` is no select in IEEE 1800: the
+    // dimension declares an array port (IEEE 1800 §23.2.2, §7.4.2), which
+    // both references read.
+    let found = systemverilog("module m(input a, bus[1]);\nendmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let bus = found.design.object(object(&found, "m.bus"));
+    assert_eq!(found.design.r#type(bus.ty).unpacked, [Dim::new(0, 0)]);
+    // `.EXT(sig)` before the first declaration is reported where it stands
+    // and keeps its name.
+    for (found, file) in both(".EXT(sig), input b", "input sig;\n") {
+        assert_eq!(
+            lines(&found),
+            [
+                format!(
+                    "{file}:1:10: error: the port `.EXT( ... )` with a name apart from its \
+                     object {cited}"
+                ),
+                format!(
+                    "{file}:1:10: error: the port `EXT` has no input, output or inout declaration"
+                ),
+                format!("{file}:2:7: error: `sig` is not in the port list of the module"),
+            ],
+            "{file}"
+        );
+        assert!(!found.design.is_complete(), "{file}");
+        assert_eq!(
+            ports(&found, "m"),
+            [
+                ("EXT".to_owned(), None),
+                ("b".to_owned(), Some(Direction::Input))
+            ]
+        );
+    }
+    // An explicit port of a direction after it (IEEE 1800 §23.2.2.2) is
+    // another construct; the leading port is reported all the same.
+    let found = systemverilog(concat!(
+        "module leaf(.EXT(sig), input .OUT(x));\n",
+        "input sig;\n",
+        "endmodule\n"
+    ));
+    let report = format!(
+        "top.sv:1:13: error: the port `.EXT( ... )` with a name apart from its object {cited}"
+    );
+    assert!(lines(&found).contains(&report), "{}", found.render());
+    assert!(!found.design.is_complete());
+    assert_eq!(ports(&found, "leaf")[0].0, "EXT");
+    // What the parentheses hold changes nothing.
+    for (header, at, name) in [
+        ("input a, .EXT(sig)", 19, "EXT"),
+        (".EXT(bus[1]), input a", 10, "EXT"),
+        ("input a, .E()", 19, "E"),
+        ("input a, .E({a, b})", 19, "E"),
+        ("input a, .E(x.y)", 19, "E"),
+    ] {
+        for (found, file) in both(header, "") {
+            let report = format!(
+                "{file}:1:{at}: error: the port `.{name}( ... )` with a name apart from its \
+                 object {cited}"
+            );
+            assert!(
+                lines(&found).contains(&report),
+                "{header}: {}",
+                found.render()
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // Another expression where a name stands is reported too.
+    for header in ["x.y, input b", "f(x), input b"] {
+        for (found, file) in both(header, "") {
+            let report = format!(
+                "{file}:1:10: error: a port expression in a header of port declarations {cited}"
+            );
+            assert!(
+                lines(&found).contains(&report),
+                "{header}: {}",
+                found.render()
+            );
+            assert!(!found.design.is_complete(), "{header}");
+        }
+    }
+    // An empty slot is the parser's report alone.
+    let found = systemverilog("module m(, input a);\nendmodule\n");
+    assert_eq!(
+        lines(&found),
+        ["top.sv:1:10: error: an empty port is only allowed in a non-ANSI header".to_owned()]
+    );
+    // A name that inherits the declaration before it is unchanged.
+    for (found, _) in both("input a, b", "") {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            ports(&found, "m"),
+            [
+                ("a".to_owned(), Some(Direction::Input)),
+                ("b".to_owned(), Some(Direction::Input))
+            ]
+        );
+    }
+}
+
 #[test]
 fn an_escaped_reference_keeps_the_space_that_ends_it() {
     let found = plain(
