@@ -19103,7 +19103,7 @@ fn a_slice_of_a_queue_clips_known_bounds_outside_i128() {
 /// assignment that reaches past the elements the queue holds, whose bounds
 /// are reversed or that takes a right-hand side of another number of
 /// elements than it names, as unsupported at the slice, where Verilator
-/// 5.054 copies what fits and changes no size; and a slice by a compound
+/// 5.050 copies what fits and changes no size; and a slice by a compound
 /// assignment, by `++`, with a select after it, or one a method that
 /// writes the queue is called on, as unsupported at the slice. A
 /// right-hand side that is no array is an error at the value.
@@ -19112,7 +19112,8 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     let function = |statements: &str| {
         format!(
             "function automatic int f(); int q[$] = '{{3, 7, 9}}; int d[] = '{{3, 7, 9}}; \
-             int e[]; int b[$]; {statements} return 1; endfunction localparam int R = f();"
+             int e[]; int b[$]; int bounded[$:1] = '{{1, 2}}; \
+             {statements} return 1; endfunction localparam int R = f();"
         )
     };
     let written = "a slice of a queue as what a method is called on, as a select of the \
@@ -19175,6 +19176,8 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
         ("q[2:1] = '{7};", "[2:1]", outside),
         ("q[0:2] = '{7};", "[0:2]", outside),
         ("q[0:1] = '{7, 8, 9};", "[0:1]", outside),
+        ("bounded[0:1] = q;", "[0:1]", outside),
+        ("bounded[0:1] = '{7, 8, 9};", "[0:1]", outside),
         ("b[0:1] = q;", "[0:1]", outside),
         ("b[$:$] = '{7};", "[$:$]", outside),
         ("q[0:1] += q;", "[0:1]", written),
@@ -19436,10 +19439,10 @@ fn a_slice_of_a_queue_is_written_by_an_assignment() {
     );
 }
 
-/// A slice of a queue written by an assignment charges what it stores as an
-/// element written by its index does: each element it gives the queue counts
-/// for its own bits, a narrower one gives the difference back, and a write
-/// past the constant value limit is an error at the slice.
+/// A slice of a queue written by an assignment charges the net width of
+/// its replacement elements. A narrower one gives the difference back
+/// and can offset a wider one in the same write. A write past the
+/// constant value limit is an error at the slice.
 #[test]
 fn a_written_slice_of_a_queue_updates_the_width_budget() {
     let declarations = "typedef logic [65535:0] word_t;
@@ -19448,9 +19451,13 @@ fn a_written_slice_of_a_queue_updates_the_width_budget() {
         "{declarations}
          function automatic int shrink(); row_t q[$]; row_t none; row_t half; word_t w = '0;
            half = '{{8{{w}}}}; q = '{{half, half}}; q[0:0] = '{{none}}; q[0:0] = '{{half}};
-           return 10 * q.size() + q[0].size(); endfunction"
+           return 10 * q.size() + q[0].size(); endfunction
+         function automatic int swap(); row_t q[$]; row_t none; row_t full; word_t w = '0;
+           full = '{{16{{w}}}}; q = '{{none, full}}; q[0:1] = '{{full, none}};
+           return 100 * q.size() + 10 * q[0].size() + q[1].size(); endfunction"
     ));
     assert_eq!(eval_sv(&scope, "shrink()").to_i128(), Some(28));
+    assert_eq!(eval_sv(&scope, "swap()").to_i128(), Some(360));
 
     let source = format!(
         "module m; {declarations}

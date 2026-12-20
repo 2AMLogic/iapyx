@@ -294,11 +294,13 @@ which an assignment gives to a queue, to a bounded queue or to a dynamic
 array. On the left-hand side of an assignment a slice gives the elements
 at the indices from its low to its high bound, `$` in a bound being the
 last element when the write happens, those of a right-hand side of as many
-elements, and the queue keeps its size (`Frame::write_slice` in
+elements. The source length is preserved even for a bounded destination
+queue, the queue keeps its size, and the width limit is checked against
+the completed slice write (`Frame::write_slice` in
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs)); a slice that reaches
 past the elements the queue holds, whose bounds are reversed or that takes
 a right-hand side of another number of elements is reported as unsupported
-at the slice, as Verilator 5.054 copies there what fits and changes no
+at the slice, as Verilator 5.050 copies there what fits and changes no
 size. `size` gives the number of elements a dynamic
 array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them,
 in the first dimension the loop variables name and in a later one alike:
@@ -410,10 +412,13 @@ values without, a type key written with a select, a keyed pattern for a
 dynamic array or a queue, a pattern for an associative array), `first`,
 `last`, `next` and `prev` of an associative array with the wildcard index
 type, `new` as an operand of an expression or as an argument of a call, a
-slice of a queue on the left-hand side of an assignment, a `foreach` over
-an associative array with the wildcard index type or nested in another
-dimension, or over a dynamic array or a queue in a dimension that follows
-an empty loop variable,
+slice of a queue on the left-hand side of an assignment with out-of-range
+or reversed bounds or a mismatched source length, a slice written by a
+compound assignment or increment, a select after the slice on the
+left-hand side or a slice on which a writing method is called, a
+`foreach` over an associative array with the wildcard index type or nested
+in another dimension, or over a dynamic array or a queue in a dimension
+that follows an empty loop variable,
 a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.

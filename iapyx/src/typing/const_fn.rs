@@ -3025,8 +3025,8 @@ impl Frame {
     /// queue with room to grow selects a new element. Further selections
     /// apply to its default value. Where `slice` is set, a slice of a queue
     /// as the last select is what the assignment writes (IEEE 1800-2017
-    /// §7.10.1), and the type it gives is the queue's own, which the
-    /// right-hand side is read in.
+    /// §7.10.1). The right-hand side is read in the type of an unbounded
+    /// queue of the same elements so its length is preserved.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -3134,6 +3134,11 @@ impl Frame {
                         high,
                         range: step.text_range(),
                     }));
+                    // Keep all source elements until write_slice checks
+                    // their count. Only the outer queue bound is removed.
+                    if let DataType::Array(array) = &mut ty {
+                        array.dims[0] = ArrayDimension::Queue { bound: None };
+                    }
                 }
             }
         }
@@ -3530,7 +3535,7 @@ impl Frame {
     /// gives as many elements as it names. A slice that reaches past the
     /// elements the queue holds, one whose bounds are reversed and a
     /// right-hand side of another count are reported as unsupported at the
-    /// slice: Verilator 5.054 copies there what fits and changes no size.
+    /// slice: Verilator 5.050 copies there what fits and changes no size.
     fn write_slice(
         evaluator: &mut Evaluator<'_>,
         elements: &mut [Value],
@@ -3570,12 +3575,15 @@ impl Frame {
         }
         let written = low as usize..=high as usize;
         if let Some(size) = size {
+            // Check the width of the completed write before replacing any
+            // elements. A shrinking element can offset a growing one.
+            let mut added = 0;
             for (old, new) in elements[written.clone()].iter().zip(values) {
-                if let Err(message) = size.replace(element, old, new) {
-                    evaluator.diags.error(range, message);
-                    return Err(());
-                }
+                added += new.unaccounted_bits_of(element, size.declared) as i128
+                    - old.unaccounted_bits_of(element, size.declared) as i128;
             }
+            size.grow_by(added)
+                .map_err(|message| evaluator.diags.error(range, message))?;
         }
         elements[written].clone_from_slice(values);
         Ok(())
