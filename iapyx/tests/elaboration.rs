@@ -12280,6 +12280,41 @@ fn casts_preserve_the_public_elaboration_evaluator() {
 }
 
 #[test]
+fn standalone_bit_queries_read_membership_with_nested_operands() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx_syntax::TextRange;
+
+    struct Scope;
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected) in [
+        ("$countones(int'(1) inside {1,2})", 1),
+        ("$countbits(int'(1) inside {1,2}, 1'b1)", 1),
+        ("$onehot(int'(1) inside {1,2})", 1),
+        ("$onehot0(int'(1) inside {1,2})", 1),
+        ("$isunknown(int'(1) inside {1,2})", 0),
+        ("$countones(!(1 inside {[$signed(2):int'(3)]}))", 1),
+        ("$countones(int'(1) inside {2,3})", 0),
+        ("$countbits(2'b10, {1'b1} inside {1})", 1),
+        ("$isunknown(1'bx inside {$unsigned(1'b1)})", 1),
+        ("$countones(int'(3) ==? 2'b1?)", 1),
+        ("$countones({<<{4'(3)}})", 2),
+        (r#"$countones(string'(65) == "A")"#, 1),
+    ] {
+        let result = eval(&mut Scope, &typing::expr_sv(expression));
+        assert_eq!(result.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+#[test]
 fn standalone_casts_use_the_callers_value_and_type_callbacks() {
     use iapyx::elab::eval::{eval, Called, Constants};
     use iapyx::elab::Value;
@@ -12473,6 +12508,25 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
     let expr = typing::expr_sv("$bits(signal)'(8'hAB)");
     assert_eq!(eval(&mut scope, &expr).to_i128(), Some(11));
     assert_eq!(scope.0, [("signal".to_owned(), false)]);
+
+    // The caller supplies 4 for this select, while the stored P[0] is 1.
+    for (expression, expected, value_reads) in [
+        ("$countones(P[0] inside {[3:5]})", 1, 1),
+        ("$countones(1 ? 0 : (P[0] inside {[3:5]}))", 0, 0),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+        assert!(!scope.0.is_empty());
+        assert!(scope.0.iter().all(|(node, _)| node == "P[0]"));
+        assert_eq!(
+            scope.0.iter().filter(|(_, want)| *want).count(),
+            value_reads
+        );
+    }
 }
 
 #[test]

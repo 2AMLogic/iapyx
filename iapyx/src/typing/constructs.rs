@@ -52,9 +52,6 @@ impl Evaluator<'_> {
         if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
             return error;
         }
-        if let Some(operand) = self.prepared_operand(node, want) {
-            return (operand.read)(None);
-        }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let Some(function) = self.scope.function(&names) {

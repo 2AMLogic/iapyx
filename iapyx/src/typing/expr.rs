@@ -502,6 +502,12 @@ impl Evaluator<'_> {
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(value) = self
+            .standalone_operands
+            .and_then(|scope| scope.read_leaf(node, want))
+        {
+            return value;
+        }
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx),
             Some(ExprKind::Path(path)) if path.is_system() => {

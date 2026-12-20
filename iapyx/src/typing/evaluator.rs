@@ -278,6 +278,9 @@ pub(crate) struct PreparedOperand<'a> {
 pub(crate) trait StandaloneOperands {
     fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<PreparedOperand<'_>>;
 
+    /// A self-determined leaf encountered inside a construct that typing evaluates.
+    fn read_leaf(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
+
     /// The caller checked this operand and its children in their original scope.
     fn checked_operand(&self, range: TextRange) -> bool;
 }

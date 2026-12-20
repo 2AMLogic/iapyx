@@ -1961,13 +1961,12 @@ fn constant_type(
     })
 }
 
-impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
-    fn prepare(&self, node: &SyntaxNode, want_value: bool) -> Option<PreparedOperand<'_>> {
-        // A standalone caller can supply the result of a call, cast, select,
-        // string method or concatenation. Prepare the enclosing operand once
-        // so callbacks inherit its value demand and arithmetic its cast width.
-        let delegated = |n: SyntaxNode| match n.kind() {
-            CALL => ast::Call::from_syntax(n).callee().is_some_and(|callee| {
+/// A self-determined operand whose value or type a standalone caller supplies.
+fn has_operand_callback(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        CALL => ast::Call::from_syntax(node.clone())
+            .callee()
+            .is_some_and(|callee| {
                 if !callee.is_system() {
                     return true;
                 }
@@ -1981,18 +1980,48 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
                             || is_integer_real_conversion(name)
                     })
             }),
-            CAST_EXPR | CONCAT | REPLICATION => true,
-            PATH_EXPR => {
-                n.child_node(SELECT).is_some() || n.child_nodes(PATH_NAME).nth(1).is_some()
-            }
-            _ => false,
-        };
-        if !std::iter::once(node.clone())
-            .chain(node.descendants())
-            .any(delegated)
-        {
-            return None;
+        CAST_EXPR | CONCAT | REPLICATION => true,
+        PATH_EXPR => {
+            node.child_node(SELECT).is_some() || node.child_nodes(PATH_NAME).nth(1).is_some()
         }
+        _ => false,
+    }
+}
+
+/// Prepare an operator tree together when its leaves use caller callbacks so
+/// a cast can obtain the type and apply its width with a single callback read.
+/// Other constructs stay with typing, which asks for their leaves as it walks.
+fn can_prepare_operand(node: &SyntaxNode) -> bool {
+    let mut pending = vec![node.clone()];
+    let mut uses_callback = false;
+    while let Some(node) = pending.pop() {
+        if has_operand_callback(&node) {
+            uses_callback = true;
+            continue;
+        }
+        match node.kind() {
+            NUMBER | PATH_EXPR => {}
+            BINARY_EXPR if matches!(operator(&node), Some(EQ_QUESTION | NE_QUESTION)) => {
+                return false
+            }
+            EXPR | PAREN_EXPR | MIN_TYP_MAX | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR => {
+                // The elaboration operators take node operands. Typing also
+                // reads operands written as lone tokens, such as strings.
+                for expression in ast::all_exprs(node) {
+                    let Expr::Node(expression) = expression else {
+                        return false;
+                    };
+                    pending.push(expression.syntax().clone());
+                }
+            }
+            _ => return false,
+        }
+    }
+    uses_callback
+}
+
+impl<C: Constants> ConstantResolver<'_, C> {
+    fn prepare_operand(&self, node: &SyntaxNode, want_value: bool) -> PreparedOperand<'_> {
         let mut scope = self.scope.borrow_mut();
         let mut cx = Preparation {
             scope: &mut **scope,
@@ -2010,14 +2039,27 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
             ),
         };
         self.checked_operands.borrow_mut().insert(node.text_range());
-        Some(PreparedOperand {
+        PreparedOperand {
             ty: ty.clone(),
             read: Box::new(move |width| {
                 let mut scope = self.scope.borrow_mut();
                 let value = operand.evaluate(width, &mut **scope);
                 Evaluated::new(ty, super::hierarchy::const_fn::typed_value(&value))
             }),
-        })
+        }
+    }
+}
+
+impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
+    fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<PreparedOperand<'_>> {
+        can_prepare_operand(node).then(|| self.prepare_operand(node, want))
+    }
+
+    fn read_leaf(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated> {
+        // The caller delegated the root to typing. Only its nested operands
+        // may call back into the standalone evaluator.
+        (node != self.expression && has_operand_callback(node))
+            .then(|| (self.prepare_operand(node, want).read)(None))
     }
 
     fn checked_operand(&self, range: TextRange) -> bool {
