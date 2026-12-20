@@ -58,6 +58,7 @@ mod expr;
 pub(crate) mod literal;
 mod methods;
 mod operators;
+pub(crate) use operators::is_unsized_literal;
 pub mod scope;
 pub(crate) mod system;
 pub mod time;

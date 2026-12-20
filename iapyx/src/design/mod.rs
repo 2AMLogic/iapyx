@@ -676,6 +676,13 @@ impl Builder {
         }
     }
 
+    /// Gives a port of an instance what it connects to: the part of its
+    /// actual an element of an instance array takes, or nothing when the
+    /// actual is reported and the port is left unconnected.
+    pub fn set_connection(&mut self, instance: InstanceId, port: usize, expr: Option<ExprId>) {
+        self.design.instances[instance.index()].connections[port].expr = expr;
+    }
+
     /// Gives a port of one instance what the header binds it to besides
     /// the whole of one object: the select of part of it, or a
     /// concatenation of its objects (IEEE 1364-2005 §12.3.2).

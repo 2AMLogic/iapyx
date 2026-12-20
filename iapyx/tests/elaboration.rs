@@ -2231,7 +2231,6 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
             "top.v:7:7: the gate `buf` takes at least 2 terminals, and has 1".to_owned(),
             "top.v:8:10: the gate `bufif0` takes 3 terminals, and has 2".to_owned(),
             "top.v:9:11: `1'd0` cannot take the output of the gate".to_owned(),
-            "top.v:10:9: terminal binding for a gate array (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
         ]
     );
     let design = &found.design;
@@ -2304,8 +2303,24 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
             ("b1".to_owned(), None, None),
             ("bf".to_owned(), None, None),
             ("g2".to_owned(), None, None),
+            ("b3[0]".to_owned(), None, None),
+            ("b3[1]".to_owned(), None, None),
+            ("b3[2]".to_owned(), None, None),
+            ("b3[3]".to_owned(), None, None),
         ]
     );
+    // A scalar terminal is one bit, and every gate of the array takes it.
+    for gate in &design.children(top)[7..] {
+        assert_eq!(
+            design
+                .instance(*gate)
+                .connections
+                .iter()
+                .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+                .collect::<Vec<_>>(),
+            [Some("y".to_owned()), Some("a".to_owned())]
+        );
+    }
     assert_eq!(
         design
             .instance(design.children(top)[0])
@@ -2317,6 +2332,823 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
     );
     assert!(design.find("top.n1").is_some());
     assert_eq!(design.instance_path(design.children(top)[3]), "top.");
+}
+
+/// What an instance connects to each of its ports, as Verilog writes it.
+fn connected(found: &Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .instance(instance(found, path))
+        .connections
+        .iter()
+        .map(|connection| {
+            connection
+                .expr
+                .map_or_else(|| "<unconnected>".to_owned(), |expr| design.expr_text(expr))
+        })
+        .collect()
+}
+
+/// The paths of the gates a process evaluates, in the order of the design.
+fn gates(found: &Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .processes_of(instance(found, path))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Gate { instance, .. } => Some(design.instance_path(*instance)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn udp_array_terminals_are_reported_and_left_unbound() {
+    let found = plain(concat!(
+        "primitive pass_bit(y, a); output y; input a;\n",
+        "  table 0 : 0; 1 : 1; endtable\n",
+        "endprimitive\n",
+        "module top; wire [1:0] y, a;\n",
+        "  pass_bit u[1:0](y, a);\n",
+        "  pass_bit scalar(y[0], a[0]);\n",
+        "endmodule\n",
+    ));
+    let diagnostics: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.section == Some(Section::InstanceArrays))
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{}", found.render());
+    let loc = diagnostics[0].loc.unwrap();
+    assert_eq!(found.design.sources().text(loc), Some("[1:0]"));
+    assert!(!found.design.is_complete());
+    for path in ["top.u[1]", "top.u[0]"] {
+        assert!(connected(&found, path).is_empty(), "{path}");
+    }
+    assert_eq!(connected(&found, "top.scalar"), ["y[0]", "a[0]"]);
+}
+
+#[test]
+fn gate_arrays_reject_omitted_terminals() {
+    let found = plain(concat!(
+        "module top; wire [1:0] y, a;\n",
+        "  and g[1:0](y, ,a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:17: the gate `and` requires an expression for each terminal"]
+    );
+    assert!(!found.design.is_complete());
+    assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
+    assert_eq!(
+        connected(&found, "top.g[0]"),
+        ["y[0]", "<unconnected>", "a[0]"]
+    );
+    assert_eq!(
+        connected(&found, "top.g[1]"),
+        ["y[1]", "<unconnected>", "a[1]"]
+    );
+}
+
+#[test]
+fn gate_arrays_reject_named_terminals() {
+    let found = plain(concat!(
+        "module top; wire [1:0] y, a;\n",
+        "  buf g[1:0](.y(y), .a(a));\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:2:14: the gate `buf` requires positional terminals",
+            "top.v:2:21: the gate `buf` requires positional terminals",
+        ]
+    );
+    assert!(!found.design.is_complete());
+    for path in ["top.g[0]", "top.g[1]"] {
+        assert_eq!(connected(&found, path), ["<unconnected>", "<unconnected>"]);
+    }
+}
+
+#[test]
+fn gate_arrays_bind_their_terminals_by_bit() {
+    // A terminal of a gate array is one bit of an actual as wide as the
+    // array, or a scalar every gate takes; the gate of the left bound as
+    // written takes the most significant bit, whichever bound is the
+    // larger and whichever way the actual is declared (IEEE 1364-2005
+    // clause 7; IEEE 1800 §28.3.6). Icarus Verilog 13.0 and Verilator 5.054
+    // read it so; `elaboration_differential.rs` pins what they print.
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire [3:0] y1, y2, y3, y5;\n",
+        "  wire [0:3] y4;\n",
+        "  wire [4:1] y6;\n",
+        "  wire [1:0] y8;\n",
+        "  reg [3:0] a, b;\n",
+        "  reg en;\n",
+        "  buf  b1[3:0] (y1, a);\n",
+        "  and  a1[3:0] (y2, a, {b[0], b[1], b[2], b[3]});\n",
+        "  not  n1[0:3] (y3, a);\n",
+        "  buf  b2[0:3] (y4, a);\n",
+        "  buf  b3[4:1] (y6, a[3:0]);\n",
+        "  buf  b4[3:0] (y5, en);\n",
+        "  buf  b5[1:0] (y8, 2'b10);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(connected(&found, "top.b1[3]"), ["y1[3]", "a[3]"]);
+    assert_eq!(connected(&found, "top.b1[1]"), ["y1[1]", "a[1]"]);
+    assert_eq!(connected(&found, "top.b1[0]"), ["y1[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.a1[3]"), ["y2[3]", "a[3]", "b[0]"]);
+    assert_eq!(connected(&found, "top.a1[0]"), ["y2[0]", "a[0]", "b[3]"]);
+    // `n1[0]` is the left bound of `[0:3]`: it takes the most significant
+    // bit of each descending vector. For ascending `y4`, that bit is `y4[0]`.
+    assert_eq!(connected(&found, "top.n1[0]"), ["y3[3]", "a[3]"]);
+    assert_eq!(connected(&found, "top.n1[3]"), ["y3[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b2[0]"), ["y4[0]", "a[3]"]);
+    assert_eq!(connected(&found, "top.b2[3]"), ["y4[3]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b3[4]"), ["y6[4]", "a[3]"]);
+    assert_eq!(connected(&found, "top.b3[2]"), ["y6[2]", "a[1]"]);
+    assert_eq!(connected(&found, "top.b3[1]"), ["y6[1]", "a[0]"]);
+    // A scalar is one bit: every gate takes it whole.
+    for index in 0..4 {
+        assert_eq!(
+            connected(&found, &format!("top.b4[{index}]")),
+            [&format!("y5[{index}]"), "en"]
+        );
+    }
+    assert_eq!(connected(&found, "top.b5[1]"), ["y8[1]", "1'd1"]);
+    assert_eq!(connected(&found, "top.b5[0]"), ["y8[0]", "1'd0"]);
+    let mut paths = Vec::new();
+    for index in 0..4 {
+        for name in ["b1", "a1", "n1", "b2", "b4"] {
+            paths.push(format!("top.{name}[{index}]"));
+        }
+    }
+    paths.extend(["top.b3[4]", "top.b3[3]", "top.b3[2]", "top.b3[1]"].map(String::from));
+    paths.extend(["top.b5[1]", "top.b5[0]"].map(String::from));
+    let mut processes = gates(&found, "top");
+    processes.sort();
+    paths.sort();
+    assert_eq!(processes, paths);
+}
+
+#[test]
+fn instance_arrays_bind_their_ports_by_bit() {
+    // A port of an instance array takes an actual as wide as the port, to
+    // every element, or as wide as the port times the elements, split
+    // between them from the left bound as written (IEEE 1364-2005 clause
+    // 7, §12.1; IEEE 1800 §23.3.3). The width is the port's in each
+    // instance, so an override reaches it.
+    let top = concat!(
+        "module top;\n",
+        "  wire [3:0] a, y, u, v, w, t;\n",
+        "  wire [7:0] z, s;\n",
+        "  wire [1:0] two;\n",
+        "  reg en;\n",
+        "  leaf l[3:0] (two, a, y, z, en);\n",
+        "  leaf2 m[0:3] (.a(a[3:0]), .y(u));\n",
+        "  leaf2 n[4:1] (.a, .y(t));\n",
+        "  leaf2 o[3:0] (.*);\n",
+        "  wide #(2) p[1:0] (a, y);\n",
+        "  wide #(4) q[0:0] (a, y);\n",
+        "endmodule\n",
+        "module leaf(input [1:0] b, input a, output y, output [1:0] z, input en);\n",
+        "  assign y = a & en, z = {a, a};\n",
+        "endmodule\n",
+        "module leaf2(input a, output y); assign y = ~a; endmodule\n",
+        "module wide #(parameter W = 1) (input [W - 1:0] i, output [W - 1:0] o);\n",
+        "  assign o = ~i;\n",
+        "endmodule\n",
+    );
+    let found = preprocessed(&[("top.v", top)], &["top.v"]);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(
+        connected(&found, "top.l[3]"),
+        ["two", "a[3]", "y[3]", "z[7:6]", "en"]
+    );
+    assert_eq!(
+        connected(&found, "top.l[1]"),
+        ["two", "a[1]", "y[1]", "z[3:2]", "en"]
+    );
+    assert_eq!(
+        connected(&found, "top.l[0]"),
+        ["two", "a[0]", "y[0]", "z[1:0]", "en"]
+    );
+    // The left bound as written takes the most significant bit.
+    assert_eq!(connected(&found, "top.m[0]"), ["a[3]", "u[3]"]);
+    assert_eq!(connected(&found, "top.m[3]"), ["a[0]", "u[0]"]);
+    assert_eq!(connected(&found, "top.n[4]"), ["a[3]", "t[3]"]);
+    assert_eq!(connected(&found, "top.n[1]"), ["a[0]", "t[0]"]);
+    // `.name` and `.*` name the whole vector, split as a name does.
+    assert_eq!(connected(&found, "top.o[3]"), ["a[3]", "y[3]"]);
+    assert_eq!(connected(&found, "top.o[0]"), ["a[0]", "y[0]"]);
+    // The width of the port is read in each instance.
+    assert_eq!(connected(&found, "top.p[1]"), ["a[3:2]", "y[3:2]"]);
+    assert_eq!(connected(&found, "top.p[0]"), ["a[1:0]", "y[1:0]"]);
+    assert_eq!(connected(&found, "top.q[0]"), ["a", "y"]);
+    // An array written as a size, `[2]`, is `[0:1]` (IEEE 1800 §7.4.2), and
+    // binds as one does.
+    let found = systemverilog(concat!(
+        "module top; wire [1:0] a, y;\n",
+        "  leaf u[2] (.a(a), .y(y)); buf b[2] (y, a);\n",
+        "endmodule\n",
+        "module leaf(input a, output y); assign y = ~a; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u[1]"), ["a[0]", "y[0]"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["a[1]", "y[1]"]);
+    assert_eq!(connected(&found, "top.b[1]"), ["y[0]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["y[1]", "a[1]"]);
+}
+
+#[test]
+fn instance_arrays_split_literals_in_declared_bit_order() {
+    // A literal actual splits like a vector: the left element takes the
+    // most significant bits (IEEE 1800 §23.3.3), and an unbased literal in a
+    // concatenation, replication or select operand is one self-determined bit
+    // (§5.7.1).
+    let found = systemverilog(concat!(
+        "module leaf(input [1:0] a); endmodule\n",
+        "module bit1(input a); endmodule\n",
+        "module top;\n",
+        "  wire [3:0] x = 4'b1010;\n",
+        "  leaf u[1:0](4'b1001);\n",
+        "  leaf v[1:0]({2{2'b10}});\n",
+        "  leaf w[1:0]({2'b10, 2'b01});\n",
+        "  bit1 f[1:0]({'1, '0});\n",
+        "  bit1 g[1:0]({2{'1}});\n",
+        "  leaf h[1:0](x['1:'0]);\n",
+        "  leaf i[1:0]({'1{2'b10}});\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(connected(&found, "top.u[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["2'd1"]);
+    assert_eq!(connected(&found, "top.v[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.v[0]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.w[1]"), ["2'd2"]);
+    assert_eq!(connected(&found, "top.w[0]"), ["2'd1"]);
+    assert_eq!(connected(&found, "top.f[1]"), ["1'd1"]);
+    assert_eq!(connected(&found, "top.f[0]"), ["1'd0"]);
+    assert_eq!(connected(&found, "top.g[1]"), ["1'd1"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["1'd1"]);
+    // A select as wide as the port is whole to each element.
+    assert_eq!(connected(&found, "top.h[1]"), ["x['1:'0]"]);
+    assert_eq!(connected(&found, "top.h[0]"), ["x['1:'0]"]);
+    assert_eq!(connected(&found, "top.i[0]"), ["{'1{2'd2}}"]);
+    assert_eq!(connected(&found, "top.i[1]"), ["{'1{2'd2}}"]);
+}
+
+#[test]
+fn instance_arrays_keep_the_slots_of_unsupported_string_actuals() {
+    let found = plain(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top; wire [7:0] y;\n",
+        "  buf b[7:0](y, \"A\");\n",
+        "  leaf u[7:0](\"B\");\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    for (error, (location, literal)) in errors.iter().zip([("3:17", "\"A\""), ("4:15", "\"B\"")]) {
+        assert!(error.starts_with(&format!("top.v:{location}: ")), "{error}");
+        assert!(
+            error.contains(literal) && error.contains("not elaborated yet"),
+            "{error}"
+        );
+    }
+    assert!(!found.design.is_complete());
+    for index in 0..8 {
+        assert_eq!(
+            connected(&found, &format!("top.b[{index}]")),
+            [format!("y[{index}]"), "<unconnected>".to_owned()]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.u[{index}]")),
+            ["<unconnected>"]
+        );
+    }
+}
+
+#[test]
+fn gate_arrays_reject_a_literal_in_any_driven_terminal() {
+    for gate in [
+        "buf b[1:0](y, 2'b01, a);",
+        "tran t[1:0](y, 2'b01);",
+        "pullup p[1:0](2'b01);",
+    ] {
+        let found = systemverilog(&format!("module top; wire [1:0] y, a; {gate} endmodule\n"));
+        assert!(!found.diagnostics.is_empty(), "{gate}: accepted");
+        assert!(
+            found.render().contains("cannot take the output"),
+            "{gate}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn instance_arrays_preserve_the_direction_of_packed_slices() {
+    let found = systemverilog(concat!(
+        "module pair(input [1:0] a, output [1:0] y); assign y = a; endmodule\n",
+        "module top;\n",
+        "  wire [2:7] a, y, z, w;\n",
+        "  wire [7:2] d;\n",
+        "  pair u[1:0] (a[3:6], y[3:6]);\n",
+        "  pair v[0:1] (a[3 +: 4], z[6 -: 4]);\n",
+        "  pair x[1:0] (d[3 +: 4], w[3:6]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, input, output) in [
+        ("top.u[1]", "a[3:4]", "y[3:4]"),
+        ("top.u[0]", "a[5:6]", "y[5:6]"),
+        ("top.v[0]", "a[3:4]", "z[3:4]"),
+        ("top.v[1]", "a[5:6]", "z[5:6]"),
+        ("top.x[1]", "d[6:5]", "w[3:4]"),
+        ("top.x[0]", "d[4:3]", "w[5:6]"),
+    ] {
+        assert_eq!(connected(&found, path), [input, output], "{path}");
+    }
+}
+
+#[test]
+fn instance_arrays_split_indexed_part_selects_with_variable_bases() {
+    let found = plain(concat!(
+        "module pair(input [1:0] a, b); endmodule\n",
+        "module top;\n",
+        "  wire [5:0] x; wire [0:5] y;\n",
+        "  wire [1:0] z, w; reg [2:0] k;\n",
+        "  pair u[1:0](x[k +: 4], y[k -: 4]);\n",
+        "  pair whole[1:0](x[k +: 2], y[0:1]);\n",
+        "  buf up[0:1](z, x[k +: 2]);\n",
+        "  buf down[1:0](w, y[k -: 2]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, terminals) in [
+        ("top.u[1]", ["x[k +: 4][3:2]", "y[k -: 4][3:2]"]),
+        ("top.u[0]", ["x[k +: 4][1:0]", "y[k -: 4][1:0]"]),
+        ("top.whole[1]", ["x[k +: 2]", "y[0:1]"]),
+        ("top.whole[0]", ["x[k +: 2]", "y[0:1]"]),
+        ("top.up[0]", ["z[1]", "x[k +: 2][1]"]),
+        ("top.up[1]", ["z[0]", "x[k +: 2][0]"]),
+        ("top.down[1]", ["w[1]", "y[k -: 2][1]"]),
+        ("top.down[0]", ["w[0]", "y[k -: 2][0]"]),
+    ] {
+        assert_eq!(connected(&found, path), terminals, "{path}");
+    }
+}
+
+#[test]
+fn instance_arrays_require_integral_input_selectors() {
+    let found = plain(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top(input [3:0] a, input [1:0] k, output wire [1:0] y, z, w);\n",
+        "  real r; localparam real R = 1.5;\n",
+        "  leaf literal[1:0](a[1.5]);\n",
+        "  leaf variable[1:0](a[r]);\n",
+        "  leaf arithmetic[1:0](a[k + R]);\n",
+        "  leaf nested[1:0](a[k[r]]);\n",
+        "  buf up[1:0](y, a[1.5 +: 2]);\n",
+        "  buf down[1:0](z, a[r -: 2]);\n",
+        "  leaf integral[1:0](a[k]);\n",
+        "  leaf comparison[1:0](a[r > 0.0]);\n",
+        "  buf good[1:0](w, a[k +: 2]);\n",
+        "endmodule\n",
+    ));
+    let expected = ["1.5", "r", "k + R", "r", "1.5", "r"];
+    assert_eq!(
+        found.diagnostics.len(),
+        expected.len(),
+        "{}",
+        found.render()
+    );
+    for (diagnostic, operand) in found.diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert_eq!(
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("index location")),
+            Some(operand)
+        );
+        assert!(
+            diagnostic.message.contains("integral index"),
+            "{}",
+            found.render()
+        );
+    }
+    for i in 0..2 {
+        for module in ["literal", "variable", "arithmetic", "nested"] {
+            assert_eq!(
+                connected(&found, &format!("top.{module}[{i}]")),
+                ["<unconnected>"]
+            );
+        }
+        assert_eq!(connected(&found, &format!("top.integral[{i}]")), ["a[k]"]);
+        assert_eq!(
+            connected(&found, &format!("top.comparison[{i}]")),
+            ["a[r > 0.0]"]
+        );
+        for (gate, wire) in [("up", "y"), ("down", "z")] {
+            assert_eq!(
+                connected(&found, &format!("top.{gate}[{i}]")),
+                [format!("{wire}[{i}]"), "<unconnected>".to_owned()]
+            );
+        }
+        assert_eq!(
+            connected(&found, &format!("top.good[{i}]")),
+            [format!("w[{i}]"), format!("a[k +: 2][{i}]")]
+        );
+    }
+}
+
+#[test]
+fn instance_arrays_leave_variable_destination_selects_unconnected() {
+    let found = plain(concat!(
+        "module leaf(output p, inout [1:0] io); endmodule\n",
+        "module top(input [5:0] a, input [2:0] k, output wire [5:0] x, y, z);\n",
+        "  localparam P = 2;\n",
+        "  leaf u[1:0](.p(x[k +: 2]), .io(y[k -: 2]));\n",
+        "  leaf v[1:0](.p(x[k]), .io({y[k], y[0]}));\n",
+        "  buf g[1:0](z[P+1 +: 2], {x[k -: 1], x[0]}, a[k +: 2]);\n",
+        "  buf h[1:0](z[P], {x[k], x[0]}, a[k]);\n",
+        "endmodule\n",
+    ));
+    let expected = [
+        ("x[k +: 2]", "constant base"),
+        ("y[k -: 2]", "constant base"),
+        ("x[k]", "constant index"),
+        ("y[k]", "constant index"),
+        ("x[k -: 1]", "constant base"),
+        ("x[k]", "constant index"),
+    ];
+    assert_eq!(
+        found.diagnostics.len(),
+        expected.len(),
+        "{}",
+        found.render()
+    );
+    for (diagnostic, (select, message)) in found.diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert_eq!(
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("select location")),
+            Some(select)
+        );
+        assert!(diagnostic.message.contains(message), "{}", found.render());
+    }
+    for i in 0..2 {
+        for module in ["u", "v"] {
+            assert_eq!(
+                connected(&found, &format!("top.{module}[{i}]")),
+                ["<unconnected>", "<unconnected>"]
+            );
+        }
+        assert_eq!(
+            connected(&found, &format!("top.g[{i}]")),
+            [
+                format!("z[{}]", 3 + i),
+                "<unconnected>".to_owned(),
+                format!("a[k +: 2][{i}]")
+            ]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.h[{i}]")),
+            ["z[P]", "<unconnected>", "a[k]"]
+        );
+    }
+}
+
+#[test]
+fn instance_arrays_read_specparams_in_selects_and_replication_counts() {
+    let found = plain(concat!(
+        "module leaf(input a, output y); assign y = a; endmodule\n",
+        "module top(input [3:0] a, output wire [3:0] x, y, z);\n",
+        "  specparam [1:0] B = 1, N = 2;\n",
+        "  buf g[1:0](x[B +: 2], a[B:0]);\n",
+        "  buf h[1:0](y[B + 0 +: 2], a[0 +: N]);\n",
+        "  leaf u[1:0]({N{a[0]}}, z[B +: 2]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, terminals) in [
+        ("top.g[1]", ["x[2]", "a[1]"]),
+        ("top.g[0]", ["x[1]", "a[0]"]),
+        ("top.h[1]", ["y[2]", "a[1]"]),
+        ("top.h[0]", ["y[1]", "a[0]"]),
+        ("top.u[1]", ["a[0]", "z[2]"]),
+        ("top.u[0]", ["a[0]", "z[1]"]),
+    ] {
+        assert_eq!(connected(&found, path), terminals, "{path}");
+    }
+}
+
+#[test]
+fn instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module group #(parameter [1:0] N = 0) (input [7:0] x);
+           leaf s[1:0](x[(N + 2'd1) +: 2]);
+         endmodule
+         module top;
+           wire [7:0] x;
+           wire [1:0] y;
+           group #(3) wrap(x);
+           group #(1) nowrap(x);
+           leaf r[3:0]({(2'd3 + 2'd3){2'b10}});
+           buf g[1:0](y, x[(2'sb11 + 3'd1) +: 2]);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, bit) in [
+        ("top.wrap.s[1]", "x[1]"),
+        ("top.wrap.s[0]", "x[0]"),
+        ("top.nowrap.s[1]", "x[3]"),
+        ("top.nowrap.s[0]", "x[2]"),
+        ("top.r[3]", "1'd1"),
+        ("top.r[2]", "1'd0"),
+        ("top.r[1]", "1'd1"),
+        ("top.r[0]", "1'd0"),
+    ] {
+        assert_eq!(connected(&found, path), [bit], "{path}");
+    }
+    assert_eq!(connected(&found, "top.g[1]"), ["y[1]", "x[5]"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["y[0]", "x[4]"]);
+}
+
+#[test]
+fn instance_arrays_leave_an_unpacked_formal_unconnected() {
+    let found = systemverilog(
+        "module leaf(input wire [1:0] a[0:1], input b); endmodule
+         module top; wire [3:0] x; wire [1:0] y; leaf u[1:0](x, y); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("port `a`"), "{}", found.render());
+    assert!(errors[0].contains("unpacked"), "{}", found.render());
+    assert!(!found.design.is_complete());
+    assert_eq!(connected(&found, "top.u[1]"), ["<unconnected>", "y[1]"]);
+    assert_eq!(connected(&found, "top.u[0]"), ["<unconnected>", "y[0]"]);
+}
+
+#[test]
+fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module top;
+           wire x;
+           wire [0:0] v;
+           wire [1:0] y;
+           leaf bad[1:0](x[0]);
+           leaf nested[1:0](y[x[0]]);
+           leaf good[1:0](v[0]);
+           buf g[1:0](y, {x, v[0]});
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("cannot select from scalar `x`")),
+        "{}",
+        found.render()
+    );
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.bad[{index}]")),
+            ["<unconnected>"]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.nested[{index}]")),
+            ["<unconnected>"]
+        );
+        assert_eq!(connected(&found, &format!("top.good[{index}]")), ["v[0]"]);
+    }
+    assert_eq!(connected(&found, "top.g[1]"), ["y[1]", "x"]);
+    assert_eq!(connected(&found, "top.g[0]"), ["y[0]", "v[0]"]);
+}
+
+#[test]
+fn instance_arrays_select_a_one_bit_inferred_parameter() {
+    let found = systemverilog(
+        "module leaf(input a); endmodule
+         module top;
+           localparam A = 1'b1;
+           localparam bit B = 1'b1;
+           leaf good[1:0](A[0]);
+           leaf bad[1:0](B[0]);
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("cannot select from scalar `B`"),
+        "{}",
+        found.render()
+    );
+    for index in 0..2 {
+        assert_eq!(connected(&found, &format!("top.good[{index}]")), ["A[0]"]);
+    }
+}
+
+#[test]
+fn instance_arrays_require_sized_operands_in_a_concatenation() {
+    let found = systemverilog(
+        "module leaf(input [31:0] a); endmodule
+         module top;
+           leaf bad[1:0]({1, 2});
+           leaf rep[1:0]({2{1}});
+           leaf grouped[1:0]({(1), ((2))});
+           leaf rep_grouped[1:0]({2{(1)}});
+           leaf rep_sized[1:0]({2{(32'd3)}});
+           leaf good[1:0]({(32'd1), ((32'd2))});
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 6, "{}", found.render());
+    assert!(
+        errors.iter().all(|error| error.contains("shall be sized")),
+        "{}",
+        found.render()
+    );
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.rep_sized[{index}]")),
+            ["32'd3"]
+        );
+    }
+    assert_eq!(connected(&found, "top.good[1]"), ["32'd1"]);
+    assert_eq!(connected(&found, "top.good[0]"), ["32'd2"]);
+}
+
+#[test]
+fn instance_arrays_report_selects_they_cannot_split() {
+    let found = systemverilog(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top;\n",
+        "  reg [1:0] words[0:1];\n",
+        "  logic [1:0][1:0] packed_words;\n",
+        "  reg [3:0] a;\n",
+        "  wire [2:0] y;\n",
+        "  leaf word[1:0](words[0]);\n",
+        "  leaf packed_word[1:0](packed_words[0]);\n",
+        "  leaf outside[2:0](a[1:-1]);\n",
+        "  leaf reversed[3:0](a[0:3]);\n",
+        "  buf g[2:0](y, a[1 -: 3]);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 5, "{}", found.render());
+    for (error, actual) in errors.iter().zip([
+        "words[0]",
+        "packed_words[0]",
+        "a[1:-1]",
+        "a[0:3]",
+        "a[1 -: 3]",
+    ]) {
+        assert!(
+            error.contains(actual) && error.contains("not elaborated yet"),
+            "{error}"
+        );
+    }
+    assert!(!found.design.is_complete());
+    for (name, count) in [
+        ("word", 2),
+        ("packed_word", 2),
+        ("outside", 3),
+        ("reversed", 4),
+    ] {
+        for index in 0..count {
+            assert_eq!(
+                connected(&found, &format!("top.{name}[{index}]")),
+                ["<unconnected>"]
+            );
+        }
+    }
+    for index in 0..3 {
+        assert_eq!(
+            connected(&found, &format!("top.g[{index}]")),
+            [format!("y[{index}]"), "<unconnected>".to_owned()]
+        );
+    }
+}
+
+#[test]
+fn an_actual_of_an_instance_array_of_another_width_is_an_error() {
+    // An actual is as wide as the port, or as the port times the elements,
+    // and nothing else. Both references refuse the multi-element cases below. It is
+    // reported once at the connection, whatever the elements, and the port
+    // or the terminal is left unconnected.
+    let found = plain(concat!(
+        "module leaf(input a, input [1:0] b, output y);\n",
+        "  assign y = a & b[0];\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire [3:0] a, y, s;\n",
+        "  wire [7:0] z;\n",
+        "  wire [1:0] two;\n",
+        "  wire [5:0] six;\n",
+        "  leaf l[3:0] (two, z, y);\n",
+        "  leaf k[3:0] (a, six, y);\n",
+        "  buf b[3:0] (y[2:1], a);\n",
+        "  buf c[3:0] (y, a[3:1]);\n",
+        "  and d[1:0] (s[1:0], a, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:9:16: the port `a` of an instance array of 4 elements takes `1` bits, to each element, or `4` bits, split between them, and `two` has 2".to_owned(),
+            "top.v:10:19: the port `b` of an instance array of 4 elements takes `2` bits, to each element, or `8` bits, split between them, and `six` has 6".to_owned(),
+            "top.v:11:15: a terminal of a gate array of 4 gates takes `1` bit, to each gate, or `4` bits, split between them, and `y[2:1]` has 2".to_owned(),
+            "top.v:12:18: a terminal of a gate array of 4 gates takes `1` bit, to each gate, or `4` bits, split between them, and `a[3:1]` has 3".to_owned(),
+            "top.v:13:23: a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, split between them, and `a` has 4".to_owned(),
+            "top.v:13:26: a terminal of a gate array of 2 gates takes `1` bit, to each gate, or `2` bits, split between them, and `a` has 4".to_owned(),
+        ]
+    );
+    for element in 0..4 {
+        let (high, low) = (2 * element + 1, 2 * element);
+        assert_eq!(
+            connected(&found, &format!("top.l[{element}]")),
+            [
+                "<unconnected>".to_owned(),
+                format!("z[{high}:{low}]"),
+                format!("y[{element}]")
+            ]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.k[{element}]")),
+            [
+                format!("a[{element}]"),
+                "<unconnected>".to_owned(),
+                format!("y[{element}]")
+            ]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.b[{element}]")),
+            ["<unconnected>", &format!("a[{element}]")]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.c[{element}]")),
+            [&format!("y[{element}]"), "<unconnected>"]
+        );
+    }
+    for element in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.d[{element}]")),
+            [&format!("s[{element}]"), "<unconnected>", "<unconnected>",]
+        );
+    }
+}
+
+#[test]
+fn an_actual_of_an_instance_array_that_is_not_read_is_reported_once() {
+    // The bits an operator expression or a call holds are not read until a
+    // process expression is typed: the connection is reported where it
+    // stands and left unconnected, once for the whole array.
+    let found = plain(concat!(
+        "module leaf(input [1:0] a, output y);\n",
+        "  assign y = |a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire [1:0] a, y, c, two;\n",
+        "  leaf l[1:0] (a & y, c);\n",
+        "  and g[1:0] (two, a & y, a);\n",
+        "  buf b[1:0] (two, {2{a[0]}});\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:6:16: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+            "top.v:7:20: an actual of an instance array of another kind, `a & y` (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+        ]
+    );
+    assert!(!found.design.is_complete());
+    assert_eq!(connected(&found, "top.l[1]"), ["<unconnected>", "c[1]"]);
+    assert_eq!(connected(&found, "top.l[0]"), ["<unconnected>", "c[0]"]);
+    assert_eq!(
+        connected(&found, "top.g[1]"),
+        ["two[1]", "<unconnected>", "a[1]"]
+    );
+    assert_eq!(
+        connected(&found, "top.g[0]"),
+        ["two[0]", "<unconnected>", "a[0]"]
+    );
+    // A replication is read by its bits.
+    assert_eq!(connected(&found, "top.b[1]"), ["two[1]", "a[0]"]);
+    assert_eq!(connected(&found, "top.b[0]"), ["two[0]", "a[0]"]);
 }
 
 #[test]

@@ -55,7 +55,7 @@ pub enum Code {
     Range,
     /// A parameter declaration or constant evaluation that failed.
     Parameter,
-    /// A gate or switch with the wrong number of terminals.
+    /// A gate or switch with invalid terminals or the wrong number of terminals.
     Gate,
     /// A time scale that cannot be read.
     TimeScale,

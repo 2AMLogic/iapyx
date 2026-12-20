@@ -17,8 +17,9 @@ use super::eval::{self, Called, Constant, Constants, OperatorRead, TypedExpressi
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
-    loc, render_path, scope_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin,
-    Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
+    loc, render_path, scope_path, ArrayElement, Code, DefinitionKind, Diagnostic,
+    GenerateConstruct, Loc, Origin, Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section,
+    Specparam,
 };
 use crate::typing::data_type::DataType;
 
@@ -160,6 +161,16 @@ struct Site<'a> {
     root: bool,
     node: Option<SyntaxNode>,
     instantiation: Option<ast::Instantiation>,
+    element: Option<ArrayElement>,
+}
+
+/// An instance array's extent: its bounds from the smaller to the larger,
+/// and the left bound as written, which names the element that takes the
+/// most significant bits of an actual split between the elements.
+struct Extent {
+    low: i128,
+    high: i128,
+    left: i128,
 }
 
 /// What an instantiation names: a definition, or a gate type.
@@ -606,6 +617,7 @@ impl Builder {
                     root: true,
                     node: None,
                     instantiation: None,
+                    element: None,
                 },
             );
         }
@@ -930,6 +942,7 @@ impl Builder {
             root,
             node,
             instantiation,
+            element,
         } = site;
         let module = &design.definitions[definition];
         if module.params.is_empty() {
@@ -997,6 +1010,7 @@ impl Builder {
             items: Vec::new(),
             instantiation,
             node,
+            element,
         });
         if root {
             self.roots.push(id);
@@ -1707,6 +1721,7 @@ impl Builder {
                 items: Vec::new(),
                 instantiation: None,
                 node: Some(node.clone()),
+                element: None,
             });
             let active = self.generate_truth(design, id, &condition);
             if active != Ok(true) {
@@ -1935,6 +1950,7 @@ impl Builder {
             items: Vec::new(),
             instantiation: None,
             node: Some(node),
+            element: None,
         });
         self.elab_items(design, id, items);
     }
@@ -2065,6 +2081,7 @@ impl Builder {
                 ScopeSegment::new(name, None),
                 target,
                 instance.syntax().clone(),
+                None,
             );
             return;
         };
@@ -2103,12 +2120,20 @@ impl Builder {
         let second = second.map(|bound| eval::eval(&mut cx, &bound));
         let extent = match second {
             Some(second) => match (first.to_i128(), second.to_i128()) {
-                (Some(left), Some(right)) => Some((left.min(right), left.max(right))),
+                (Some(left), Some(right)) => Some(Extent {
+                    low: left.min(right),
+                    high: left.max(right),
+                    left,
+                }),
                 _ if matches!(first, Value::Error) || matches!(second, Value::Error) => return,
                 _ => None,
             },
             None => match first.to_i128() {
-                Some(size) if size > 0 => Some((0, size - 1)),
+                Some(size) if size > 0 => Some(Extent {
+                    low: 0,
+                    high: size - 1,
+                    left: 0,
+                }),
                 Some(_) => {
                     self.report(
                         &array,
@@ -2121,7 +2146,7 @@ impl Builder {
                 None => None,
             },
         };
-        let Some((low, high)) = extent else {
+        let Some(extent) = extent else {
             self.report(
                 &array,
                 file,
@@ -2129,18 +2154,30 @@ impl Builder {
             );
             return;
         };
-        match high
-            .checked_sub(low)
+        match extent
+            .high
+            .checked_sub(extent.low)
             .and_then(|span| usize::try_from(span).ok())
         {
             Some(span) if span < MAX_ELEMENTS => {
-                for index in low..=high {
+                let count = span + 1;
+                for index in extent.low..=extent.high {
+                    // The left bound as written names the first element, whichever bound is the larger.
+                    let ordinal = if extent.left == extent.high {
+                        extent.high - index
+                    } else {
+                        index - extent.low
+                    };
                     self.one_instance(
                         design,
                         scope,
                         ScopeSegment::new(name, Some(index)),
                         target,
                         instance.syntax().clone(),
+                        Some(ArrayElement {
+                            count,
+                            ordinal: ordinal as usize,
+                        }),
                     );
                 }
             }
@@ -2159,6 +2196,7 @@ impl Builder {
         segment: ScopeSegment,
         target: &Target<'_>,
         node: SyntaxNode,
+        element: Option<ArrayElement>,
     ) {
         match target.definition {
             Some(definition) => self.instantiate(
@@ -2171,6 +2209,7 @@ impl Builder {
                     root: false,
                     node: Some(node),
                     instantiation: Some(target.instantiation.clone()),
+                    element,
                 },
             ),
             None => {
@@ -2192,6 +2231,7 @@ impl Builder {
                     items: Vec::new(),
                     instantiation: Some(target.instantiation.clone()),
                     node: Some(node),
+                    element,
                 });
             }
         }

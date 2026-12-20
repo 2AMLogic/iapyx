@@ -1227,7 +1227,7 @@ impl Evaluator<'_> {
     }
 
     fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
-        if is_unsized_literal(operand) {
+        if matches!(operand, SyntaxElement::Node(node) if is_unsized_literal(node)) {
             return self.error(
                 operand.text_range(),
                 "an operand of a concatenation shall be sized",
@@ -1617,46 +1617,36 @@ pub(super) fn can_order_strings(
         || (*second == DataType::String && is_string_literal(lhs))
 }
 
-/// A string literal, including one surrounded by grouping parentheses.
-fn is_string_literal(operand: &SyntaxElement) -> bool {
-    let mut expr = match operand {
-        SyntaxElement::Token(token) => return token.kind() == SyntaxKind::STRING,
-        SyntaxElement::Node(node) => ast::expr_of(node.clone()),
-    };
-    while let Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) = expr {
-        expr = paren.inner().and_then(ast::expr_of);
+/// The expression inside any grouping parentheses around an operand.
+fn unparenthesized(node: &SyntaxNode) -> Option<ast::Expr> {
+    let mut expr = ast::expr_of(node.clone())?;
+    while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = expr {
+        expr = ast::expr_of(paren.inner()?)?;
     }
-    matches!(expr, Some(ast::Expr::Str(_)))
+    Some(expr)
 }
 
-/// Whether an operand shall be sized to stand in a concatenation: a decimal
-/// number, an unsized based number and an unbased literal are not (IEEE
-/// 1364-2005 §5.1.10; IEEE 1800-2017 §11.4.12).
-fn is_unsized_literal(operand: &SyntaxElement) -> bool {
-    let inner = match operand {
-        // An unbased literal may stand in a concatenation: it is one bit there.
-        SyntaxElement::Token(_) => return false,
-        SyntaxElement::Node(node) if node.kind() == SyntaxKind::EXPR => node
-            .children_with_tokens()
-            .find(|element| !element.is_trivia()),
-        SyntaxElement::Node(node) => Some(SyntaxElement::Node(node.clone())),
-    };
-    match inner {
-        Some(SyntaxElement::Token(_)) => false,
-        Some(SyntaxElement::Node(inner)) => match ast::Number::cast(inner) {
-            Some(number) => {
-                number
-                    .syntax()
-                    .first_token()
-                    .is_none_or(|token| token.kind() != SyntaxKind::UNBASED)
-                    && !number.is_real()
-                    && !number.is_time_literal()
-                    && number.size().is_none()
-            }
-            None => false,
-        },
-        None => false,
+/// A string literal, including one surrounded by grouping parentheses.
+fn is_string_literal(operand: &SyntaxElement) -> bool {
+    match operand {
+        SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
+        SyntaxElement::Node(node) => matches!(unparenthesized(node), Some(ast::Expr::Str(_))),
     }
+}
+
+/// Unsized integer literals are illegal concatenation operands. Unbased
+/// literals have a self-determined width of one bit (IEEE 1800 §11.4.12).
+pub(crate) fn is_unsized_literal(node: &SyntaxNode) -> bool {
+    let Some(ast::Expr::Node(ast::ExprKind::Number(number))) = unparenthesized(node) else {
+        return false;
+    };
+    number
+        .syntax()
+        .first_token()
+        .is_none_or(|token| token.kind() != SyntaxKind::UNBASED)
+        && !number.is_real()
+        && !number.is_time_literal()
+        && number.size().is_none()
 }
 
 /// The operands of a concatenation, of a replication or of `inside`: its

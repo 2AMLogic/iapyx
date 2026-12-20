@@ -12,6 +12,7 @@
 //! objects before reading connections and processes. Locations refer back
 //! to the parsed units through [`Loc`](crate::design::Loc).
 
+mod array;
 pub mod decl;
 pub mod expr;
 pub mod items;
@@ -114,6 +115,8 @@ pub(crate) struct Ctx {
     plan_scope: plan::ScopeId,
     /// Resolve variable references at their source position throughout a process.
     in_process: bool,
+    /// Read select operands and replication counts for an instance-array actual.
+    array_actual: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +197,9 @@ pub(crate) struct Elaborator<'a> {
     /// plain name (IEEE 1364-2005 §12.3.2), by definition and by the index
     /// of the port among the definition's ports.
     port_selects: HashMap<(DefId, usize), PortExpression>,
+    /// Self-determined values of nonliteral operands in instance-array connections.
+    /// The design keeps the original expression when a port takes it whole.
+    array_constants: HashMap<ExprId, i128>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
@@ -245,6 +251,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_data: HashMap::new(),
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
+        array_constants: HashMap::new(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -354,7 +361,9 @@ impl Elaborator<'_> {
                 diagnostic.loc = None;
                 self.report(diagnostic);
             }
-            _ => self.report(diagnostic.clone()),
+            _ => {
+                self.report(diagnostic.clone());
+            }
         }
     }
 
@@ -396,8 +405,8 @@ impl Elaborator<'_> {
     }
 
     /// Reports a diagnostic. A module elaborated for several instances
-    /// reports each of its constructs once.
-    pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
+    /// reports each of its constructs once. Returns true on the first report.
+    pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
         let key = (
             diagnostic.severity,
             diagnostic.code,
@@ -405,12 +414,13 @@ impl Elaborator<'_> {
             diagnostic.message.clone(),
         );
         if !self.reported.insert(key) {
-            return;
+            return false;
         }
         if let (Code::Unsupported, Some(loc)) = (diagnostic.code, diagnostic.loc) {
             self.builder.add_unread(loc);
         }
         self.diagnostics.push(diagnostic);
+        true
     }
 
     fn design(&self) -> &crate::design::Design {
@@ -1122,6 +1132,7 @@ impl Elaborator<'_> {
                         scope: block,
                         plan_scope: id,
                         in_process: false,
+                        array_actual: false,
                     },
                     None,
                 )
@@ -1136,6 +1147,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
+                        scope.element,
                     );
                 }
                 return;
@@ -1165,9 +1177,13 @@ impl Elaborator<'_> {
                     }
                 };
                 let (connections, params) = match (parent, site, &scope.instantiation) {
-                    (Some(parent), Some(node), Some(instantiation)) => {
-                        self.instance_inputs(parent, def, node, instantiation)
-                    }
+                    (Some(parent), Some(node), Some(instantiation)) => self.instance_inputs(
+                        parent,
+                        def,
+                        node,
+                        instantiation,
+                        scope.element.is_some(),
+                    ),
                     _ => (Vec::new(), Vec::new()),
                 };
                 let instance = self.builder.add_instance(Instance {
@@ -1200,6 +1216,7 @@ impl Elaborator<'_> {
                     scope: own_scope,
                     plan_scope: id,
                     in_process: false,
+                    array_actual: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1406,7 +1423,9 @@ impl Elaborator<'_> {
                         ResolvedType::Integral {
                             width: bits.width(),
                             sign: *sign,
-                            range: None,
+                            // Even one bit is a vector, whose bit 0 a select
+                            // may name (IEEE 1800 §6.20.2).
+                            range: Some((i128::from(bits.width()) - 1, 0)),
                             two_state,
                             element: if two_state {
                                 Element::Bit
