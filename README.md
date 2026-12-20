@@ -110,6 +110,8 @@ keeps both references' baselines.
   baselines, run by [`tools/bench`](tools/bench/README.md).
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
+- [`CHANGELOG.md`](CHANGELOG.md): the notable changes of each release,
+  newest first, and the releases still to come.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.
