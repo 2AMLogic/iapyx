@@ -409,7 +409,7 @@ impl Plan {
                                 let object = if port.child_node(ARG_LIST).is_some() {
                                     match super::port_object(&port) {
                                         super::PortObject::Name(name)
-                                        | super::PortObject::Select(name) => Some(name),
+                                        | super::PortObject::Select { name, .. } => Some(name),
                                         _ => None,
                                     }
                                 } else {
