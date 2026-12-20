@@ -1312,25 +1312,50 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `input [net_type | reg] [signed] [range] names ;` in a module body
-    /// (§12.3.3).
+    /// `input [net_type | reg] [signed] [range] names ;` in a module body,
+    /// or an output whose type is `integer` or `time` (§12.3.3, §A.2.1.2
+    /// `output output_variable_type list_of_variable_port_identifiers ;`).
+    /// The variable type is one keyword with neither signing nor range,
+    /// laid out as IEEE 1800 lays it out.
     fn port_decl(&mut self) {
         if self.is_sv() {
             self.sv_port_decl();
             return;
         }
         let mark = self.start(PORT_DECL);
+        let output = self.at(KW_output);
         self.bump(); // input, output or inout
-        if self.at(KW_reg) || self.kind().is_net_type() {
-            let net = self.start(NET_TYPE);
+        if output && self.at_any(&[KW_integer, KW_time]) {
             self.bump();
-            self.complete(net);
+            self.variable_port_identifiers();
+        } else {
+            if self.at(KW_reg) || self.kind().is_net_type() {
+                let net = self.start(NET_TYPE);
+                self.bump();
+                self.complete(net);
+            }
+            self.opt_signing();
+            self.opt_dimension();
+            self.decl_items();
         }
-        self.opt_signing();
-        self.opt_dimension();
-        self.decl_items();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// `list_of_variable_port_identifiers`: a comma-separated list of
+    /// names, each with an optional initializer.
+    fn variable_port_identifiers(&mut self) {
+        loop {
+            let item = self.start(DECL_ITEM);
+            self.name();
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
     }
 
     /// A net declaration (§A.2.1.1), with its strength, kind, range and
