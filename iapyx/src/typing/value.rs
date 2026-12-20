@@ -185,9 +185,7 @@ impl Value {
                 let element = array.element_type();
                 entries
                     .iter()
-                    .map(|(key, value)| {
-                        key.unaccounted_bits(false) + value.unaccounted_bits_of(&element, false)
-                    })
+                    .map(|(key, value)| Self::entry_bits(key, value, &element))
                     .sum()
             }
             (
@@ -260,22 +258,16 @@ impl Value {
         }
     }
 
+    /// The storage charged for one associative entry, including its key.
+    pub(crate) fn entry_bits(key: &Value, value: &Value, element: &DataType) -> u128 {
+        key.stored_bits() + value.unaccounted_bits_of(element, false)
+    }
+
     /// The element the key of an associative array names among its
     /// `entries`, when a write gave the key one.
     pub(crate) fn entry<'a>(entries: &'a [(Value, Value)], key: &Value) -> Option<&'a Value> {
         entries
             .iter()
-            .find(|(stored, _)| Self::key_names(key, stored))
-            .map(|(_, value)| value)
-    }
-
-    /// [`Self::entry`], to write.
-    pub(crate) fn entry_mut<'a>(
-        entries: &'a mut [(Value, Value)],
-        key: &Value,
-    ) -> Option<&'a mut Value> {
-        entries
-            .iter_mut()
             .find(|(stored, _)| Self::key_names(key, stored))
             .map(|(_, value)| value)
     }

@@ -2257,7 +2257,12 @@ impl Frame {
         if !method.writes() {
             return Ok(None);
         }
-        if path.parts.iter().any(Part::appends) {
+        if path
+            .parts
+            .iter()
+            .take_while(|part| !part.missing())
+            .any(|part| matches!(part, Part::Append(..)))
+        {
             evaluator.diags.unsupported(
                 callee.syntax().text_range(),
                 "a method that writes an array through a select that appends an element to a \
@@ -2307,25 +2312,28 @@ impl Frame {
         let Some(array) = ty.array() else {
             return Err(());
         };
-        if matches!(
-            array.dims.first(),
-            Some(ArrayDimension::Any | ArrayDimension::Associative(_))
-        ) {
-            return self.delete_entries(evaluator, writing, range);
-        }
-        // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
-        let capacity = match array.dims.first() {
-            Some(ArrayDimension::Queue { bound: Some(bound) }) => {
-                Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+        let element = array.element_type();
+        let pop_default = || {
+            if method.pops() {
+                Value::initial(&element)
+            } else {
+                None
             }
-            _ => None,
         };
-        let default = Value::initial(&array.element_type());
-        let none = match (method.pops(), &default) {
-            (true, Some(default)) => Some(default.clone()),
-            _ => None,
+        let mut bindings = self.bindings.borrow_mut();
+        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
+            bindings.get_mut(identifier_key(name))
+        else {
+            return Err(());
         };
-        if !self.variable_has_value(name) {
+        let Binding::Value {
+            ty: declared,
+            value: slot,
+        } = binding
+        else {
+            return Err(());
+        };
+        let Some(mut current) = slot.as_mut() else {
             if path.reaches() {
                 return report(
                     evaluator,
@@ -2333,291 +2341,121 @@ impl Frame {
                     format!("the array `{name}` has no constant value to update"),
                 );
             }
-            // A select that names no element takes nothing from the write.
-            return Ok(none);
-        }
-        // The width a variable-size array stores is the sum of what its
-        // elements store, as `AggregateSize::replace` counts it.
-        let element = array.element_type();
-        let bits = |value: &Value| value.unaccounted_bits_of(&element, false);
-        // What the variable holds now is charged before the write, so that
-        // a variable nothing has charged yet starts from what it holds.
-        self.charge_array(evaluator, name, 0, range)?;
-        // An array an associative array holds has an entry to write first.
-        self.ensure_entry(evaluator, name, path, range)?;
-        let written = match self.with_elements_at(name, path, |elements| {
-            array_written(*method, elements, args, capacity, default, bits)
-        }) {
-            Some(written) => written,
-            None => Ok((none, 0)),
+            return Ok(pop_default());
         };
-        if written.is_err() {
-            return report(
-                evaluator,
-                range,
-                "the array element has no default constant value",
-            );
+        let size = size.get_or_insert_with(|| AggregateSize::of(declared, current));
+        size.grow_by(0)
+            .map_err(|message| evaluator.diags.error(range, message))?;
+        for part in &path.parts {
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
+                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                (Part::Key(Some(key), ty), Value::Assoc(entries)) => Some(
+                    Self::ensure_entry(entries, key, ty, Some(size))
+                        .map_err(|message| evaluator.diags.error(range, message))?,
+                ),
+                _ => None,
+            };
+            let Some(next) = next else {
+                return Ok(pop_default());
+            };
+            current = next;
         }
-        let (popped, added) = written?;
-        self.charge_array(evaluator, name, added, range)?;
+        let (popped, added) = match current {
+            Value::Assoc(entries) => {
+                let key = args.first().and_then(Option::as_ref);
+                (None, -Self::delete_entries(entries, key, &element))
+            }
+            Value::Array(elements) => {
+                // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
+                let capacity = match array.dims.first() {
+                    Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                        Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+                    }
+                    _ => None,
+                };
+                array_written(*method, elements, args, capacity, pop_default(), |value| {
+                    value.unaccounted_bits_of(&element, false)
+                })
+                .map_err(|_| {
+                    evaluator
+                        .diags
+                        .error(range, "the array element has no default constant value")
+                })?
+            }
+            _ => return Err(()),
+        };
+        size.grow_by(added)
+            .map_err(|message| evaluator.diags.error(range, message))?;
         Ok(popped)
     }
 
-    /// Gives the associative array a call of `delete` names the entries it
-    /// makes it hold (IEEE 1800-2017 §7.8): none, or every entry but the one
-    /// its argument's key names. A key that is not known names no entry.
-    /// What the entries held is given back from the width of the constant,
-    /// as a `delete` of a queue does.
+    /// Remove the selected entries and return the width they occupied (§7.8).
     fn delete_entries(
-        &self,
-        evaluator: &mut Evaluator<'_>,
-        writing: &ArrayCall,
-        range: TextRange,
-    ) -> Result<Option<Value>, ()> {
-        let ArrayCall {
-            name, path, args, ..
-        } = writing;
-        if !self.variable_has_value(name) {
-            return report(
-                evaluator,
-                range,
-                format!("the array `{name}` has no constant value to update"),
-            );
+        entries: &mut Vec<(Value, Value)>,
+        key: Option<&Value>,
+        ty: &DataType,
+    ) -> i128 {
+        if key.is_some_and(Value::is_unknown) {
+            return 0;
         }
-        self.charge_array(evaluator, name, 0, range)?;
-        let stored = |entries: &[(Value, Value)]| -> u128 {
-            entries
-                .iter()
-                .map(|(key, value)| key.unaccounted_bits(false) + value.unaccounted_bits(false))
-                .sum()
-        };
-        let removed = self.with_assoc_at(name, path, |entries| {
-            let before = stored(entries);
-            match args.first().and_then(Option::as_ref) {
-                Some(key) if !key.is_unknown() => {
-                    entries.retain(|(stored, _)| !Value::key_names(key, stored));
-                }
-                Some(_) => {}
-                None => entries.clear(),
+        let mut removed = 0;
+        entries.retain(|(stored, value)| {
+            if key.is_none_or(|key| Value::key_names(key, stored)) {
+                removed += Value::entry_bits(stored, value, ty);
+                false
+            } else {
+                true
             }
-            before.saturating_sub(stored(entries))
         });
-        if let Some(removed) = removed {
-            self.charge_array(
-                evaluator,
-                name,
-                -i128::try_from(removed).unwrap_or(i128::MAX),
-                range,
-            )?;
+        removed as i128
+    }
+
+    /// A write through a key creates and charges its default element once (§7.8).
+    fn ensure_entry<'a>(
+        entries: &'a mut Vec<(Value, Value)>,
+        key: &Value,
+        ty: &DataType,
+        size: Option<&mut AggregateSize>,
+    ) -> Result<&'a mut Value, String> {
+        if let Some(position) = Value::entry_position(entries, key) {
+            return Ok(&mut entries[position].1);
         }
-        Ok(None)
-    }
-
-    /// Gives the entry the last select of `path` names in an associative
-    /// array of the variable `name` its element, the default value of the
-    /// element type, when no write gave the key one, charging the key and
-    /// the element as a write to the entry does (IEEE 1800-2017 §7.8). A
-    /// path that reaches no entry of an associative array gives none.
-    fn ensure_entry(
-        &self,
-        evaluator: &mut Evaluator<'_>,
-        name: &str,
-        path: &Target,
-        range: TextRange,
-    ) -> Result<(), ()> {
-        let Some(Part::Key(Some(key_value), ty)) = path.parts.last() else {
-            return Ok(());
-        };
-        let charged = {
-            let mut bindings = self.bindings.borrow_mut();
-            let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-                bindings.get_mut(identifier_key(name))
-            else {
-                return Ok(());
-            };
-            let Binding::Value { value: slot, .. } = binding else {
-                return Ok(());
-            };
-            let Some(mut current) = slot.as_mut() else {
-                return Ok(());
-            };
-            for part in &path.parts[..path.parts.len() - 1] {
-                let next = match (part, current) {
-                    (Part::Element(position), Value::Array(elements)) => {
-                        elements.get_mut(*position)
-                    }
-                    (Part::Key(key, _), Value::Assoc(entries)) => {
-                        key.as_ref().and_then(|key| Value::entry_mut(entries, key))
-                    }
-                    (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
-                    _ => None,
-                };
-                let Some(next) = next else {
-                    return Ok(());
-                };
-                current = next;
-            }
-            let Value::Assoc(entries) = current else {
-                return Ok(());
-            };
-            if Value::entry_position(entries, key_value).is_some() {
-                return Ok(());
-            }
-            let Some(initial) = Value::initial(ty) else {
-                return Err(());
-            };
-            let added = i128::try_from(
-                key_value.unaccounted_bits(false) + initial.unaccounted_bits_of(ty, false),
-            )
-            .unwrap_or(i128::MAX);
-            entries.push((key_value.clone(), initial));
-            size.as_mut().map(|size| size.grow_by(added))
-        };
-        if let Some(Err(message)) = charged {
-            evaluator.diags.error(range, message);
-            return Err(());
+        let initial = Value::initial(ty)
+            .ok_or_else(|| "the array element has no default constant value".to_owned())?;
+        if let Some(size) = size {
+            size.grow_by(Value::entry_bits(key, &initial, ty) as i128)?;
         }
-        Ok(())
+        entries.push((key.clone(), initial));
+        Ok(&mut entries.last_mut().expect("just added").1)
     }
 
-    /// Whether the variable `name` holds a value a write can update.
-    fn variable_has_value(&self, name: &str) -> bool {
-        self.bindings
-            .borrow()
-            .get(identifier_key(name))
-            .is_some_and(|local| local.binding().value().is_some())
-    }
-
-    /// How many elements the array the selects `parts` reach in what the
-    /// variable `name` holds now has, when each of them reaches a part its
-    /// value holds and the last one an array.
-    fn reached_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
+    /// The length of a dynamic array or queue reached by these selects. In
+    /// a new entry or appended element, every variable-size array starts empty.
+    fn variable_array_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
         let bindings = self.bindings.borrow();
         let mut current = bindings.get(identifier_key(name))?.binding().value()?;
         for part in parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get(*position)?,
-                (Part::Last { .. }, Value::Array(elements)) => elements.last()?,
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last(),
                 (Part::Key(key, _), Value::Assoc(entries)) => {
-                    key.as_ref().and_then(|key| Value::entry(entries, key))?
+                    key.as_ref().and_then(|key| Value::entry(entries, key))
                 }
-                (Part::Member(index), Value::Struct(members)) => members.get(*index)?,
+                (Part::Append(..) | Part::Missing(_), _) => None,
+                (Part::Member(index), Value::Struct(members)) => members.get(*index),
                 _ => return None,
             };
+            // Below a select that reads its element's default, all queues
+            // and dynamic arrays are empty, including those inside aggregates.
+            let Some(next) = next else { return Some(0) };
+            current = next;
         }
         match current {
             Value::Array(elements) => Some(elements.len()),
             _ => None,
         }
-    }
-
-    /// Gives `write` the entries of the associative array the selects of
-    /// `path` reach in the variable `name`, and what it gives back, when
-    /// each of them reaches a part its value holds and the last one an
-    /// associative array; `None` otherwise.
-    fn with_assoc_at<R>(
-        &self,
-        name: &str,
-        path: &Target,
-        write: impl FnOnce(&mut Vec<(Value, Value)>) -> R,
-    ) -> Option<R> {
-        let mut bindings = self.bindings.borrow_mut();
-        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
-            bindings.get_mut(identifier_key(name))
-        else {
-            return None;
-        };
-        let Binding::Value { value: slot, .. } = binding else {
-            return None;
-        };
-        let mut current = slot.as_mut()?;
-        for part in &path.parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
-                (Part::Key(key, _), Value::Assoc(entries)) => key
-                    .as_ref()
-                    .and_then(|key| Value::entry_mut(entries, key))?,
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
-                _ => return None,
-            };
-        }
-        match current {
-            Value::Assoc(entries) => Some(write(entries)),
-            _ => None,
-        }
-    }
-
-    /// Gives `write` the elements of the unpacked array the selects of
-    /// `path` reach in the variable `name`, and what it gives back, when
-    /// each of them reaches a part its value holds and the last one an
-    /// array; `None` otherwise.
-    fn with_elements_at<R>(
-        &self,
-        name: &str,
-        path: &Target,
-        write: impl FnOnce(&mut Vec<Value>) -> R,
-    ) -> Option<R> {
-        let mut bindings = self.bindings.borrow_mut();
-        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
-            bindings.get_mut(identifier_key(name))
-        else {
-            return None;
-        };
-        let Binding::Value { value: slot, .. } = binding else {
-            return None;
-        };
-        let mut current = slot.as_mut()?;
-        for part in &path.parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
-                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut()?,
-                (Part::Key(key, _), Value::Assoc(entries)) => key
-                    .as_ref()
-                    .and_then(|key| Value::entry_mut(entries, key))?,
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
-                _ => return None,
-            };
-        }
-        match current {
-            Value::Array(elements) => Some(write(elements)),
-            _ => None,
-        }
-    }
-
-    /// Charges what a method's write adds to the width of the constant the
-    /// variable `name` holds, as `store` charges an element a write appends
-    /// to a queue. A variable nothing has charged yet is charged for what
-    /// it holds now first.
-    fn charge_array(
-        &self,
-        evaluator: &mut Evaluator<'_>,
-        name: &str,
-        added: i128,
-        range: TextRange,
-    ) -> Result<(), ()> {
-        let charged = {
-            let mut bindings = self.bindings.borrow_mut();
-            let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-                bindings.get_mut(identifier_key(name))
-            else {
-                return Err(());
-            };
-            let Binding::Value {
-                ty: declared,
-                value: slot,
-            } = binding
-            else {
-                return Err(());
-            };
-            if size.is_none() {
-                *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
-            }
-            size.as_mut().ok_or(())?.grow_by(added)
-        };
-        if let Err(message) = charged {
-            return report(evaluator, range, message);
-        }
-        Ok(())
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -2634,7 +2472,6 @@ impl Frame {
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
-        let mut in_new_element = false;
         // A bit select leaves one bit, which no select writes again (IEEE
         // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
@@ -2669,18 +2506,16 @@ impl Frame {
                 Selected::Element(position) => {
                     let array = ty.array().expect("an array");
                     let element = array.element_type();
-                    // Below an append, a dynamic array or queue in the new
-                    // element's default value starts empty (§7.5.1, §7.10.2).
-                    let len = match self.reached_len(name, &path.parts) {
-                        Some(len) => Some(len),
-                        None if in_new_element => Some(0),
-                        None => None,
+                    let len = match array.dims.first() {
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                            self.variable_array_len(name, &path.parts)
+                        }
+                        _ => None,
                     };
                     let part = match (position, len, array.dims.first()) {
                         (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
                             if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
                         {
-                            in_new_element = true;
                             Part::Append(pos, element.clone())
                         }
                         (
@@ -2696,7 +2531,7 @@ impl Frame {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty = self.reached_len(name, &path.parts) == Some(0);
+                    let empty = self.variable_array_len(name, &path.parts) == Some(0);
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
@@ -3074,30 +2909,8 @@ impl Frame {
                     let Some(key) = key else {
                         return Ok(Flow::Next);
                     };
-                    match Value::entry_position(entries, key) {
-                        Some(position) => &mut entries[position].1,
-                        None => {
-                            let Some(initial) = Value::initial(ty) else {
-                                return fail(
-                                    evaluator,
-                                    range,
-                                    "the array element has no default constant value",
-                                );
-                            };
-                            if let Some(size) = size {
-                                let grown = size
-                                    .bits
-                                    .saturating_add(key.unaccounted_bits(false))
-                                    .saturating_add(initial.unaccounted_bits_of(ty, size.declared));
-                                checked_total(grown, "the constant")
-                                    .map_err(|message| evaluator.diags.error(range, message))?;
-                                size.bits = grown;
-                            }
-                            entries.push((key.clone(), initial));
-                            let added = entries.last_mut().expect("just added");
-                            &mut added.1
-                        }
-                    }
+                    Self::ensure_entry(entries, key, ty, size.as_mut())
+                        .map_err(|message| evaluator.diags.error(range, message))?
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (mut byte, _) = string_byte(bytes, *index);
@@ -3317,9 +3130,11 @@ enum Part {
 }
 
 impl Part {
-    /// An element a write would append to a queue.
-    fn appends(part: &Self) -> bool {
-        matches!(part, Self::Append(..))
+    fn missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing(_) | Self::Key(None, _) | Self::Last { empty: true, .. }
+        )
     }
 }
 
@@ -3331,15 +3146,13 @@ impl Target {
         Ok(value)
     }
 
-    /// An append grows the queue even if a later select of the new
-    /// element is out of range. A missing element before it ignores the write.
+    /// An append or a known key can create an element even if a later
+    /// select is out of range. A missing element before it ignores the write.
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(..) => return true,
-                Part::Missing(_) | Part::Key(None, _) | Part::Last { empty: true, .. } => {
-                    return false
-                }
+                Part::Append(..) | Part::Key(Some(_), _) => return true,
+                part if part.missing() => return false,
                 _ => {}
             }
         }

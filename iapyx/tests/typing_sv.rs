@@ -19287,3 +19287,102 @@ fn associative_array_index_types_are_integral_or_a_string() {
         );
     }
 }
+
+#[test]
+fn associative_array_packed_keys_use_the_declared_width_and_sign() {
+    let scope = scope_of_sv(
+        "typedef bit signed [1:0][3:0] key_t;
+         int a[bit signed [1:0][3:0]]; int b[key_t];
+         typedef bit [3:0] nibble_t; int c[nibble_t [1:0]]; int d[bit [1:0][3:0]];
+         function automatic int packed_keys();
+           int a[bit [7:0]]; a[2] = 4; a[4] = 7;
+           return 100*a.num() + 10*a[2] + a[4];
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "packed_keys()").to_i128(), Some(247));
+    assert_eq!(scope.get("a").unwrap().ty(), scope.get("b").unwrap().ty());
+    assert_eq!(scope.get("c").unwrap().ty(), scope.get("d").unwrap().ty());
+}
+
+#[test]
+fn associative_array_queue_entries_append_at_the_first_index() {
+    let scope = scope_of_sv(
+        r#"function automatic int first_write();
+             int a[string][$]; a["k"][0] = 5;
+             return 10*a["k"].size() + a["k"][0];
+           endfunction
+           function automatic int indexed_writes();
+             int a[string][$]; a["k"][0]++; a["k"][1] = 3;
+             a["k"][0] += 1;
+             return 100*a["k"].size() + 10*a["k"][0] + a["k"][1];
+           endfunction
+           function automatic int past_end();
+             int a[string][$]; a["k"][2] = 9;
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "first_write()").to_i128(), Some(15));
+    assert_eq!(eval_sv(&scope, "indexed_writes()").to_i128(), Some(223));
+    assert_eq!(eval_sv(&scope, "past_end()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_create_missing_entries_along_the_receiver() {
+    let scope = scope_of_sv(
+        r#"function automatic int nested_push();
+             int a[string][string][$]; a["x"]["y"].push_back(3);
+             return 10*a.num() + a["x"]["y"].size();
+           endfunction
+           typedef struct { int q[$]; } record_t;
+           function automatic int member_push();
+             record_t a[string]; a["k"].q.push_back(4);
+             return 10*a.num() + a["k"].q[0];
+           endfunction
+           function automatic int nested_delete();
+             int a[string][string]; a["x"].delete("y");
+             return 10*a.num() + a["x"].num();
+           endfunction
+           function automatic int missing_queue();
+             int a[string][$][$][$]; a["k"][3][0].push_back(5);
+             return 10*a.num() + a["k"].size();
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "nested_push()").to_i128(), Some(11));
+    assert_eq!(eval_sv(&scope, "member_push()").to_i128(), Some(14));
+    assert_eq!(eval_sv(&scope, "nested_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "missing_queue()").to_i128(), Some(10));
+}
+
+#[test]
+fn associative_array_methods_reach_the_last_queue_element() {
+    let scope = scope_of_sv(
+        r#"typedef int assoc_t[string];
+           function automatic int last_delete();
+             assoc_t q[$]; assoc_t a; a["k"] = 5;
+             q.push_back(a); q.push_back(a); q[$].delete("k");
+             return 10*q[0].exists("k") + q[$].exists("k");
+           endfunction
+           typedef int queues_t[string][$];
+           function automatic int last_push();
+             queues_t q[$]; queues_t a; q.push_back(a);
+             q[$]["k"].push_back(4);
+             return 10*q[$].num() + q[$]["k"][0];
+           endfunction"#,
+    );
+    assert_eq!(eval_sv(&scope, "last_delete()").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "last_push()").to_i128(), Some(14));
+}
+
+#[test]
+fn associative_array_delete_refunds_the_declared_element_width() {
+    let scope = scope_of_sv(
+        "function automatic int delete_one();
+           shortreal a[int]; a[1] = 1.0; a.delete(1); return a.num();
+         endfunction
+         function automatic int delete_all();
+           shortreal a[int]; a[1] = 1.0; a[2] = 2.0; a.delete(); return a.num();
+         endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "delete_one()").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "delete_all()").to_i128(), Some(0));
+}

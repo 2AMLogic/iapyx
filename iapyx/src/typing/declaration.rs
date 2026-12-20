@@ -108,7 +108,7 @@ impl Evaluator<'_> {
                 .ty,
             );
         }
-        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (parts, started) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         if !started {
             return None;
         }
@@ -118,21 +118,21 @@ impl Evaluator<'_> {
         Some(self.type_of_parts(parts, node.text_range()))
     }
 
-    /// The elements of `node` that are part of a type, up to the first that
+    /// The elements that are part of a type, up to the first that
     /// is not, or to the element `end` names, as the apostrophe of a cast.
     /// The keyword that opens the declaration is skipped.
     fn scan_type(
         &mut self,
-        node: &SyntaxNode,
-        end: impl Fn(SyntaxKind) -> bool,
+        elements: impl Iterator<Item = SyntaxElement>,
+        end: SyntaxKind,
     ) -> (TypeParts, bool) {
         let mut parts = TypeParts::default();
         let mut started = false;
-        for element in node.children_with_tokens() {
+        for element in elements {
             if element.is_trivia() {
                 continue;
             }
-            if end(element.kind()) {
+            if element.kind() == end {
                 break;
             }
             if !started && is_declaration_keyword(element.kind()) {
@@ -208,7 +208,8 @@ impl Evaluator<'_> {
                 return (DataType::vector(width, sign), None);
             }
         }
-        let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (mut parts, started) =
+            self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         if !started || const_cast {
             return (operand.clone(), None);
         }
@@ -735,25 +736,12 @@ impl Evaluator<'_> {
 
     /// The index type of an associative array: the data type in brackets.
     fn index_type(&mut self, dimension: &SyntaxNode) -> DataType {
-        let Some(token) = dimension.descendant_tokens().find(|token| {
-            !token.is_trivia() && !matches!(token.kind(), SyntaxKind::LBRACKET | SyntaxKind::STAR)
-        }) else {
-            return DataType::int();
-        };
-        match ElementType::from_keyword(token.text()) {
-            Some(element) => DataType::Vector(VectorType::scalar(element)),
-            None if token.kind() == SyntaxKind::KW_string => DataType::String,
-            None if token.kind().is_non_integer_type() => DataType::Real(match token.kind() {
-                SyntaxKind::KW_shortreal => RealType::Shortreal,
-                SyntaxKind::KW_realtime => RealType::Realtime,
-                _ => RealType::Real,
-            }),
-            None if token.kind() == SyntaxKind::KW_chandle => DataType::Chandle,
-            None if matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) => {
-                self.named_type(&[token.text().to_owned()], dimension.text_range())
-            }
-            None => DataType::int(),
-        }
+        let inside = dimension
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != SyntaxKind::LBRACKET)
+            .skip(1);
+        let (parts, _) = self.scan_type(inside, SyntaxKind::RBRACKET);
+        self.type_of_parts(parts, dimension.text_range())
     }
 
     /// The index type an associative array declares (IEEE 1800-2017 §7.8):
@@ -783,12 +771,9 @@ impl Evaluator<'_> {
         };
         let path = iapyx_syntax::ast::PathExpr::cast(inner)?;
         let segments: Vec<String> = path.segments().collect();
-        if path.selects().next().is_some() {
-            return None;
-        }
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         match self.scope.lookup(&names) {
-            Some(Binding::Type(ty)) => Some(ty),
+            Some(Binding::Type(ty)) => Some(self.referenced_named_type(ty, &path)),
             _ => None,
         }
     }
