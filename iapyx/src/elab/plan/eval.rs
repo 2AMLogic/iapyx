@@ -71,11 +71,11 @@
 //! a constant function is.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -2055,29 +2055,39 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
         let node = self.expression;
         let mut diagnostics = Diagnostics::new();
         let (ty, value) = {
-            // A typing evaluator may visit a literal both for its type and for
-            // its value. Report each source backslash exactly once.
-            let reported = RefCell::new(HashSet::new());
-            let escape = |range: TextRange, undefined: iapyx_syntax::string::Undefined| {
-                let backslash =
-                    TextRange::new(range.start + TextSize::from(undefined.offset), range.end);
-                if reported.borrow_mut().insert(backslash.start) {
-                    let mut literal = node.clone();
-                    while let Some(child) = literal
-                        .children()
-                        .find(|n| n.text_range().contains(range.start))
-                    {
-                        literal = child;
-                    }
-                    self.scope.borrow_mut().undefined_escape(
-                        &literal,
-                        backslash,
-                        undefined.message(),
-                    );
-                }
+            // Typing may visit a literal for both its type and its value.
+            // Only unbased literals need a separate read at the context width.
+            let literals = RefCell::new(HashMap::new());
+            let read_literal = |literal: &SyntaxElement, target: Option<&DataType>| {
+                let range = literal.text_range();
+                let key = (range, target.and_then(DataType::bit_width));
+                let mut literals = literals.borrow_mut();
+                literals
+                    .entry(key)
+                    .or_insert_with(|| {
+                        let (node, string) = match literal {
+                            SyntaxElement::Node(number) => (number.clone(), None),
+                            SyntaxElement::Token(token) => {
+                                let mut container = node.clone();
+                                while let Some(child) = container
+                                    .children()
+                                    .find(|child| child.text_range().contains(range.start))
+                                {
+                                    container = child;
+                                }
+                                (container, Some(token))
+                            }
+                        };
+                        let value = self
+                            .scope
+                            .borrow_mut()
+                            .evaluate_literal(&node, string, target)?;
+                        super::hierarchy::const_fn::typed_value(&value)
+                    })
+                    .clone()
             };
             let mut evaluator = Evaluator::new(self, &mut diagnostics);
-            evaluator.on_undefined_escape = Some(&escape);
+            evaluator.literal_reader = Some(&read_literal);
             evaluator.standalone_operands = operands;
             let evaluated = match target {
                 Some(ty) if want_value => {

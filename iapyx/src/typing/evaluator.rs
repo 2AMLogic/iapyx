@@ -282,6 +282,9 @@ pub(crate) trait StandaloneOperands {
     fn checked_operand(&self, range: TextRange) -> bool;
 }
 
+/// A standalone caller's literal reader, including its scope's time scale.
+pub(crate) type LiteralReader<'a> = &'a dyn Fn(&SyntaxElement, Option<&DataType>) -> Option<Value>;
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -301,6 +304,7 @@ pub struct Evaluator<'a> {
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    pub(crate) literal_reader: Option<LiteralReader<'a>>,
     pub(crate) standalone_operands: Option<&'a dyn StandaloneOperands>,
     /// Set only while the body of a constant function is read: it removes
     /// and gives the element of a `pop_front` or `pop_back` of a queue a
@@ -337,6 +341,7 @@ impl<'a> Evaluator<'a> {
             diags,
             lookup_site: None,
             on_undefined_escape: None,
+            literal_reader: None,
             standalone_operands: None,
             pops: None,
             spendings: Rc::new(Spendings::default()),
@@ -522,6 +527,7 @@ impl<'a> Evaluator<'a> {
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
+            literal_reader: None,
             standalone_operands: None,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
@@ -543,8 +549,10 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let literal_reader = self.literal_reader;
         let standalone_operands = self.standalone_operands;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.literal_reader = literal_reader;
         inner.standalone_operands = standalone_operands;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;

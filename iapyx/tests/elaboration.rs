@@ -12309,6 +12309,97 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
 }
 
 #[test]
+fn standalone_casts_use_the_callers_literal_reader() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, TimeScale, Value as Typed};
+    use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn evaluate_literal(
+            &mut self,
+            node: &SyntaxNode,
+            string: Option<&SyntaxToken>,
+            target: Option<&DataType>,
+        ) -> Option<Value> {
+            if let Some(token) = string {
+                assert!(node.text_range().contains(token.text_range().start));
+                self.0.push(token.text().to_owned());
+                return Some(Value::Int(Vec4::from_u128(8, 66), Sign::Unsigned));
+            }
+            self.0.push(node.text().to_owned());
+            let mut scope = MapScope::new();
+            scope.set_time_scale(TimeScale::parse("10ns/1ns").unwrap());
+            let mut diagnostics = Diagnostics::new();
+            let value = Evaluator::new(&scope, &mut diagnostics).evaluate(node, target);
+            assert!(diagnostics.all().is_empty());
+            match value.unwrap() {
+                Typed::Int(bits, sign) => Some(Value::Int(bits, sign)),
+                Typed::Real(real) => Some(Value::Real(real)),
+                other => panic!("unexpected literal value {other:?}"),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected, literals) in [
+        ("real'(10ns)", Value::Real(1.0), &["10ns"][..]),
+        ("int'(10ns)", Value::int32(1), &["10ns"]),
+        ("int'(10ns + 1)", Value::int32(2), &["10ns", "1"]),
+        (
+            "(int'(10ns))'(8'hAB)",
+            Value::Int(Vec4::from_u128(1, 1), Sign::Unsigned),
+            &["10ns", "8'hAB"],
+        ),
+        (
+            "4'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            &["4", "8'hAB"],
+        ),
+        (
+            "8'('1)",
+            Value::Int(Vec4::from_u128(8, 255), Sign::Unsigned),
+            &["8", "'1", "'1"],
+        ),
+        ("$signed($clog2(10ns))", Value::int32(0), &["10ns"]),
+        (
+            "$unsigned($clog2(10ns))",
+            Value::Int(Vec4::zero(32), Sign::Unsigned),
+            &["10ns"],
+        ),
+        (
+            r#"$signed("A")"#,
+            Value::Int(Vec4::from_u128(8, 66), Sign::Signed),
+            &[r#""A""#],
+        ),
+        (
+            r#"$unsigned(("A"))"#,
+            Value::Int(Vec4::from_u128(8, 66), Sign::Unsigned),
+            &[r#""A""#],
+        ),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert_eq!(scope.0, literals, "{expression}");
+    }
+}
+
+#[test]
 fn standalone_casts_report_each_undefined_escape_at_its_source() {
     use iapyx::elab::eval::{eval, Constants};
     use iapyx::elab::Value;
