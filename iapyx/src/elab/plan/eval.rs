@@ -630,13 +630,11 @@ fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
     }
 }
 
-/// A string literal read through the typing layer as the string it writes,
-/// for a context whose type is `string` (IEEE 1800-2017 §6.16, §6.24.2).
-fn string_value(cx: &mut impl Constants, node: &SyntaxNode, token: &SyntaxToken) -> Value {
-    match cx.evaluate_literal(node, Some(token), Some(&DataType::String)) {
-        Some(value @ Value::Str(_)) => value,
-        _ => Value::Error,
-    }
+/// A string literal's value, already read once, as the string it writes, for
+/// a context whose type is `string` (IEEE 1800-2017 §6.16, §6.24.2). The
+/// token is not read again, so an undefined escape is reported once.
+fn string_value(cx: &mut impl Constants, node: &SyntaxNode, value: Value) -> Value {
+    param::to_string(cx, value, node, "a string literal")
 }
 
 /// Whether an integral value holds no `x` or `z`.
@@ -1919,7 +1917,10 @@ fn string_arm(
     value: Prepared,
 ) -> Prepared {
     match literal_token(arm) {
-        Some(token) => Prepared::Value(string_value(cx, arm, &token)),
+        Some(_) => {
+            let read = value.evaluate(None, cx);
+            Prepared::Value(string_value(cx, arm, read))
+        }
         None => match value.evaluate(None, cx) {
             value @ Value::Int(..) => Prepared::Value(param::to_string(
                 cx,
@@ -2014,7 +2015,10 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     let signing = matches!(type_name, "signed" | "unsigned");
     let mut signed_state = operand_state;
     let operand = match literal_token(&inner) {
-        Some(token) => Prepared::Value(string_value(cx.scope, &inner, &token)),
+        Some(_) => {
+            let read = operand.evaluate(None, cx.scope);
+            Prepared::Value(string_value(cx.scope, &inner, read))
+        }
         None => operand,
     };
     let value = operand.evaluate_with_state(width, &mut signed_state.known, cx.scope);

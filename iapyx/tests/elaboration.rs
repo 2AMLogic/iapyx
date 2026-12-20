@@ -14061,6 +14061,19 @@ fn bit_query_preserves_the_public_elaboration_evaluator() {
         Value::Int(Vec4::from_u128(8, b'q'.into()), Sign::Unsigned)
     );
     assert_eq!(scope.0, ["unknown escape sequence `\\q`"]);
+    // A cast or a string conditional arm reads the token once: one report an
+    // occurrence, two for two.
+    for (expression, reports) in [
+        (r#"string'("\q")"#, 1),
+        (r#"real'("\q")"#, 1),
+        (r#"1 ? "\q" : string'("other")"#, 1),
+        (r#"0 ? string'("other") : "\q""#, 1),
+        (r#"string'("\q\q")"#, 2),
+    ] {
+        let mut scope = Scope::default();
+        let _ = eval(&mut scope, &typing::expr_sv(expression));
+        assert_eq!(scope.0.len(), reports, "{expression}: {:?}", scope.0);
+    }
     let tree = Language::SystemVerilog
         .parse("module top; localparam Q = $countbits(P, leaf.L[0]); endmodule")
         .syntax();
