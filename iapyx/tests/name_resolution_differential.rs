@@ -254,6 +254,13 @@ use oracle_scratch::Scratch;
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
     (
+        "inline_enum_return_declares_literals_in_the_module",
+        concat!(
+            "module top; function enum {RED, BLUE} f(); return RED; endfunction\n",
+            "initial $display(RED); endmodule\n",
+        ),
+    ),
+    (
         "enum_methods_with_same_named_literals",
         concat!(
             "module top; typedef enum {idle, first, last, next, prev, num, name} E; E e;\n",
@@ -551,6 +558,14 @@ const ACCEPTED: &[(&str, &str)] = &[
 
 /// Programs both references refuse, and what name resolution says of each.
 const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "inline_enum_return_literal_is_not_a_function_local",
+        concat!(
+            "module top; function enum {RED, BLUE} f(); return RED; endfunction\n",
+            "initial $display(f.RED); endmodule\n",
+        ),
+        &["`RED` is not declared in `f`"],
+    ),
     (
         "case_equality_selects_the_missing_name",
         concat!(
@@ -7735,6 +7750,688 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
         ),
     ];
     let work = Scratch::new("iapyx-names", "self-extending-class");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 refuses a member after the argument list of a call
+/// at syntax, `make().x` included, so Verilator 5.054 is the one reference
+/// for it (IEEE 1800 A.8.1). The result of a function has the type its
+/// header declares (§13.4.1), and Verilator reads the member in that type:
+/// a property of a class returned, a method called on the result and on the
+/// result of a method, a field of a struct and of a struct written in place
+/// as the return type, and a select of a result. It refuses a member the
+/// type lacks, a member of a built-in type, a member of a member of a
+/// built-in type, a member that is `local` (§8.18) and a member of the
+/// result of a task, which returns no value (§13.3); the resolver refuses
+/// the same programs, which `members_after_a_call_agree_with_verilator`
+/// holds both to.
+#[test]
+fn members_after_a_call_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_of_a_class_returned",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_method_called_on_the_result",
+            concat!(
+                "class C; int x; function int m(); return x; endfunction endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().m()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterless_method_of_the_result",
+            concat!(
+                "class D; int x; endclass\n",
+                "class C; function D child(); child = new; endfunction endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().child.x, make().child().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "string_methods_of_the_result",
+            concat!(
+                "function string word(); return \"Ab\"; endfunction\n",
+                "module top; initial $display(word().toupper(), word().tolower(), word().len, word().toupper, word().tolower); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "function_returning_a_module_type_parameter",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "module box #(parameter type T = int) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box#(Item) b(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "module_instance_return_type_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box good(); box#(Other) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (get().x) in the instance `top.bad`"],
+        ),
+        (
+            "module_type_parameter_followed_by_a_value_parameter",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "module box #(parameter type T = int, parameter int N = 1) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box#(.T(Item)) b(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "mixed_module_parameters_return_type_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item, parameter int N = 1) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box good(); box#(.T(Other)) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (get().x) in the instance `top.bad`"],
+        ),
+        (
+            "class_method_reading_a_module_function_result",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "module box #(parameter type T = int) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  class Reader; function int read(); return get().x; endfunction endclass\n",
+                "  Reader reader; initial begin reader = new; $display(reader.read()); end\n",
+                "endmodule\n",
+                "module top; box#(Item) b(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "class_method_reading_a_module_function_result_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  class Reader; function int read(); return get().x; endfunction endclass\n",
+                "  Reader reader; initial begin reader = new; $display(reader.read()); end\n",
+                "endmodule\n",
+                "module top; box good(); box#(Other) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (get().x) in the instance `top.bad`"],
+        ),
+        (
+            "module_local_class_in_a_result_chain",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "class Wrapper #(type R = int); R r; function R get(); return r; endfunction endclass\n",
+                "module box #(parameter type T = int) ();\n",
+                "  class Reader; T v; function T get(); return v; endfunction endclass\n",
+                "  Reader r; function automatic Reader make(); return r; endfunction\n",
+                "  Wrapper#(Reader) w; function automatic Wrapper#(Reader) wrap(); return w; endfunction\n",
+                "  initial begin r = new; $display(make().get().x, make().get.x, make().v.x); end\n",
+                "  initial $display(wrap().get().v.x);\n",
+                "endmodule\n",
+                "module top; box#(Item) b(); initial $display(b.make().get().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "module_local_class_in_a_result_chain_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item) ();\n",
+                "  class Reader; T v; function T get(); return v; endfunction endclass\n",
+                "  Reader r; function automatic Reader make(); return r; endfunction\n",
+                "  initial begin r = new; $display(make().get().x); end\n",
+                "endmodule\n",
+                "module top; box good(); box#(Other) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (make().get().x) in the instance `top.bad`"],
+        ),
+        (
+            "a_field_of_a_struct_returned",
+            concat!(
+                "typedef struct packed {int a; int b;} S;\n",
+                "function S make(); make = 0; endfunction\n",
+                "module top; initial $display(make().a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_struct_written_in_place_as_the_return_type",
+            concat!(
+                "function struct packed {int a; int b;} make(); make = 0; endfunction\n",
+                "module top; initial $display(make().a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_method_called_on_the_result_of_a_method",
+            concat!(
+                "class D; function int g(); return 1; endfunction endclass\n",
+                "class C; D d; function D f(int a); return d; endfunction endclass\n",
+                "module top; C u; initial $display(u.f(1).g()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_select_of_a_result",
+            concat!(
+                "function [7:0] f(); f = 8'h12; endfunction\n",
+                "module top; wire [3:0] w = f()[3:0]; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_type_returned_lacks",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().y); endmodule\n",
+            ),
+            &["Member 'y' not found in class 'C'"],
+            &["top.sv:3:37: error: `make()` returns `C`, which has no member `y` (make().y)"],
+        ),
+        (
+            "a_member_of_a_built_in_type_returned",
+            concat!(
+                "function int make(); return 1; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["top.sv:2:37: error: `make()` returns `int`, which has no member `x` (make().x)"],
+        ),
+        (
+            "a_member_of_a_member_of_a_built_in_type",
+            concat!(
+                "class C; int x; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().x.y); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["top.sv:3:39: error: `x` is a variable and has no member `y` (make().x.y)"],
+        ),
+        (
+            "a_local_member_read_through_the_result",
+            concat!(
+                "class C; local int s; endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().s); endmodule\n",
+            ),
+            &["'s' is hidden as 'local' within this context"],
+            &["top.sv:3:37: error: `s` is `local` in the class `C`"],
+        ),
+        (
+            "a_member_of_the_result_of_a_task",
+            concat!(
+                "task t(); $display(\"t\"); endtask\n",
+                "module top; initial $display(t().x); endmodule\n",
+            ),
+            &["Cannot call a task/void-function as a function: 't'"],
+            &["top.sv:2:34: error: `t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"],
+        ),
+        (
+            "type_parameter_of_the_method_receiver",
+            concat!(
+                "class Item; int x; endclass\n",
+                "class G #(type T = int); function T get(); endfunction endclass\n",
+                "module top; G#(Item) g; initial $display(g.get().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_formal_is_not_a_member_of_the_result",
+            concat!(
+                "class C; function int value(int argument); return argument; endfunction endclass\n",
+                "function C make(); endfunction\n",
+                "module top; initial $display(make().value(3).argument); endmodule\n",
+            ),
+            &["BASICDTYPE 'int'"],
+            &["`value()` returns `int`, which has no member `argument`"],
+        ),
+        (
+            "a_local_property_of_a_different_specialization",
+            concat!(
+                "class C #(int N = 1); local int s; function C#(2) other(); endfunction\n",
+                "  function int f(); return other().s; endfunction endclass\n",
+                "module top; C#(1) c; endmodule\n",
+            ),
+            &["'s' is hidden as 'local'"],
+            &["this access selects a different specialization"],
+        ),
+        (
+            "unknown_covergroup_option_after_a_call",
+            concat!(
+                "covergroup cg; endgroup\n",
+                "function cg make(); endfunction\n",
+                "module top; initial $display(make().option.no_such_field); endmodule\n",
+            ),
+            &["Member 'no_such_field' not found in structure"],
+            &["`option.no_such_field` names no coverage option"],
+        ),
+        (
+            "call_with_a_value_parameter_expression",
+            concat!(
+                "class C; int x; endclass\n",
+                "class G #(int P = 1); static function C make(); endfunction endclass\n",
+                "module top; localparam N = 2; initial $display(G#(N)::make().missing); endmodule\n",
+            ),
+            &["Member 'missing' not found in class 'C'"],
+            &["`make()` returns `C`, which has no member `missing`"],
+        ),
+        (
+            "member_of_each_upward_callees_result",
+            concat!(
+                "module leaf1; function struct packed {int x;} f(); endfunction endmodule\n",
+                "module leaf2; function struct packed {int y;} f(); endfunction endmodule\n",
+                "module p1; leaf1 l(); child c(); endmodule\n",
+                "module p2; leaf2 l(); child c(); endmodule\n",
+                "module child; int z; initial z = l.f().x; endmodule\n",
+                "module top; p1 a(); p2 b(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.b.c"],
+            &["in the instance `top.b.c`"],
+        ),
+        (
+            "parameterless_array_and_coverage_methods_without_parentheses",
+            concat!(
+                "typedef int Q[$];\n",
+                "typedef int A[3];\n",
+                "covergroup cg; cp: coverpoint 1; endgroup\n",
+                "function Q makeq(); return {1, 2}; endfunction\n",
+                "function A makea(); endfunction\n",
+                "function cg makec(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makea().sum, makea().sum(),",
+                " makec().get_inst_coverage, makec().get_inst_coverage()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "parameterless_array_methods_on_aggregate_elements",
+            concat!(
+                "class D; int x; endclass\n",
+                "typedef D DQ[$];\n",
+                "typedef struct packed { int x; } S;\n",
+                "typedef S SA[4];\n",
+                "typedef SA Alias;\n",
+                "class C; D d[$]; endclass\n",
+                "function DQ makeq(); endfunction\n",
+                "function Alias makea(); endfunction\n",
+                "function C makec(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makea().sum, makea().sum(),",
+                " makec().d.size, makec().d.size()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "packed_result_requires_an_index",
+            concat!(
+                "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+                "function Pair make(); return '0; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &["Member selection of non-struct/union object"],
+            &["has no member `x`"],
+        ),
+        (
+            "indexed_packed_result_has_an_element_field",
+            concat!(
+                "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+                "function Pair make(); return '0; endfunction\n",
+                "class H; Pair pair; endclass function H makeh(); endfunction\n",
+                "module top; initial $display(make()[0].x, makeh().pair[0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_packed_struct_bit_has_no_fields",
+            concat!(
+                "typedef struct packed { logic [7:0] x; } S;\n",
+                "function S make(); return '0; endfunction\n",
+                "module top; initial $display(make()[0].x); endmodule\n",
+            ),
+            &["BASICDTYPE 'logic'"],
+            &["has no member `x`"],
+        ),
+        (
+            "local_member_across_packed_widths",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [7:0] ByteT;\n",
+                "class G #(type T = E); local int hidden; function G#(ByteT) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "local_member_across_equal_width_packed_shapes",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [1:0][1:0] Grid;\n",
+                "class G #(type T = E); local int hidden; function G#(Grid) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "local_member_of_equal_packed_specializations",
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble;\n",
+                "class G #(type T = E); local int hidden; function G#(Nibble) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Nibble) g; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial begin\n",
+                "  filtered = makeq(q).find with (item.x > 0);\n",
+                "  filtered = makeq(q).find(n) with (n.x > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_iterators_shadow_wildcard_candidates",
+            concat!(
+                "package p; parameter int item = 1, n = 1, limit = 1; endpackage\n",
+                "typedef int Q[$]; function automatic Q make(Q q); return q; endfunction\n",
+                "module top; import p::*; Q q; initial begin\n",
+                "  q = make(q).find with (item > limit);\n",
+                "  q = make(q).find(n) with (n > limit);\n",
+                "end int item, n; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "nested_array_predicates",
+            concat!(
+                "typedef struct packed { int x; } A; typedef A As[$];\n",
+                "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+                "function automatic As make(As a); return a; endfunction\n",
+                "module top; As a, q; Bs b; initial begin\n",
+                "  q = make(a).find with ((item.x + b.sum with (item.y)) > 0);\n",
+                "  q = make(a).find(u) with ((u.x + b.sum(v) with (v.y)) > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "wrong_field_of_inner_iterator",
+            concat!(
+                "typedef struct packed { int x; } A; typedef A As[$];\n",
+                "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+                "function automatic As make(As a); return a; endfunction\n",
+                "module top; As a, q; Bs b; initial q = make(a).find with ((item.x + b.sum with (item.x)) > 0); endmodule\n",
+            ),
+            &["Member 'x' not found in structure"],
+            &["has no member `x`"],
+        ),
+        (
+            "inline_associative_key_field",
+            concat!(
+                "typedef int M[struct packed { int x; }]; function automatic M make(M m); return m; endfunction\n",
+                "class H; int a[union packed { int y; }]; endclass function automatic H holder(H h); return h; endfunction\n",
+                "module top; M m; H h; int q[$]; initial begin\n",
+                "  q = make(m).find with (item.index.x > 0);\n",
+                "  q = holder(h).a.find(k) with (k.index.y > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "missing_inline_associative_key_field",
+            concat!(
+                "typedef int M[struct packed { int x; }]; function automatic M make(M m); return m; endfunction\n",
+                "module top; M m; int q[$]; initial q = make(m).find with (item.index.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "randomization_methods_of_returned_objects",
+            concat!(
+                "class C; rand int x; constraint con { x > 0; } endclass\n",
+                "function automatic C make(C c); return c; endfunction\n",
+                "module top; C c; int r; initial begin\n",
+                "  if (make(c).randomize) r = 1; r = make(c).randomize();\n",
+                "  make(c).constraint_mode(0); make(c).con.constraint_mode(0);\n",
+                "  make(c).x.rand_mode(0); r = make(c).x.rand_mode();\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_index_field",
+            concat!(
+                "typedef struct packed { int x; } Key; typedef int Map[Key];\n",
+                "function automatic Map make(Map m); return m; endfunction\n",
+                "module top; Map m; int q[$]; initial begin\n",
+                "  q = make(m).find with (item.index.x > 0);\n",
+                "  q = make(m).find(n) with (n.index.x > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "unknown_locator_index_field",
+            concat!(
+                "typedef struct packed { int x; } Key; typedef int Map[Key];\n",
+                "function automatic Map make(Map m); return m; endfunction\n",
+                "module top; Map m; int q[$]; initial q = make(m).find with (item.index.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "random_state_of_a_returned_object",
+            concat!(
+                "class C; endclass function automatic C make(C c); return c; endfunction\n",
+                "module top; C c; string s; initial begin\n",
+                "  s = make(c).get_randstate(); make(c).set_randstate(s); make(c).srandom(1);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "locator_index_and_package_qualifier",
+            concat!(
+                "package n; parameter int limit = 0; endpackage\n",
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q make(Q q); return q; endfunction\n",
+                "module top; Q q; initial begin\n",
+                "  q = make(q).find with (item.index > 0);\n",
+                "  q = make(q).find(n) with (n.index > 0 && n.x > n::limit);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "local_member_across_named_associative_key_types",
+            concat!(
+                "typedef int I; typedef string J; typedef int A[I]; typedef int B[J];\n",
+                "class G #(type T = int); local int hidden; function G#(A) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(B) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "unknown_locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial filtered = makeq(q).find with (item.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "unknown_explicit_locator_iterator_member",
+            concat!(
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q makeq(Q q); return q; endfunction\n",
+                "module top; Q q, filtered; initial filtered = makeq(q).find(n) with (n.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "local_member_across_array_specializations",
+            concat!(
+                "class Item; endclass typedef Item Q[$]; typedef Item A[2];\n",
+                "class G #(type T = Item); local int hidden; function G#(A) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Q) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
+            "partially_indexed_result_has_no_element_field",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+                "module top; Grid g; initial $display(makeg(g)[0].x); endmodule\n",
+            ),
+            &["Unknown built-in array method 'x'"],
+            &["has no member `x`"],
+        ),
+        (
+            "fully_indexed_result_has_its_element_field",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+                "module top; Grid g; initial $display(makeg(g)[0][0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "queue_methods_shadow_element_members",
+            concat!(
+                "class Item; local int size; endclass\n",
+                "typedef Item Q[$]; function Q makeq(); endfunction\n",
+                "class Holder; Q q; endclass function Holder makeh(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makeh().q.size, makeh().q.size()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "indexed_queue_result_reads_element_visibility",
+            concat!(
+                "class Item; local int size; endclass\n",
+                "typedef Item Q[$]; function Q makeq(); endfunction\n",
+                "module top; initial $display(makeq()[0].size); endmodule\n",
+            ),
+            &["'size' is hidden as 'local'"],
+            &["`size` is `local` in the class `Item`"],
+        ),
+        (
+            "generic_return_type_is_an_array_alias",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item Q[$]; typedef Q Alias;\n",
+                "class G #(type T = int); function T get(); endfunction endclass\n",
+                "module top; G#(Alias) g; initial $display(g.get().size, g.get().size(), g.get()[0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "associative_num_filter_and_covergroup_sample_without_parentheses",
+            concat!(
+                "class Item; int x; endclass\n",
+                "typedef Item A[int]; function A makea(); endfunction\n",
+                "typedef int Q[$]; function Q makeq(); endfunction\n",
+                "covergroup cg; cp: coverpoint 1; endgroup\n",
+                "function cg makec(); endfunction\n",
+                "module top; Q filtered; initial begin\n",
+                "  $display(makea().num, makea().num());\n",
+                "  filtered = makeq().find with (item > 0);\n",
+                "  filtered = makeq().find(n) with (n > 0);\n",
+                "  makec().sample; makec().sample();\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "member-after-call");
     let mut failures = Vec::new();
     for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));

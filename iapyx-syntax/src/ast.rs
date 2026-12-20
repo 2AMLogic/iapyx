@@ -3612,11 +3612,13 @@ impl UnpackedDimension {
         self.index_token() == Some(STAR)
     }
 
-    /// Whether the dimension has a wildcard or built-in index type (§7.8).
+    /// Whether the dimension has a wildcard or an explicit index type (§7.8).
     /// An identifier in brackets can name a type or a size.
     pub fn is_associative(&self) -> bool {
-        self.index_token()
-            .is_some_and(|kind| kind == STAR || kind.is_data_type_keyword())
+        self.0.child_node(DATA_TYPE).is_some()
+            || self
+                .index_token()
+                .is_some_and(|kind| kind == STAR || kind.is_data_type_keyword())
     }
 
     /// The size of the dimension, when it is one expression: `[n]`.
