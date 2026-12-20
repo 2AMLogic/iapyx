@@ -12019,6 +12019,41 @@ fn a_concatenation_port_accepts_split_declarations_but_rejects_an_explicit_kind_
 }
 
 #[test]
+fn a_concatenation_port_rejects_a_data_typed_direction_with_a_net_declaration() {
+    for header in [".C({a,b})", "{a,b}"] {
+        for direction in ["input", "inout"] {
+            let source = |body: &str| {
+                format!("module leaf({header}); {body} {direction} b; endmodule module top; wire [32:0] w; leaf u(w), v(w); endmodule")
+            };
+            let control = systemverilog(&source(&format!("{direction} int a;")));
+            assert!(control.diagnostics.is_empty(), "{}", control.render());
+            let split = systemverilog(&source(&format!("{direction} a; wire a;")));
+            assert!(split.diagnostics.is_empty(), "{}", split.render());
+
+            for body in [
+                format!("{direction} int a; wire a;"),
+                format!("wire a; {direction} int a;"),
+            ] {
+                let source = source(&body);
+                let found = systemverilog(&source);
+                let [error] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Duplicate, "{source}");
+                assert_eq!(
+                    error.loc.unwrap().start as usize,
+                    source.rfind("a;").unwrap(),
+                    "{source}"
+                );
+                for path in ["top.u", "top.v"] {
+                    assert_eq!(selects(&found, path), [None], "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_concatenation_port_checks_member_declarations_per_instance() {
     for header in [".C({a,b})", "{a,b}"] {
         let source = format!(

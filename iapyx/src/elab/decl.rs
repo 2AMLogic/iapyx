@@ -42,6 +42,9 @@ pub(crate) struct View {
     pub reg: bool,
     /// Whether the declaration named a net type.
     pub net_named: bool,
+    /// Whether the declaration named a data type, `int`, `logic`, a struct
+    /// or a type name, rather than a range or signing alone.
+    pub typed: bool,
     /// A net's strength, charge and delay.
     pub props: Option<NetProps>,
     pub loc: Loc,
@@ -119,6 +122,7 @@ impl Elaborator<'_> {
                         signing: None,
                         reg: false,
                         net_named: false,
+                        typed: false,
                         props: None,
                         loc: self.loc(&path),
                     });
@@ -281,6 +285,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: false,
                 net_named: false,
+                typed: false,
                 props: None,
                 loc,
             };
@@ -794,7 +799,7 @@ impl Elaborator<'_> {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
             (Some(view), Some(data))
-                if (view.net_named || view.net.is_none()) && view.net == data.net =>
+                if (view.net_named || view.typed || view.net.is_none()) && view.net == data.net =>
             {
                 // Both declarations specify the object kind. Keep the first
                 // declaration for recovery, whichever one gives the direction.
@@ -1000,6 +1005,7 @@ impl Elaborator<'_> {
                 signing: None,
                 reg: scan.reg,
                 net_named: scan.net.is_some(),
+                typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
                 props: None,
                 loc,
             };
@@ -1028,6 +1034,7 @@ impl Elaborator<'_> {
             signing: scan.signing,
             reg: scan.reg,
             net_named: scan.net.is_some(),
+            typed: scan.element.is_some() || scan.complex || scan.type_name.is_some(),
             props: None,
             loc,
         }
