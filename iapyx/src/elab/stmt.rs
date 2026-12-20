@@ -398,61 +398,102 @@ impl Elaborator<'_> {
     /// its body (IEEE 1364-2005 §9.6). A header that declares opens a scope
     /// for the loop, its declarations declare there, and each initializer is
     /// the blocking assignment it stands for, the first assignment of the
-    /// loop (IEEE 1800 §12.7.1). The loop's variables are not names after
-    /// the loop. Another clause of the header that is not an assignment is
-    /// of IEEE 1800 and is reported.
+    /// loop (IEEE 1800 §12.7.1). Every assignment of the initialization and
+    /// of the step is lowered, in order; two or more of a clause are the
+    /// statements of a block without a name (IEEE 1800 Annex A.6.8). Read
+    /// as Verilog-2005, which gives each clause one assignment, a second is
+    /// an error at the comma before it. The loop's variables are not names
+    /// after the loop. Another clause of the header that is not an
+    /// assignment is of IEEE 1800 and is reported.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
-        let (mut init, mut cond, mut step) = (None, None, None);
+        let mut cond = None;
+        let mut inits = Vec::new();
+        let mut steps = Vec::new();
+        // Where the declarations of the header stand, for the block of
+        // their initializers.
+        let mut declared = None;
         if let Some(spec) = statement.spec() {
             let declarations: Vec<SyntaxNode> = spec.child_nodes(VAR_DECL).collect();
             if let Some(first) = declarations.first() {
                 let loc = self.loc(first);
+                declared = Some(loc);
                 self.open_block_scope(&mut ctx, String::new(), node, loc);
                 for decl in &declarations {
                     self.declare_var(ctx, None, decl);
                 }
-                let initializers: Vec<StmtId> = declarations
-                    .iter()
-                    .flat_map(|decl| decl.child_nodes(DECL_ITEM))
-                    .filter_map(|item| {
-                        if ast::exprs(&item).next().is_none() {
-                            self.error(
-                                Code::Syntax,
-                                self.loc(&item),
-                                "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)"
-                                    .to_owned(),
-                            );
-                            return None;
-                        }
-                        self.header_initializer(ctx, &item)
-                    })
-                    .collect();
-                init = match initializers.len() {
-                    0 => None,
-                    1 => initializers.into_iter().next(),
-                    _ => Some(self.builder.add_stmt(Stmt {
-                        kind: StmtKind::Block {
-                            name: None,
-                            stmts: initializers.into_boxed_slice(),
-                        },
-                        loc,
-                    })),
-                };
+                inits.extend(
+                    declarations
+                        .iter()
+                        .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+                        .filter_map(|item| {
+                            if ast::exprs(&item).next().is_none() {
+                                self.error(
+                                    Code::Syntax,
+                                    self.loc(&item),
+                                    "a variable declared in a `for` header requires an initializer (IEEE 1800 §12.7.1)"
+                                        .to_owned(),
+                                );
+                                return None;
+                            }
+                            self.header_initializer(ctx, &item)
+                        }),
+                );
             }
+            // Determine whether the initialization is a list before
+            // lowering any of its assignments. Only separators in the
+            // initialization itself count.
+            let multiple_inits = spec
+                .children_with_tokens()
+                .take_while(|child| child.kind() != SEMI)
+                .any(|child| child.kind() == COMMA);
             let mut clause = 0;
             for child in spec.children_with_tokens() {
                 match child {
                     SyntaxElement::Token(token) if token.kind() == SEMI => clause += 1,
+                    // The comma between two assignments of a clause.
+                    SyntaxElement::Token(token)
+                        if token.kind() == COMMA
+                            && matches!(clause, 0 | 2)
+                            && !node.language().is_systemverilog() =>
+                    {
+                        let which = if clause == 0 {
+                            "initialization"
+                        } else {
+                            "step"
+                        };
+                        self.error(
+                            Code::Syntax,
+                            self.token_loc(&token),
+                            format!(
+                                "a second assignment in the {which} of a `for` header requires SystemVerilog"
+                            ),
+                        );
+                    }
                     SyntaxElement::Node(child) if child.kind() == VAR_DECL && clause == 0 => {}
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
-                        } else if child.kind() == BLOCKING_ASSIGN && clause == 0 && init.is_none() {
-                            init = Some(self.assignment(ctx, &child, true));
-                        } else if child.kind() == BLOCKING_ASSIGN && clause == 2 && step.is_none() {
-                            step = Some(self.assignment(ctx, &child, true));
+                        } else if child.kind() == BLOCKING_ASSIGN
+                            && clause == 0
+                            && multiple_inits
+                            && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
+                        {
+                            // Every variable assignment in an initialization
+                            // list uses `=` (IEEE 1800 Annex A.6.8).
+                            let operator = assignment_operator(&child).unwrap();
+                            self.error(
+                                Code::Syntax,
+                                self.token_loc(&operator),
+                                format!(
+                                    "an assignment in a comma-separated initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                                    operator.text()
+                                ),
+                            );
+                        } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
+                            let assignments = if clause == 0 { &mut inits } else { &mut steps };
+                            assignments.push(self.assignment(ctx, &child, true));
                         } else {
                             let section = if clause == 0 {
                                 Section::LocalDeclarations
@@ -472,10 +513,32 @@ impl Elaborator<'_> {
         }
         let body = self.body(ctx, node);
         StmtKind::For {
-            init,
+            init: self.header_clause(inits, declared),
             cond,
-            step,
+            step: self.header_clause(steps, None),
             body,
+        }
+    }
+
+    /// What a clause of a `for` header that assigns lowers to: nothing, the
+    /// one assignment, or a block without a name holding two or more in
+    /// the order they are written (IEEE 1800 Annex A.6.8). The block stands
+    /// where `declared` does, or, without one, where its first statement
+    /// does.
+    fn header_clause(&mut self, statements: Vec<StmtId>, declared: Option<Loc>) -> Option<StmtId> {
+        match statements.len() {
+            0 => None,
+            1 => statements.into_iter().next(),
+            _ => {
+                let loc = declared.unwrap_or_else(|| self.design().stmt(statements[0]).loc);
+                Some(self.builder.add_stmt(Stmt {
+                    kind: StmtKind::Block {
+                        name: None,
+                        stmts: statements.into_boxed_slice(),
+                    },
+                    loc,
+                }))
+            }
         }
     }
 
@@ -574,26 +637,7 @@ impl Elaborator<'_> {
         } else {
             ast::NonblockingAssign::from_syntax(node.clone()).value()
         };
-        // The operator after the left-hand side, or the `++` or `--` a
-        // clause of a `for` header may put before it.
-        let operator = node
-            .children_with_tokens()
-            .filter_map(SyntaxElement::into_token)
-            .find(|token| !token.is_trivia())
-            .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
-            .or_else(|| {
-                let mut after_lvalue = false;
-                node.children_with_tokens()
-                    .find_map(|element| match element {
-                        SyntaxElement::Node(node) => {
-                            after_lvalue |= node.kind() == LVALUE;
-                            None
-                        }
-                        SyntaxElement::Token(token) => {
-                            (after_lvalue && !token.is_trivia()).then(|| token.clone())
-                        }
-                    })
-            });
+        let operator = assignment_operator(node);
         let Some(operator) = operator else {
             self.unsupported(Section::SvAssignments, loc, "an operator assignment");
             return self.unread_stmt(loc);
@@ -963,4 +1007,26 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }
+}
+
+/// The operator of an assignment: the `++` or `--` a clause of a `for`
+/// header may put before the left-hand side, else the token after it.
+fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .find(|token| !token.is_trivia())
+        .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
+        .or_else(|| {
+            let mut after_lvalue = false;
+            node.children_with_tokens()
+                .find_map(|element| match element {
+                    SyntaxElement::Node(node) => {
+                        after_lvalue |= node.kind() == LVALUE;
+                        None
+                    }
+                    SyntaxElement::Token(token) => {
+                        (after_lvalue && !token.is_trivia()).then(|| token.clone())
+                    }
+                })
+        })
 }
