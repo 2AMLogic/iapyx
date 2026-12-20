@@ -468,6 +468,23 @@ impl Elaborator<'_> {
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
+                        } else if child.kind() == BLOCKING_ASSIGN
+                            && clause == 0
+                            && !inits.is_empty()
+                            && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
+                        {
+                            // After the first, an initialization is a
+                            // variable assignment with `=` (IEEE 1800 Annex
+                            // A.6.8): no compound operator, `++` or `--`.
+                            let operator = assignment_operator(&child).unwrap();
+                            self.error(
+                                Code::Syntax,
+                                self.token_loc(&operator),
+                                format!(
+                                    "a later assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                                    operator.text()
+                                ),
+                            );
                         } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
@@ -614,26 +631,7 @@ impl Elaborator<'_> {
         } else {
             ast::NonblockingAssign::from_syntax(node.clone()).value()
         };
-        // The operator after the left-hand side, or the `++` or `--` a
-        // clause of a `for` header may put before it.
-        let operator = node
-            .children_with_tokens()
-            .filter_map(SyntaxElement::into_token)
-            .find(|token| !token.is_trivia())
-            .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
-            .or_else(|| {
-                let mut after_lvalue = false;
-                node.children_with_tokens()
-                    .find_map(|element| match element {
-                        SyntaxElement::Node(node) => {
-                            after_lvalue |= node.kind() == LVALUE;
-                            None
-                        }
-                        SyntaxElement::Token(token) => {
-                            (after_lvalue && !token.is_trivia()).then(|| token.clone())
-                        }
-                    })
-            });
+        let operator = assignment_operator(node);
         let Some(operator) = operator else {
             self.unsupported(Section::SvAssignments, loc, "an operator assignment");
             return self.unread_stmt(loc);
@@ -1003,4 +1001,26 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
         _ => (Section::SvStatements, "a statement of IEEE 1800"),
     }
+}
+
+/// The operator of an assignment: the `++` or `--` a clause of a `for`
+/// header may put before the left-hand side, else the token after it.
+fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .find(|token| !token.is_trivia())
+        .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
+        .or_else(|| {
+            let mut after_lvalue = false;
+            node.children_with_tokens()
+                .find_map(|element| match element {
+                    SyntaxElement::Node(node) => {
+                        after_lvalue |= node.kind() == LVALUE;
+                        None
+                    }
+                    SyntaxElement::Token(token) => {
+                        (after_lvalue && !token.is_trivia()).then(|| token.clone())
+                    }
+                })
+        })
 }

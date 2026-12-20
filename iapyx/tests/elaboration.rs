@@ -19337,6 +19337,49 @@ fn a_for_header_with_two_assignments_in_a_clause_lowers_each() {
 /// are lowered as they are read as IEEE 1800, and a header with one
 /// assignment in each clause is as it was.
 #[test]
+fn a_for_initialization_assigns_with_equals_only() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j;\n",
+        "  initial begin\n",
+        "    for (i = 0, j++; i < 1; i++) ;\n",
+        "    for (i = 0, j += 1; i < 1; i++) ;\n",
+        "    for (i = 0, j = 0; i < 1; i++, j += 1) ;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(errors[0].starts_with("top.sv:4:"), "{}", found.render());
+    assert!(
+        errors[0].contains("uses `=`, not `++`"),
+        "{}",
+        found.render()
+    );
+    assert!(errors[1].starts_with("top.sv:5:"), "{}", found.render());
+    assert!(
+        errors[1].contains("uses `=`, not `+=`"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn a_for_step_list_with_a_trailing_comma_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j;\n",
+        "  initial for (i = 0; i < 1; i++, j++,) ;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        !problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn a_second_assignment_in_a_for_header_requires_systemverilog() {
     let found = plain(concat!(
         "module top;\n",

@@ -1663,7 +1663,7 @@ impl<'s> Parser<'s> {
         loop {
             let before = self.raw();
             self.for_step_assignment();
-            if !self.eat(COMMA) || self.raw() == before || self.at(RPAREN) {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
