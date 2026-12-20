@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T17:31:01Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T19:28:30Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,13 +49,15 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#517**: Retire the elaborator evaluator: unary and binary operators (#481)
+- **#526**: Retire the elaborator evaluator: later-stage constructs and the entry points (#481)
+- **#591**: names: a parameterless array method without parentheses is not read on an array of classes or structs
+- **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#609**: feat(elab): bind packed string literals to instance arrays
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -63,7 +65,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
-- **#606**: feat: assign to a slice of a queue in a constant function
 
 ## Proposed
 
@@ -72,8 +73,8 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#517**: Retire the elaborator evaluator: unary and binary operators (#481) *(curated)*
-- **#607**: A function's lifetime keyword is rendered as part of its return type in the call-result diagnostic *(curated)*
+- **#526**: Retire the elaborator evaluator: later-stage constructs and the entry points (#481) *(curated)*
+- **#591**: names: a parameterless array method without parentheses is not read on an array of classes or structs *(curated)*
 - **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -82,7 +83,6 @@ Issues carrying `loom:curated`.
 
 ## Epics
 
-- **#2**: Epic: Project foundation — CI gates, licence gate and pinned reference simulators *(held)*
 - **#7**: Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard
 - **#12**: Epic: Front end — preprocessor, parser and elaboration for IEEE 1364 and 1800
 - **#17**: Epic: Simulation kernel — four-state values, the stratified event queue, compiled execution
@@ -97,11 +97,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
-| Held, no other bucket | 2 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 3 |
+| In Progress (`loom:building`) | 9 |
+| Held, no other bucket | 1 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 2 |
 | Curated | 6 |
 | Architect / Hermit proposals | 1 |
-| Active epics | 6 |
+| Active epics | 5 |
 <!-- guide:plan-body:end -->
