@@ -296,11 +296,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
-  §28.3.6, numbered as Verilator 5.054 cites them). Splitting an indexed
-  part select on an input preserves the base expression. A driven indexed
-  part select requires a known constant base. With a variable base, the
-  elaborator reports the select and leaves the destination unconnected for
-  every element. The width of a port is
+  §28.3.6, numbered as Verilator 5.054 cites them). An input can have a
+  variable bit index or indexed part-select base. Splitting an indexed part
+  select on an input preserves the base expression. A driven bit select or
+  indexed part select requires a known constant index or base, respectively.
+  The elaborator reports a variable select once and leaves the destination
+  unconnected for every element. The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
   another width is an error at the connection, reported once for the
   array, and the port or the terminal is left unconnected. Both references

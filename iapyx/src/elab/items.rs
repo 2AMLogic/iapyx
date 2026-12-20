@@ -12,7 +12,7 @@ use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
     ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
-    Process, ProcessKind, Section, StmtId, Strength,
+    Process, ProcessKind, Section, Select, StmtId, Strength,
 };
 use crate::typing::scope::identifier_key;
 
@@ -250,12 +250,20 @@ impl Elaborator<'_> {
         };
         if driven && ctx.array_actual {
             if let Some(select) = self.unresolved_destination_select(expr) {
-                let loc = self.design().expr(select).loc;
+                let destination = self.design().expr(select);
+                let loc = destination.loc;
+                let (kind, selector) = match destination.kind {
+                    ExprKind::Select {
+                        select: Select::Bit(_),
+                        ..
+                    } => ("bit select", "index"),
+                    _ => ("indexed part-select", "base"),
+                };
                 let text = self.design().expr_text(select);
                 self.error(
                     Code::Connection,
                     loc,
-                    format!("indexed part-select `{text}` driven by an instance array requires a known constant base"),
+                    format!("{kind} `{text}` driven by an instance array requires a known constant {selector}"),
                 );
                 return None;
             }

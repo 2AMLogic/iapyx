@@ -2705,28 +2705,50 @@ fn instance_arrays_split_indexed_part_selects_with_variable_bases() {
 }
 
 #[test]
-fn instance_arrays_leave_variable_base_destinations_unconnected() {
+fn instance_arrays_leave_variable_destination_selects_unconnected() {
     let found = plain(concat!(
         "module leaf(output p, inout [1:0] io); endmodule\n",
         "module top(input [5:0] a, input [2:0] k, output wire [5:0] x, y, z);\n",
         "  localparam P = 2;\n",
         "  leaf u[1:0](.p(x[k +: 2]), .io(y[k -: 2]));\n",
+        "  leaf v[1:0](.p(x[k]), .io({y[k], y[0]}));\n",
         "  buf g[1:0](z[P+1 +: 2], {x[k -: 1], x[0]}, a[k +: 2]);\n",
+        "  buf h[1:0](z[P], {x[k], x[0]}, a[k]);\n",
         "endmodule\n",
     ));
-    let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 3, "{}", found.render());
-    for (error, select) in errors.iter().zip(["x[k +: 2]", "y[k -: 2]", "x[k -: 1]"]) {
-        assert!(
-            error.contains(select) && error.contains("constant base"),
-            "{error}"
+    let expected = [
+        ("x[k +: 2]", "constant base"),
+        ("y[k -: 2]", "constant base"),
+        ("x[k]", "constant index"),
+        ("y[k]", "constant index"),
+        ("x[k -: 1]", "constant base"),
+        ("x[k]", "constant index"),
+    ];
+    assert_eq!(
+        found.diagnostics.len(),
+        expected.len(),
+        "{}",
+        found.render()
+    );
+    for (diagnostic, (select, message)) in found.diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert_eq!(
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("select location")),
+            Some(select)
         );
+        assert!(diagnostic.message.contains(message), "{}", found.render());
     }
     for i in 0..2 {
-        assert_eq!(
-            connected(&found, &format!("top.u[{i}]")),
-            ["<unconnected>", "<unconnected>"]
-        );
+        for module in ["u", "v"] {
+            assert_eq!(
+                connected(&found, &format!("top.{module}[{i}]")),
+                ["<unconnected>", "<unconnected>"]
+            );
+        }
         assert_eq!(
             connected(&found, &format!("top.g[{i}]")),
             [
@@ -2734,6 +2756,10 @@ fn instance_arrays_leave_variable_base_destinations_unconnected() {
                 "<unconnected>".to_owned(),
                 format!("a[k +: 2][{i}]")
             ]
+        );
+        assert_eq!(
+            connected(&found, &format!("top.h[{i}]")),
+            ["z[P]", "<unconnected>", "a[k]"]
         );
     }
 }

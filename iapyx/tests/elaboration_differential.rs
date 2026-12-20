@@ -7473,18 +7473,33 @@ fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
     }
 }
 
-/// Icarus requires a constant base on a driven net select (IEEE 1800 Annex
-/// A.8.3). Verilator also accepts a variable base. Both accept the same
-/// variable-base select as an input and a constant-base output.
+/// Icarus requires a constant bit index or indexed part-select base on a
+/// driven net (IEEE 1800 Annex A.8.3). Verilator also accepts variable
+/// selectors. Both accept variable selectors on inputs and constant
+/// selectors on outputs.
 #[test]
-fn instance_array_driven_indexed_selects_follow_icarus() {
+fn instance_array_driven_net_selects_follow_icarus() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "instance-array-driven-select");
-    for (connection, variable_destination) in [
-        ("buf g[1:0](x[k +: 2], a[1:0]);", true),
-        ("src u[1:0](x[k -: 2]);", true),
-        ("bidir u[1:0](x[k +: 2]);", true),
-        ("buf g[1:0](x[1 +: 2], a[k +: 2]);", false),
+    let bit_error = Some((
+        "constant index",
+        "Bit select expressions must be a constant integral value",
+    ));
+    let part_error = Some((
+        "constant base",
+        "Indexed part select base expression must be a constant integral value",
+    ));
+    for (connection, expected_error) in [
+        ("buf g[1:0](x[k], a[1:0]);", bit_error),
+        ("buf g[1:0](x[k +: 1], a[1:0]);", part_error),
+        ("buf g[1:0](x[k +: 2], a[1:0]);", part_error),
+        ("src u[1:0](x[k]);", bit_error),
+        ("src u[1:0](x[k -: 2]);", part_error),
+        ("bidir u[1:0](x[k]);", bit_error),
+        ("bidir u[1:0](x[k +: 2]);", part_error),
+        ("buf g[1:0]({x[k], x[0]}, a[1:0]);", bit_error),
+        ("buf g[1:0](x[1], a[k]);", None),
+        ("buf g[1:0](x[1 +: 2], a[k +: 2]);", None),
     ] {
         let program = format!(
             "module src(output p); assign p = 1'b0; endmodule\n\
@@ -7502,16 +7517,12 @@ fn instance_array_driven_indexed_selects_follow_icarus() {
             let parsed = language.parse(&program);
             assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
             let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
-            if variable_destination {
+            if let Some((message, _)) = expected_error {
                 assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
                 let diagnostic = &found.diagnostics[0];
                 assert_eq!(diagnostic.severity, Severity::Error);
                 assert_eq!(diagnostic.code, Code::Connection);
-                assert!(
-                    diagnostic.message.contains("constant base"),
-                    "{}",
-                    found.render()
-                );
+                assert!(diagnostic.message.contains(message), "{}", found.render());
             } else {
                 assert!(found.diagnostics.is_empty(), "{}", found.render());
             }
@@ -7532,11 +7543,9 @@ fn instance_array_driven_indexed_selects_follow_icarus() {
                 };
                 let (ok, log) =
                     reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
-                if icarus && variable_destination {
+                if let Some((_, message)) = expected_error.filter(|_| icarus) {
                     assert!(
-                        !ok && log.contains(
-                            "Indexed part select base expression must be a constant integral value"
-                        ),
+                        !ok && log.contains(message),
                         "{simulator} {version} {vl} {connection}: {log}"
                     );
                 } else {

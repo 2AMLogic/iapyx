@@ -80,15 +80,18 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A driven indexed part select must identify its destination before the
-    /// connection is distributed. Follow the written objects through selects
-    /// and concatenations. An index expression itself is only read.
+    /// A driven bit or indexed part select must identify its destination
+    /// before the connection is distributed. Follow the written objects
+    /// through selects and concatenations.
     pub(super) fn unresolved_destination_select(&self, expr: ExprId) -> Option<ExprId> {
         match &self.design().expr(expr).kind {
             ExprKind::Select {
-                select: Select::Up { base, .. } | Select::Down { base, .. },
+                select:
+                    Select::Bit(index)
+                    | Select::Up { base: index, .. }
+                    | Select::Down { base: index, .. },
                 ..
-            } if self.design_constant(*base).is_none() => Some(expr),
+            } if self.design_constant(*index).is_none() => Some(expr),
             ExprKind::Select { base, .. } => self.unresolved_destination_select(*base),
             ExprKind::Concat(parts) => parts
                 .iter()
