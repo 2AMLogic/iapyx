@@ -292,7 +292,7 @@ pub(crate) enum Bound {
 impl Bound {
     /// The index the bound names in a queue of `len` elements; `None`
     /// where it is not known.
-    fn index(self, len: usize) -> Option<i128> {
+    pub(crate) fn index(self, len: usize) -> Option<i128> {
         match self {
             Bound::Known(number) => Some(number),
             Bound::Last => Some(len as i128 - 1),
