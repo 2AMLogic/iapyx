@@ -797,7 +797,25 @@ impl Evaluator<'_> {
             );
         }
         let left = self.eval_element(lhs, SELF, want);
-        let right = self.eval_element(rhs, SELF, want);
+        // The right operand of `&&`, `||` and `->` is not evaluated once the
+        // left one decides the result, so a pop it holds removes nothing
+        // (IEEE 1800-2017 §11.4.7); it is still typed.
+        let skipped = match (kind, left.value.as_ref().and_then(truth_of)) {
+            (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
+                Some(kind != SyntaxKind::AND2)
+            }
+            _ => None,
+        };
+        let right = if let Some(result) = skipped {
+            let right = self.eval_element(rhs, SELF, false);
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            let two_state = left.operand_two_state() && right.operand_two_state();
+            return flag(Some(Bit::from_bool(result)), two_state);
+        } else {
+            self.eval_element(rhs, SELF, want)
+        };
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
