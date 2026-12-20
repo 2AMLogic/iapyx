@@ -222,11 +222,13 @@ impl<'s> Parser<'s> {
     /// `virtual interface bus vif;` or `virtual bus.rd vif;` (§25.9), and is
     /// not the qualifier of a method or a class.
     fn at_virtual_interface_type(&self) -> bool {
+        // Let the interface-name parser diagnose a system identifier here.
+        // Consuming `virtual` as a qualifier would accept `$unit::bus vif`.
         self.at(KW_virtual)
-            && (self.nth(1) == KW_interface
-                || matches!(self.nth(1), IDENT | ESCAPED_IDENT)
-                // `virtual $unit::bus vif;`: the scope, then the interface.
-                || (self.nth(1) == SYSTEM_IDENT && self.nth(2) == COLON2))
+            && matches!(
+                self.nth(1),
+                KW_interface | IDENT | ESCAPED_IDENT | SYSTEM_IDENT
+            )
     }
 
     /// A method (§A.1.2 `class_method`, §8.24): a function or a task with

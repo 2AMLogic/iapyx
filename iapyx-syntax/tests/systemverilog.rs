@@ -1533,6 +1533,21 @@ fn assignment_pattern_values_exclude_their_keys() {
         // starts with a name does not end with it (§10.9.1).
         ("'{n+1:10, n:20}", [Some("n+1"), Some("n")], ["10", "20"]),
         (
+            "'{$unit::C::I + 1:10, pkg::f(2):20}",
+            [Some("$unit::C::I + 1"), Some("pkg::f(2)")],
+            ["10", "20"],
+        ),
+        (
+            "'{$unit::C::I[0 +: 2]:10, pkg::T'(1):20}",
+            [Some("$unit::C::I[0 +: 2]"), Some("pkg::T'(1)")],
+            ["10", "20"],
+        ),
+        (
+            "'{$unit::C#(int)::I + 1:10, pkg::C#(int):20}",
+            [Some("$unit::C#(int)::I + 1"), Some("pkg::C#(int)")],
+            ["10", "20"],
+        ),
+        (
             "'{a[0]:10, f(n):20}",
             [Some("a[0]"), Some("f(n)")],
             ["10", "20"],
@@ -1568,6 +1583,19 @@ fn assignment_pattern_values_exclude_their_keys() {
             expected_values
         );
     }
+}
+
+#[test]
+fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
+    let parsed = ok(concat!(
+        "package p; typedef int T; endpackage\n",
+        "class C; localparam int I = 1; endclass\n",
+        "module m; int a[2] = '{p::T: 10, $unit::C::I: 20}; endmodule",
+    ));
+    let pattern = ast::AssignPattern::cast(node(&parsed, ASSIGN_PATTERN)).unwrap();
+    let keys: Vec<_> = pattern.items().map(|item| item.key().unwrap()).collect();
+    assert_eq!(keys[0].kind(), DATA_TYPE);
+    assert!(ast::is_expr(&keys[1]));
 }
 
 #[test]
@@ -2955,6 +2983,26 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
         "  end\n",
         "endmodule\n",
     ));
+}
+
+#[test]
+fn tag_and_pattern_identifiers_are_unqualified() {
+    for qualifier in ["", "$unit::", "pkg::"] {
+        for item in [
+            format!("u w = tagged {qualifier}n 1;"),
+            format!("initial if (v matches tagged {qualifier}n .x) ;"),
+            format!("initial if (v matches .{qualifier}x) ;"),
+            format!("initial if (v matches '{{ .{qualifier}n: .x }}) ;"),
+        ] {
+            let source =
+                format!("module m; typedef union tagged {{ int n; }} u; u v; {item} endmodule");
+            assert_eq!(
+                parse_systemverilog(&source).is_ok(),
+                qualifier.is_empty(),
+                "{item}"
+            );
+        }
+    }
 }
 
 // ---- the verification half of IEEE 1800 --------------------------------------
@@ -4811,6 +4859,13 @@ fn a_class_field_may_be_a_virtual_interface() {
         class C;\n  virtual interface bus vif;\n  virtual bus.rd vif2;\n\
         virtual bus vif3;\n  virtual function void f(); endfunction\nendclass\n",
     );
+    for prefix in ["virtual interface", "virtual"] {
+        for name in ["$unit::bus", "pkg::bus"] {
+            let source =
+                format!("interface bus; endinterface\nclass C; {prefix} {name} vif; endclass");
+            assert!(!parse_systemverilog(&source).is_ok(), "{prefix} {name}");
+        }
+    }
 }
 
 #[test]

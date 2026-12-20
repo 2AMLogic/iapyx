@@ -267,14 +267,10 @@ impl<'s> Parser<'s> {
     /// by both an import and an export.
     fn package_import_item(&mut self) {
         let item = self.start(IMPORT_ITEM);
-        self.package_name();
+        self.unqualified_name();
         self.expect(COLON2);
         if !self.eat(STAR) {
-            let path = self.start(PATH_EXPR);
-            let part = self.start(PATH_NAME);
-            self.name();
-            self.complete(part);
-            self.complete(path);
+            self.unqualified_name();
         }
         self.complete(item);
     }
@@ -299,8 +295,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The name of a package, before the `::` of an import or an export.
-    fn package_name(&mut self) {
+    /// A path consisting of one simple or escaped identifier.
+    fn unqualified_name(&mut self) {
         let path = self.start(PATH_EXPR);
         let part = self.start(PATH_NAME);
         self.name();
@@ -407,10 +403,12 @@ impl<'s> Parser<'s> {
     fn virtual_type(&mut self) {
         let mark = self.start(CLASS_TYPE);
         self.bump();
-        if !self.eat(KW_class) {
+        if self.eat(KW_class) {
+            self.class_type_name();
+        } else {
             self.eat(KW_interface);
+            self.unqualified_name();
         }
-        self.class_type_name();
         if self.at(HASH) && self.nth(1) == LPAREN {
             self.param_value_assignment();
         }
@@ -1269,6 +1267,12 @@ impl<'s> Parser<'s> {
     /// whether its final name has a parameter value assignment. The name
     /// may open with `$unit ::` (§A.1.9).
     fn after_named_type(&self) -> Option<(usize, bool)> {
+        let (n, specialized) = self.after_type_path()?;
+        Some((self.after_balanced_brackets(n), specialized))
+    }
+
+    /// The end of the name itself, before any dimensions or selects.
+    fn after_type_path(&self) -> Option<(usize, bool)> {
         let mut n = self.unit_scope_prefix();
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
@@ -1280,7 +1284,7 @@ impl<'s> Parser<'s> {
                 n = self.after_balanced_parens(n + 1);
             }
             if self.nth(n) != COLON2 {
-                return Some((self.after_balanced_brackets(n), specialized));
+                return Some((n, specialized));
             }
             n += 1;
         }
@@ -1581,7 +1585,7 @@ impl<'s> Parser<'s> {
                 let mark = self.start(PATTERN);
                 self.bump();
                 if !self.eat(STAR) {
-                    self.scoped_name();
+                    self.unqualified_name();
                 }
                 self.complete(mark);
             }
@@ -1635,7 +1639,7 @@ impl<'s> Parser<'s> {
     fn tagged_pattern(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at(APOSTROPHE) || self.at(STAR) || self.at_binding_pattern() || self.at_expr_start()
         {
             self.pattern();
@@ -1768,7 +1772,7 @@ impl<'s> Parser<'s> {
     fn tagged_expr(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at_expr_start() {
             self.expr();
         }
@@ -1792,7 +1796,7 @@ impl<'s> Parser<'s> {
             let item = self.start(PATTERN_ITEM);
             if pattern && self.at(DOT) {
                 self.bump();
-                self.scoped_name();
+                self.unqualified_name();
                 if self.eat(COLON) {
                     self.pattern();
                 }
@@ -1870,15 +1874,24 @@ impl<'s> Parser<'s> {
 
     /// The key of an assignment pattern element: a data type, a member's
     /// name or an index expression (§10.9.1). A name and an index are both
-    /// expressions, and an index may start with a name and continue: `n+1`,
-    /// `a[0]` or `f(n)`.
+    /// expressions, and an index may start with a scoped name and continue,
+    /// as in `$unit::C::I + 1`. A bare path can name either a type or a value.
     fn pattern_key(&mut self) {
         match self.kind() {
             kind if self.sv_at_expr_start(kind) => self.expr(),
             kind if kind.is_data_type_keyword() || matches!(kind, KW_signed | KW_unsigned) => {
                 self.sv_data_type()
             }
-            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_type_name() => self.sv_data_type(),
+            // Keep a whole pkg::T key as a named type and a plain $unit
+            // path as an expression. A call, select or operator after
+            // either name belongs to the index expression.
+            _ if self.nth(1) == COLON2
+                && self.after_type_path().is_some_and(|(end, specialized)| {
+                    self.nth(end) == COLON && (!self.at_unit_scope() || specialized)
+                }) =>
+            {
+                self.sv_data_type()
+            }
             _ => self.expr(),
         }
     }
