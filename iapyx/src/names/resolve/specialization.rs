@@ -3,8 +3,8 @@
 //! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, Builder, ClassArgument, ClassBindings, ElementId, FileId, ScopeId, ScopeKind,
-    SymbolId, SymbolKind, SyntaxNode, TextRange, TypeName, TypeRef,
+    lookup, path, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId, ScopeId,
+    ScopeKind, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
 };
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
@@ -46,6 +46,8 @@ pub(in crate::names) struct DependentMember {
     pub(super) owner: String,
     pub(super) what: String,
     pub(super) call: bool,
+    /// Named arguments must bind to the method selected by each specialization.
+    pub(super) arguments: Option<SyntaxNode>,
     pub(super) text: String,
     /// The type parameters the declared type is read through.
     pub(super) parameters: Vec<SymbolId>,
@@ -193,15 +195,44 @@ impl Builder {
     /// the member or hides it is reported, once for each distinct report; a
     /// class no specialization of which is used is not read.
     fn check_dependent_uses(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
-        for member in std::mem::take(&mut self.dependent_members).into_values() {
+        let mut targets = BTreeMap::new();
+        for (at, member) in std::mem::take(&mut self.dependent_members) {
             let mut reported = BTreeSet::new();
+            let mut target = None;
+            let mut callees = Callees::default();
             for enclosing in self.used_specializations(member.scope, found) {
-                if let Some(problem) = self.dependent_member_problem(&member, enclosing) {
+                let (selected, problem) = self.dependent_member_resolution(&member, enclosing);
+                target = target.or(selected);
+                if let Some(Target::Member(symbol)) = selected {
+                    if !callees.found.iter().any(|(id, _)| *id == symbol) {
+                        callees.found.push((symbol, Vec::new()));
+                    }
+                }
+                if let Some(problem) = problem {
                     reported.insert(problem);
                 }
             }
+            targets.insert(at, target);
             for problem in reported {
                 self.error(member.file, member.range, problem);
+            }
+            if let Some(arguments) = member.arguments {
+                self.named_arguments(member.scope, member.file, &arguments, &callees);
+            }
+        }
+        // A reference represents the source path once. As with other reads
+        // that can resolve to several declarations, retain the first
+        // resolved target, and check every selected declaration above.
+        if !targets.is_empty() {
+            for reference in &mut self.references {
+                if reference.node.kind() != PATH_EXPR {
+                    continue;
+                }
+                if let Some(last) = reference.node.child_nodes(PATH_NAME).last() {
+                    if let Some(target) = targets.get(&Use::at(reference.file, &last)) {
+                        reference.target = *target;
+                    }
+                }
             }
         }
         for new in std::mem::take(&mut self.dependent_news).into_values() {
@@ -217,37 +248,35 @@ impl Builder {
         }
     }
 
-    /// What is wrong with reading `member` in the specialization
-    /// `enclosing` of the generic class it is written in: the type its type
-    /// parameter is given there lacks the member, or its class hides the
-    /// member from where the name is written (§8.18). `None` when that
-    /// specialization reads it.
-    fn dependent_member_problem(
+    /// Resolve the member and check its visibility in one used specialization.
+    fn dependent_member_resolution(
         &self,
         member: &DependentMember,
         enclosing: &ClassBindings,
-    ) -> Option<String> {
-        let reference = self.named_types.get(&member.handle)?;
-        let denoted = self.denoted(reference, enclosing);
-        let members = denoted
-            .as_ref()
-            .map(|(members, _)| *members)
-            .or(self.symbols[member.handle].members);
+    ) -> (Option<Target>, Option<String>) {
+        let denoted = self
+            .named_types
+            .get(&member.handle)
+            .and_then(|reference| self.denoted(reference, enclosing));
         let coverage = self.coverage_level(member.handle);
-        let found = members.and_then(|members| self.member_in(members, &member.name));
-        match found {
-            Some(symbol) => self.hidden_member_problem(
-                symbol,
-                member,
-                denoted.as_ref()?.1.as_slice(),
-                enclosing,
-            ),
-            None if self.built_in_member(coverage, member.call, &member.name)
-                || (member.call && super::BUILTIN_METHODS.contains(&member.name.as_str())) =>
-            {
-                None
+        if let Some((members, given)) = denoted {
+            if let Some(symbol) = self.member_in(members, &member.name) {
+                let given = match self.scopes[members].element {
+                    Some(class) => self.specialization_bindings(class, &given, enclosing),
+                    None => given,
+                };
+                return (
+                    Some(Target::Member(symbol)),
+                    self.hidden_member_problem(symbol, member, &given, enclosing),
+                );
             }
-            None => Some(self.missing_member(member, enclosing)),
+        }
+        if self.built_in_member(coverage, member.call, &member.name)
+            || (member.call && super::BUILTIN_METHODS.contains(&member.name.as_str()))
+        {
+            (Some(Target::Builtin), None)
+        } else {
+            (None, Some(self.missing_member(member, enclosing)))
         }
     }
 
@@ -342,6 +371,7 @@ impl Builder {
         let scope = self.elements[class].scope;
         let read_in = self.enclosing_classes(new.scope, new.file, &new.allocated);
         if self.may_read(&read_in, class, qualifier) {
+            let given = self.specialization_bindings(class, &given, enclosing);
             return (self.in_generic_class(scope)
                 && self.different_specializations(class, enclosing, &given, 0))
             .then(|| {
@@ -369,9 +399,52 @@ impl Builder {
             .class_qualifiers
             .values()
             .map(|(scope, ty)| (*scope, ty));
+        let bases: Vec<_> = self
+            .elements
+            .iter()
+            .filter(|element| !self.in_generic_class(element.scope))
+            .filter_map(|element| {
+                let base = element.base?;
+                let symbol = self.class_symbol(self.elements[base].scope)?;
+                Some((
+                    element.scope,
+                    TypeRef {
+                        name: TypeName::Symbol(symbol),
+                        arguments: element.base_arguments.clone(),
+                    },
+                ))
+            })
+            .collect();
+        // A module's selected type actual is also a concrete use, even
+        // when the module declares no value of the type.
+        let module_parameters: Vec<_> = self
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                matches!(symbol.kind, SymbolKind::TypeParam { .. })
+                    && self
+                        .element_of(symbol.scope)
+                        .is_some_and(|element| self.elements[element].kind.is_instantiated())
+            })
+            .map(|(symbol, declaration)| {
+                (
+                    declaration.scope,
+                    TypeRef {
+                        name: TypeName::Symbol(symbol),
+                        arguments: Vec::new(),
+                    },
+                )
+            })
+            .collect();
         let mut roots: BTreeMap<ScopeId, Vec<&TypeRef>> = BTreeMap::new();
         let mut dependent: BTreeMap<ElementId, Vec<&TypeRef>> = BTreeMap::new();
-        for (scope, ty) in declarations.chain(qualifiers) {
+        for (scope, ty) in declarations.chain(qualifiers).chain(
+            bases
+                .iter()
+                .chain(&module_parameters)
+                .map(|(scope, ty)| (*scope, ty)),
+        ) {
             if ty.symbol().is_none() {
                 continue;
             }
@@ -412,9 +485,6 @@ impl Builder {
                     continue;
                 }
                 contexts.push(bindings.clone());
-                let Some(uses) = dependent.get(&caller) else {
-                    continue;
-                };
                 // A recursive qualifier such as C#(P+1) can introduce an
                 // unbounded set of receivers. Bound only recursive expansion,
                 // so even a long chain of distinct forwarding classes is read.
@@ -428,7 +498,12 @@ impl Builder {
                 }
                 let mut path = callers.clone();
                 path.push(caller);
-                for ty in uses {
+                // Type actuals themselves select specializations (e.g.
+                // Outer#(Box#(Hidden))), including inherited and default
+                // actuals. Process them through the same bounded queue.
+                let actuals = bindings.iter().filter_map(|(_, arg)| arg.as_type());
+                let uses = dependent.get(&caller).into_iter().flatten().copied();
+                for ty in uses.chain(actuals) {
                     if let Some(receiver) = self.concrete_receiver(ty, &bindings) {
                         pending.push_back((receiver, root, path.clone()));
                     }
@@ -461,11 +536,40 @@ impl Builder {
         let Some(plan) = &self.plan else {
             return vec![Vec::new()];
         };
-        let Some(element) = self
+        if !self
             .element_of(scope)
-            .filter(|&id| self.elements[id].kind.is_instantiated())
-        else {
+            .is_some_and(|id| self.elements[id].kind.is_instantiated())
+        {
             return vec![Vec::new()];
+        };
+        let mut contexts = Vec::new();
+        let mut cache = HashMap::new();
+        for &site in self.sites(scope) {
+            for id in self.plan_scopes_in(plan, site, scope) {
+                let bindings = self.plan_parameter_bindings(plan, scope, id, &mut cache);
+                if !contexts.contains(&bindings) {
+                    contexts.push(bindings);
+                }
+            }
+        }
+        contexts
+    }
+
+    /// Read the parameters at a particular elaborated site. Class type
+    /// actuals are resolved by name in their originating lexical scope;
+    /// the constant elaborator has no representation for those types.
+    fn plan_parameter_bindings(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        scope: ScopeId,
+        id: crate::elab::plan::ScopeId,
+        cache: &mut HashMap<(ScopeId, crate::elab::plan::ScopeId), ClassBindings>,
+    ) -> ClassBindings {
+        if let Some(bindings) = cache.get(&(scope, id)) {
+            return bindings.clone();
+        }
+        let Some(element) = self.element_of(scope) else {
+            return Vec::new();
         };
         let module = self.elements[element].scope;
         let generates: HashMap<_, _> =
@@ -473,36 +577,80 @@ impl Builder {
                 .take_while(|&id| id != module)
                 .filter_map(|id| Some((*self.generate_sources.get(&id)?, id)))
                 .collect();
-        let mut contexts = Vec::new();
-        for &site in self.sites(scope) {
-            for id in self.plan_scopes_in(plan, site, scope) {
-                let mut bindings = Vec::new();
-                for (construct, name, value) in plan.enclosing_parameters(id) {
-                    let lexical = match construct {
-                        Some(range) => match generates.get(&range) {
-                            Some(&scope) => scope,
-                            None => continue,
-                        },
-                        None => module,
-                    };
-                    let Ok((symbol, _)) = lookup(&self.tables(), lexical, name, None) else {
-                        continue;
-                    };
-                    let arg = match value {
-                        Binding::Type(ty) => ClassArgument::Type(TypeRef {
-                            name: TypeName::Resolved(Box::new(ty)),
-                            arguments: Vec::new(),
-                        }),
-                        value => ClassArgument::Constant(value),
-                    };
-                    bindings.push((symbol, arg));
+        let mut bindings = Vec::new();
+        for (construct, name, value) in plan.enclosing_parameters(id) {
+            let lexical = match construct {
+                Some(range) => match generates.get(&range) {
+                    Some(&scope) => scope,
+                    None => continue,
+                },
+                None => module,
+            };
+            let Ok((symbol, _)) = lookup(&self.tables(), lexical, name, None) else {
+                continue;
+            };
+            let arg = match value {
+                Binding::Type(ty) => ClassArgument::Type(TypeRef {
+                    name: TypeName::Resolved(Box::new(ty)),
+                    arguments: Vec::new(),
+                }),
+                value => ClassArgument::Constant(value),
+            };
+            bindings.push((symbol, arg));
+        }
+        // Walk from the module to the innermost generate so a default can
+        // read the bindings already supplied to the enclosing scope.
+        let mut sites = Vec::new();
+        let mut current = id;
+        loop {
+            let site = &plan.scopes[current];
+            if !matches!(site.kind, crate::elab::plan::ScopeKind::Generate { .. }) {
+                sites.push((current, module));
+                break;
+            }
+            if let Some(lexical) = site
+                .node
+                .as_ref()
+                .and_then(|node| generates.get(&node.text_range()))
+            {
+                sites.push((current, *lexical));
+            }
+            let Some(parent) = site.parent else { break };
+            current = parent;
+        }
+        for (site, lexical) in sites.into_iter().rev() {
+            for parameter in &plan.scopes[site].params {
+                let Some(&symbol) = self.scopes[lexical].symbols.get(&parameter.name) else {
+                    continue;
+                };
+                if !matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. })
+                    || bindings.iter().any(|(id, _)| *id == symbol)
+                {
+                    continue;
                 }
-                if !contexts.contains(&bindings) {
-                    contexts.push(bindings);
+                let actual = if parameter.origin == crate::design::ParameterOrigin::Default {
+                    self.named_types
+                        .get(&symbol)
+                        .map(|ty| self.substituted(ty, &bindings, 0))
+                } else {
+                    parameter.value_loc.and_then(|loc| {
+                        let (_, (written_in, ty)) = self
+                            .module_type_actuals
+                            .iter()
+                            .find(|(actual, _)| actual.contains(loc))?;
+                        let parent = plan.scopes[site].parent?;
+                        let enclosing =
+                            self.plan_parameter_bindings(plan, *written_in, parent, cache);
+                        Some(self.substituted(ty, &enclosing, 0))
+                    })
+                };
+                if let Some(ty) = actual {
+                    bindings.push((symbol, ClassArgument::Type(ty)));
                 }
             }
         }
-        contexts
+        cache.insert((scope, id), bindings.clone());
+        bindings
     }
 
     /// Evaluate the qualifier in the accessing specialization. Each handle

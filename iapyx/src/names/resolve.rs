@@ -2431,10 +2431,8 @@ impl Builder {
     /// declares: an instance when the type is an interface, a value with
     /// members when the type is a typedef or a class.
     fn resolve_types(&mut self, scope: ScopeId) {
-        if self.scopes[scope].kind == ScopeKind::Class {
-            let file = self.scopes[scope].file;
-            self.type_defaults(scope, file);
-        }
+        let file = self.scopes[scope].file;
+        self.type_defaults(scope, file);
         for pending in std::mem::take(&mut self.types[scope]) {
             self.resolve_declared_type(scope, pending);
         }
@@ -5903,7 +5901,15 @@ impl Builder {
                                 .unwrap_or_default();
                         } else {
                             if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                                self.named_arguments(scope, file, &inner, &callees);
+                                let held = child.child_node(PATH_EXPR).and_then(|path| {
+                                    let last = path.child_nodes(PATH_NAME).last()?;
+                                    self.dependent_members.get_mut(&Use::at(file, &last))
+                                });
+                                if let Some(member) = held {
+                                    member.arguments = Some(inner.clone());
+                                } else {
+                                    self.named_arguments(scope, file, &inner, &callees);
+                                }
                             }
                             self.walk(scope, file, &inner);
                         }
@@ -6847,8 +6853,38 @@ impl Builder {
             .child_node(PARAM_VALUE_ASSIGNMENT)
             .and_then(|params| params.child_node(PARAM_VALUE_LIST))
         {
+            // For positional overrides use the same declaration order as
+            // elaboration (header parameters, or body parameters without a header).
+            let positional: Vec<_> = self
+                .plan
+                .as_ref()
+                .and_then(|plan| {
+                    plan.definitions.iter().find(|definition| {
+                        definition.name == type_name
+                            && definition.file == self.elements[element].file
+                    })
+                })
+                .map(|definition| {
+                    let header = definition.params.iter().any(|parameter| parameter.header);
+                    definition
+                        .params
+                        .iter()
+                        .filter(|parameter| !parameter.local && (!header || parameter.header))
+                        .filter_map(|parameter| {
+                            self.scopes[body].symbols.get(&parameter.name).copied()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut position = 0;
             for value in params.child_nodes(PARAM_VALUE) {
                 let Some(name) = value.child_node(NAME) else {
+                    if let Some(&symbol) = positional.get(position) {
+                        if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
+                            self.module_type_actual(scope, file, &value);
+                        }
+                    }
+                    position += 1;
                     continue;
                 };
                 let Some(text) = path::identifier(&name) else {
@@ -6875,7 +6911,12 @@ impl Builder {
                     symbol.map(|id| &self.symbols[id].kind),
                     Some(SymbolKind::TypeParam { .. })
                 ) {
-                    self.check_type_actual(scope, file, &value);
+                    if let Some(argument) = value
+                        .child_node(ARG_LIST)
+                        .and_then(|list| list.child_node(ARG))
+                    {
+                        self.module_type_actual(scope, file, &argument);
+                    }
                 }
                 self.connection_reference(scope, file, name, symbol);
             }
@@ -7146,16 +7187,14 @@ impl Builder {
 
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
-    fn check_type_actual(
-        &mut self,
-        scope: ScopeId,
-        file: FileId,
-        value: &SyntaxNode,
-    ) -> Option<TypeRef> {
-        let argument = value
-            .child_node(ARG_LIST)
-            .and_then(|list| list.child_node(ARG))?;
-        self.check_type_value(scope, file, &argument)
+    fn module_type_actual(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
+        if let Some(reference) = self.check_type_value(scope, file, argument) {
+            let range = argument.text_range();
+            self.module_type_actuals.insert(
+                crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize()),
+                (scope, reference),
+            );
+        }
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -7305,10 +7344,10 @@ impl Builder {
         (arguments, given)
     }
 
-    /// The default type of each type parameter the class scope declares,
-    /// read in the class (IEEE 1800 §8.25): the unadorned name of a class
-    /// denotes its default specialization, and a type parameter no
-    /// assignment gives a type to names its default.
+    /// The type parameter defaults in the declaring scope. The unadorned
+    /// name of a class denotes its default specialization (§8.25); a
+    /// module instance also takes its declared type default when nothing
+    /// overrides that parameter (§6.20.3).
     fn type_defaults(&mut self, scope: ScopeId, file: FileId) {
         let parameters: Vec<SymbolId> = self.scopes[scope]
             .symbols
@@ -11752,6 +11791,7 @@ impl Builder {
                         owner: owner.clone(),
                         what: what.to_owned(),
                         call: is_call,
+                        arguments: None,
                         text: text.to_owned(),
                         parameters,
                     },

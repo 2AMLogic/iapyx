@@ -13497,14 +13497,18 @@ fn a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_des
     let class = |default: &str, read: &str, top: &str| {
         format!("{classes}class Box #(type T={default});\n  T item;\n  function void g(); {read} endfunction\nendclass\nmodule top; {top} endmodule\n")
     };
-    let missing =
-        "`item` is a variable and has no member `only_public` where `T` is `Hidden` (item.only_public)";
+    let missing = "`item` is a variable and has no member `only_public` where `T` is `Hidden` (item.only_public)";
     // The default lacks the member; the specialization used has it.
-    clean(&resolve(&class(
+    let design = resolve(&class(
         "Hidden",
         "item.only_public = 1;",
         "Box#(Public) b = new; initial b.g();",
-    )));
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.only_public"),
+        Target::Member(design.symbols_of(body(&design, "Public"))["only_public"])
+    );
     // A public default; the specialization used lacks it.
     error_at(
         &class(
@@ -13599,8 +13603,178 @@ fn a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_des
         &format!("{closed}class Box #(type T=Open);\n  T item;\n  function void f(); item.x = 1; endfunction\nendclass\nmodule top; Box#(Closed) b = new; initial b.f(); endmodule\n"),
         5,
         "x = 1",
-        &["`x` is `local` in the class `Closed`, so it is read in that class alone, and this name is written in the class `Box` (item.x)"],
+        &[
+            "`x` is `local` in the class `Closed`, so it is read in that class alone, and this name is written in the class `Box` (item.x)",
+        ],
     );
+}
+
+/// Return types, nested actuals and concrete extends clauses also select
+/// specializations, even with no handle directly declared of that type.
+#[test]
+fn dependent_class_uses_are_checked_for_every_concrete_type_use() {
+    let constructor = "class Hidden; local function new(); endfunction endclass\nclass Box #(type T=Hidden); T item=new; endclass\n";
+    for use_of_box in [
+        "module top; function automatic Box#(Hidden) f(); return null; endfunction initial $display(f()); endmodule",
+        "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
+        "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
+        "module leaf #(type U=int); endmodule\nmodule top; leaf#(Box#(Hidden)) u(); endmodule",
+    ] {
+        error_at(
+            &format!("{constructor}{use_of_box}"),
+            2,
+            "new;",
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    clean(&resolve(&format!(
+        "{constructor}module leaf #(type U=Box#(Hidden)); endmodule\nmodule top; leaf#(int) u(); endmodule"
+    )));
+    error_at(
+        &format!("{constructor}module leaf #(type U=Box#(Hidden)); endmodule\nmodule top; leaf u(); endmodule"),
+        2, "new;", &["`new` is `local` in the class `Hidden`"],
+    );
+    let member = "class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T=Public); T item; function void f(); item.x = 1; endfunction endclass\n";
+    for use_of_box in [
+        "module top; function automatic Box#(Hidden) f(); return null; endfunction initial $display(f()); endmodule",
+        "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
+        "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
+        "module leaf #(type U=int); endmodule\nmodule top; leaf#(Box#(Hidden)) u(); endmodule",
+    ] {
+        error_at(
+            &format!("{member}{use_of_box}"),
+            3,
+            "x = 1",
+            &["has no member `x` where `T` is `Hidden`"],
+        );
+    }
+}
+
+#[test]
+fn named_arguments_of_dependent_members_use_the_selected_method() {
+    let program = |default: &str, uses: &str| {
+        format!(
+            "class Hidden; function void f(int other); endfunction endclass\nclass Public; function void f(int x); endfunction endclass\nclass Box #(type T={default}); T item; function void g(); item.f(.x(1)); endfunction endclass\nmodule top; {uses} endmodule"
+        )
+    };
+    let design = resolve(&program("Hidden", "Box#(Public) b = new; initial b.g();"));
+    clean(&design);
+    let method = design.symbols_of(body(&design, "Public"))["f"];
+    assert_eq!(target(&design, "item.f"), Target::Member(method));
+    let formals = design.symbol(method).members.unwrap();
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(formals)["x"])
+    );
+    for uses in [
+        "Box#(Hidden) b = new; initial b.g();",
+        "Box#(Public) a = new; Box#(Hidden) b = new; initial begin a.g(); b.g(); end",
+    ] {
+        error_at(
+            &program("Public", uses),
+            3,
+            "x(1)",
+            &["argument `x` is not declared by `f`"],
+        );
+    }
+}
+
+#[test]
+fn dependent_protected_access_compares_omitted_and_explicit_defaults() {
+    for (declaration, read, at, diagnostic) in [
+        (
+            "protected function new(); endfunction",
+            "T item=new;",
+            "new;",
+            "`new` is `protected`",
+        ),
+        (
+            "protected int x;",
+            "T item; function void f(); item.x = 1; endfunction",
+            "x = 1",
+            "`x` is `protected`",
+        ),
+    ] {
+        let program = |actual: &str| {
+            format!(
+                "class B #(int P=0); {declaration} endclass\nclass D #(type T=B#(1)) extends B#(1); {read} endclass\nmodule top; D#({actual}) d = new; endmodule"
+            )
+        };
+        clean(&resolve(&program("B#(1)")));
+        for actual in ["B", "B#()", "B#(0)"] {
+            error_at(
+                &program(actual),
+                2,
+                at,
+                &[diagnostic, "different specialization"],
+            );
+        }
+    }
+}
+
+#[test]
+fn dependent_class_uses_read_class_types_forwarded_by_module_instances() {
+    let member = |default: &str, actual: &str, instantiation: &str| {
+        let middle = if instantiation == "middle" {
+            format!("module middle #(type V={default}); leaf#(.U(V)) l(); endmodule\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T={default}); T item; function void f(); item.x = 1; endfunction endclass\nmodule leaf #(type U={default}); Box#(U) b = new; initial b.f(); endmodule\n{middle}module top; {instantiation}#({actual}) u(); endmodule"
+        )
+    };
+    for instantiation in ["leaf", "middle"] {
+        clean(&resolve(&member("Hidden", "Public", instantiation)));
+        error_at(
+            &member("Public", "Hidden", instantiation),
+            3,
+            "x = 1",
+            &["has no member `x` where `T` is `Hidden`"],
+        );
+    }
+    let constructor = |default: &str, actual: &str| {
+        format!(
+            "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\nclass Box #(type T={default}); T item=new; endclass\nmodule leaf #(type U={default}); Box#(U) b = new; endmodule\nmodule top; leaf#(.U({actual})) u(); endmodule"
+        )
+    };
+    clean(&resolve(&constructor("Hidden", "Public")));
+    error_at(
+        &constructor("Public", "Hidden"),
+        3,
+        "new;",
+        &["`new` is `local` in the class `Hidden`"],
+    );
+    let defaults = member("Public", "Public", "leaf").replace("leaf#(Public) u()", "leaf u()");
+    clean(&resolve(&defaults));
+    let mixed = member("Public", "Public", "leaf")
+        .replace("leaf#(Public) u()", "leaf#(Public) u(); leaf#(Hidden) v()");
+    error_at(
+        &mixed,
+        3,
+        "x = 1",
+        &["has no member `x` where `T` is `Hidden`"],
+    );
+
+    // The type argument retains its declaration even when another package
+    // declares a class with the same simple name.
+    let package_types = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package b; class C; endclass endpackage\n",
+        "class Box #(type T=b::C); T item; function void f(); item.x = 1; endfunction endclass\n",
+        "module leaf #(type U=b::C); Box#(U) box = new; initial box.f(); endmodule\n",
+        "module top; leaf#(.U(a::C)) u(); endmodule"
+    );
+    let design = resolve(package_types);
+    clean(&design);
+    let Target::Member(field) = target(&design, "item.x") else {
+        panic!("expected a class member");
+    };
+    let class = design.scopes()[design.symbol(field).scope].element.unwrap();
+    let package = design.scopes()[design.element_by_id(class).scope]
+        .parent
+        .unwrap();
+    assert_eq!(package, body(&design, "a"));
 }
 
 #[test]

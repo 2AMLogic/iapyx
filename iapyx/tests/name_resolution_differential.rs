@@ -144,7 +144,9 @@
 //! in the declaring class beyond the first level of nesting; the resolver
 //! accepts it, and it passes a member that is `local` read through a value
 //! whose type a type parameter gives; the resolver refuses it (§8.18); the
-//! same test holds those programs each to its own verdict.
+//! same test holds those programs each to its own verdict, including a
+//! protected instance member accessed through a type parameter of another
+//! specialization of the base class.
 //!
 //! The programs with a constructor declared `local` or `protected` that
 //! `new` or `new(...)` calls without naming its class (IEEE 1800 §8.7,
@@ -158,7 +160,7 @@
 //! specialization the calling class extends (§8.25). In a generic class the
 //! class a `new` constructs and the member a read finds are those of each
 //! specialization the design uses, and a class no specialization of which is
-//! used is not read. The resolver agrees on all thirty-two programs, which
+//! used is not read. The resolver agrees on all fifty programs, which
 //! `constructors_declared_local_or_protected_agree_with_verilator`
 //! holds both to.
 //!
@@ -3793,8 +3795,8 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
 /// derived class reads, where Verilator 5.054 refuses beyond the first
 /// level; and where a member that is `local` is read through a value whose
 /// type a type parameter gives, which Verilator 5.054 passes and the
-/// resolver refuses (§8.18); those programs this test holds each to its own
-/// verdict. A `new`
+/// resolver refuses (§8.18), including a protected property of a different
+/// base specialization; this test holds each tool to its own verdict. A `new`
 /// that calls a constructor declared `local` or `protected` is in
 /// `constructors_declared_local_or_protected_agree_with_verilator`.
 #[test]
@@ -4568,6 +4570,28 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         .to_owned(),
         (Vec::new(), vec![ours_hidden("x", "local", "Closed")]),
     ));
+    for (label, actual, allowed) in [
+        ("protected_member_through_default_type", "B", false),
+        (
+            "protected_member_through_empty_specialization",
+            "B#()",
+            false,
+        ),
+        ("protected_member_through_explicit_default", "B#(0)", false),
+        ("protected_member_through_own_base", "B#(1)", true),
+    ] {
+        let program = format!(
+            "class B #(int P=0); protected int x; endclass\nclass D #(type T=B#(1)) extends B#(1); T item; function void f(); item.x = 1; endfunction endclass\nmodule top; D#({actual}) d = new; endmodule"
+        );
+        let verdict = if allowed {
+            accepted.clone()
+        } else {
+            // Verilator 5.054 passes all four spellings; §8.18 holds
+            // for the selected specialization's protected property.
+            (Vec::new(), vec![ours_hidden("x", "protected", "B")])
+        };
+        programs.push((label, program, verdict));
+    }
     let work = Scratch::new("iapyx-names", "member-access");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
@@ -4625,7 +4649,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// specialization would refuse, refuse them in a specialization that
 /// cannot construct the class or lacks the member, and say nothing of a
 /// class no specialization of which is used. The resolver agrees on all
-/// thirty-two programs.
+/// fifty programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -4640,7 +4664,7 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
     type Verdicts = (Vec<String>, Vec<String>);
     let refused = |verilator: String, ours: String| (vec![verilator], vec![ours]);
     let accepted: Verdicts = (Vec::new(), Vec::new());
-    let programs: Vec<(&str, String, Verdicts)> = vec![
+    let mut programs: Vec<(&str, String, Verdicts)> = vec![
         (
             "local_in_a_declaration",
             concat!(
@@ -4970,6 +4994,85 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             accepted.clone(),
         ),
     ];
+    for (constructor_case, member_case, use_of_box) in [
+        (
+            "new_in_return_type",
+            "member_in_return_type",
+            "module top; function automatic Box#(Hidden) f(); return null; endfunction initial $display(f()); endmodule",
+        ),
+        (
+            "new_in_nested_type_actual",
+            "member_in_nested_type_actual",
+            "class Outer #(type U=int); endclass\nmodule top; Outer#(Box#(Hidden)) o = new; endmodule",
+        ),
+        (
+            "new_in_concrete_base",
+            "member_in_concrete_base",
+            "class Derived extends Box#(Hidden); endclass\nmodule top; endmodule",
+        ),
+        (
+            "new_in_module_type_actual",
+            "member_in_module_type_actual",
+            "module leaf #(type U=int); endmodule\nmodule top; leaf#(Box#(Hidden)) u(); endmodule",
+        ),
+    ] {
+        programs.push((
+            constructor_case,
+            format!("class Hidden; local function new(); endfunction endclass\nclass Box #(type T=Hidden); T item=new; endclass\n{use_of_box}"),
+            refused(hidden("local"), ours_hidden("local", "Hidden")),
+        ));
+        programs.push((
+            member_case,
+            format!("class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T=Public); T item; function void f(); item.x = 1; endfunction endclass\n{use_of_box}"),
+            refused("Member 'x' not found in class 'Hidden'".to_owned(), "has no member `x` where `T` is `Hidden`".to_owned()),
+        ));
+    }
+    for (named_case, member_case, constructor_case, default, actual, allowed) in [
+        (
+            "named_formal_in_used_class",
+            "module_forwards_public_member",
+            "module_forwards_public_constructor",
+            "Hidden",
+            "Public",
+            true,
+        ),
+        (
+            "named_formal_only_in_default",
+            "module_forwards_missing_member",
+            "module_forwards_hidden_constructor",
+            "Public",
+            "Hidden",
+            false,
+        ),
+    ] {
+        programs.push((
+            named_case,
+            format!("class Hidden; function void f(int other); endfunction endclass\nclass Public; function void f(int x); endfunction endclass\nclass Box #(type T={default}); T item; function void g(); item.f(.x(1)); endfunction endclass\nmodule top; Box#({actual}) b = new; initial b.g(); endmodule"),
+            if allowed { accepted.clone() } else { refused("No such argument 'x'".to_owned(), "argument `x` is not declared by `f`".to_owned()) },
+        ));
+        programs.push((
+            member_case,
+            format!("class Hidden; endclass\nclass Public; int x; endclass\nclass Box #(type T={default}); T item; function void f(); item.x = 1; endfunction endclass\nmodule leaf #(type U={default}); Box#(U) b = new; initial b.f(); endmodule\nmodule top; leaf#({actual}) u(); endmodule"),
+            if allowed { accepted.clone() } else { refused("Member 'x' not found in class 'Hidden'".to_owned(), "has no member `x` where `T` is `Hidden`".to_owned()) },
+        ));
+        programs.push((
+            constructor_case,
+            format!("class Hidden; local function new(); endfunction endclass\nclass Public; endclass\nclass Box #(type T={default}); T item=new; endclass\nmodule leaf #(type U={default}); Box#(U) b = new; endmodule\nmodule top; leaf#(.U({actual})) u(); endmodule"),
+            if allowed { accepted.clone() } else { refused(hidden("local"), ours_hidden("local", "Hidden")) },
+        ));
+    }
+    for (label, actual, allowed) in [
+        ("protected_new_in_default_type", "B", false),
+        ("protected_new_in_empty_specialization", "B#()", false),
+        ("protected_new_in_explicit_default", "B#(0)", false),
+        ("protected_new_in_own_base", "B#(1)", true),
+    ] {
+        programs.push((
+            label,
+            format!("class B #(int P=0); protected function new(); endfunction endclass\nclass D #(type T=B#(1)) extends B#(1); T item=new; endclass\nmodule top; D#({actual}) d = new; endmodule"),
+            if allowed { accepted.clone() } else { refused(hidden("protected"), ours_hidden("protected", "B")) },
+        ));
+    }
     let work = Scratch::new("iapyx-names", "constructors");
     let mut failures = Vec::new();
     for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()

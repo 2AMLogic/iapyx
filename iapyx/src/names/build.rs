@@ -271,6 +271,9 @@ pub(crate) struct Builder {
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
     /// Class qualifiers and the scope in which their arguments are written.
     pub(super) class_qualifiers: BTreeMap<resolve::Use, (ScopeId, TypeRef)>,
+    /// Type actuals of module parameters, kept in the scope where they are
+    /// written because the constant elaborator cannot represent class types.
+    pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
     /// Member reads whose implicit object or visibility depends on specialization.
     pub(super) scoped_members: BTreeMap<resolve::Use, resolve::ScopedMember>,
     /// Member reads through a value whose type a type parameter of an
@@ -429,6 +432,7 @@ impl Builder {
             dependent_news: BTreeMap::new(),
             member_bindings: BTreeMap::new(),
             class_qualifiers: BTreeMap::new(),
+            module_type_actuals: BTreeMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
@@ -1946,6 +1950,14 @@ impl Builder {
         self.scopes[inner].owner = Some(symbol);
         if matches!(kind, ScopeKind::Function | ScopeKind::Task) {
             self.symbols[symbol].members = Some(inner);
+        }
+        // A named return type is a use of that type even if no variable of
+        // that type is declared in the subprogram.
+        if kind == ScopeKind::Function {
+            let ty = node.child_node(DATA_TYPE).and_then(DataType::cast);
+            if ty.as_ref().is_some_and(|ty| ty.type_name().is_some()) {
+                self.bind_declared_type(inner, file, ty, vec![symbol]);
+            }
         }
         for list in node
             .children()
