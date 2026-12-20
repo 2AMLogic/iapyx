@@ -139,8 +139,8 @@ impl Elaborator<'_> {
                     Select::Up { base, width } | Select::Down { base, width }
                         if self.design_constant(*base).is_none() =>
                     {
-                        // A variable base can still be used when the port
-                        // takes the entire indexed part select.
+                        // The width is independent of the position of the
+                        // indexed part select.
                         u64::try_from(self.design_constant(*width)?)
                             .ok()
                             .filter(|width| *width > 0)
@@ -190,7 +190,7 @@ impl Elaborator<'_> {
         match self.design().expr(actual).kind.clone() {
             ExprKind::Ref(object) => self.vector_part(object, actual, low, width, loc),
             ExprKind::Select { base, select } => {
-                // A select of a name: the share is a select of the same name.
+                // Only selects of names with a single bit range are sized.
                 let ExprKind::Ref(object) = self.design().expr(base).kind else {
                     return None;
                 };
@@ -198,6 +198,22 @@ impl Elaborator<'_> {
                 // index is a process expression.
                 if low == 0 && self.connection_width(actual) == Some(width) {
                     return Some(actual);
+                }
+                if matches!(
+                    &select,
+                    Select::Up { base, .. } | Select::Down { base, .. }
+                        if self.design_constant(*base).is_none()
+                ) {
+                    // A vector part select yields a zero-based descending
+                    // vector. Slice that result so the base expression and
+                    // its out-of-range behavior stay intact.
+                    let high = low.checked_add(width.checked_sub(1)?)?;
+                    return Some(self.connection_slice(
+                        actual,
+                        i64::try_from(high).ok()?,
+                        i64::try_from(low).ok()?,
+                        loc,
+                    ));
                 }
                 let (select_low, select_width) = self.select_offset(object, &select)?;
                 if low.checked_add(width)? > select_width {
@@ -376,18 +392,23 @@ impl Elaborator<'_> {
             })
             .ok()
         };
-        let select = if width == 1 {
-            Select::Bit(self.index_expr(index(low)?, loc))
+        Some(self.connection_slice(base, index(low + width - 1)?, index(low)?, loc))
+    }
+
+    /// The share between two indices in the selected expression's range.
+    fn connection_slice(&mut self, base: ExprId, left: i64, right: i64, loc: Loc) -> ExprId {
+        let select = if left == right {
+            Select::Bit(self.index_expr(right, loc))
         } else {
             Select::Part {
-                left: self.index_expr(index(low + width - 1)?, loc),
-                right: self.index_expr(index(low)?, loc),
+                left: self.index_expr(left, loc),
+                right: self.index_expr(right, loc),
             }
         };
-        Some(self.builder.add_expr(Expr {
+        self.builder.add_expr(Expr {
             kind: ExprKind::Select { base, select },
             loc,
-        }))
+        })
     }
 
     /// An index of a select as a constant expression.

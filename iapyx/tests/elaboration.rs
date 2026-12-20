@@ -2362,6 +2362,32 @@ fn gates(found: &Elaborated, path: &str) -> Vec<String> {
 }
 
 #[test]
+fn udp_array_terminals_are_reported_and_left_unbound() {
+    let found = plain(concat!(
+        "primitive pass_bit(y, a); output y; input a;\n",
+        "  table 0 : 0; 1 : 1; endtable\n",
+        "endprimitive\n",
+        "module top; wire [1:0] y, a;\n",
+        "  pass_bit u[1:0](y, a);\n",
+        "  pass_bit scalar(y[0], a[0]);\n",
+        "endmodule\n",
+    ));
+    let diagnostics: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.section == Some(Section::InstanceArrays))
+        .collect();
+    assert_eq!(diagnostics.len(), 1, "{}", found.render());
+    let loc = diagnostics[0].loc.unwrap();
+    assert_eq!(found.design.sources().text(loc), Some("[1:0]"));
+    assert!(!found.design.is_complete());
+    for path in ["top.u[1]", "top.u[0]"] {
+        assert!(connected(&found, path).is_empty(), "{path}");
+    }
+    assert_eq!(connected(&found, "top.scalar"), ["y[0]", "a[0]"]);
+}
+
+#[test]
 fn gate_arrays_reject_omitted_terminals() {
     let found = plain(concat!(
         "module top; wire [1:0] y, a;\n",
@@ -2647,6 +2673,34 @@ fn instance_arrays_preserve_the_direction_of_packed_slices() {
         ("top.x[0]", "d[4:3]", "w[5:6]"),
     ] {
         assert_eq!(connected(&found, path), [input, output], "{path}");
+    }
+}
+
+#[test]
+fn instance_arrays_split_indexed_part_selects_with_variable_bases() {
+    let found = plain(concat!(
+        "module pair(input [1:0] a, b); endmodule\n",
+        "module top;\n",
+        "  wire [5:0] x; wire [0:5] y;\n",
+        "  wire [1:0] z, w; reg [2:0] k;\n",
+        "  pair u[1:0](x[k +: 4], y[k -: 4]);\n",
+        "  pair whole[1:0](x[k +: 2], y[0:1]);\n",
+        "  buf up[0:1](z, x[k +: 2]);\n",
+        "  buf down[1:0](w, y[k -: 2]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, terminals) in [
+        ("top.u[1]", ["x[k +: 4][3:2]", "y[k -: 4][3:2]"]),
+        ("top.u[0]", ["x[k +: 4][1:0]", "y[k -: 4][1:0]"]),
+        ("top.whole[1]", ["x[k +: 2]", "y[0:1]"]),
+        ("top.whole[0]", ["x[k +: 2]", "y[0:1]"]),
+        ("top.up[0]", ["z[1]", "x[k +: 2][1]"]),
+        ("top.up[1]", ["z[0]", "x[k +: 2][0]"]),
+        ("top.down[1]", ["w[1]", "y[k -: 2][1]"]),
+        ("top.down[0]", ["w[0]", "y[k -: 2][0]"]),
+    ] {
+        assert_eq!(connected(&found, path), terminals, "{path}");
     }
 }
 

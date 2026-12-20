@@ -296,7 +296,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   is its least significant bit; a size-only instance array `[N]` has
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
-  §28.3.6, numbered as Verilator 5.054 cites them). The width of a port is
+  §28.3.6, numbered as Verilator 5.054 cites them). Splitting an indexed
+  part select with a variable base takes each share from the selected
+  vector and preserves the base expression. The width of a port is
   the one its instance gives it, so an override reaches it. An actual of
   another width is an error at the connection, reported once for the
   array, and the port or the terminal is left unconnected. Both references
@@ -310,10 +312,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and reported here as not elaborated yet: the bits a process expression
   holds are not known until it is typed. Selects of unpacked array words
   or multidimensional packed values, and part selects with reversed or
-  out-of-range bounds, are reported and left unconnected. An array of
-  several dimensions is a syntax error read as Verilog-2005, as Icarus
-  Verilog 13.0 refuses it under `-g2005`, and is reported as not supported
-  read as IEEE 1800.
+  out-of-range bounds, are reported and left unconnected. The terminals of
+  a user-defined primitive array are left unconnected, with a diagnostic
+  at the array range. An array of several dimensions is a syntax error
+  read as Verilog-2005, as Icarus Verilog 13.0 refuses it under `-g2005`,
+  and is reported as not supported read as IEEE 1800.
 - **Type parameters.** A type parameter's value is a data type (IEEE 1800
   §6.20.3): the default of its declaration, a data type written in an
   override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another

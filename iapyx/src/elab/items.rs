@@ -213,7 +213,21 @@ impl Elaborator<'_> {
     ) -> (Vec<Connection>, Vec<Override>) {
         let instance = ast::Instance::from_syntax(node.clone());
         let connections = if self.design().def(def).kind == DefKind::Udp {
-            self.terminals(ctx, &instance)
+            let array_with_actuals = instance.array().filter(|_| {
+                instance
+                    .connections()
+                    .is_some_and(|list| list.connections().any(|connection| !connection.is_empty()))
+            });
+            if let Some(array) = array_with_actuals {
+                self.unsupported(
+                    Section::InstanceArrays,
+                    self.loc(&array),
+                    "terminal binding for a user-defined primitive array",
+                );
+                Vec::new()
+            } else {
+                self.terminals(ctx, &instance)
+            }
         } else {
             self.connections(
                 Ctx {
