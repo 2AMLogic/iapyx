@@ -27,8 +27,8 @@ use super::eval::{self, Constant, Constants, TypedExpression};
 use super::hierarchy::const_fn::{self, Declaration};
 use super::value::Value;
 use super::{
-    evaluate_literal_resolved, expression_resolved, render_path, selection_resolved,
-    ExpressionResult, Plan, ScopeId, Site,
+    evaluate_literal_resolved, expression_resolved, render_path, selection_resolved, Plan, ScopeId,
+    Site,
 };
 use crate::typing::data_type::DataType;
 
@@ -382,7 +382,7 @@ struct ScopeConstants<'a> {
 
 impl ScopeConstants<'_> {
     /// Read an expression of the scope over the finished plan.
-    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
         read(Site {
             reference: None,
             in_specparam: false,
@@ -421,6 +421,11 @@ impl Constants for ScopeConstants<'_> {
 
     fn has_value_name(&self, name: &str) -> bool {
         self.design.has_value_name(self.scope, name)
+    }
+
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        self.typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site))
+            .read
     }
 
     fn evaluate_literal(
@@ -514,7 +519,7 @@ impl Probe<'_> {
     /// Reads an expression of the probe through the typing layer over the
     /// finished plan: a probe is a process expression, which reads the value
     /// of a specparam (IEEE 1364-2005 §17.1.1.2).
-    fn typed(&self, read: impl FnOnce(Site<'_>) -> ExpressionResult) -> ExpressionResult {
+    fn typed<T>(&self, read: impl FnOnce(Site<'_>) -> T) -> T {
         read(Site {
             reference: Some(self.reference),
             in_specparam: true,
@@ -571,6 +576,18 @@ impl Constants for Probe<'_> {
                 .declaration_at(self.scope, &super::simple_name(name), Some(self.reference))
                 .is_some_and(|(_, declaration)| declaration.is_value_name()),
         }
+    }
+
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        let result = self
+            .typed(|site| super::conditional_resolved(self.design, self.scope, node, read, site));
+        self.errors.extend(
+            result
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.message),
+        );
+        result.read
     }
 
     fn evaluate_literal(

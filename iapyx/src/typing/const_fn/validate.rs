@@ -9,6 +9,7 @@ use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 use crate::typing::data_type::DataType;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
+use crate::typing::ConstantOperands;
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -94,26 +95,29 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check a constant expression's operands. For a call that will not execute,
-/// also check its referenced bodies and defaults without running them.
+/// Only the standalone expression site can resolve calls through callbacks.
+#[derive(Clone, Copy)]
+enum WalkSite<'a> {
+    Expression(Option<&'a dyn ConstantOperands>),
+    FunctionBody,
+}
+
+/// Check constant reads after evaluation. Called bodies and skipped
+/// conditional operands have already been checked by the evaluator.
 pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
-    check_bodies: bool,
-) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    operands: Option<&dyn ConstantOperands>,
+) -> Result<(), BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        true,
+        WalkSite::Expression(operands),
         Some(&mut calls),
     )?;
-    if check_bodies {
-        referenced_bodies(calls, site)
-    } else {
-        Ok(Vec::new())
-    }
+    Ok(())
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -174,7 +178,7 @@ fn referenced_bodies(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
-                    false,
+                    WalkSite::FunctionBody,
                     Some(&mut callees),
                 )?;
             }
@@ -205,20 +209,17 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, false, calls)
+    walk(pending, locals, scope, WalkSite::FunctionBody, calls)
 }
 
-/// `at_site` reads the arguments of a call written where the expression
-/// stands, outside the body of any constant function; otherwise the walk
-/// reads the body of one, where no hierarchical name is read at all (IEEE
-/// 1364-2005 §10.3.5).
 fn walk(
     mut pending: Vec<Visit>,
     mut locals: Vec<(String, Local)>,
     scope: &dyn Resolver,
-    at_site: bool,
+    site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<DisableTargets, BodyError> {
+    let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
@@ -247,6 +248,11 @@ fn walk(
             return Err(BodyError::Invalid(node.text_range(), message.into()));
         }
         match node.kind() {
+            // After evaluating a constant expression, the conditional's
+            // own evaluator has checked both types and the value reads in
+            // the selected arm (or both arms for an ambiguous predicate).
+            // A second value-only walk would reject legitimate skipped reads.
+            CONDITIONAL_EXPR if access == Access::Constant => continue,
             SEQ_BLOCK => {
                 pending.push(Visit::LeaveScope(locals.len()));
                 if let Some(name) = node.child_text(NAME) {
@@ -342,7 +348,7 @@ fn walk(
                 access,
                 &locals,
                 scope,
-                at_site,
+                site,
                 &mut pending,
                 calls.as_deref_mut(),
             )?,
@@ -465,7 +471,7 @@ fn call_children(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-    at_site: bool,
+    site: WalkSite<'_>,
     pending: &mut Vec<Visit>,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
@@ -495,7 +501,13 @@ fn call_children(
         } else {
             access
         };
-        check_path(callee.syntax(), access, locals, scope, at_site)?;
+        check_path(
+            callee.syntax(),
+            access,
+            locals,
+            scope,
+            matches!(site, WalkSite::Expression(_)),
+        )?;
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
             callee
@@ -508,28 +520,29 @@ fn call_children(
         // about to run is read by the evaluator, which reports a statement
         // where the call reaches it.
         check_system_call(name, call.syntax().text_range(), access, calls.is_some())?;
+    } else if let WalkSite::Expression(Some(operands)) = site {
+        if !operands.check_call(&call, name) {
+            return Err((
+                callee.syntax().text_range(),
+                format!("`{name}` is not a function this scope knows"),
+            )
+                .into());
+        }
     } else {
         let binding = local(locals, name);
         let function = match binding {
             None | Some(Local::FunctionResult) => scope.function(&[name]),
             Some(_) => None,
-        };
-        // A function the scope runs itself has no source to check.
-        let run_by_scope = function.is_none()
-            && binding.is_none()
-            && scope.call_result(call.syntax(), name, false).is_some();
-        if !run_by_scope {
-            let function = function.ok_or_else(|| {
-                let message =
-                    if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
-                        format!("`{name}` names a declaration that is not a function")
-                    } else {
-                        format!("`{name}` is not a function this scope knows")
-                    };
-                (callee.syntax().text_range(), message)
-            })?;
-            record_call(function, &args, call.syntax().text_range(), access, calls)?;
         }
+        .ok_or_else(|| {
+            let message = if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
+                format!("`{name}` names a declaration that is not a function")
+            } else {
+                format!("`{name}` is not a function this scope knows")
+            };
+            (callee.syntax().text_range(), message)
+        })?;
+        record_call(function, &args, call.syntax().text_range(), access, calls)?;
     }
 
     let type_query = callee.is_system()

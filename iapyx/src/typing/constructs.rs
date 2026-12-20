@@ -54,6 +54,9 @@ impl Evaluator<'_> {
         }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if let (Some(operands), [name]) = (self.constant_operands, names.as_slice()) {
+            return operands.call(call, name, want, self.call_value_for_type);
+        }
         if let Some(function) = self.scope.function(&names) {
             if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {
                 return error;
@@ -74,12 +77,6 @@ impl Evaluator<'_> {
             ),
             Some(Binding::Function(_)) => unreachable!("a function is called above"),
             None => {
-                // A function the scope runs itself, not one it declares.
-                if let [name] = names.as_slice() {
-                    if let Some((ty, value)) = self.scope.call_result(node, name, want) {
-                        return Evaluated::new(ty, value);
-                    }
-                }
                 // A method call on a value, `s.len()`: the start of the
                 // callee names a value, not a function.
                 let prefix = (1..names.len()).rev().find_map(|len| {

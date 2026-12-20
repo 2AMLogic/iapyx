@@ -68,7 +68,9 @@ pub use data_type::{
     Range, RealType, StructType, VectorType,
 };
 pub use diagnostics::Diagnostics;
-pub(crate) use evaluator::{Evaluated, LookupSite, SELF};
+pub(crate) use evaluator::{
+    ConstantOperands, Context as EvaluationContext, Evaluated, LookupSite, SELF,
+};
 pub use evaluator::{Evaluator, Options};
 pub use iapyx_value::Sign;
 pub use scope::{Binding, MapScope, Resolver};

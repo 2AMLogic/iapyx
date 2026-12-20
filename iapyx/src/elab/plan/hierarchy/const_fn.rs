@@ -21,6 +21,7 @@ use iapyx_syntax::SyntaxKind::{self, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
+use super::eval::{Conditional, ConditionalRead};
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
@@ -905,7 +906,7 @@ fn binding(value: &Value, ty: &ResolvedType) -> Option<Binding> {
 }
 
 /// A value typing computed as elaboration holds it.
-fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
+pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     match value {
         Typed::Int(bits, sign) => Ok(Value::Int(bits, sign)),
         Typed::Real(real) => Ok(Value::Real(real)),
@@ -1214,9 +1215,101 @@ pub(in crate::elab) fn lookup_resolved(
     value
 }
 
+/// A conditional expression read through the typing layer's evaluator, with
+/// any diagnostics and the declarations it checked.
+pub(in crate::elab) struct ConditionalResult {
+    pub read: Conditional,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+/// [`read_conditional`] in the scopes being built, its diagnostics and the
+/// declarations it checked recorded in the builder.
+pub(super) fn conditional(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+) -> Conditional {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        allow_specparam_values: cx.in_specparam,
+        read_at: Some(node),
+    };
+    let result = read_conditional(scopes, cx.scope, node, read);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    result.read
+}
+
+/// [`read_conditional`] in a finished plan.
+pub(in crate::elab) fn conditional_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+    site: Site<'_>,
+) -> ConditionalResult {
+    read_conditional(Scopes::resolved(plan, &site), scope, node, read)
+}
+
+/// `c ? a : b`, read through the typing layer's evaluator with the resolver
+/// over the elaboration scope (IEEE 1364-2005 §5.1.9; IEEE 1800-2017
+/// §11.4.11): its type, with each arm typed and none run, or its value in
+/// the context asked for.
+fn read_conditional(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+) -> ConditionalResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        read.evaluate(evaluator, node)
+    });
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let operand_two_state = evaluated.operand_two_state();
+    let (ty, value) = (evaluated.ty, evaluated.value);
+    // A value beside a report stands for nothing: its diagnostic says why.
+    let value = if diagnostics.has_errors() {
+        None
+    } else {
+        value.map(|value| {
+            value_of(&ty, value).unwrap_or_else(|what| {
+                reported.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        location,
+                        format!("not supported yet in a constant expression: {what}"),
+                    )
+                    .in_section(Section::Typing),
+                );
+                Value::Error
+            })
+        })
+    };
+    ConditionalResult {
+        read: Conditional {
+            ty,
+            value,
+            operand_two_state,
+        },
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
 /// The value of a call of a constant function, a string method or a string
 /// index, with any diagnostics, the declarations it checked, and whether
-/// the type of the result is two-state when the read gave it.
+/// the result type is two-state. A conditional read uses [`ConditionalResult`]
+/// to carry the full type for context sizing and dimension queries.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
@@ -1545,7 +1638,7 @@ fn read(
                 Some(_) => evaluator.evaluate(node, target),
                 None => evaluator.evaluate_with_type(node, true).value,
             };
-            if value.is_some() && !evaluator.check_constant_expression(node, false) {
+            if value.is_some() && !evaluator.check_constant_expression(node) {
                 return None;
             }
             value
@@ -1743,7 +1836,7 @@ fn run(
             if want_value {
                 evaluator.call_function(call, &function, true)
             } else {
-                evaluator.constant_call_type(call, &function)
+                evaluator.type_of_untaken(call.syntax())
             }
         },
     )

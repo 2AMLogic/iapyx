@@ -11,9 +11,9 @@ mod timing;
 
 pub(super) use blocks::block_names;
 pub(super) use hierarchy::const_fn::{
-    call_resolved, data_type, evaluate_literal_resolved, expression_resolved, lookup_resolved,
-    name_resolved, selection_resolved, string_index_resolved, string_method_resolved, CallResult,
-    Declaration, ExpressionResult, Site,
+    call_resolved, conditional_resolved, data_type, evaluate_literal_resolved, expression_resolved,
+    lookup_resolved, name_resolved, selection_resolved, string_index_resolved,
+    string_method_resolved, CallResult, Declaration, Site,
 };
 
 use std::collections::{BTreeMap, HashSet};
