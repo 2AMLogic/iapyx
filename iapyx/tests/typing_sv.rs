@@ -16712,6 +16712,11 @@ fn a_foreach_iterates_an_associative_array_nested_in_another_dimension() {
         ("leaves_with_return()", 103),
         ("assigned_variable()", 123),
         ("shadowed()", 127),
+        ("shadowed_selector(0)", 10),
+        ("shadowed_selector(1)", 11),
+        ("shadowed_selector_rows()", 33),
+        ("selector_without_outer()", 1),
+        ("string_selector()", 25),
         ("deleted()", 11_223_044),
         ("added_before()", 19),
         ("added_inside()", 12),
@@ -16761,6 +16766,15 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
             "nested after an empty loop variable",
             "k",
         ),
+        ("int a[2][int];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2][];", "a[i, a]", "hides the array name", "a"),
+        ("int a[2];", "a[a]", "hides the array name", "a"),
+        (
+            "typedef struct { int a[2][int]; } row_t; row_t s;",
+            "s.a[i, s]",
+            "hides the array name",
+            "s",
+        ),
         (
             "int a[2][*];",
             "a[i, j]",
@@ -16775,12 +16789,22 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         ),
     ] {
         for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
-            let (found, at) = one_diagnostic(&format!(
+            let (source, diagnostics) = reported(&format!(
                 "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
                  return 0; endfunction localparam int R = {call};"
             ));
-            assert!(found.contains(message), "{found}");
-            assert_eq!(at, expected_at);
+            let every = diagnostics.all();
+            let [one] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(one.message.contains(message), "{}", one.message);
+            let header_start =
+                source.find(&format!("foreach ({header})")).unwrap() + "foreach (".len();
+            let expected_start = header_start + header.rfind(expected_at).unwrap();
+            assert_eq!(
+                one.range.as_usize(),
+                (expected_start, expected_start + expected_at.len())
+            );
         }
     }
 

@@ -383,8 +383,12 @@ its width (§6.3.2). A loop variable is an `int` of its loop alone, or of
 the index type of an associative array, and its value at the end of a pass
 gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
-The header's named dimensions and unsupported nested forms are checked from
-the declared array type, including in untaken statements and calls.
+All loop variables are in scope, with their declared index types and initial
+values, when the receiver is first read. A subscript of the receiver can
+refer to one of them. A loop variable that hides the name of the receiver
+is an error at that variable. The header's named dimensions and unsupported
+nested forms are checked from the declared array type, including in untaken
+statements and calls.
 Repeated calls in one evaluation reuse the checked headers and local parameters
 of the same function declaration. Constant functions run while checking those
 headers share a second statement budget of the same size as the execution budget.

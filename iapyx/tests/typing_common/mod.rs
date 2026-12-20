@@ -898,6 +898,31 @@ pub const NESTED_KEYS: &str = r#"typedef enum { E1, E2, E3 } e_t;
              foreach (a[i, j]) n = n * 10 + j;
              return n * 10 + j;
            endfunction
+           function automatic int shadowed_selector(input bit outer);
+             int a[2][1][bit]; bit p = outer; int n = 0;
+             a[0][0][0] = 1; a[1][0][1] = 1;
+             foreach (a[p][i, p]) n += 1 + p;
+             return n * 10 + p;
+           endfunction
+           function automatic int shadowed_selector_rows();
+             int a[2][2][bit]; bit p = 0; int n = 0;
+             a[0][0][1] = 1; a[0][1][0] = 1;
+             a[1][0][0] = 1; a[1][1][1] = 1;
+             foreach (a[p][i, p]) n = n * 10 + 2 + p;
+             return n;
+           endfunction
+           function automatic int selector_without_outer();
+             int a[2][1][bit]; int n = 0;
+             a[0][0][0] = 1; a[1][0][1] = 1;
+             foreach (a[p][i, p]) n += 1 + p;
+             return n;
+           endfunction
+           function automatic int string_selector();
+             int a[string][1][string]; int p = 5; int n = 0;
+             a[""][0]["xx"] = 1;
+             foreach (a[p][i, p]) n += p.len();
+             return n * 10 + p;
+           endfunction
            function automatic int deleted();
              int a[1][int]; int n = 0;
              a[0][1] = 1; a[0][2] = 2; a[0][3] = 3; a[0][4] = 4;
