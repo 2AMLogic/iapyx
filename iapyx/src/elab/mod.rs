@@ -361,7 +361,9 @@ impl Elaborator<'_> {
                 diagnostic.loc = None;
                 self.report(diagnostic);
             }
-            _ => self.report(diagnostic.clone()),
+            _ => {
+                self.report(diagnostic.clone());
+            }
         }
     }
 
@@ -403,8 +405,8 @@ impl Elaborator<'_> {
     }
 
     /// Reports a diagnostic. A module elaborated for several instances
-    /// reports each of its constructs once.
-    pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
+    /// reports each of its constructs once. Returns true on the first report.
+    pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
         let key = (
             diagnostic.severity,
             diagnostic.code,
@@ -412,12 +414,13 @@ impl Elaborator<'_> {
             diagnostic.message.clone(),
         );
         if !self.reported.insert(key) {
-            return;
+            return false;
         }
         if let (Code::Unsupported, Some(loc)) = (diagnostic.code, diagnostic.loc) {
             self.builder.add_unread(loc);
         }
         self.diagnostics.push(diagnostic);
+        true
     }
 
     fn design(&self) -> &crate::design::Design {

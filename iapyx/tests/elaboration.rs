@@ -2362,6 +2362,49 @@ fn gates(found: &Elaborated, path: &str) -> Vec<String> {
 }
 
 #[test]
+fn gate_arrays_reject_omitted_terminals() {
+    let found = plain(concat!(
+        "module top; wire [1:0] y, a;\n",
+        "  and g[1:0](y, ,a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:17: the gate `and` requires an expression for each terminal"]
+    );
+    assert!(!found.design.is_complete());
+    assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
+    assert_eq!(
+        connected(&found, "top.g[0]"),
+        ["y[0]", "<unconnected>", "a[0]"]
+    );
+    assert_eq!(
+        connected(&found, "top.g[1]"),
+        ["y[1]", "<unconnected>", "a[1]"]
+    );
+}
+
+#[test]
+fn gate_arrays_reject_named_terminals() {
+    let found = plain(concat!(
+        "module top; wire [1:0] y, a;\n",
+        "  buf g[1:0](.y(y), .a(a));\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:2:14: the gate `buf` requires positional terminals",
+            "top.v:2:21: the gate `buf` requires positional terminals",
+        ]
+    );
+    assert!(!found.design.is_complete());
+    for path in ["top.g[0]", "top.g[1]"] {
+        assert_eq!(connected(&found, path), ["<unconnected>", "<unconnected>"]);
+    }
+}
+
+#[test]
 fn gate_arrays_bind_their_terminals_by_bit() {
     // A terminal of a gate array is one bit of an actual as wide as the
     // array, or a scalar every gate takes; the gate of the left bound as

@@ -10,9 +10,9 @@ use iapyx_syntax::SyntaxNode;
 use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
-    GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
-    Section, StmtId, Strength,
+    Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
+    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
+    Process, ProcessKind, Section, StmtId, Strength,
 };
 use crate::typing::scope::identifier_key;
 
@@ -618,11 +618,6 @@ impl Elaborator<'_> {
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
-            let Some(written) = connection.expr() else {
-                continue;
-            };
-            let output = index < outputs;
-            let expr = self.connection_expr(ctx, &written);
             let driven = match kind {
                 GateKind::Buf | GateKind::Not => index + 1 < count,
                 GateKind::Pullup | GateKind::Pulldown => true,
@@ -632,20 +627,11 @@ impl Elaborator<'_> {
                 | GateKind::Rtran
                 | GateKind::Rtranif0
                 | GateKind::Rtranif1 => index < 2,
-                _ => output,
+                _ => index < outputs,
             };
-            let writable = !driven || self.check_writable_target(expr);
-            if driven && writable && !self.is_lvalue(expr) {
-                let text = self.design().expr_text(expr);
-                self.error(
-                    Code::Connection,
-                    self.design().expr(expr).loc,
-                    format!("`{text}` cannot take the output of the gate"),
-                );
-            }
             terminals.push(Connection {
                 port: Some(index as u32),
-                expr: Some(expr),
+                expr: self.gate_terminal_expr(ctx, kind, connection, loc, driven),
                 loc,
             });
         }
@@ -673,6 +659,37 @@ impl Elaborator<'_> {
             scope: ctx.scope,
             loc,
         });
+    }
+
+    fn gate_terminal_expr(
+        &mut self,
+        ctx: Ctx,
+        kind: GateKind,
+        connection: &ast::PortConnection,
+        loc: Loc,
+        driven: bool,
+    ) -> Option<ExprId> {
+        let problem = if connection.is_named() {
+            "requires positional terminals"
+        } else if let Some(written) = connection.expr() {
+            let expr = self.connection_expr(ctx, &written);
+            if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
+                let text = self.design().expr_text(expr);
+                self.error(
+                    Code::Connection,
+                    self.design().expr(expr).loc,
+                    format!("`{text}` cannot take the output of the gate"),
+                );
+            }
+            return Some(expr);
+        } else {
+            "requires an expression for each terminal"
+        };
+        let message = format!("the gate `{}` {problem}", kind.name());
+        if self.report(Diagnostic::error(Code::Gate, loc, message)) {
+            self.builder.add_unread(loc);
+        }
+        None
     }
 
     /// The terminals of one gate of a gate array: each takes its share of

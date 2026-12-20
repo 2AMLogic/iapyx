@@ -1600,6 +1600,8 @@ const REJECTED: &[&str] = &[
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
     "module leaf(input a, output y); assign y = ~a; endmodule\nmodule top; wire [3:0] a, y; leaf u[3:0] (a[1:0], y); endmodule\n",
     "module top; wire [3:0] y, a; buf b[3:0] (y, a[1:0]); endmodule\n",
+    "module top; wire [1:0] y, a; and g[1:0](y, ,a); endmodule\n",
+    "module top; wire [1:0] y, a; buf g[1:0](.y(y), .a(a)); endmodule\n",
     "module top; localparam [7:0] A = 8'h5A; localparam X = {0{A}}; endmodule\n",
     "module top; localparam [7:0] A = 8'h5A; localparam X = { {0{A}} }; endmodule\n",
     "module top; localparam [7:0] A = 8'h5A, B = 8'hA5; localparam X = { {0{A}}, {0{B}} }; endmodule\n",
