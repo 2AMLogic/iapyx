@@ -231,11 +231,10 @@ struct CastValue {
     written: String,
     /// `None` for a built-in type or a size, whose values have no member a
     /// name reads.
-    declaration: Option<SymbolId>,
+    ty: Option<TypeRef>,
 }
 
-/// A value in a call chain, with the class arguments of its declaration
-/// and the instance in which the original call resolved.
+/// A receiver in a member chain, with its class arguments and instance.
 #[derive(Clone, Default)]
 struct ResultReceiver {
     value: Option<Cursor>,
@@ -324,6 +323,8 @@ struct ResultTail {
 
 struct ResultStep {
     segment: Segment,
+    /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
+    parenthesized: Option<String>,
     /// When reading a field of `item.index`, the array dimension being iterated,
     /// counted from the outside. Subsequent selects apply to the key itself.
     index_dimension: Option<usize>,
@@ -412,6 +413,8 @@ enum Cursor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathUse {
     Value,
+    /// Preserve the final cursor and its specialization for an expression suffix.
+    Receiver,
     Call,
     /// Keep the declaration and bindings of the array supplying a predicate.
     ArrayMethod,
@@ -924,7 +927,7 @@ struct Resolved {
     target: Option<Target>,
     instance: Option<InstanceId>,
     sites: Vec<Site>,
-    /// The callee of a function or task, or the array supplying an iterator, at each site.
+    /// The receiver of a suffix: a callee, a parenthesized name or an iterator’s array at each site.
     calls: Vec<ResultReceiver>,
     /// For the actual of an interface port, the first name the path
     /// resolves through that is an arrayed instance or a generate block
@@ -5335,8 +5338,13 @@ impl Builder {
         callee: bool,
         in_parent: &[SyntaxNode],
     ) {
+        let usage = if callee {
+            PathUse::Call
+        } else {
+            PathUse::Value
+        };
         if !in_parent.contains(written) {
-            self.reference_path(scope, file, written.clone(), callee, None);
+            self.reference_path(scope, file, written.clone(), usage, None);
             return;
         }
         let parsed = path::parse(written);
@@ -5346,7 +5354,7 @@ impl Builder {
             file,
             written,
             |this, read_in| {
-                let (target, _) = this.reference_path(read_in, file, written.clone(), callee, None);
+                let (target, _) = this.reference_path(read_in, file, written.clone(), usage, None);
                 let Some(found) = target.filter(|_| !callee) else {
                     return;
                 };
@@ -6475,10 +6483,9 @@ impl Builder {
     ) {
         match child.kind() {
             PATH_EXPR => {
-                self.reference(scope, file, child, false, None);
+                self.reference(scope, file, child, PathUse::Value, None);
             }
-            // A member or a method read after the argument list of a call
-            // (IEEE 1800 A.8.1), read in the type the call returns.
+            // A member following a call, parentheses or a cast (IEEE 1800 A.8.1).
             MEMBER_EXPR => self.result_member(scope, file, &child),
             CALL => {
                 self.read_call(scope, file, &child);
@@ -6595,13 +6602,19 @@ impl Builder {
         if let Some((path, filter, iterator)) = array_method_predicate(call) {
             // The argument declares the iterator. Its fields come from the
             // receiver. Other names in the predicate are lexical to the caller.
-            self.reference(scope, file, path, true, Some((filter, iterator)));
+            self.reference(
+                scope,
+                file,
+                path,
+                PathUse::ArrayMethod,
+                Some((filter, iterator)),
+            );
             return Vec::new();
         }
         let mut receivers = Vec::new();
         for inner in call.children() {
             if inner.kind() == PATH_EXPR {
-                receivers = self.reference(scope, file, inner, true, None);
+                receivers = self.reference(scope, file, inner, PathUse::Call, None);
             } else {
                 if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                     let callee = call.child_node(PATH_EXPR);
@@ -6673,24 +6686,31 @@ impl Builder {
                 .into_iter()
                 .filter_map(SyntaxElement::into_node)
                 .collect();
-            chain.push((rest, written));
+            // Parentheses around an already resolved chain change only its spelling.
+            // Keep its steps together so deferred lookups also see the outer suffix.
+            let mut parenthesized = None;
+            let inner = inner.map(|node| {
+                if node.kind() == PAREN_EXPR {
+                    let value = enclosed(node.clone());
+                    if matches!(value.kind(), MEMBER_EXPR | SELECT_EXPR) {
+                        parenthesized = Some(compact(&node));
+                        return value;
+                    }
+                }
+                node
+            });
+            chain.push((rest, written, parenthesized));
             match inner {
                 Some(inner) if matches!(inner.kind(), MEMBER_EXPR | SELECT_EXPR) => current = inner,
                 other => break other,
             }
         };
-        // What follows the receiver, for a diagnostic on the receiver itself.
-        let following: String = chain
-            .iter()
-            .rev()
-            .map(|(_, written)| written.as_str())
-            .collect();
         let (text, mut receivers, deferred, mut selects) = match receiver {
             Some(call) if call.kind() == CALL => {
                 self.call_receiver(scope, file, &call, &compact(&call))
             }
             Some(paren) if paren.kind() == PAREN_EXPR => {
-                self.parenthesized_receiver(scope, file, &paren, &following)
+                self.parenthesized_receiver(scope, file, &paren, node)
             }
             Some(cast) if cast.kind() == CAST_EXPR => self.cast_receiver(scope, file, &cast),
             Some(other) => {
@@ -6702,7 +6722,11 @@ impl Builder {
         let mut steps = Vec::new();
         let mut suffix = String::new();
         selects.written = text.clone();
-        for (rest, written) in chain.into_iter().rev() {
+        for (rest, written, parenthesized) in chain.into_iter().rev() {
+            if let Some(paren) = &parenthesized {
+                selects.written.clone_from(paren);
+                suffix.clear();
+            }
             suffix.push_str(&written);
             for part in rest.iter().filter(|part| part.kind() == SELECT) {
                 selects.push(part);
@@ -6715,6 +6739,7 @@ impl Builder {
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
                 steps.push(ResultStep {
+                    parenthesized,
                     segment: Segment {
                         text: path::identifier_text(name.text()).to_owned(),
                         node: name.clone(),
@@ -6769,7 +6794,7 @@ impl Builder {
         written: &str,
     ) -> Receiver {
         let callees = self.read_call(scope, file, call);
-        let receivers = self.module_call_receivers(callees, scope);
+        let receivers = self.module_result_receivers(callees, scope);
         let callee = call
             .child_node(PATH_EXPR)
             .and_then(|path| path.child_nodes(PATH_NAME).last())
@@ -6793,13 +6818,13 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         paren: &SyntaxNode,
-        following: &str,
+        chain: &SyntaxNode,
     ) -> Receiver {
         let written = compact(paren);
         let inner = enclosed(paren.clone());
         match inner.kind() {
             CALL => self.call_receiver(scope, file, &inner, &written),
-            PATH_EXPR => self.named_receiver(scope, file, &inner, &written, following),
+            PATH_EXPR => self.named_receiver(scope, file, &inner, &written, chain),
             CAST_EXPR => {
                 let (_, receivers, deferred, selects) = self.cast_receiver(scope, file, &inner);
                 (written, receivers, deferred, selects)
@@ -6822,50 +6847,40 @@ impl Builder {
         file: FileId,
         path: &SyntaxNode,
         written: &str,
-        following: &str,
+        chain: &SyntaxNode,
     ) -> Receiver {
-        for select in path.child_nodes(SELECT) {
-            self.walk(scope, file, &select);
-        }
-        let (target, _) = self.reference_path(scope, file, path.clone(), false, None);
-        for assignment in path.child_nodes(PARAM_VALUE_ASSIGNMENT) {
-            self.walk(scope, file, &assignment);
-        }
+        let mut receivers = self.reference(scope, file, path.clone(), PathUse::Receiver, None);
         let parsed = path::parse(path);
-        let selects = parsed
-            .segments
-            .last()
-            .map_or_else(ReceiverSelects::default, |last| {
-                ReceiverSelects::after(&last.text, &last.selects)
-            });
-        let value = match parsed.segments.as_slice() {
-            // `this` and `super` name the object of the class the name is
-            // written in (§8.11), and the class of its base (§8.15).
-            [only] if matches!(only.keyword, Some("this" | "super")) => self.class_context(
+        let Some(last) = parsed.segments.last() else {
+            return (
+                written.to_owned(),
+                receivers,
+                None,
+                ReceiverSelects::default(),
+            );
+        };
+        if parsed.segments.len() == 1 && matches!(last.keyword, Some("this" | "super")) {
+            let value = self.class_context(
                 scope,
                 file,
-                only,
-                &format!("{written}{following}"),
-                only.keyword == Some("super"),
-            ),
-            _ => match target {
-                Some(Target::Symbol(symbol))
-                    if matches!(self.cursor_of(symbol, None), Some(Cursor::Symbol(_))) =>
-                {
-                    Some(Cursor::Symbol(symbol))
-                }
-                Some(Target::Member(symbol)) => Some(Cursor::Member(symbol)),
-                _ => None,
-            },
-        };
-        let receivers = value
-            .map(|value| ResultReceiver {
-                value: Some(value),
+                last,
+                &compact(chain),
+                last.keyword == Some("super"),
+            );
+            receivers.push(ResultReceiver {
+                value,
                 ..ResultReceiver::default()
-            })
-            .into_iter()
-            .collect();
-        (written.to_owned(), receivers, None, selects)
+            });
+        }
+        for receiver in &mut receivers {
+            receiver.previous = Some(last.clone());
+        }
+        (
+            written.to_owned(),
+            self.module_result_receivers(receivers, scope),
+            Some(Use::at(file, &last.node)),
+            ReceiverSelects::after(&last.text, &last.selects),
+        )
     }
 
     /// A member after a cast, `s_t'(y).a` (IEEE 1800 §6.24): the value has
@@ -6886,29 +6901,45 @@ impl Builder {
             [SyntaxElement::Node(path)] if path.kind() == PATH_EXPR => Some(path.clone()),
             _ => None,
         };
+        if let Some(path) = &named {
+            self.actual_uses
+                .insert((file, path.text_range()), PathUse::TypeQuery);
+        }
         let read = self.references.len();
         self.walk(scope, file, cast);
         let cast = if let Some(path) = &named {
-            // The name denotes a type when it is a typedef (§6.18); a
-            // name of anything else is no cast to a type, which the typing
-            // reports where the cast is read.
-            self.references[read..]
-                .iter()
-                .rev()
-                .find(|reference| reference.node == *path)
-                .and_then(|reference| reference.target)
-                .and_then(|target| match target {
-                    Target::Symbol(declaration)
-                        if matches!(self.symbols[declaration].kind, SymbolKind::Typedef { .. }) =>
+            let spelling = compact(path);
+            if let Some((_, ty)) = self.class_type_uses.get(&source_loc(file, path)) {
+                Some(CastValue {
+                    text: written.clone(),
+                    written: format!("`{spelling}`"),
+                    ty: Some(ty.clone()),
+                })
+            } else {
+                // A constant name before the apostrophe gives the vector width (§6.24.1).
+                let target = self.references[read..]
+                    .iter()
+                    .find(|reference| reference.node == *path)
+                    .and_then(|reference| reference.target);
+                match target {
+                    Some(Target::Symbol(id) | Target::Member(id))
+                        if matches!(
+                            self.symbols[id].kind,
+                            SymbolKind::Param { .. }
+                                | SymbolKind::Specparam
+                                | SymbolKind::EnumLiteral
+                                | SymbolKind::Genvar
+                        ) =>
                     {
                         Some(CastValue {
                             text: written.clone(),
-                            written: format!("`{}`", compact(path)),
-                            declaration: Some(declaration),
+                            written: format!("a vector of `{spelling}` bits"),
+                            ty: None,
                         })
                     }
                     _ => None,
-                })
+                }
+            }
         } else {
             match before.as_slice() {
                 [SyntaxElement::Token(token), ..] if token.kind().is_data_type_keyword() => {
@@ -6924,7 +6955,7 @@ impl Builder {
                                 })
                                 .collect::<String>()
                         ),
-                        declaration: None,
+                        ty: None,
                     })
                 }
                 [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
@@ -6933,12 +6964,12 @@ impl Builder {
                         Some(token) => format!("a vector of `{}` bits", token.text()),
                         None => "a vector type".to_owned(),
                     },
-                    declaration: None,
+                    ty: None,
                 }),
                 [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
                     text: written.clone(),
                     written: "a vector type".to_owned(),
-                    declaration: None,
+                    ty: None,
                 }),
                 // `const'`, a signing alone or `type ( ... )`: the type of
                 // the operand, which is not computed.
@@ -6947,13 +6978,23 @@ impl Builder {
         };
         let receivers = cast
             .map(|cast| ResultReceiver {
-                value: Some(cast.declaration.map_or(Cursor::Builtin, Cursor::Symbol)),
+                value: Some(
+                    cast.ty
+                        .as_ref()
+                        .and_then(TypeRef::symbol)
+                        .map_or(Cursor::Builtin, Cursor::Symbol),
+                ),
                 cast: Some(cast),
                 ..ResultReceiver::default()
             })
             .into_iter()
             .collect();
-        (written, receivers, None, ReceiverSelects::default())
+        (
+            written,
+            self.module_result_receivers(receivers, scope),
+            None,
+            ReceiverSelects::default(),
+        )
     }
 
     fn walk_array_predicate(
@@ -6993,6 +7034,9 @@ impl Builder {
         let mut steps = steps.into_iter();
         let mut target = None;
         while let Some(step) = steps.next() {
+            if let Some(paren) = &step.parenthesized {
+                text.clone_from(paren);
+            }
             text.push_str(&step.written);
             let name = &step.segment.node;
             if let Some((filter, iterator)) = &step.filter {
@@ -7114,11 +7158,6 @@ impl Builder {
             Cursor::Member(symbol) | Cursor::Symbol(symbol) => Some(symbol),
             _ => None,
         };
-        if let Some(symbol) = symbol {
-            if self.defer_result_member(symbol, receiver, step, scope, file, text) {
-                return;
-            }
-        }
         // The name of a type is no object, as after any other dotted name:
         // `make().T.x` reads no field through the typedef `T`.
         if let Some(previous) = receiver.previous.take() {
@@ -7128,8 +7167,13 @@ impl Builder {
                 return;
             }
         }
+        if let Some(symbol) = symbol {
+            if self.defer_result_member(symbol, receiver, step, scope, file, text) {
+                return;
+            }
+        }
         receiver.previous = Some(segment.clone());
-        let key_type = if let Some(dimension) = step.index_dimension {
+        let mut selected_type = if let Some(dimension) = step.index_dimension {
             let Some(array) = symbol else {
                 // A built-in receiver supplies no declared key type.
                 return;
@@ -7139,17 +7183,21 @@ impl Builder {
             None
         };
         let next = if let Some(cast) = receiver.cast.take() {
+            let ty =
+                selected_type.insert(cast.ty.as_ref().map_or_else(ValueMembers::default, |ty| {
+                    self.cast_type_members(ty, bindings)
+                }));
             self.cast_member(
                 &cast,
+                ty,
                 segment,
                 file,
                 text,
                 is_call,
                 step.selects.indices,
-                bindings,
                 scope,
             )
-        } else if let Some(ty) = &key_type {
+        } else if let Some(ty) = &selected_type {
             match self.value_member(ty, &segment.text, is_call, step.selects.indices) {
                 Ok(cursor) if !ty.bits_selected(&step.selects.ranges) => Some(cursor),
                 Ok(_) | Err(_) => {
@@ -7199,7 +7247,7 @@ impl Builder {
         let Some(Cursor::Member(member)) = receiver.value else {
             return;
         };
-        let given = if let Some(ty) = key_type {
+        let given = if let Some(ty) = selected_type {
             receiver.qualifier = Some(HandlePath {
                 arguments: ty.bindings.clone(),
                 handles: Vec::new(),
@@ -7249,7 +7297,8 @@ impl Builder {
         if receiver.enclosing.is_some() {
             return false;
         }
-        let array_type = self.named_types.get(&symbol);
+        let cast_type = receiver.cast.as_ref().and_then(|cast| cast.ty.as_ref());
+        let array_type = cast_type.or_else(|| self.named_types.get(&symbol));
         let key_type = step
             .index_dimension
             .and_then(|dimension| self.declared_index_key(symbol, dimension));
@@ -7275,13 +7324,18 @@ impl Builder {
             return false;
         }
         let declaration = &self.symbols[symbol];
-        let (owner, what) = if self.is_subprogram(symbol) {
+        let (owner, what) = if let Some(cast) = &receiver.cast {
+            (cast.text.clone(), format!("a cast to {}", cast.written))
+        } else if self.is_subprogram(symbol) {
             (
                 format!("{}()", declaration.name),
-                "the result of a function call",
+                "the result of a function call".to_owned(),
             )
         } else {
-            (declaration.name.clone(), declaration.kind.as_str())
+            (
+                declaration.name.clone(),
+                declaration.kind.as_str().to_owned(),
+            )
         };
         let segment = &step.segment;
         self.dependent_members.insert(
@@ -7292,10 +7346,11 @@ impl Builder {
                 file,
                 node: segment.node.clone(),
                 handle: symbol,
+                cast_type: cast_type.cloned(),
                 qualifier: qualified,
                 name: segment.text.clone(),
                 owner,
-                what: what.to_owned(),
+                what,
                 call: step.call,
                 selects: step.selects.clone(),
                 index_dimension: step.index_dimension,
@@ -7414,6 +7469,19 @@ impl Builder {
         )
     }
 
+    /// A cast names the type itself, including any specialization or array dimensions.
+    fn cast_type_members(&self, ty: &TypeRef, enclosing: &ClassBindings) -> ValueMembers {
+        let shape = self.substituted(ty, enclosing, 0).shape;
+        let (scope, bindings) = self.denoted(ty, enclosing).unzip();
+        ValueMembers {
+            declaration: ty.symbol(),
+            scope,
+            bindings: bindings.unwrap_or_default(),
+            packed_rank: shape.packed.len(),
+            unpacked_rank: shape.unpacked.len(),
+        }
+    }
+
     /// The member `segment` of the value a cast produces (IEEE 1800 §6.24):
     /// a value of the type the cast names, whose members are read as those
     /// of a value of the type are. A built-in type and a size have no
@@ -7422,21 +7490,16 @@ impl Builder {
     fn cast_member(
         &mut self,
         cast: &CastValue,
+        ty: &ValueMembers,
         segment: &Segment,
         file: FileId,
         text: &str,
         is_call: bool,
         receiver_indices: usize,
-        bindings: &ClassBindings,
         written_in: ScopeId,
     ) -> Option<Cursor> {
         let name = &segment.text;
-        let ty = cast
-            .declaration
-            .map_or_else(ValueMembers::default, |declaration| {
-                self.value_members(declaration, bindings, None)
-            });
-        let members = match self.value_member(&ty, name, is_call, receiver_indices) {
+        let members = match self.value_member(ty, name, is_call, receiver_indices) {
             Ok(cursor) => return Some(cursor),
             Err(members) => members,
         };
@@ -9375,13 +9438,13 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        is_call: bool,
+        usage: PathUse,
         predicate: Option<(SyntaxNode, String)>,
     ) -> Vec<ResultReceiver> {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
-        let (_, calls) = self.reference_path(scope, file, node.clone(), is_call, predicate);
+        let (_, calls) = self.reference_path(scope, file, node.clone(), usage, predicate);
         // The specialization check reads type actuals. The ordinary walk
         // reads value actuals and any nested expressions in the caller.
         for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
@@ -9396,7 +9459,7 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         node: SyntaxNode,
-        is_call: bool,
+        usage: PathUse,
         mut predicate: Option<(SyntaxNode, String)>,
     ) -> (Option<Target>, Vec<ResultReceiver>) {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
@@ -9467,11 +9530,13 @@ impl Builder {
                     }
                     receiver.push_str(&written);
                     steps.push(ResultStep {
+                        parenthesized: None,
                         segment: segment.clone(),
                         index_dimension: (index_query && index == first_field)
                             .then_some(iterator.dimension),
                         selects,
-                        call: is_call && index + 1 == parsed.segments.len(),
+                        call: matches!(usage, PathUse::Call | PathUse::ArrayMethod)
+                            && index + 1 == parsed.segments.len(),
                         written,
                         arguments: None,
                         filter: if index + 1 == parsed.segments.len() {
@@ -9528,14 +9593,13 @@ impl Builder {
             }
             return (None, Vec::new());
         }
-        let usage = if predicate.is_some() {
-            PathUse::ArrayMethod
-        } else if is_call {
-            PathUse::Call
-        } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
-            *usage
+        let usage = if usage == PathUse::Value {
+            *self
+                .actual_uses
+                .get(&(file, node.text_range()))
+                .unwrap_or(&usage)
         } else {
-            PathUse::Value
+            usage
         };
         let Resolved {
             target,
@@ -9793,6 +9857,12 @@ impl Builder {
                             resolved
                                 .calls
                                 .push(ResultReceiver::callee(symbol, Vec::new()));
+                        }
+                        if usage == PathUse::Receiver && resolved.target.is_some() {
+                            resolved.calls.push(ResultReceiver {
+                                value: self.cursor_of(symbol, site),
+                                ..ResultReceiver::default()
+                            });
                         }
                         resolved.array = resolved.target.and(array);
                         resolved
@@ -10202,25 +10272,33 @@ impl Builder {
             Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
             _ => last_instance,
         };
-        let calls = match target {
+        let value = match target {
             Some(Target::Symbol(id) | Target::Member(id))
                 if usage == PathUse::Call && self.is_subprogram(id) =>
             {
-                let qualifier = self.in_generic_class(read_in.scope).then(|| HandlePath {
-                    arguments: if handles.is_empty() {
-                        bindings.clone()
-                    } else {
-                        handle_arguments
-                    },
-                    handles,
-                });
-                vec![ResultReceiver {
-                    qualifier,
-                    callee_instance: instance,
-                    ..ResultReceiver::callee(id, bindings)
-                }]
+                Some(Cursor::Member(id))
             }
-            _ => array_receiver.into_iter().collect(),
+            _ if usage == PathUse::Receiver => cursor,
+            _ => None,
+        };
+        let calls = if let Some(value) = value {
+            let qualifier = self.in_generic_class(read_in.scope).then(|| HandlePath {
+                arguments: if handles.is_empty() {
+                    bindings.clone()
+                } else {
+                    handle_arguments
+                },
+                handles,
+            });
+            vec![ResultReceiver {
+                value: Some(value),
+                bindings,
+                qualifier,
+                callee_instance: instance,
+                ..ResultReceiver::default()
+            }]
+        } else {
+            array_receiver.into_iter().collect()
         };
         Resolved {
             target,
@@ -13715,6 +13793,7 @@ impl Builder {
                         file,
                         node: segment.node.clone(),
                         handle: symbol,
+                        cast_type: None,
                         qualifier: None,
                         name: segment.text.clone(),
                         owner: owner.clone(),

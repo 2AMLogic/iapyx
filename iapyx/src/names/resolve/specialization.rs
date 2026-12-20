@@ -97,6 +97,8 @@ pub(in crate::names) struct DependentMember {
     pub(super) node: SyntaxNode,
     /// The value it is read through.
     pub(super) handle: SymbolId,
+    /// A cast uses the named type itself in each specialization.
+    pub(super) cast_type: Option<TypeRef>,
     pub(super) qualifier: Option<HandlePath>,
     pub(super) name: String,
     pub(super) owner: String,
@@ -375,7 +377,10 @@ impl Builder {
             .as_ref()
             .and_then(|path| self.handle_specialization(path, enclosing));
         let receiver = selected.as_ref().unwrap_or(enclosing);
-        let ty = self.value_members(member.handle, receiver, member.index_dimension);
+        let ty = match &member.cast_type {
+            Some(ty) => self.cast_type_members(ty, receiver),
+            None => self.value_members(member.handle, receiver, member.index_dimension),
+        };
         // A range select of the bits of the value leaves a vector, which has
         // no member (§11.5.1), whatever the type parameters are given.
         if ty.bits_selected(&member.selects.ranges) {
@@ -696,10 +701,9 @@ impl Builder {
         Some((class, self.specialization_bindings(class, &args, enclosing)))
     }
 
-    /// A subprogram declared in a module, including in one of its classes,
-    /// reads the module's parameters in the instance reached by the call.
-    /// Keep the caller's site for diagnostics on the result.
-    pub(super) fn module_call_receivers(
+    /// A receiver declared in a module reads its type parameters in the
+    /// instance reached by the path. Keep the reader’s site for diagnostics.
+    pub(super) fn module_result_receivers(
         &self,
         receivers: Vec<ResultReceiver>,
         scope: ScopeId,
@@ -707,22 +711,22 @@ impl Builder {
         let Some(plan) = &self.plan else {
             return receivers;
         };
-        let mut calls = Vec::new();
+        let mut results = Vec::new();
         let mut cache = HashMap::new();
         for receiver in receivers {
-            let function = match receiver.value {
-                Some(Cursor::Member(id)) if self.is_subprogram(id) => id,
+            let symbol = match receiver.value {
+                Some(Cursor::Member(id) | Cursor::Symbol(id)) => id,
                 _ => {
-                    calls.push(receiver);
+                    results.push(receiver);
                     continue;
                 }
             };
-            let declared = self.scope_outside_classes(self.symbols[function].scope);
+            let declared = self.scope_outside_classes(self.symbols[symbol].scope);
             if !self
                 .element_of(declared)
                 .is_some_and(|el| self.modules_with_type_parameters.contains(&el))
             {
-                calls.push(receiver);
+                results.push(receiver);
                 continue;
             }
             let reading = receiver.site.map(|site| site.instance);
@@ -743,18 +747,18 @@ impl Builder {
                     contexts.push(Vec::new());
                 }
                 for bindings in contexts {
-                    let mut call = receiver.clone();
-                    call.bindings.extend(bindings);
-                    call.site = Some(Site {
+                    let mut result = receiver.clone();
+                    result.bindings.extend(bindings);
+                    result.site = Some(Site {
                         instance,
                         descended: owner,
-                        target: Some(Target::Symbol(function)),
+                        target: Some(Target::Symbol(symbol)),
                     });
-                    calls.push(call);
+                    results.push(result);
                 }
             }
         }
-        calls
+        results
     }
 
     fn scope_outside_classes(&self, scope: ScopeId) -> ScopeId {

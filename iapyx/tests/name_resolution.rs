@@ -19523,6 +19523,57 @@ fn a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose() {
 }
 
 #[test]
+fn parentheses_preserve_the_specialization_of_a_dotted_name() {
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "module top; Box#(D) b; int x;\n",
+        "  initial $display(b.value.x, (b).value.x, (b.value).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Target::Member(symbol_of(&design, "D", "x"));
+    assert_eq!(target(&design, "b.value.x"), field);
+    for chain in ["(b).value.x", "(b.value).x"] {
+        assert_eq!(after_call(program, &design, chain), Some(field), "{chain}");
+    }
+}
+
+#[test]
+fn a_parenthesized_type_name_still_names_no_object() {
+    let types = "typedef struct packed {int x;} S; class C; int x; endclass";
+    for (name, kind) in [("S", "a type"), ("C", "a class")] {
+        one_error_at(
+            &format!("{types}\nmodule top; initial $display(({name}).x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "is not read after `{name}`, which names {kind} and no object"
+            )],
+        );
+    }
+}
+
+#[test]
+fn parentheses_continue_a_member_or_select_of_a_call_result() {
+    let program = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; endclass\n",
+        "function C make(); endfunction function rows_t rows(); endfunction\n",
+        "module top; initial $display((make().p).x, ((make()).p).x, (rows()[0]).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(make().p).x", "((make()).p).x", "(rows()[0]).x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(members_of(&design, "S")["x"])),
+            "{chain}"
+        );
+    }
+}
+
+#[test]
 fn a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name() {
     // What the parentheses enclose names the value in the diagnostic, as it
     // does without the parentheses.
@@ -19553,6 +19604,11 @@ fn a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name() {
             "`arr` is a variable and has no member `a` ((arr).a)",
         ),
         (
+            "initial $display((make().x).bad);",
+            "bad)",
+            "`x` is a variable and has no member `bad` ((make().x).bad)",
+        ),
+        (
             "initial $display((make()).y);",
             "y)",
             "`make()` returns `C`, which has no member `y` ((make()).y)",
@@ -19581,10 +19637,11 @@ fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
         "typedef enum { RED, GREEN } color_t;\n",
         "class C; int x; function int m(); return x; endfunction endclass\n",
         "typedef C handle_t;\n",
-        "module top;\n",
-        "  int y;\n",
+        "module top #(parameter type T=s_t);\n",
+        "  int y; C c; T v;\n",
         "  int a;\n",
         "  initial $display(s_t'(y).a, (s_t'(y)).n.b, s_t'((y)).n.a, color_t'(y).next(), handle_t'(y).m());\n",
+        "  initial $display(C'(c).x, T'(v).a);\n",
         "endmodule\n",
     );
     let design = resolve(program);
@@ -19594,6 +19651,8 @@ fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
     for (chain, member) in [
         ("s_t'(y).a", s_t["a"]),
         ("(s_t'(y)).n", s_t["n"]),
+        ("C'(c).x", symbol_of(&design, "C", "x")),
+        ("T'(v).a", s_t["a"]),
         ("(s_t'(y)).n.b", inner["b"]),
         ("s_t'((y)).n", s_t["n"]),
         ("s_t'((y)).n.a", inner["a"]),
@@ -19614,6 +19673,22 @@ fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
         reference(&design, "s_t").target,
         Some(Target::Symbol(symbol)) if symbol == design.symbols_of(design.unit())["s_t"]
     ));
+}
+
+#[test]
+fn a_cast_to_a_type_parameter_uses_the_selected_specialization() {
+    let program = concat!(
+        "typedef struct packed {int x;} S;\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "class G #(type T=int); function int f(T y); return T'(y).value.x; endfunction endclass\n",
+        "module leaf #(parameter type U=int); U v; initial $display(U'(v).x); endmodule\n",
+        "module top; G#(Box#(S)) g; leaf#(S) u(); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Some(Target::Member(members_of(&design, "S")["x"]));
+    assert_eq!(after_call(program, &design, "T'(y).value.x"), field);
+    assert_eq!(after_call(program, &design, "U'(v).x"), field);
 }
 
 #[test]
@@ -19642,6 +19717,16 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
             "`int'(y)` casts to `int`, which has no member `a` (int'(y).a)",
         ),
         (
+            "class C; int x; endclass C c; initial $display(C'(c).missing);",
+            "missing)",
+            "`C'(c)` casts to `C`, which has no member `missing` (C'(c).missing)",
+        ),
+        (
+            "parameter N=32; int i; initial $display(N'(i).bogus);",
+            "bogus)",
+            "`N'(i)` casts to a vector of `N` bits, which has no member `bogus` (N'(i).bogus)",
+        ),
+        (
             "int y; initial $display(32'(y).a);",
             "a)",
             "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
@@ -19667,27 +19752,17 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
 #[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
-    // call, of a cast that gives the operand its own type and of a
-    // parenthesized member is not computed: the expression is read, and the
-    // member after it is not.
+    // call, and of a cast that gives the operand its own type, is unknown.
     let program = concat!(
         "typedef struct packed {int a; int b;} s_t;\n",
-        "class C; C d; endclass\n",
-        "function C make(); make = new; endfunction\n",
         "module top;\n",
         "  s_t v;\n",
-        "  int y;\n",
-        "  initial $display((v + v).a, (signed'(v)).a, (const'(v)).a, ((make()).d).d);\n",
+        "  initial $display((v + v).a, (signed'(v)).a, (const'(v)).a);\n",
         "endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
-    for chain in [
-        "(v + v).a",
-        "(signed'(v)).a",
-        "(const'(v)).a",
-        "((make()).d).d",
-    ] {
+    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v)).a"] {
         assert_eq!(after_call(program, &design, chain), None, "{chain}");
     }
 }
