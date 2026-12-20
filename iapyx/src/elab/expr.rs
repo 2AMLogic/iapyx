@@ -449,13 +449,6 @@ impl Elaborator<'_> {
                 undefined.message(),
             );
         }
-        if read.null {
-            self.error(
-                Code::Literal,
-                loc,
-                "a string holds a null character".to_owned(),
-            );
-        }
         self.builder.add_expr(Expr {
             kind: ExprKind::Const(Const::Str(read.bytes)),
             loc,
