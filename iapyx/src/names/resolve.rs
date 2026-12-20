@@ -7258,7 +7258,7 @@ impl Builder {
         }
         // What the handle's type gives the parameters the member's type is
         // declared against.
-        let mut arguments = ClassBindings::new();
+        let mut arguments = vec![ClassBindings::new()];
         let declared = match context.kind() {
             DECL_ITEM => context
                 .child_node(NAME)
@@ -7285,7 +7285,8 @@ impl Builder {
                             .map(|s| Use::at(file, &s.node))
                     })
                     .and_then(|at| self.member_bindings.get(&at).cloned())
-                    .unwrap_or_default();
+                    .filter(|sets| !sets.is_empty())
+                    .unwrap_or(arguments);
                 match target {
                     Some(Target::Symbol(symbol) | Target::Member(symbol)) => Some(symbol),
                     _ => None,
@@ -7301,10 +7302,11 @@ impl Builder {
         // The class constructed depends on what a type parameter of the
         // generic class is given (§8.25): the check waits for the
         // specializations the design uses.
-        if !self
-            .type_parameters_read(&reference, &arguments, scope, 0)
-            .is_empty()
-        {
+        if arguments.iter().any(|arguments| {
+            !self
+                .type_parameters_read(&reference, arguments, scope, 0)
+                .is_empty()
+        }) {
             self.dependent_news.insert(
                 Use::at(file, &allocated),
                 DependentNew {
@@ -7318,12 +7320,54 @@ impl Builder {
             );
             return;
         }
-        let Some((class, constructor, qualifier, given)) =
-            declared.and_then(|symbol| self.hidden_constructor_of(symbol, &arguments))
-        else {
-            return;
-        };
+        // Every instance that executes the assignment is checked: one that
+        // may call the constructor does not hide another that may not.
         let read_in = self.enclosing_classes(scope, file, &allocated);
+        let mut hidden = None;
+        for arguments in &arguments {
+            let Some((class, constructor, qualifier, given)) =
+                declared.and_then(|symbol| self.hidden_constructor_of(symbol, arguments))
+            else {
+                continue;
+            };
+            if read_in.iter().copied().any(|written| {
+                written == class || (qualifier == "protected" && self.derives_from(written, class))
+            }) {
+                self.record_scoped_new(
+                    file,
+                    &allocated,
+                    new.text_range(),
+                    &read_in,
+                    class,
+                    constructor,
+                    qualifier,
+                    given,
+                );
+            } else if hidden.is_none() {
+                hidden = Some((class, qualifier));
+            }
+        }
+        if let Some((class, qualifier)) = hidden {
+            self.error(
+                file,
+                new.text_range(),
+                self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_scoped_new(
+        &mut self,
+        file: FileId,
+        allocated: &SyntaxNode,
+        range: TextRange,
+        read_in: &[ElementId],
+        class: ElementId,
+        constructor: SymbolId,
+        qualifier: &'static str,
+        given: ClassBindings,
+    ) {
         if let Some(receiver) = read_in.iter().copied().find(|&written| {
             written == class || (qualifier == "protected" && self.derives_from(written, class))
         }) {
@@ -7333,9 +7377,9 @@ impl Builder {
             // reader's once the receivers are known.
             if self.in_generic_class(self.elements[class].scope) {
                 self.scoped_members.insert(
-                    Use::at(file, &allocated),
+                    Use::at(file, allocated),
                     ScopedMember {
-                        range: new.text_range(),
+                        range,
                         receiver,
                         qualifier: MemberPrefix::Class(class, given),
                         visibility: Some(qualifier),
@@ -7344,13 +7388,7 @@ impl Builder {
                     },
                 );
             }
-            return;
         }
-        self.error(
-            file,
-            new.text_range(),
-            self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
-        );
     }
 
     /// The declaration or the assignment a `new` is written in, on one line.
@@ -9856,7 +9894,13 @@ impl Builder {
                 // A value of an instance the name entered is declared
                 // against the parameters of its element, read with the
                 // arguments of that instance (§6.20.3, §23.6).
-                self.entered_bindings(&current)
+                self.entered_bindings(
+                    &current,
+                    ReadIn {
+                        iterations: &iterations,
+                        ..read_in
+                    },
+                )
             } else {
                 Vec::new()
             };
@@ -9871,11 +9915,12 @@ impl Builder {
         if let (Some(Cursor::Member(_) | Cursor::Symbol(_)), Some(last)) =
             (&cursor, parsed.segments.last())
         {
-            if bindings.is_empty() {
-                self.member_bindings.remove(&Use::at(file, &last.node));
-            } else {
-                self.member_bindings
-                    .insert(Use::at(file, &last.node), bindings.clone());
+            let seen = self
+                .member_bindings
+                .entry(Use::at(file, &last.node))
+                .or_default();
+            if !seen.contains(&bindings) {
+                seen.push(bindings.clone());
             }
         }
         // The last name's own index selects an element too (§23.6).

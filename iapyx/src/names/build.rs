@@ -341,8 +341,9 @@ pub(crate) struct Builder {
     pub(super) dependent_news: BTreeMap<resolve::Use, resolve::DependentNew>,
     /// What the type of the handle a path's last member is read through gives
     /// the class parameters its declared type is written against, by the
-    /// member's name (§8.25).
-    pub(super) member_bindings: BTreeMap<resolve::Use, ClassBindings>,
+    /// member's name (§8.25). A body read by several instances keeps what each
+    /// of them gives, so a check of the member reads every one.
+    pub(super) member_bindings: BTreeMap<resolve::Use, Vec<ClassBindings>>,
     pub(super) member_qualifiers: HashMap<SymbolId, MemberQualifiers>,
     /// Static property declarations have no implicit object in their initializers.
     pub(super) static_property_ranges: BTreeMap<(FileId, TextSize), TextSize>,

@@ -846,24 +846,69 @@ impl Builder {
     /// site of the instance agrees on. A static instance can stand for
     /// several array elements or loop iterations, and a parameter a loop
     /// index gives another value in each of them names no one thing there.
-    fn common_parameter_bindings(&self, instance: InstanceId, scope: ScopeId) -> ClassBindings {
+    /// A path that selected an iteration of a loop generate block reads the
+    /// sites of that iteration alone (§23.6, §27.4).
+    fn common_parameter_bindings(
+        &self,
+        instance: InstanceId,
+        scope: ScopeId,
+        read_in: super::ReadIn<'_>,
+    ) -> ClassBindings {
         let Some(plan) = &self.plan else {
             return Vec::new();
         };
+        let all = self.plan_scopes_in(plan, instance, scope);
+        if read_in.iterations.is_empty() {
+            return self.common_among(plan, scope, &all);
+        }
+        let mut common: Option<ClassBindings> = None;
+        // A class body is read in the plan scopes of what encloses the class.
+        let written = self.scope_outside_classes(read_in.scope);
+        let sites = if written == read_in.scope {
+            read_in.sites
+        } else {
+            self.sites(written)
+        };
+        for &site in sites {
+            for reference in self.plan_scopes_in(plan, site, written) {
+                let narrowed = self.in_iterations(plan, &all, site, reference, read_in);
+                let bindings = self.common_among(plan, scope, &narrowed);
+                common = Some(match common {
+                    None => bindings,
+                    Some(previous) => Self::agreed(previous, &bindings),
+                });
+            }
+        }
+        common.unwrap_or_else(|| self.common_among(plan, scope, &all))
+    }
+
+    /// The bindings of `previous` that `bindings` gives the same thing.
+    fn agreed(previous: ClassBindings, bindings: &ClassBindings) -> ClassBindings {
+        previous
+            .into_iter()
+            .filter(|(parameter, argument)| {
+                bindings
+                    .iter()
+                    .any(|(other, given)| other == parameter && same_given(argument, given))
+            })
+            .collect()
+    }
+
+    /// What the parameters at `scope` denote in each of the plan scopes `ids`
+    /// that every one of them agrees on.
+    fn common_among(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        scope: ScopeId,
+        ids: &[crate::elab::plan::ScopeId],
+    ) -> ClassBindings {
         let mut cache = HashMap::new();
         let mut common: Option<ClassBindings> = None;
-        for id in self.plan_scopes_in(plan, instance, scope) {
+        for &id in ids {
             let bindings = self.plan_parameter_bindings(plan, scope, id, &mut cache);
             common = Some(match common {
                 None => bindings,
-                Some(previous) => previous
-                    .into_iter()
-                    .filter(|(parameter, argument)| {
-                        bindings
-                            .iter()
-                            .any(|(other, given)| other == parameter && same_given(argument, given))
-                    })
-                    .collect(),
+                Some(previous) => Self::agreed(previous, &bindings),
             });
         }
         common.unwrap_or_default()
@@ -876,7 +921,11 @@ impl Builder {
     /// arguments its own instantiation gives them. Nothing for a cursor that
     /// entered no instance, or an element without an overridable type
     /// parameter.
-    pub(super) fn entered_bindings(&self, cursor: &Cursor) -> ClassBindings {
+    pub(super) fn entered_bindings(
+        &self,
+        cursor: &Cursor,
+        read_in: super::ReadIn<'_>,
+    ) -> ClassBindings {
         let (instance, scope) = match cursor {
             Cursor::Instance(instance) | Cursor::Modport(_, Some(instance)) => {
                 let Some(element) = self.instances[*instance].element else {
@@ -908,7 +957,7 @@ impl Builder {
         {
             return Vec::new();
         }
-        self.common_parameter_bindings(instance, scope)
+        self.common_parameter_bindings(instance, scope, read_in)
     }
 
     /// Read the parameters at a particular elaborated site. Class type

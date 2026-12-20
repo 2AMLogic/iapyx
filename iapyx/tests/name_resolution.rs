@@ -20426,3 +20426,58 @@ fn a_member_is_read_through_an_instance_from_the_instances_that_enclose_the_name
         "`v` is a variable and has no member `a` (u.v.a)".to_owned(),
     );
 }
+
+#[test]
+fn a_new_assigned_through_an_interface_port_is_checked_for_each_instance_that_runs_it() {
+    // One `new` is executed in every instance of its module (§23.3), and
+    // each gives the type parameter of the interface another class: the
+    // constructor is checked in each (§8.18, §8.25), in either order of the
+    // connections, and by a module instance as by an interface port.
+    let classes = "class Open; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\n";
+    for tops in [
+        "ib #(Hidden) i(); ib #(Open) j(); leaf a(i); leaf b(j);",
+        "ib #(Open) j(); ib #(Hidden) i(); leaf a(j); leaf b(i);",
+    ] {
+        let program = format!(
+            "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    for tops in [
+        "parent #(Hidden) a(); parent #(Open) b();",
+        "parent #(Open) b(); parent #(Hidden) a();",
+    ] {
+        let program = format!(
+            "{classes}module leaf #(type T = Open); T d; endmodule\nmodule parent #(type U = Open); leaf #(U) u(); initial u.d = new; endmodule\nmodule top; {tops} endmodule\n"
+        );
+        one_error(
+            &resolve(&program),
+            &["`new` is `local` in the class `Hidden`"],
+        );
+    }
+    // Every instance may construct the class.
+    let program = format!(
+        "{classes}interface ib #(type T = Open); T d; endinterface\nmodule leaf(ib p); initial p.d = new; endmodule\nmodule top; ib #(Open) i(); ib #(Open) j(); leaf a(i); leaf b(j); endmodule\n"
+    );
+    clean(&resolve(&program));
+}
+
+#[test]
+fn a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives() {
+    // `g[1].u` is the instance of the iteration whose genvar is 1, so the
+    // type its parameter is given there is `C#(1)`, the base of `D` (§23.6,
+    // §27.4); `g[0].u` gives `C#(0)`, another specialization (§8.25).
+    let program = |index: u32| {
+        format!(
+            "module leaf #(type T = int); T v; endmodule\nmodule top;\n  class C #(int P); protected int x; endclass\n  class D extends C#(1);\n    function int f(); return $root.top.g[{index}].u.v.x; endfunction\n  endclass\n  for (genvar i=0; i<2; i++) begin : g\n    leaf #(C#(i)) u();\n  end\n  D d; initial $display(d.f());\nendmodule\n"
+        )
+    };
+    clean(&resolve(&program(1)));
+    one_error(
+        &resolve(&program(0)),
+        &["this access selects a different specialization"],
+    );
+}
