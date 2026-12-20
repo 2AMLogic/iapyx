@@ -938,6 +938,7 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
             })
         }
         Typed::Struct(_) => Err("a struct a constant function gave"),
+        Typed::Assoc(_) => Err("an associative array a constant function gave"),
     }
 }
 
@@ -1680,7 +1681,9 @@ pub(in crate::elab::plan) fn literal_value(
         Typed::Int(bits, sign) => Some(Value::Int(bits, sign)),
         Typed::Real(real) => Some(Value::Real(real)),
         Typed::Str(bytes) => Some(Value::Str(bytes)),
-        Typed::Array(_) | Typed::Struct(_) => unreachable!("a literal is no aggregate"),
+        Typed::Array(_) | Typed::Struct(_) | Typed::Assoc(_) => {
+            unreachable!("a literal is no aggregate")
+        }
     }
 }
 
