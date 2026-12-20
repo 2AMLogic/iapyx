@@ -293,7 +293,14 @@ read in order as constant integers, and the slice is a value of its own,
 which an assignment gives to a queue, to a bounded queue or to a dynamic
 array; a slice on the left-hand side of an assignment is reported as
 unsupported at the slice. `size` gives the number of elements a dynamic
-array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them.
+array or a queue holds (§7.5.3, §7.10.2), and a `foreach` runs over them,
+in the first dimension the loop variables name and in a later one alike:
+`Frame::foreach_elements` in
+[`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
+dynamic array or a queue in a later dimension each time the loop over it
+starts, at the element the loop variables before it select, and keeps that
+bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
+index to its position from the left bound before selecting that element.
 The array query functions read the outermost dimension of either as
 `[0:size-1]` (§20.7). `Evaluator::array_query` in
 [`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
@@ -359,6 +366,11 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+The header's named dimensions and unsupported nested forms are checked from
+the declared array type, including in untaken statements and calls.
+Repeated calls in one evaluation reuse the checked headers and local parameters
+of the same function declaration. Constant functions run while checking those
+headers share a second statement budget of the same size as the execution budget.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
@@ -393,7 +405,8 @@ dynamic array or a queue, a pattern for an associative array), `first`,
 type, `new` as an operand of an expression or as an argument of a call, a
 slice of a queue on the left-hand side of an assignment, a `foreach` over
 an associative array with the wildcard index type or nested in another
-dimension, or over a dynamic array or a queue nested in another dimension,
+dimension, or over a dynamic array or a queue in a dimension that follows
+an empty loop variable,
 a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
