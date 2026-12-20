@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #546**: feat(elab): read casts and $signed through the typing evaluator
+- **Issue #520** (closed): Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
+- **PR #587**: feat(elab): bind a concatenation in a non-ANSI header port
+- **PR #583**: refactor(elab): read $bits, $clog2 and array queries through typing
+- **Issue #523** (closed): Retire the elaborator evaluator: $bits, $clog2 and the array query functions (#481)
+- **PR #593**: refactor: share the non-ANSI header port parser across dialects
+- **Issue #592** (closed): Share the non-ANSI header port parser across Verilog and SystemVerilog
 - **PR #589**: fix: return the empty string for unequal string arms under x or z
 - **Issue #543** (closed): typing: settle unequal string arms under an ambiguous conditional predicate
 - **PR #572**: feat: read the entries of an associative array in constant functions
