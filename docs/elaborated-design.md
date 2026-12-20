@@ -20,8 +20,8 @@ syntax, so running one never looks at the text it came from.
 
 | Table | What it holds | Key fields |
 |---|---|---|
-| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
+| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it; where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, the part of its object each port binds where a select of the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
@@ -149,8 +149,21 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   declares `sig` as any port of a header of names, with its direction
   and its net or variable declaration. Two ports may bind one object.
   The port's own name names no object, inside the module or below it.
-  A select, a concatenation, an empty pair of parentheses or another
-  expression in place of `sig` is reported as unread.
+  A bit or part select may take the place of the object, `bus[1]`,
+  `bus[3:0]` or `.SEL(bus[1])`, and binds the port to that part of the
+  object (IEEE 1364-2005 §12.3.2). The object is declared whole;
+  `Design::port_select` gives, for each instance, the part a port binds
+  as an lvalue in the scope of the instance. The index or bounds are
+  evaluated with the instance's parameters and stored as integer constants.
+  Each must lie within the declared range, and a part select must follow
+  the direction of that range. An indexed
+  part select and a second select are refused, as both references refuse
+  them. A plain select port `bus[1]` has no name, as Icarus Verilog reads
+  it: an instance connects it by position alone, a named connection
+  `.bus(x)` is refused, and `.*` connects nothing to it. `.SEL(bus[1])`
+  connects by `SEL`. A select in a `ref` formal is reported as unsupported
+  and leaves that connection unbound. A concatenation, an empty pair of
+  parentheses or another expression in place of `sig` is reported as unread.
   In a header of port declarations, a port expression such as a
   concatenation, a select or `.EXT(sig)` is reported where it stands and
   the design is incomplete (IEEE 1800 §23.2.2, A.2.1.2). A leading
