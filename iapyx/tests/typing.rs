@@ -923,13 +923,17 @@ fn an_unknown_condition_merges_the_branches() {
     assert_eq!(eval(&scope, "4'bxx00 ? a : b").to_string(), "8'bxxxxxxxx");
 }
 
-/// `min:typ:max` gives the typical value at the width of the widest.
+/// `min:typ:max` gives the typical value and its width (§11.11).
 #[test]
 fn min_typ_max_gives_the_typical_value() {
     let scope = scope_of("localparam [3:0] a = 4'd3; localparam [7:0] b = 8'd7;");
     assert_eq!(
         typed(&scope, "(a:b:a)"),
         DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed(&scope, "(b:a:b)"),
+        DataType::vector(4, Sign::Unsigned)
     );
     assert_eq!(
         eval(&scope, "(a : b : 4'd1)"),

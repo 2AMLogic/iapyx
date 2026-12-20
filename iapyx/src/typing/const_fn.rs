@@ -262,7 +262,7 @@ impl Evaluator<'_> {
                 Err(error) => {
                     let (validate::BodyError::Invalid(range, _)
                     | validate::BodyError::VariableRead(range, _)) = &error;
-                    if !reads.borrow_mut().retry_query(*range) {
+                    if !reads.borrow_mut().retry(*range) {
                         break self.invalid_function_body(error);
                     }
                 }

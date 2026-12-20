@@ -871,20 +871,15 @@ impl Evaluator<'_> {
         flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
     }
 
-    /// Fold a skipped predicate without reporting speculative value-read
-    /// errors. A call in it may run one level deep, so `0 && (f() ? a : b)`
-    /// finds the arm `f()` leaves untaken; a deeper (recursive) call limits
-    /// the probe and leaves the predicate unknown, so both arms are reads.
+    /// A skipped conditional may use a constant function's result to select
+    /// an arm. Fold its predicate with the enclosing evaluator's limits
+    /// and keep speculative diagnostics local to the probe.
     fn skipped_predicate_truth(&self, condition: &SyntaxElement) -> Option<bool> {
         let SyntaxElement::Node(condition) = condition else {
             return None;
         };
         let mut diagnostics = Diagnostics::new();
-        let options = super::evaluator::Options {
-            max_call_depth: 1,
-            ..self.options
-        };
-        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, options);
+        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         probe.probing_constant = true;
         let value = probe.eval(condition, SELF, true).value;
         diagnostics
@@ -975,9 +970,16 @@ impl Evaluator<'_> {
         }
         if !want {
             if let Some(reads) = &self.skipped_reads {
-                // A known predicate makes only its selected arm a value
-                // read.
-                let truth = early_truth.or_else(|| self.skipped_predicate_truth(condition));
+                // Check both arms first. If both are legal value reads,
+                // even a recursive predicate can stay unevaluated.
+                let truth = early_truth.or_else(|| {
+                    if reads.borrow().fold_predicates {
+                        self.skipped_predicate_truth(condition)
+                    } else {
+                        reads.borrow_mut().has_deferred_predicate = true;
+                        None
+                    }
+                });
                 if let Some(take_true) = truth {
                     if let SyntaxElement::Node(node) = if take_true { if_false } else { if_true } {
                         reads.borrow_mut().untaken_arms.push(node.clone());
@@ -1531,10 +1533,8 @@ impl Evaluator<'_> {
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
-    /// `min:typ:max`: the typical value, in the context of the operand it
-    /// stands in. Only the selected value is part of the expression, so the
-    /// widths of the others do not widen its operands; a bare unbased
-    /// literal (`'1`) has no width of its own and fills the widest value.
+    /// Type-check all three expressions and read the typical one in the
+    /// context of the enclosing operand (IEEE 1800-2017 §11.11).
     pub(crate) fn min_typ_max(
         &mut self,
         min_typ_max: &ast::MinTypMax,
@@ -1543,51 +1543,20 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
-        if values.is_empty() {
+        let Some(typical) = values.get(1).or_else(|| values.first()) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
-        }
-        let mut widest = ctx.width;
+        };
         for value in &values {
-            let ty = self.element_type(value);
-            if ty == DataType::Error {
+            if value != typical && self.element_type(value) == DataType::Error {
                 return Self::poison();
             }
-            if let (Some(bits), Some(context)) = (ty.bit_width(), widest) {
-                widest = Some(bits.max(context));
-            } else {
-                widest = widest.or(ty.bit_width());
-            }
         }
-        let typical = values.get(1).unwrap_or(&values[0]);
-        let width = if is_unbased_literal(typical) {
-            widest
-        } else {
-            ctx.width
-        };
         let at = Context {
-            width,
-            sign: ctx.sign,
             zero_replication: false,
+            ..ctx
         };
-        self.eval_element(typical, at, want)
+        self.value_of_element(typical, at, want)
     }
-}
-
-/// Whether an operand is a bare unbased literal, however parenthesised.
-fn is_unbased_literal(element: &SyntaxElement) -> bool {
-    let SyntaxElement::Node(mut node) = element.clone() else {
-        return false;
-    };
-    while matches!(node.kind(), SyntaxKind::EXPR | SyntaxKind::PAREN_EXPR) {
-        match operands(&node).as_slice() {
-            [SyntaxElement::Node(inner)] => node = inner.clone(),
-            _ => return false,
-        }
-    }
-    node.kind() == SyntaxKind::NUMBER
-        && node
-            .first_token()
-            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
 }
 
 /// The characters a value is compared by beside a string, as `==` and the

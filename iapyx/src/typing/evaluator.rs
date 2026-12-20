@@ -331,6 +331,10 @@ pub(super) struct SkippedReads {
     visited_query_args: RefCell<Vec<SyntaxNode>>,
     /// Selectors needed to decide a failed constant read on a previous pass.
     pub required_query_args: Vec<SyntaxNode>,
+    /// A failed read may need the result of a conditional predicate. Try
+    /// validating both arms before spending any calls to distinguish them.
+    pub has_deferred_predicate: bool,
+    pub fold_predicates: bool,
     pub untaken_arms: Vec<SyntaxNode>,
 }
 
@@ -342,20 +346,23 @@ impl SkippedReads {
         self.value_query_args.contains(arg)
     }
 
-    /// Check an ambiguous query in its lexical scope only after treating
-    /// its argument as a value failed. An omitted default can put the
-    /// diagnostic outside the argument itself.
-    pub fn retry_query(&mut self, range: TextRange) -> bool {
+    /// Resolve conditional reachability before evaluating any deferred
+    /// query selector: the entire query may be in an untaken arm.
+    pub fn retry(&mut self, range: TextRange) -> bool {
         let visited = self.visited_query_args.get_mut();
-        let Some(arg) = visited
+        if self.has_deferred_predicate && !self.fold_predicates {
+            self.fold_predicates = true;
+        } else if let Some(arg) = visited
             .iter()
             .rev()
             .find(|arg| arg.text_range().contains(range.start))
+            // An omitted default may put the diagnostic outside the argument.
             .or_else(|| visited.last())
-        else {
+        {
+            self.required_query_args.push(arg.clone());
+        } else {
             return false;
-        };
-        self.required_query_args.push(arg.clone());
+        }
         visited.clear();
         self.value_query_args.clear();
         self.deferred_query_args.clear();

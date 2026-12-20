@@ -3878,7 +3878,8 @@ fn a_conditional_of_two_array_arms_is_the_array() {
 fn operators_keep_the_typical_value_width_and_skipped_predicate_calls_fold() {
     let found = systemverilog(
         "module top; string s;
-           function automatic bit choose(); return 1'b1; endfunction
+           function automatic bit one(); return 1'b1; endfunction
+           function automatic bit choose(); return one(); endfunction
            localparam bit YES = choose();
            localparam V = (16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
            localparam A = +(16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
@@ -3904,6 +3905,29 @@ fn operators_keep_the_typical_value_width_and_skipped_predicate_calls_fold() {
             _ => None,
         });
         assert_eq!(value, Some(1), "{name}");
+    }
+}
+
+/// An unbased unsized literal is one bit in a self-determined operand
+/// (IEEE 1800-2017 §5.7.1), including as the typical expression (§11.11).
+#[test]
+fn min_typ_max_with_an_unbased_literal_in_a_self_determined_operand() {
+    const TRIPLE: &str = "(16'd0 : '1 : 16'd0)";
+    for operand in ["V", TRIPLE] {
+        let found = systemverilog(&format!(
+            "module top;
+               localparam V = {TRIPLE}, X = ^{operand}, N = ~^{operand},
+                          P = 4'd1 << {operand}, Q = 4'd2 ** {operand};
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (name, value, width) in [("X", 1, 1), ("N", 0, 1), ("P", 2, 4), ("Q", 2, 4)] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, width, false)),
+                "{operand} in {name}"
+            );
+        }
     }
 }
 
@@ -14197,8 +14221,8 @@ fn standalone_bit_queries_read_membership_with_nested_operands() {
     }
 }
 
-/// The typical expression takes the widest of all three expression types,
-/// including casts in either of the other expressions.
+/// All three expressions are checked. Only the surrounding context sizes
+/// the selected literal (IEEE 1800-2017 §5.7.1, §11.11).
 #[test]
 fn standalone_queries_type_all_three_min_typ_max_expressions() {
     use iapyx::elab::eval::{eval, Constants};
@@ -14219,11 +14243,11 @@ fn standalone_queries_type_all_three_min_typ_max_expressions() {
     }
 
     for (expression, expected) in [
-        ("$countones((8'd0:'1:8'd0))", 8),
-        ("$countones((8'(0):'1:8'd0))", 8),
-        ("$countones((8'd0:'1:8'(0)))", 8),
-        ("$onehot((8'(0):'1:8'd0))", 0),
-        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 8),
+        ("$countones((8'd0:'1:8'd0))", 1),
+        ("$countones((8'(0):'1:8'd0))", 1),
+        ("$countones((8'd0:'1:8'(0)))", 1),
+        ("$onehot((8'(0):'1:8'd0))", 1),
+        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 1),
         ("$countones(int'((8'(0):'1:8'd0)))", 32),
     ] {
         let mut scope = Scope::default();
@@ -21460,6 +21484,12 @@ fn short_circuited_logical_operators_check_constant_reads() {
             ("logic signal;", "($clog2(signal) ? 1 : 0)"),
             ("string signal;", "($bits(signal) ? 1 : 0)"),
             ("logic signal;", r#"("A":signal:1)"#),
+            (
+                "string signal;
+                 function automatic bit one(); return 1; endfunction
+                 function automatic bit choose(); return one(); endfunction",
+                "(choose() ? $bits(signal) : 0)",
+            ),
             ("string signal;", "$bits(signal)"),
             ("string signal;", "$bits(signal.substr(0, 1))"),
             (
@@ -21657,6 +21687,11 @@ fn a_skipped_array_query_of_a_runtime_length_reads_the_variable() {
         (
             "$size(a, $bits(dim()))",
             "bit [1:0] dim(); return dim();",
+            false,
+        ),
+        (
+            "($clog2(8) ? 1 : $size(a, dim()))",
+            "int dim(); return dim();",
             false,
         ),
         ("$bits($size(a, dim()))", "int dim(); return dim();", false),
