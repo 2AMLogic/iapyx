@@ -40,7 +40,7 @@ and the new row names the revision read and the specification it produced.
 | Source | What it is | Licence | Access | Read on | Revision | Spec |
 |---|---|---|---|---|---|---|
 | IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-14 | — | — |
-| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-19 | — | — |
+| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-20 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
 | [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-18 | — | — |
