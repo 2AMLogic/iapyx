@@ -8888,6 +8888,99 @@ fn a_ref_port_named_apart_from_its_object_binds_its_actual() {
 }
 
 #[test]
+fn port_aliases_share_ref_storage_only_when_the_owners_agree() {
+    for (header, conflict) in [(".A(p), .B(p)", ".B(y)"), (".B(p), .A(p)", ".A(x)")] {
+        let source = format!(
+            "module leaf({header}); ref int p; initial p = 1; endmodule\n\
+             module mid(ref int x, y); leaf u(.A(x), .B(y)); endmodule\n\
+             module top; int a, b; mid same(a, a), different(a, b); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(error.code, Code::Connection);
+        assert!(error.message.contains("must connect to the same variable"));
+        let loc = error.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], conflict);
+        let storage = |path| found.design.variable_storage(object(&found, path));
+        assert_eq!(storage("top.same.u.p"), Some(object(&found, "top.a")));
+        assert_eq!(storage("top.different.u.p"), None);
+        assert_eq!(connections(&found, "top.different.u"), [None, None]);
+    }
+}
+
+#[test]
+fn port_aliases_reserve_only_the_object_name_for_generate_scopes() {
+    for (external, internal, block) in [
+        ("genblk1", "sig", "genblk1"),
+        ("sig", "genblk1", "genblk01"),
+        ("sig", "\\genblk1 ", "genblk01"),
+    ] {
+        let found = plain(&format!(
+            "module marker; endmodule\n\
+             module leaf(.{external}({internal})); input {internal};\n\
+               generate if (1) begin marker u(); end endgenerate\n\
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        instance(&found, &format!("leaf.{block}.u"));
+    }
+}
+
+#[test]
+fn port_aliases_match_escaped_names_in_declarations_and_connections() {
+    for (port, pin, object_name, direction, data) in [
+        ("E", "\\E ", "\\sig ", "sig", "sig"),
+        ("\\E ", "E", "sig", "\\sig ", "\\sig "),
+    ] {
+        let found = plain(&format!(
+            "module leaf(.{port}({object_name})); output [3:0] {direction}; reg [3:0] {data}; endmodule\n\
+             module top; wire [3:0] x; leaf u(.{pin}(x)); endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let obj = found.design.object(object(&found, "top.u.sig"));
+        assert_eq!(
+            (obj.port, &obj.kind),
+            (Some(Direction::Output), &ObjKind::Var)
+        );
+        assert_eq!(found.design.r#type(obj.ty).to_string(), "logic [3:0]");
+        assert_eq!(connections(&found, "top.u"), [Some("x".to_owned())]);
+    }
+}
+
+#[test]
+fn port_aliases_require_a_port_declaration_even_when_a_parameter_exists() {
+    let source = "module leaf(.EXT(P)); parameter P = 1; endmodule";
+    let found = plain(source);
+    let [error] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(error.code, Code::Port);
+    assert!(error
+        .message
+        .contains("has no input, output or inout declaration"));
+    let loc = error.loc.unwrap();
+    assert_eq!(&source[loc.start as usize..loc.end as usize], ".EXT(P)");
+}
+
+#[test]
+fn port_aliases_reject_a_comma_between_the_parentheses() {
+    for arguments in ["q,", "q,q"] {
+        let source = format!("module leaf(.A({arguments})); input q; endmodule");
+        for found in [plain(&source), systemverilog(&source)] {
+            let error = found
+                .diagnostics
+                .iter()
+                .find(|error| error.code == Code::Syntax)
+                .unwrap_or_else(|| panic!("{}", found.render()));
+            let loc = error.loc.unwrap();
+            assert_eq!(&source[loc.start as usize..loc.end as usize], ",");
+        }
+    }
+}
+
+#[test]
 fn a_port_bound_to_a_select_a_concatenation_or_another_expression_is_reported() {
     let found = plain(concat!(
         "module leaf(.SEL(bus[1]), .CX({p, q}), .E(), .X(p + q), .IN(i));\n",

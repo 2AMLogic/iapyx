@@ -153,11 +153,6 @@ fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> 
                 return Some(Declaration::Object { base, declarator });
             }
             previous = Some(base);
-        } else if ast::Port::cast(node)
-            .and_then(|port| port.name().map(simple_name))
-            .is_some_and(|declared| declared == name)
-        {
-            return Some(Declaration::Other);
         }
     }
     None
@@ -244,14 +239,12 @@ pub(super) fn find_declaration<'a>(
                 .and_then(|ports| header_declaration(ports, name));
             // A non-ANSI port is visible from the header, even when a later
             // body declaration supplies its type.
-            let port = definition
-                .port_names
-                .iter()
-                .any(|port| simple_name(port) == name);
+            let port = definition.port_names.iter().any(|port| port == name);
             return data
                 .or(declared)
                 .filter(|declaration| port || visible(declaration))
                 .or(header)
+                .or_else(|| port.then_some(Declaration::Other))
                 .map(|declared| (id, declared));
         }
         if let Some(declared) = scope

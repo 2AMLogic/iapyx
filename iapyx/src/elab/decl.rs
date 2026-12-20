@@ -362,7 +362,7 @@ impl Elaborator<'_> {
                 continue;
             };
             let loc = self.name_loc(item.syntax());
-            let key = (ctx.instance, name.to_owned());
+            let key = (ctx.instance, identifier_key(name).to_owned());
             if !self.is_port(def, name) {
                 self.error(
                     Code::Port,
@@ -396,14 +396,17 @@ impl Elaborator<'_> {
             if name.is_empty() {
                 continue;
             }
-            if let Some(id) = self.lookup(ctx, name) {
+            if let Some(id) = self.design().lookup(ctx.scope, name) {
                 let object = self.design().object(id);
-                if matches!(object.kind, ObjKind::Specparam { .. }) {
-                    self.duplicate_object(name, object.loc, port.loc);
+                if object.port.is_some() {
+                    continue;
                 }
-                continue;
+                if port.direction.is_some() || matches!(object.kind, ObjKind::Specparam { .. }) {
+                    self.duplicate_object(name, object.loc, port.loc);
+                    continue;
+                }
             }
-            let key = (ctx.instance, name.to_owned());
+            let key = (ctx.instance, identifier_key(name).to_owned());
             let view = self.port_views.remove(&key);
             let data = self.port_data.remove(&key);
             let Some(direction) = port.direction else {
@@ -452,7 +455,8 @@ impl Elaborator<'_> {
         view: View,
     ) {
         if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-            self.port_data.insert((ctx.instance, name.to_owned()), view);
+            self.port_data
+                .insert((ctx.instance, identifier_key(name).to_owned()), view);
         } else {
             self.declare(Object {
                 name: name.to_owned(),
@@ -757,11 +761,12 @@ impl Elaborator<'_> {
     }
 
     fn is_port(&self, def: DefId, name: &str) -> bool {
+        let key = identifier_key(name);
         self.design()
             .def(def)
             .ports
             .iter()
-            .any(|port| port.object_name() == name)
+            .any(|port| identifier_key(port.object_name()) == key)
     }
 
     /// Reads the tokens of a declaration before its names.

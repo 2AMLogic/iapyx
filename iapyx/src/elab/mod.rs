@@ -39,6 +39,7 @@ use crate::design::{
     ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
     TypeId,
 };
+use crate::typing::scope::identifier_key;
 
 /// One parsed compilation unit and the information needed to locate its text.
 #[derive(Clone)]
@@ -795,7 +796,7 @@ impl Elaborator<'_> {
                     };
                     match port_object(&node) {
                         PortObject::Name(object) => {
-                            if object != port.name {
+                            if identifier_key(&object) != identifier_key(&port.name) {
                                 port.object = Some(object);
                             }
                         }
@@ -877,7 +878,11 @@ impl Elaborator<'_> {
                 };
                 // Two ports may bind one object, `.A(sig), .B(sig)`, and
                 // take the direction of its declaration together.
-                for port in ports.iter_mut().filter(|port| port.object_name() == name) {
+                let key = identifier_key(name);
+                for port in ports
+                    .iter_mut()
+                    .filter(|port| identifier_key(port.object_name()) == key)
+                {
                     port.direction = Some(found);
                 }
             }
@@ -1339,7 +1344,7 @@ impl Elaborator<'_> {
         name: &'s str,
     ) -> impl Iterator<Item = LexicalDeclaration> + 's {
         let design = self.design();
-        let key = crate::typing::scope::identifier_key(name);
+        let key = identifier_key(name);
         std::iter::successors(Some(ctx.scope), |&scope| design.scope(scope).parent).filter_map(
             move |scope| {
                 design
@@ -1443,7 +1448,7 @@ impl Elaborator<'_> {
                 || self
                     .non_value_names
                     .get(&id)
-                    .and_then(|names| names.get(crate::typing::scope::identifier_key(name)))
+                    .and_then(|names| names.get(identifier_key(name)))
                     == Some(&NonValueName::Instance)
             {
                 return true;
