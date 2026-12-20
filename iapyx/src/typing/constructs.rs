@@ -1159,15 +1159,23 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return evaluated;
             }
-            if let Some(value) = evaluated.value {
-                bits += Value::entry_bits(&stored, &value, element);
+            if let Some(value) = &evaluated.value {
+                bits += Value::entry_bits(&stored, value, element);
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
-                entries.push((stored, value));
             }
+            entries.push((stored, evaluated.value));
         }
-        Evaluated::new(target.clone(), want.then_some(Value::Assoc(entries)))
+        let value = want.then(|| {
+            Value::Assoc(
+                entries
+                    .into_iter()
+                    .filter_map(|(key, value)| value.map(|value| (key, value)))
+                    .collect(),
+            )
+        });
+        Evaluated::new(target.clone(), value)
     }
 
     /// A keyed assignment pattern for a struct, packed or not (§10.9.2). Use

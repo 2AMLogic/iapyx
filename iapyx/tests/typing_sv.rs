@@ -22739,3 +22739,44 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
         );
     }
 }
+
+#[test]
+fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
+    for (index_type, pattern, second_key) in [
+        ("string", "'{\"x\": 1, \"x\": 2}", "\"x\""),
+        ("byte", "'{200: 1, -56: 2}", "-56"),
+    ] {
+        for source in [
+            format!("module m; int a[{index_type}] = {pattern}; endmodule"),
+            format!(
+                "module m; function automatic int f(); int a[{index_type}]; \
+                 a = {pattern}; return 1; endfunction \
+                 localparam int R = 1 ? 0 : f(); endmodule"
+            ),
+        ] {
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            let [reported] = diagnostics.all()[..] else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            let message = format!(
+                "two entries of the assignment pattern give a value to the key `{second_key}`"
+            );
+            assert!(
+                reported.message.contains(&message),
+                "{source}: {reported:?}"
+            );
+            let start = source.rfind(second_key).unwrap();
+            assert_eq!(
+                reported.range.as_usize(),
+                (start, start + second_key.len()),
+                "{source}: expected the diagnostic at the second key"
+            );
+        }
+    }
+}
