@@ -458,11 +458,10 @@ the file still parses.
   member of, or a method called on, an expression in parentheses is not
   read at the start of a statement either: `(v).a = 1;`, `(make()).x = 1;`
   and `(c).m();` report `a member after a parenthesized expression at the
-  start of a statement is not read yet`. They build on a member after
-  parentheses in an expression (the `primary` row of
-  [grammar-coverage.md](grammar-coverage.md)) and follow it; its
-  `blocking_assignment` row names the forms with the verdicts of the
-  references. Verilator 5.054 reads the three: `(make()).x = 1;` up to the
+  start of a statement is not read yet`. The `primary` row in the
+  coverage table records support for member access in expressions. Its
+  `blocking_assignment` row lists the statement forms and the verdicts of
+  the references ([grammar-coverage.md](grammar-coverage.md)). Verilator 5.054 reads the three: `(make()).x = 1;` up to the
   member the struct does not have ("Member 'x' not found in structure"),
   and `(make()).a = 1;` with a member it has without a diagnostic. Icarus
   Verilog 13.0 reports a syntax error at each. Of the three, only
@@ -478,9 +477,10 @@ the file still parses.
   parentheses; the second derives none of the forms, its left-hand side
   being a name with extensions, a braced list, an assignment pattern or a
   streaming concatenation. A statement that opens with `(` is reported
-  once, at its `(`, and skipped to its `;` as one error node, so the
-  statement after it is parsed on its own; a bare `(a);` reports `a
-  parenthesized expression is not a statement`.
+  once at its opening parenthesis. Its error node includes the terminating
+  semicolon, even when an inline constraint contains semicolons of its own.
+  A missing terminator leaves an enclosing `else` for the conditional.
+  A bare `(a);` reports `a parenthesized expression is not a statement`.
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
   in a module body. The form is
   `checker name [ ( ports ) ] ; { item } endchecker [: name]`.
