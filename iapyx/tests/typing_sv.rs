@@ -10465,6 +10465,38 @@ fn array_queries_of_a_string_value_read_its_bytes() {
     }
 }
 
+/// The container's own bounds, counts and length of an array of strings are
+/// read from its type, not from the first string: a fixed array that is a
+/// variable and an empty queue still answer, and a skipped arm still checks
+/// the dimension it names without reading the string (#523).
+#[test]
+fn array_queries_of_strings_read_the_container_without_its_contents() {
+    let scope = scope_of_sv(
+        "string words[2:4]; localparam string Q[$] = '{}; localparam string S = \"abc\";\
+         function automatic int f(); return $size(words)*100 + $left(words)*10 + $unpacked_dimensions(words); endfunction",
+    );
+    for (expression, expected) in [("$size(Q)", 0), ("$unpacked_dimensions(Q)", 1)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(321));
+    for expression in ["1 ? 4 : $size(S, 2)", "0 ? 4 : $size(S, 2)"] {
+        let mut diagnostics = Diagnostics::new();
+        let _ = typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("dimension")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 /// `$bits`, `$clog2` and the array query functions take positional
 /// arguments, none named and none omitted, and a bare identifier with no
 /// `with` clause (IEEE 1800-2017 Annex A.8.2). Icarus Verilog 13.0 reports

@@ -2067,6 +2067,38 @@ impl<C: Constants> Resolver for ConstantResolver<'_, C> {
         !self.scope.borrow().has_value_name(name)
     }
 
+    fn call_result(
+        &self,
+        call: &SyntaxNode,
+        name: &str,
+        want: bool,
+    ) -> Option<(crate::typing::DataType, Option<crate::typing::Value>)> {
+        let parsed = iapyx_syntax::ast::Call::from_syntax(call.clone());
+        let mut scope = self.scope.borrow_mut();
+        // A standalone scope reads the type of an untaken call by running
+        // its function: `constant_function_type` is for scopes that read a
+        // type without one, and they supply `typed_expression` instead. The
+        // value of an untaken call is dropped.
+        let called = scope.constant_function(call, &parsed, name);
+        let Called {
+            value, two_state, ..
+        } = called;
+        if matches!(value, Value::Error) {
+            // The scope reported the call, or runs no function by this name.
+            return None;
+        }
+        let constant = Constant {
+            value,
+            two_state: two_state.unwrap_or(false),
+            ty: None,
+        };
+        let ty = constant.typed()?;
+        let value = want
+            .then(|| super::hierarchy::const_fn::typed_value(&constant.value))
+            .flatten();
+        Some((ty, value))
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else { return None };
         let node = self.expression.descendants().find(|node| {

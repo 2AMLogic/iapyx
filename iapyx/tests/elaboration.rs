@@ -16547,6 +16547,51 @@ fn bit_query_rejects_an_atom_type_with_a_packed_range() {
     }
 }
 
+/// A caller-defined constant function stays callable inside `$clog2` and
+/// `$bits` through the public standalone evaluator (#523).
+#[test]
+fn standalone_evaluator_keeps_caller_functions_inside_a_query() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::value::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>, usize);
+    impl Constants for Scope {
+        fn constant_function(
+            &mut self,
+            _: &SyntaxNode,
+            _: &iapyx_syntax::ast::Call,
+            name: &str,
+        ) -> Called {
+            self.1 += 1;
+            assert_eq!(name, "f");
+            Called {
+                value: Value::Int(Vec4::from_u128(32, 8), Sign::Signed),
+                two_state: Some(true),
+            }
+        }
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+    for (expression, expected) in [("f()", 8), ("$clog2(f())", 3), ("$bits(f())", 32)] {
+        let mut scope = Scope::default();
+        let value = eval(&mut scope, &typing::expr_sv(expression));
+        assert_eq!(
+            value,
+            Value::Int(Vec4::from_u128(32, expected), Sign::Signed),
+            "{expression}"
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+        assert!(scope.1 > 0, "{expression}");
+    }
+}
+
 /// A scope that supplies constants to the public evaluator and no typing
 /// evaluator has every constant system function read by the typing layer's
 /// `Evaluator` over a resolver of those constants: a bit-vector query, and

@@ -513,16 +513,23 @@ fn call_children(
         let function = match binding {
             None | Some(Local::FunctionResult) => scope.function(&[name]),
             Some(_) => None,
+        };
+        // A function the scope runs itself has no source to check.
+        let run_by_scope = function.is_none()
+            && binding.is_none()
+            && scope.call_result(call.syntax(), name, false).is_some();
+        if !run_by_scope {
+            let function = function.ok_or_else(|| {
+                let message =
+                    if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
+                        format!("`{name}` names a declaration that is not a function")
+                    } else {
+                        format!("`{name}` is not a function this scope knows")
+                    };
+                (callee.syntax().text_range(), message)
+            })?;
+            record_call(function, &args, call.syntax().text_range(), access, calls)?;
         }
-        .ok_or_else(|| {
-            let message = if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
-                format!("`{name}` names a declaration that is not a function")
-            } else {
-                format!("`{name}` is not a function this scope knows")
-            };
-            (callee.syntax().text_range(), message)
-        })?;
-        record_call(function, &args, call.syntax().text_range(), access, calls)?;
     }
 
     let type_query = callee.is_system()

@@ -1144,23 +1144,33 @@ impl Evaluator<'_> {
         // element's. The value is read only where one is asked for; where
         // the string has none, the call is of type `int` without a value, as
         // `$bits` of it is.
+        // The packed dimension of the string follows the container's own, so
+        // its rank is known from the type alone; only a query that selects it,
+        // or counts every dimension, needs the first string's length. A query
+        // of the container's own bounds, counts or length reads no string.
+        let selected = number.unwrap_or(1) - 1;
         if !is_type && has_string_element(&evaluated.ty) {
-            if !want {
-                return Evaluated::new(DataType::int(), None);
+            let container = dimensions.len();
+            if selected == container || name == "dimensions" {
+                if !want {
+                    return Evaluated::new(DataType::int(), None);
+                }
+                let Some(characters) = self
+                    .argument(arg, SELF, true)
+                    .value
+                    .as_ref()
+                    .and_then(string_characters)
+                else {
+                    return Evaluated::new(DataType::int(), None);
+                };
+                dimensions.push(Dimension::Fixed(Range::new(string_bits(characters) - 1, 0)));
+            } else {
+                // Rank only: the length of the string is not read.
+                dimensions.push(Dimension::Fixed(Range::new(0, 0)));
             }
-            let Some(characters) = self
-                .argument(arg, SELF, true)
-                .value
-                .as_ref()
-                .and_then(string_characters)
-            else {
-                return Evaluated::new(DataType::int(), None);
-            };
-            dimensions.push(Dimension::Fixed(Range::new(string_bits(characters) - 1, 0)));
         }
         // A query on an expression may select a dynamic array or queue
         // dimension only at dimension 1 (§20.7.1).
-        let selected = number.unwrap_or(1) - 1;
         if selected > 0 && matches!(dimensions.get(selected), Some(Dimension::Dynamic(_))) {
             let message = if name == "size" {
                 format!(

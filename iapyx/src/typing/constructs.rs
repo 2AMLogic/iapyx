@@ -74,6 +74,12 @@ impl Evaluator<'_> {
             ),
             Some(Binding::Function(_)) => unreachable!("a function is called above"),
             None => {
+                // A function the scope runs itself, not one it declares.
+                if let [name] = names.as_slice() {
+                    if let Some((ty, value)) = self.scope.call_result(node, name, want) {
+                        return Evaluated::new(ty, value);
+                    }
+                }
                 // A method call on a value, `s.len()`: the start of the
                 // callee names a value, not a function.
                 let prefix = (1..names.len()).rev().find_map(|len| {

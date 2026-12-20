@@ -198,6 +198,19 @@ pub trait Resolver {
             .and_then(|binding| binding.function().cloned())
     }
 
+    /// The result of a call to a function the scope runs itself rather than
+    /// declares as source: the type of the result and, where `want` is set,
+    /// its value. `None` when the scope runs no such function. A standalone
+    /// scope that supplies callbacks for constant functions answers here.
+    fn call_result(
+        &self,
+        _call: &SyntaxNode,
+        _name: &str,
+        _want: bool,
+    ) -> Option<(DataType, Option<Value>)> {
+        None
+    }
+
     /// The function types owned by this declaring scope. Without persistent
     /// storage, an evaluator keeps the types for the duration of its calls.
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
@@ -257,6 +270,15 @@ impl Resolver for &dyn Resolver {
 
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         (**self).function(path)
+    }
+
+    fn call_result(
+        &self,
+        call: &SyntaxNode,
+        name: &str,
+        want: bool,
+    ) -> Option<(DataType, Option<Value>)> {
+        (**self).call_result(call, name, want)
     }
 
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
