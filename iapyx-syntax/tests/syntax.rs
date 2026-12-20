@@ -505,6 +505,70 @@ fn verilog_2005_port_initializers_follow_the_declaration() {
 }
 
 #[test]
+fn an_output_of_an_integer_or_a_time_type_in_a_body_is_read_as_verilog_2005() {
+    // IEEE 1364-2005 A.2.1.2: `output output_variable_type
+    // list_of_variable_port_identifiers ;`, with `output_variable_type ::=
+    // integer | time` (A.2.2.1). Icarus Verilog 13.0 (`-g2005`) compiles it.
+    // The type is one keyword with neither a signing nor a range, laid out
+    // as IEEE 1800 lays it out.
+    let source = concat!(
+        "module m(a, y, z, t);\n",
+        "  input a;\n",
+        "  output integer y, z;\n",
+        "  output time t;\n",
+        "endmodule\n",
+    );
+    let verilog = ok(source);
+    let module = |parsed: &iapyx_syntax::Parse| {
+        ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap()
+    };
+    let items = |parsed: &iapyx_syntax::Parse| -> Vec<String> {
+        module(parsed)
+            .items()
+            .map(|item| item.syntax().text().to_string())
+            .collect()
+    };
+    assert_eq!(
+        items(&verilog),
+        ["input a;", "output integer y, z;", "output time t;"]
+    );
+    let ports: Vec<_> = module(&verilog)
+        .items()
+        .filter_map(|item| match item {
+            Item::Port(port) => Some(port),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ports[1].net_type(), None);
+    assert_eq!(ports[1].range(), None);
+    assert_eq!(
+        ports[1]
+            .names()
+            .into_iter()
+            .map(|item| item.name().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["y", "z"]
+    );
+    let systemverilog = iapyx_syntax::parse_systemverilog(source);
+    assert!(systemverilog.is_ok(), "{}", systemverilog.render("t.sv"));
+    assert_eq!(dump(&verilog.syntax()), dump(&systemverilog.syntax()));
+
+    // The type is an `output`'s alone, and takes neither a signing nor a
+    // range: each is reported at the first token the standard does not allow.
+    for (source, at) in [
+        ("module m(y); input integer y; endmodule", "integer"),
+        ("module m(y); inout time y; endmodule", "time"),
+        ("module m(y); output integer [3:0] y; endmodule", "["),
+        ("module m(y); output signed integer y; endmodule", "integer"),
+    ] {
+        let parsed = parse(source);
+        assert!(!parsed.is_ok(), "{source}");
+        let first = &parsed.diagnostics()[0];
+        assert_eq!(parsed.syntax().text_at(first.range), at, "{source}");
+    }
+}
+
+#[test]
 fn items_of_a_module_body_and_their_parts() {
     let source = "\
 module m;
