@@ -1065,13 +1065,9 @@ impl Builder {
                             } else {
                                 SymbolKind::Param { local }
                             };
-                            if let Some(symbol) = self.declare(
-                                scope,
-                                name,
-                                kind,
-                                assign.syntax().clone(),
-                                file,
-                            ) {
+                            if let Some(symbol) =
+                                self.declare(scope, name, kind, assign.syntax().clone(), file)
+                            {
                                 // The declaration groups below drain `symbols`.
                                 // Remember every successfully declared overridable type.
                                 has_overridable_type |= type_parameter && !local;
