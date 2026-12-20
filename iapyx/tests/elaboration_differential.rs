@@ -2526,7 +2526,7 @@ fn signing_casts_contribute_one_operand_state_in_both_scopes() {
                    $bits(module_unsigned), $bits(function_unsigned));
 endmodule"#;
     assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
+        ours(program, Language::SystemVerilog).unwrap(),
         ["top 3 3 3 3"]
     );
     let source = work.path().join("case0.sv");
@@ -3671,7 +3671,7 @@ fn a_real_to_string_cast_is_rejected_as_icarus_rejects_it() {
     let source = work.path().join("case0.sv");
     let model = work.path().join("case0.vvp");
     fs::write(&source, &reference_program).expect("the source");
-    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+    let Err(error) = ours(program, Language::SystemVerilog) else {
         panic!("iapyx accepted a real cast to string");
     };
     assert!(
