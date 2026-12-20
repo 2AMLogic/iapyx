@@ -1281,24 +1281,28 @@ impl<'s> Parser<'s> {
     /// The index of the first token after the balanced `( ... )` that
     /// starts at `n`, or `n` itself when none does.
     pub(super) fn after_balanced_parens(&self, n: usize) -> usize {
-        if self.nth(n) != LPAREN {
+        let mut kinds = self.tokens[self.pos..]
+            .iter()
+            .filter(|token| !token.kind.is_trivia())
+            .map(|token| token.kind);
+        if kinds.nth(n) != Some(LPAREN) {
             return n;
         }
-        let mut n = n;
-        let mut depth = 0usize;
-        loop {
-            match self.nth(n) {
+        let mut depth = 1usize;
+        let mut next = n + 1;
+        for kind in kinds {
+            match kind {
                 LPAREN => depth += 1,
                 RPAREN => depth -= 1,
-                EOF => return n,
+                EOF => break,
                 _ => {}
             }
-            n += 1;
+            next += 1;
             if depth == 0 {
                 break;
             }
         }
-        n
+        next
     }
 
     /// The index of the first token after the balanced `[ ... ]` groups
