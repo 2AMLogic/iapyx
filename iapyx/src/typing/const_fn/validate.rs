@@ -617,7 +617,7 @@ fn call_children(
     for (index, arg) in args.into_iter().enumerate() {
         let needs_value = site
             .skipped_reads()
-            .is_some_and(|reads| reads.string_query_args.contains(arg.syntax()));
+            .is_some_and(|reads| reads.needs_query_value(arg.syntax(), access.reads_value()));
         let operand = if type_query && index == 0 && !needs_value {
             Access::Names
         } else {

@@ -601,7 +601,12 @@ pub(crate) fn array_query(
             count: dimensions.len(),
         };
     };
-    let range = match *dimension {
+    query_bound(name, *dimension)
+}
+
+/// The result for a single selected dimension.
+fn query_bound(name: &str, dimension: Dimension) -> ArrayQuery {
+    let range = match dimension {
         // A dynamic array and a queue index their elements from 0 (IEEE
         // 1800-2017 §7.5.1, §7.10.1), so the dimension is `[0:size-1]`, which
         // names no element where the array holds none.
@@ -999,7 +1004,7 @@ impl Evaluator<'_> {
             if let Some(reads) = &self.skipped_reads {
                 reads
                     .borrow_mut()
-                    .string_query_args
+                    .value_query_args
                     .push(arg.syntax().clone());
             }
             let characters = want
@@ -1142,22 +1147,44 @@ impl Evaluator<'_> {
         }
         let number = match rest {
             [] => None,
-            [arg] => {
-                let runs = want || !Self::calls_a_function(arg);
-                let evaluated = self.argument(arg, SELF, runs);
+            [dimension] => {
+                let runs = want
+                    || !Self::calls_a_function(dimension)
+                    || self.skipped_reads.as_ref().is_some_and(|reads| {
+                        reads.borrow().required_query_args.contains(arg.syntax())
+                    });
+                let evaluated = self.argument(dimension, SELF, runs);
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
                 }
                 if !evaluated.ty.is_integral() || evaluated.is_type {
                     return self.error(
-                        arg.syntax().text_range(),
+                        dimension.syntax().text_range(),
                         "the dimension shall be a positive constant",
                     );
                 }
                 if !runs && evaluated.value.is_none() {
-                    // The result is int independently of which dimension
-                    // is selected. In a skipped arm, do not execute a
-                    // function to obtain the dimension number.
+                    if let Some(reads) = &self.skipped_reads {
+                        // One is the only positive one-bit dimension number.
+                        let count = if evaluated.ty.bit_width() == Some(1) {
+                            1
+                        } else {
+                            dimensions.len()
+                        };
+                        let mut bounds = dimensions.iter().take(count).map(|&dim| {
+                            matches!(dim, Dimension::Dynamic(_) | Dimension::PackedString)
+                                && query_bound(name, dim) == ArrayQuery::NotConstant
+                        });
+                        let first = bounds.next().unwrap_or(false);
+                        let mut reads = reads.borrow_mut();
+                        let mixed = bounds.any(|needs_length| needs_length != first);
+                        if mixed {
+                            reads.deferred_query_args.push(arg.syntax().clone());
+                        }
+                        if first || mixed {
+                            reads.value_query_args.push(arg.syntax().clone());
+                        }
+                    }
                     return Evaluated::new(DataType::int(), None);
                 }
                 match evaluated
@@ -1168,7 +1195,7 @@ impl Evaluator<'_> {
                     Some(number) if number > 0 => Some(number),
                     _ => {
                         return self.error(
-                            arg.syntax().text_range(),
+                            dimension.syntax().text_range(),
                             "the dimension shall be a positive constant",
                         )
                     }
@@ -1216,7 +1243,7 @@ impl Evaluator<'_> {
                 if let Some(reads) = &self.skipped_reads {
                     reads
                         .borrow_mut()
-                        .string_query_args
+                        .value_query_args
                         .push(arg.syntax().clone());
                 }
                 Evaluated::new(DataType::int(), None)

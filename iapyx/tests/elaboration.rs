@@ -14671,12 +14671,40 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
             assert_eq!(scope.0, callbacks, "{expression}");
         }
     }
-    for (expression, expected) in [("0 && P[0]", 0), ("1 || P[0]", 1), ("0 -> P[0]", 1)] {
-        let mut scope = Scope::default();
-        let result = eval(&mut scope, &typing::expr_sv(expression));
-        assert_eq!(result.to_i128(), Some(expected), "{expression}");
-        assert!(!scope.0.is_empty(), "{expression}");
-        assert!(scope.0.iter().all(|(node, want)| node == "P[0]" && !want));
+    // The callback owns the whole operand, including calls that this outer
+    // scope cannot resolve. A skipped operand is only asked for its type.
+    for operand in [
+        "P[0]",
+        "P[f()]",
+        "S[f()]",
+        "S.getc(f())",
+        "{f(),8'd1}",
+        "{2{f()}}",
+        "$rtoi(f())",
+    ] {
+        for (prefix, expected, reached) in [
+            ("1 &&", 1, true),
+            ("0 ||", 1, true),
+            ("1 ->", 1, true),
+            ("0 &&", 0, false),
+            ("1 ||", 1, false),
+            ("0 ->", 1, false),
+        ] {
+            let expression = format!("{prefix} {operand}");
+            let mut scope = Scope::default();
+            let result = eval(&mut scope, &typing::expr_sv(&expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            assert!(!scope.0.is_empty(), "{expression}");
+            assert!(
+                scope.0.iter().all(|(node, _)| node == operand),
+                "{expression}"
+            );
+            assert_eq!(
+                scope.0.iter().filter(|(_, want)| *want).count(),
+                usize::from(reached),
+                "{expression}"
+            );
+        }
     }
 
     let mut scope = Scope::default();
@@ -15210,6 +15238,18 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
     }
 
+    for operand in ["{f()}", "$rtoi(f())"] {
+        let expr = format!("1 + (1 && {operand})");
+        let mut scope = Scope::new(7);
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(&expr)).to_i128(),
+            Some(2),
+            "{expr}"
+        );
+        assert_eq!(scope.runs, 1, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
     // The width expression runs even for a shape-only query. Reading the
     // query again in an enclosing cast must reuse that result.
     for (query, expected) in [
@@ -15292,6 +15332,8 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         "1 || f()",
         "0 -> f()",
         "1 + (0 && f())",
+        "0 && {f()}",
+        "0 && $rtoi(f())",
         "0 ? $bits(f()) : 5",
         "0 ? int'($clog2(f())) : 5",
         "int'(0 ? f() : (2 inside {2}))",
@@ -21528,10 +21570,16 @@ fn a_skipped_array_query_of_a_runtime_length_reads_the_variable() {
         ("string s;", "$high(s)"),
         ("int q[$];", "$size(q)"),
         ("int a[];", "$high(a)"),
+        ("string s;", "$size(s, idx())"),
+        ("string s;", "$left(s, idx())"),
+        ("string s;", "$high(s, $bits(idx()))"),
+        ("int q[$];", "$high(q, idx())"),
+        ("int a[];", "$right(a, $bits(idx()))"),
     ] {
         for (left, operator) in [("0", "&&"), ("1", "||"), ("0", "->")] {
             let found = systemverilog(&format!(
                 "module leaf; endmodule module top; {decl} \
+                 function automatic bit idx(); return 1; endfunction \
                  localparam A = {left} {operator} {query}; \
                  if (A == {}) begin : g leaf u(); end endmodule",
                 u8::from(operator != "&&" || left != "0")
@@ -21543,18 +21591,66 @@ fn a_skipped_array_query_of_a_runtime_length_reads_the_variable() {
                 "{left} {operator} {query}: {}",
                 found.render()
             );
+            assert_eq!(top_parameter(&found, "A"), None, "{query}");
             assert!(
                 found.design.find("top.g.u").is_none(),
                 "{left} {operator} {query}"
             );
         }
     }
-    let found = systemverilog(
-        "module leaf; endmodule module top; string s; localparam A = 0 && $low(s); \
-         if (A == 0) begin : g leaf u(); end endmodule",
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert!(found.design.find("top.g.u").is_some());
+    for (query, declaration) in [
+        ("$low(s)", ""),
+        (
+            "$low(s, idx())",
+            "function automatic bit idx(); return idx(); endfunction",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; string s; {declaration} \
+             localparam A = 0 && {query}; if (A == 0) begin : g leaf u(); end endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{query}: {}", found.render());
+        assert!(found.design.find("top.g.u").is_some(), "{query}");
+    }
+    // A dynamic outer dimension can have a fixed inner dimension. Only
+    // the former requires the variable's value, even for the same query.
+    for (query, selector, needs_length) in [
+        ("$size(a, dim())", "int dim(); return 1;", true),
+        ("$size(a, dim())", "int dim(); return 2;", false),
+        (
+            "$size(a, $bits(dim()))",
+            "bit [1:0] dim(); return dim();",
+            false,
+        ),
+        ("$bits($size(a, dim()))", "int dim(); return dim();", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; int a[]; \
+             function automatic {selector} endfunction \
+             localparam A = 0 && {query}; if (A == 0) begin : g leaf u(); end endmodule"
+        ));
+        let errors: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.section != Some(Section::DynamicArrays))
+            .collect();
+        if needs_length {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.message.contains("`a` is a variable")),
+                "{query}: {}",
+                found.render()
+            );
+        } else {
+            assert!(errors.is_empty(), "{query}: {}", found.render());
+        }
+        assert_eq!(
+            found.design.find("top.g.u").is_some(),
+            !needs_length,
+            "{query}"
+        );
+    }
 }
 
 /// A cast or signing function under a logical operator reaches the standalone

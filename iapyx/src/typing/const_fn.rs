@@ -251,36 +251,44 @@ impl Evaluator<'_> {
         };
         let reads = std::rc::Rc::default();
         let outer_reads = self.skipped_reads.replace(std::rc::Rc::clone(&reads));
-        let typed = self.eval(node, SELF, false);
-        let valid = typed.ty != DataType::Error && self.check_skipped_reads(node, &reads);
+        let result = loop {
+            let typed = self.eval(node, SELF, false);
+            if typed.ty == DataType::Error {
+                break Self::poison();
+            }
+            match self.check_skipped_reads(node, &reads) {
+                Ok(true) => break typed,
+                Ok(false) => break Self::poison(),
+                Err(error) => {
+                    let (validate::BodyError::Invalid(range, _)
+                    | validate::BodyError::VariableRead(range, _)) = &error;
+                    if !reads.borrow_mut().retry_query(*range) {
+                        break self.invalid_function_body(error);
+                    }
+                }
+            }
+        };
         self.skipped_reads = outer_reads;
-        if valid {
-            typed
-        } else {
-            Self::poison()
-        }
+        result
     }
 
     fn check_skipped_reads(
         &mut self,
         node: &SyntaxNode,
         reads: &RefCell<super::evaluator::SkippedReads>,
-    ) -> bool {
-        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow());
-        let queries = reads.borrow().string_query_args.len();
-        if !self.check_call_bodies(bodies) {
-            return false;
+    ) -> Result<bool, validate::BodyError> {
+        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
+        let queries = reads.borrow().value_query_args.len();
+        if !self.check_call_bodies(Ok(bodies)) {
+            return Ok(false);
         }
         // Typing a referenced body can identify more value-dependent
         // queries, including queries in a call's omitted defaults.
         let reads = reads.borrow();
-        if reads.string_query_args.len() != queries {
-            if let Err(error) = validate::skipped_operand(node, self.scope, &reads) {
-                self.invalid_function_body(error);
-                return false;
-            }
+        if reads.value_query_args.len() != queries {
+            validate::skipped_operand(node, self.scope, &reads)?;
         }
-        true
+        Ok(true)
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {

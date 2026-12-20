@@ -371,7 +371,7 @@ pub trait Constants {
     /// selects is evaluated and the other is typed, not run. The default
     /// adapts a caller-provided constant scope to the typing resolver.
     fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
-        if defer_nested_conditional(self, node) {
+        if defer_default_operand(self, node) {
             // The evaluator already has this scope and can read this node
             // in place. The adapter discards this placeholder.
             return Conditional {
@@ -570,6 +570,9 @@ pub trait Constants {
     where
         Self: Sized,
     {
+        if defer_default_operand(self, node) {
+            return Called::error();
+        }
         let Some(callee) = call.callee() else {
             self.report(node, "the call names nothing".into());
             return Called::error();
@@ -1097,25 +1100,8 @@ fn joined_name(
                 }
             }
             let read = call.map_or(node, |call| call.syntax());
-            // An arm a conditional does not take is typed and not run, so
-            // the typing layer does not look at its arguments for names
-            // or calls that no constant expression may hold (IEEE 1800-2017
-            // §11.2.1, §11.4.11). The elaborator reads each as it reads an
-            // operand of the arm: its names are checked and a constant
-            // function it calls is read for its type, as the call stands.
-            if !cx.want_value {
-                for expr in call
-                    .and_then(|call| call.args())
-                    .into_iter()
-                    .flat_map(|list| list.args())
-                    .filter_map(|argument| argument.expr())
-                {
-                    // A literal holds no name or call to check.
-                    if let Some(operand) = expr.node() {
-                        cx.operand(operand);
-                    }
-                }
-            }
+            // The method hook owns its argument scope, including type-only
+            // reads of a skipped call.
             if let Some(Called {
                 value, two_state, ..
             }) = cx.scope.string_method(read, cx.want_value)
@@ -1343,10 +1329,10 @@ enum CallRead {
     Type,
 }
 
-/// A nested conditional uses the caller's override of the conditional hook.
-/// If the caller uses the default, the enclosing evaluator can read it directly
-/// and keep its shared call/literal cache, reachability and depth limit.
-struct ConditionalProbe {
+/// A caller's hook owns the complete operand. If it uses the default
+/// reader, the enclosing evaluator can read the operand in place with its
+/// shared call results, reachability and depth limit.
+struct OperandProbe {
     scope: *const (),
     scope_type: &'static str,
     node: SyntaxNode,
@@ -1355,11 +1341,11 @@ struct ConditionalProbe {
 
 thread_local! {
     static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
-    static CONDITIONAL_PROBE: RefCell<Option<ConditionalProbe>> = const { RefCell::new(None) };
+    static OPERAND_PROBE: RefCell<Option<OperandProbe>> = const { RefCell::new(None) };
 }
 
-fn defer_nested_conditional<C: Constants + ?Sized>(scope: &C, node: &SyntaxNode) -> bool {
-    CONDITIONAL_PROBE.with(|slot| {
+fn defer_default_operand<C: Constants + ?Sized>(scope: &C, node: &SyntaxNode) -> bool {
+    OPERAND_PROBE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(probe) = slot.as_mut() else {
             return false;
@@ -1376,28 +1362,28 @@ fn defer_nested_conditional<C: Constants + ?Sized>(scope: &C, node: &SyntaxNode)
 }
 
 /// Probe the hook without changing a direct call or a reentrant evaluation.
-/// A caller can delegate to another scope's default conditional reader.
-fn probe_conditional<C: Constants + ?Sized>(
+/// A caller can delegate to another scope's default reader.
+fn probe_operand<C: Constants + ?Sized, T>(
     scope: &mut C,
     node: &SyntaxNode,
-    read: ConditionalRead,
-) -> Option<Conditional> {
-    struct Restore(Option<ConditionalProbe>);
+    read: impl FnOnce(&mut C) -> T,
+) -> Option<T> {
+    struct Restore(Option<OperandProbe>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CONDITIONAL_PROBE.with(|slot| slot.replace(self.0.take()));
+            OPERAND_PROBE.with(|slot| slot.replace(self.0.take()));
         }
     }
-    let probe = ConditionalProbe {
+    let probe = OperandProbe {
         scope: std::ptr::from_ref(scope).cast(),
         scope_type: std::any::type_name::<C>(),
         node: node.clone(),
         deferred: false,
     };
-    let _restore = Restore(CONDITIONAL_PROBE.with(|slot| slot.replace(Some(probe))));
-    let conditional = scope.conditional(node, read);
-    (!CONDITIONAL_PROBE.with(|slot| slot.borrow().as_ref().is_some_and(|probe| probe.deferred)))
-        .then_some(conditional)
+    let _restore = Restore(OPERAND_PROBE.with(|slot| slot.replace(Some(probe))));
+    let operand = read(scope);
+    (!OPERAND_PROBE.with(|slot| slot.borrow().as_ref().is_some_and(|probe| probe.deferred)))
+        .then_some(operand)
 }
 
 /// Probe the return type without reporting a missing type hook. Preserve the
@@ -1612,7 +1598,10 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
             if let Some(cached) = self.conditionals.borrow().get(&key) {
                 return cached.clone();
             }
-            let value = probe_conditional(&mut **self.scope.borrow_mut(), node, read).map(
+            let value = probe_operand(&mut **self.scope.borrow_mut(), node, |scope| {
+                scope.conditional(node, read)
+            })
+            .map(
                 |Conditional {
                      ty,
                      value,
@@ -1765,7 +1754,6 @@ fn has_operand_callback(node: &SyntaxNode, preparing: bool) -> bool {
     }
 }
 
-/// A simple function name whose value a standalone caller supplies.
 /// A cast or signing function is the caller's cast context: the caller's
 /// hook reads it, user calls inside it included.
 fn is_cast_context(node: &SyntaxNode) -> bool {
@@ -1784,6 +1772,7 @@ fn is_cast_context(node: &SyntaxNode) -> bool {
     }
 }
 
+/// A simple function name whose value a standalone caller supplies.
 fn callback_name(call: &ast::Call) -> Option<String> {
     let callee = call.callee()?;
     if callee.is_system() || callee.segments().count() != 1 {
@@ -1824,21 +1813,18 @@ impl<C: Constants> ConstantResolver<'_, C> {
             }
         }
 
-        let mut scope = self.scope.borrow_mut();
+        let read = Self::read_operand(&mut **self.scope.borrow_mut(), node, want_value);
+        self.checked_operands.borrow_mut().insert(node.text_range());
+        read
+    }
+
+    fn read_operand(scope: &mut C, node: &SyntaxNode, want_value: bool) -> Evaluated {
         let expression = unwrapped(node);
-        let signing_call = ast::Call::cast(expression.clone()).is_some_and(|call| {
-            call.callee().is_some_and(|callee| {
-                callee.is_system() && matches!(callee.name(), Some("$signed" | "$unsigned"))
-            })
-        });
-        let (value, two_state, operand_state) = if expression.kind() == CAST_EXPR || signing_call {
+        let (value, two_state, operand_state) = if is_cast_context(&expression) {
             let (read, operand_state) = scope.cast_expression(&expression, want_value);
             (read.value, read.two_state, operand_state)
         } else {
-            let mut cx = Preparation {
-                scope: &mut **scope,
-                want_value,
-            };
+            let mut cx = Preparation { scope, want_value };
             let (value, two_state) = prepare(&mut cx, node);
             (value, two_state, two_state)
         };
@@ -1846,7 +1832,6 @@ impl<C: Constants> ConstantResolver<'_, C> {
         let value = want_value
             .then(|| super::hierarchy::const_fn::typed_value(&value))
             .flatten();
-        self.checked_operands.borrow_mut().insert(node.text_range());
         Evaluated::new(ty, value).computed(operand_state)
     }
 }
@@ -1895,18 +1880,28 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
                 value
             }));
         }
-        // An operator reads the same callback leaves as the standalone
-        // entry point. A subtree with a user call stays in this resolver
-        // so its type and value passes share call results and reachability.
         let operator = matches!(self.expression.kind(), UNARY_EXPR | BINARY_EXPR);
-        (node != self.expression
-            && has_operand_callback(node, operator)
-            && (is_cast_context(node)
-                || !std::iter::once(node.clone())
-                    .chain(node.descendants())
-                    .filter_map(ast::Call::cast)
-                    .any(|call| callback_name(&call).is_some())))
-        .then(|| self.prepare_operand(node, want))
+        if node == self.expression || !has_operand_callback(node, operator) {
+            return None;
+        }
+        let calls_user_function = std::iter::once(node.clone())
+            .chain(node.descendants())
+            .filter_map(ast::Call::cast)
+            .any(|call| callback_name(&call).is_some());
+        if is_cast_context(node) || !calls_user_function {
+            return Some(self.prepare_operand(node, want));
+        }
+        // A select, method, concatenation or numeric conversion can have
+        // its own caller-provided scope, including for calls in its operands.
+        // Its default reader can instead share this evaluator's call cache.
+        if operator && has_operand_callback(node, false) {
+            let value = probe_operand(&mut **self.scope.borrow_mut(), node, |scope| {
+                Self::read_operand(scope, node, want)
+            })?;
+            self.checked_operands.borrow_mut().insert(range);
+            return Some(value);
+        }
+        None
     }
 }
 
@@ -1944,6 +1939,15 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
         operands: Option<&dyn StandaloneOperands>,
     ) -> (TypedExpression, bool) {
         let node = self.expression;
+        if defer_default_operand(&**self.scope.borrow(), node) {
+            return (
+                TypedExpression {
+                    value: Value::Error,
+                    two_state: false,
+                },
+                false,
+            );
+        }
         let mut diagnostics = Diagnostics::new();
         let (ty, value, operand_two_state) = {
             let mut evaluator = Evaluator::new(self, &mut diagnostics);
