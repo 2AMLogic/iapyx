@@ -102,6 +102,11 @@ type BaseList = BTreeMap<ElementId, TextRange>;
 /// Enum methods can be called with no arguments and no parentheses (§6.19.5).
 const ENUM_METHODS: &[&str] = &["first", "last", "next", "prev", "num", "name"];
 
+/// The string methods taking no arguments (§6.16) can omit parentheses.
+const PARAMETERLESS_STRING_METHODS: &[&str] = &[
+    "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
+];
+
 /// The methods every value of a built-in type has, the array methods of
 /// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
 /// one of them names nothing a scope declares.
@@ -109,7 +114,6 @@ const BUILTIN_METHODS: &[&str] = &[
     "randomize",
     "srandom",
     "size",
-    "len",
     "delete",
     "insert",
     "pop_front",
@@ -136,11 +140,6 @@ const BUILTIN_METHODS: &[&str] = &[
     "min",
     "max",
     "exists",
-    "atoi",
-    "atohex",
-    "atooct",
-    "atobin",
-    "atoreal",
     "itoa",
     "hextoa",
     "octtoa",
@@ -215,7 +214,6 @@ impl ResultReceiver {
 /// The remainder of a result chain after a (possibly deferred) lookup.
 struct ResultTail {
     text: String,
-    called: bool,
     steps: Vec<ResultStep>,
 }
 
@@ -6484,11 +6482,7 @@ impl Builder {
                 receiver.qualifier.get_or_insert_with(HandlePath::default);
             }
         }
-        let tail = ResultTail {
-            text,
-            called: true,
-            steps,
-        };
+        let tail = ResultTail { text, steps };
         if let Some(member) = deferred.and_then(|at| self.dependent_members.get_mut(&at)) {
             member.tail = Some(tail);
         } else {
@@ -6505,17 +6499,12 @@ impl Builder {
         mut receivers: Vec<ResultReceiver>,
         tail: ResultTail,
     ) {
-        let ResultTail {
-            mut text,
-            mut called,
-            steps,
-        } = tail;
+        let ResultTail { mut text, steps } = tail;
         let mut steps = steps.into_iter();
         while let Some(step) = steps.next() {
             text.push_str(&step.written);
             let name = &step.segment.node;
-            let is_call = step.arguments.is_some();
-            self.step_result_receivers(&mut receivers, called, &step, scope, file, &text);
+            self.step_result_receivers(&mut receivers, &step, scope, file, &text);
             let sites: Vec<_> = receivers
                 .iter()
                 .filter_map(|receiver| receiver.site)
@@ -6536,13 +6525,11 @@ impl Builder {
                 instance: sites.first().and_then(|first| first.descended),
                 sites,
             });
-            called = is_call;
             if let Some(member) = self.dependent_members.get_mut(&Use::at(file, name)) {
                 member.arguments = step.arguments;
                 if steps.len() > 0 {
                     member.tail = Some(ResultTail {
                         text,
-                        called,
                         steps: steps.collect(),
                     });
                 }
@@ -6564,7 +6551,6 @@ impl Builder {
     fn step_result_receivers(
         &mut self,
         receivers: &mut [ResultReceiver],
-        called: bool,
         step: &ResultStep,
         scope: ScopeId,
         file: FileId,
@@ -6574,7 +6560,7 @@ impl Builder {
         let mut failures: Vec<(super::Diagnostic, Vec<InstanceId>)> = Vec::new();
         for receiver in receivers.iter_mut() {
             let before = self.diagnostics.len();
-            self.select_result_member(receiver, called, step, scope, file, text);
+            self.select_result_member(receiver, step, scope, file, text);
             if let Some(site) = &mut receiver.site {
                 site.target = receiver.value.as_ref().and_then(result_target);
                 if multiple_sites {
@@ -6603,7 +6589,6 @@ impl Builder {
     fn select_result_member(
         &mut self,
         receiver: &mut ResultReceiver,
-        called: bool,
         step: &ResultStep,
         scope: ScopeId,
         file: FileId,
@@ -6624,7 +6609,9 @@ impl Builder {
                 return;
             }
         }
-        let next = if let Some(function) = symbol.filter(|&id| called && self.is_subprogram(id)) {
+        // A subprogram selected through a call result is a method call;
+        // its argument list may be omitted (IEEE 1800 A.8.1).
+        let next = if let Some(function) = symbol.filter(|&id| self.is_subprogram(id)) {
             self.returned_member(function, segment, file, text, is_call, scope, bindings)
         } else {
             self.step_member(value.clone(), segment, file, text, is_call, bindings, scope)
@@ -12960,7 +12947,13 @@ impl Builder {
         if let Some(cursor) = self.built_in_cursor(self.coverage_level(handle), call, name) {
             return Some(cursor);
         }
-        (call && (enum_method || BUILTIN_METHODS.contains(&name))).then_some(Cursor::Builtin)
+        // As for explicit built-in calls, checking which concrete type a
+        // method applies to is left to type analysis. A member of a known
+        // aggregate with no argument list still needs a declaration.
+        let string_method = PARAMETERLESS_STRING_METHODS.contains(&name);
+        ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
+            || (members.is_none() && string_method))
+            .then_some(Cursor::Builtin)
     }
 
     /// The cursor of a member every value at a coverage `level` has, when

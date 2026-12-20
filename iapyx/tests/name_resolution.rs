@@ -17856,6 +17856,118 @@ fn call_result_of_a_chained_method_uses_its_return_type() {
 }
 
 #[test]
+fn call_result_parameterless_methods_use_their_return_type() {
+    for child in ["child", "child()"] {
+        // A parameterless method may omit its argument list (A.8.1). Its
+        // result's members come from the declared return type (§13.4.1).
+        let program = format!(
+            concat!(
+                "class D; int x; endclass\n",
+                "class C; function D child(); int x; endfunction endclass\n",
+                "function C make(); endfunction\n",
+                "module top; initial $display(make().{}.x); endmodule\n",
+            ),
+            child
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &format!("make().{child}.x")),
+            Some(Target::Member(symbol_of(&design, "D", "x")))
+        );
+        let missing = program.replace(&format!("{child}.x"), &format!("{child}.missing"));
+        one_error_at(
+            &missing,
+            4,
+            "missing",
+            &["`child()` returns `D`, which has no member `missing`".into()],
+        );
+    }
+    // The same selection is replayed when the receiver's type is deferred
+    // until a generic class is specialized.
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class C; function D child(); endfunction endclass\n",
+        "class G #(type T = int); function T make(); endfunction\n",
+        "  function int f(); return make().child.x; endfunction endclass\n",
+        "module top; G#(C) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().child.x"),
+        Some(Target::Member(symbol_of(&design, "D", "x")))
+    );
+}
+
+#[test]
+fn call_result_string_methods_resolve_to_builtins() {
+    // The string methods taking no arguments may omit parentheses (§6.16).
+    for method in [
+        "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
+    ] {
+        for suffix in ["", "()"] {
+            for header in [
+                "function string word(); endfunction",
+                "typedef string S; function S word(); endfunction",
+            ] {
+                let program = format!(
+                    "{header}\nmodule top; initial $display(word().{method}{suffix}); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(target(&design, method), Target::Builtin, "{program}");
+            }
+        }
+    }
+    for suffix in ["", "()"] {
+        let program = format!("function string word(); endfunction\nmodule top; initial $display(word().missing{suffix}); endmodule\n");
+        one_error_at(
+            &program,
+            2,
+            "missing",
+            &["`word()` returns `string`, which has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
+    let head = concat!(
+        "module top;\n",
+        "  function enum {RED, BLUE} f(); return RED; endfunction\n",
+    );
+    let program = format!("{head}  initial $display(RED, BLUE, f().name());\nendmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    let red = symbol_of(&design, "top", "RED");
+    assert_eq!(design.symbol(red).kind, SymbolKind::EnumLiteral);
+    assert_eq!(
+        design.symbol(symbol_of(&design, "top", "BLUE")).kind,
+        SymbolKind::EnumLiteral
+    );
+    assert_eq!(nth_reference(&design, "RED", 0), Some(Target::Symbol(red)));
+    assert_eq!(nth_reference(&design, "RED", 1), Some(Target::Symbol(red)));
+    assert_eq!(target(&design, "name"), Target::Builtin);
+
+    one_error_at(
+        &format!("{head}  initial $display(f.RED);\nendmodule\n"),
+        3,
+        "RED",
+        &["`RED` is not declared in `f`".into()],
+    );
+    one_error_at(
+        &format!("{head}  initial $display(f().RED);\nendmodule\n"),
+        3,
+        "RED",
+        &[
+            "`f()` returns a value of an enum type and has no member `RED`".into(),
+            "use `RED` from its declaring scope".into(),
+        ],
+    );
+}
+
+#[test]
 fn call_result_visibility_compares_the_returned_specialization() {
     for value in [1, 2] {
         let program = format!("class C #(int N = 1); local int s;\n  function C#({value}) other(); endfunction\n  function int f(); return other().s; endfunction endclass\nmodule top; C#(1) c; endmodule\n");

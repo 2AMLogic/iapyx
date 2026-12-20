@@ -1969,7 +1969,9 @@ impl Builder {
             if let Some(ty) = node.child_node(DATA_TYPE).and_then(DataType::cast) {
                 if ty.type_name().is_some() {
                     self.bind_declared_type(inner, file, Some(ty), vec![symbol]);
-                } else if let Some(members) = self.inline_members(inner, file, Some(symbol), &ty) {
+                } else if let Some(members) = self.inline_members(scope, file, Some(symbol), &ty) {
+                    // An inline return type is declared in the enclosing
+                    // scope, including its enum literals (§6.19).
                     // An aggregate written in place as the return type gives
                     // the result of a call its members (§7.2, §6.19), read
                     // through the type of the result alone: the subprogram's
@@ -1979,7 +1981,7 @@ impl Builder {
                         symbol,
                         TypeRef {
                             name: TypeName::Inline {
-                                scope: inner,
+                                scope,
                                 node,
                                 members: Some(members),
                             },

@@ -246,6 +246,13 @@ use oracle_scratch::Scratch;
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
     (
+        "inline_enum_return_declares_literals_in_the_module",
+        concat!(
+            "module top; function enum {RED, BLUE} f(); return RED; endfunction\n",
+            "initial $display(RED); endmodule\n",
+        ),
+    ),
+    (
         "enum_methods_with_same_named_literals",
         concat!(
             "module top; typedef enum {idle, first, last, next, prev, num, name} E; E e;\n",
@@ -543,6 +550,14 @@ const ACCEPTED: &[(&str, &str)] = &[
 
 /// Programs both references refuse, and what name resolution says of each.
 const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "inline_enum_return_literal_is_not_a_function_local",
+        concat!(
+            "module top; function enum {RED, BLUE} f(); return RED; endfunction\n",
+            "initial $display(f.RED); endmodule\n",
+        ),
+        &["`RED` is not declared in `f`"],
+    ),
     (
         "case_equality_selects_the_missing_name",
         concat!(
@@ -7711,6 +7726,26 @@ fn members_after_a_call_agree_with_verilator() {
                 "class C; int x; function int m(); return x; endfunction endclass\n",
                 "function C make(); make = new; endfunction\n",
                 "module top; initial $display(make().m()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterless_method_of_the_result",
+            concat!(
+                "class D; int x; endclass\n",
+                "class C; function D child(); child = new; endfunction endclass\n",
+                "function C make(); make = new; endfunction\n",
+                "module top; initial $display(make().child.x, make().child().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "string_methods_of_the_result",
+            concat!(
+                "function string word(); return \"Ab\"; endfunction\n",
+                "module top; initial $display(word().toupper(), word().tolower(), word().len, word().toupper, word().tolower); endmodule\n",
             ),
             &[],
             &[],
