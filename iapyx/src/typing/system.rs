@@ -1149,18 +1149,17 @@ impl Evaluator<'_> {
         let number = match rest {
             [] => None,
             [dimension] => {
+                let selector_required = self
+                    .skipped_reads
+                    .as_ref()
+                    .is_some_and(|reads| reads.borrow().requires_query_selector(arg.syntax()));
                 let deferred = !want
+                    && !selector_required
                     && self.skipped_reads.as_ref().is_some_and(|reads| {
-                        let reads = reads.borrow();
-                        reads.dimension_is_deferred(dimension.syntax())
-                            && !reads.requires_query_selector(arg.syntax())
+                        reads.borrow().dimension_is_deferred(dimension.syntax())
                     });
-                let mut runs = !deferred
-                    && (want
-                        || !Self::calls_a_function(dimension)
-                        || self.skipped_reads.as_ref().is_some_and(|reads| {
-                            reads.borrow().requires_query_selector(arg.syntax())
-                        }));
+                let mut runs =
+                    !deferred && (want || !Self::calls_a_function(dimension) || selector_required);
                 let mut trial_read = None;
                 if runs && !want && self.skipped_reads.is_some() {
                     // While a skipped call's declaration is typed, its formals
@@ -1177,7 +1176,7 @@ impl Evaluator<'_> {
                         trial_read = Some(read);
                     }
                 }
-                let evaluated = match trial_read {
+                let mut evaluated = match trial_read {
                     Some(read) => read,
                     None => self.argument(dimension, SELF, runs),
                 };
@@ -1189,6 +1188,17 @@ impl Evaluator<'_> {
                         dimension.syntax().text_range(),
                         "the dimension shall be a positive constant",
                     );
+                }
+                if !runs
+                    && self
+                        .skipped_reads
+                        .as_ref()
+                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()))
+                {
+                    // Only the dimension is needed here. A skipped recursive
+                    // call may have a type without a foldable value.
+                    evaluated.value =
+                        self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
                 }
                 if deferred || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
@@ -1207,6 +1217,8 @@ impl Evaluator<'_> {
                         let site = reads.site();
                         if self.scope.is_constant_function() {
                             site.deferred_dimensions.push(dimension.syntax().clone());
+                        } else {
+                            site.call_site_query_args.push(arg.syntax().clone());
                         }
                         let mixed = bounds.any(|needs_length| needs_length != first);
                         if mixed {

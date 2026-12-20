@@ -5038,6 +5038,85 @@ fn skipped_array_queries_reject_invalid_bound_dimensions() {
     }
 }
 
+/// A module-level selector has its call arguments in scope even when the
+/// logical operator skips the query. Its value must name a dimension (§20.7).
+#[test]
+fn skipped_module_array_queries_check_function_valued_dimensions() {
+    for query in ["size", "left", "right", "low", "high", "increment"] {
+        for (axis, diagnostic) in [
+            (0, Some("dimension shall be a positive constant")),
+            (1, None),
+            (2, Some("has 1 dimension, not 2")),
+        ] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule
+                 module top;
+                   logic [7:0] data;
+                   function automatic int dim(); return {axis}; endfunction
+                   localparam A = 0 && ${query}(data, dim()),
+                              B = 1 || ${query}(data, dim()),
+                              C = 0 -> ${query}(data, dim());
+                   if (A == 0) begin : and_result leaf u(); end
+                   if (B == 1) begin : or_result leaf u(); end
+                   if (C == 1) begin : implication_result leaf u(); end
+                 endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            if let Some(message) = diagnostic {
+                assert_eq!(errors.len(), 3, "{query}({axis}): {}", found.render());
+                assert!(
+                    errors.iter().all(|error| error.contains(message)),
+                    "{errors:?}"
+                );
+            } else {
+                assert!(errors.is_empty(), "{query}({axis}): {}", found.render());
+            }
+            for (parameter, block) in [
+                ("A", "and_result"),
+                ("B", "or_result"),
+                ("C", "implication_result"),
+            ] {
+                assert_eq!(
+                    top_parameter(&found, parameter).is_some(),
+                    diagnostic.is_none()
+                );
+                assert_eq!(
+                    found.design.find(&format!("top.{block}.u")).is_some(),
+                    diagnostic.is_none(),
+                    "{query}({axis}) in {block}"
+                );
+            }
+        }
+    }
+
+    // Only the selected conditional arm needs the query's value. The
+    // fixed-width operand of $bits only needs its type.
+    let found = systemverilog(
+        "module top;
+           logic [7:0] data;
+           string s;
+           function automatic int dim(); return 2; endfunction
+           function automatic bit pick(); return 1; endfunction
+           localparam T = 0 && $bits($size(data, dim())),
+                      U = 0 && (pick() ? 1 : $size(data, dim())),
+                      V = 0 && (pick() ? $size(data, dim()) : 1),
+                      S = 0 && $size(s, dim());
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("has 1 dimension, not 2")),
+        "{errors:?}"
+    );
+    assert!(top_parameter(&found, "T").is_some());
+    assert!(top_parameter(&found, "U").is_some());
+    assert_eq!(top_parameter(&found, "V"), None);
+    assert_eq!(top_parameter(&found, "S"), None);
+}
+
 /// A recursive call can reach a query through a helper. The query's value
 /// read remains required even when the enclosing operator skips the call.
 #[test]

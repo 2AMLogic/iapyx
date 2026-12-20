@@ -334,6 +334,8 @@ pub(super) struct SkippedReads {
     pub functions: Vec<ast::FunctionDecl>,
     visited_query_args: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
     required_query_args: Vec<(Vec<SyntaxNode>, SyntaxNode)>,
+    pending_call_site_selectors: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
+    call_site_selectors: Vec<(Vec<SyntaxNode>, SyntaxNode)>,
     /// A failed read may need a branch predicate's result. Try validating
     /// both arms before spending any calls to distinguish them.
     pub has_deferred_predicate: bool,
@@ -345,6 +347,8 @@ pub(super) struct SkippedSite {
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
+    /// Queries whose selector can be checked in the enclosing expression's scope.
+    pub call_site_query_args: Vec<SyntaxNode>,
     /// Dimension expressions needing a call's actual argument or local values.
     pub deferred_dimensions: Vec<SyntaxNode>,
     pub untaken_arms: Vec<SyntaxNode>,
@@ -392,17 +396,29 @@ impl SkippedReads {
         self.fold_predicates && self.unbound.deferred_dimensions.contains(dimension)
     }
 
-    /// A deferred dimension needs a bound call even when its array has a
-    /// fixed shape and the declaration walk found no invalid value read.
+    /// Bind function-local dimensions and fold selectors of queries that the
+    /// enclosing expression reads. Resolve conditional reachability first.
     pub fn fold_deferred_dimensions(&mut self) -> bool {
-        if self.fold_predicates
-            || !self
+        if !self.fold_predicates
+            && (self
                 .at(&[])
                 .is_some_and(|site| !site.deferred_dimensions.is_empty())
+                || (self.has_deferred_predicate
+                    && !self.pending_call_site_selectors.borrow().is_empty()))
         {
+            self.begin_predicate_fold();
+            return true;
+        }
+        self.fold_call_site_selectors()
+    }
+
+    fn fold_call_site_selectors(&mut self) -> bool {
+        let selectors = self.pending_call_site_selectors.get_mut();
+        if selectors.is_empty() {
             return false;
         }
-        self.begin_predicate_fold();
+        self.call_site_selectors.append(selectors);
+        self.clear_visits();
         true
     }
 
@@ -411,7 +427,12 @@ impl SkippedReads {
         if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
             self.unbound = self.sites.swap_remove(index).1;
         }
+        self.clear_visits();
+    }
+
+    fn clear_visits(&mut self) {
         self.visited_query_args.get_mut().clear();
+        self.pending_call_site_selectors.get_mut().clear();
         self.sites.clear();
     }
 
@@ -422,6 +443,12 @@ impl SkippedReads {
 
     pub fn requires_query_selector(&self, arg: &SyntaxNode) -> bool {
         self.required_query_args
+            .iter()
+            .any(|(path, node)| path == &self.path && node == arg)
+    }
+
+    pub fn folds_call_site_selector(&self, arg: &SyntaxNode) -> bool {
+        self.call_site_selectors
             .iter()
             .any(|(path, node)| path == &self.path && node == arg)
     }
@@ -459,6 +486,13 @@ impl SkippedReads {
                     .borrow_mut()
                     .push((path.to_vec(), arg.clone()));
             }
+            if reads_value && site.call_site_query_args.contains(arg) {
+                let selector = (path.to_vec(), arg.clone());
+                let mut pending = self.pending_call_site_selectors.borrow_mut();
+                if !self.call_site_selectors.contains(&selector) && !pending.contains(&selector) {
+                    pending.push(selector);
+                }
+            }
             site.value_query_args.contains(arg)
         } else {
             self.unbound.value_query_args.contains(arg)
@@ -470,6 +504,9 @@ impl SkippedReads {
     pub fn retry(&mut self, range: TextRange) -> bool {
         if self.has_deferred_predicate && !self.fold_predicates {
             self.begin_predicate_fold();
+            return true;
+        }
+        if self.fold_call_site_selectors() {
             return true;
         }
         let visited = self.visited_query_args.get_mut();
@@ -487,8 +524,7 @@ impl SkippedReads {
         } else {
             return false;
         }
-        visited.clear();
-        self.sites.clear();
+        self.clear_visits();
         true
     }
 }
