@@ -523,7 +523,10 @@ impl Elaborator<'_> {
             let object = self
                 .design()
                 .lookup(ctx.scope, name)
-                .filter(|&id| self.design().object(id).port.is_some())
+                .filter(|&id| {
+                    let object = self.design().object(id);
+                    object.port.is_some() && !self.design().r#type(object.ty).is_error()
+                })
                 .filter(|_| !self.port_conflicts.contains(&key));
             let Some(object) = object else {
                 complete = false;
@@ -790,10 +793,25 @@ impl Elaborator<'_> {
         let (net, ty, props) = match (view, data) {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
+            (Some(view), Some(data))
+                if (view.net_named || view.net.is_none()) && view.net == data.net =>
+            {
+                // Both declarations specify the object kind. Keep the first
+                // declaration for recovery, whichever one gives the direction.
+                let (first, second) = if view.loc < data.loc {
+                    (view, &data)
+                } else {
+                    (&data, view)
+                };
+                self.duplicate_object(name, second.loc, first.loc);
+                self.port_conflicts
+                    .insert((ctx.instance, identifier_key(name).to_owned()));
+                (first.net, first.ty, first.props.clone())
+            }
             (Some(view), Some(data)) => {
-                let net = self.agreeing_net(name, keyword, view, &data);
-                let ty = self.agreeing_type(name, keyword, view, &data);
-                (net, ty, data.props.or_else(|| view.props.clone()))
+                self.check_port_net(ctx, name, keyword, view, &data);
+                let ty = self.agreeing_type(ctx, name, keyword, view, &data);
+                (data.net, ty, data.props.or_else(|| view.props.clone()))
             }
             (None, None) => (Some(NetType::Wire), self.scalar(Element::Logic), None),
         };
@@ -803,29 +821,33 @@ impl Elaborator<'_> {
                 !view.net_named && self.directives_at(view.loc.start).default_nettype.is_none()
             })
         {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the port `{name}` requires a net type under `default_nettype none`"),
             );
         }
         if net.is_none() && direction == Some(Direction::Inout) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the inout port `{name}` must be a net"),
             );
         }
         if net.is_some() && direction == Some(Direction::Ref) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the ref port `{name}` must be a variable"),
             );
         }
         if reg == Some(true) && direction == Some(Direction::Input) {
-            self.error(
-                Code::Port,
+            self.port_declaration_error(
+                ctx,
+                name,
                 loc,
                 format!("the input port `{name}` is declared as a `reg`"),
             );
@@ -842,54 +864,45 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The net type two views agree on. An `output` port declared without
-    /// a net type may be declared a variable in the other declaration; an
-    /// `input` or `inout` port, or a port declared with a net type or with
-    /// `reg`, may not (IEEE 1364-2005 §12.3.3).
-    fn agreeing_net(
-        &mut self,
-        name: &str,
-        keyword: &str,
-        view: &View,
-        data: &View,
-    ) -> Option<NetType> {
-        let variable = view.net.is_none();
-        match data.net {
-            None if variable || keyword == "output" => None,
-            None => {
-                self.error(
-                    Code::Port,
-                    data.loc,
-                    format!("the {keyword} port `{name}` is also declared as a variable"),
-                );
-                None
+    /// Retain the member for name lookup, but prevent concatenation ports
+    /// from binding it in this instance, even if the diagnostic was already
+    /// reported for another instance.
+    fn port_declaration_error(&mut self, ctx: Ctx, name: &str, loc: Loc, message: String) {
+        self.port_conflicts
+            .insert((ctx.instance, identifier_key(name).to_owned()));
+        self.error(Code::Port, loc, message);
+    }
+
+    /// Only an output with an implicit net kind can take its variable
+    /// kind from a separate declaration (IEEE 1364-2005 §12.3.3).
+    fn check_port_net(&mut self, ctx: Ctx, name: &str, keyword: &str, view: &View, data: &View) {
+        let message = match (view.net, data.net) {
+            (Some(_), None) if keyword != "output" || view.net_named => {
+                format!("the {keyword} port `{name}` is also declared as a variable")
             }
-            Some(net) => {
-                if variable {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!("the {keyword} port `{name}` is also declared as a net"),
-                    );
-                } else if view.net_named && view.net != Some(net) {
-                    self.error(
-                        Code::Port,
-                        data.loc,
-                        format!(
-                            "the port `{name}` is declared as a `{}` net and as a `{}` net",
-                            view.net.map_or("", NetType::name),
-                            net.name()
-                        ),
-                    );
-                }
-                Some(net)
+            (None, Some(_)) => format!("the {keyword} port `{name}` is also declared as a net"),
+            (Some(port_net), Some(data_net)) if view.net_named && port_net != data_net => {
+                format!(
+                    "the port `{name}` is declared as a `{}` net and as a `{}` net",
+                    port_net.name(),
+                    data_net.name()
+                )
             }
-        }
+            _ => return,
+        };
+        self.port_declaration_error(ctx, name, data.loc, message);
     }
 
     /// The type two views agree on: a range in one declaration and not in
     /// the other is a disagreement, as are two different ranges.
-    fn agreeing_type(&mut self, name: &str, keyword: &str, view: &View, data: &View) -> TypeId {
+    fn agreeing_type(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        keyword: &str,
+        view: &View,
+        data: &View,
+    ) -> TypeId {
         let port_ty = self.design().r#type(view.ty);
         let data_ty = self.design().r#type(data.ty);
         if port_ty.is_error() {
@@ -899,7 +912,9 @@ impl Elaborator<'_> {
             return data.ty;
         }
         let other = format!("its {keyword} declaration");
-        let report = |this: &mut Self, message: String| this.error(Code::Port, data.loc, message);
+        let report = |this: &mut Self, message: String| {
+            this.port_declaration_error(ctx, name, data.loc, message)
+        };
         match (view.ranged, data.ranged) {
             (true, false) => report(
                 self,

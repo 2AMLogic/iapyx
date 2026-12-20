@@ -11949,6 +11949,18 @@ fn a_concatenation_port_binds_nothing_after_a_conflicting_or_shadowed_member() {
             "module leaf #(parameter a=0)(.C({a,b})); input a,b; endmodule",
             "declared twice",
         ),
+        (
+            "module leaf(.C({a,b})); input wire a; tri a; input b; endmodule",
+            "declared as a `wire` net and as a `tri` net",
+        ),
+        (
+            "module leaf(.C({a,b})); input a; reg a; input b; endmodule",
+            "also declared as a variable",
+        ),
+        (
+            "module leaf(.C({a,b})); output wire a; reg a; output b; endmodule",
+            "also declared as a variable",
+        ),
     ] {
         let source = format!("{body} module top; wire [1:0] w; leaf u(w), v(w); endmodule");
         let found = plain(&source);
@@ -11962,6 +11974,78 @@ fn a_concatenation_port_binds_nothing_after_a_conflicting_or_shadowed_member() {
         );
         for path in ["top.u", "top.v"] {
             assert_eq!(selects(&found, path), [None], "{source}: {path}");
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_accepts_split_declarations_but_rejects_an_explicit_kind_twice() {
+    for header in [".C({a,b})", "{a,b}"] {
+        for (direction, kind) in [("input", "wire"), ("output", "reg")] {
+            let source = |body: &str| {
+                format!("module leaf({header}); {body} {direction} b; endmodule module top; wire [1:0] w; leaf u(w), v(w); endmodule")
+            };
+            let split = plain(&source(&format!("{direction} a; {kind} a;")));
+            assert!(split.diagnostics.is_empty(), "{}", split.render());
+            for path in ["top.u", "top.v"] {
+                assert_eq!(selects(&split, path), [Some("{a, b}".to_owned())]);
+            }
+
+            for body in [
+                format!("{direction} {kind} a; {kind} a;"),
+                format!("{kind} a; {direction} {kind} a;"),
+            ] {
+                let source = source(&body);
+                let found = plain(&source);
+                let [error] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Duplicate, "{source}");
+                assert_eq!(
+                    error.loc.unwrap().start as usize,
+                    source.rfind("a;").unwrap()
+                );
+                for path in ["top.u", "top.v"] {
+                    assert_eq!(selects(&found, path), [None], "{source}");
+                    assert!(found
+                        .design
+                        .object(object(&found, &format!("{path}.a")))
+                        .port
+                        .is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_checks_member_declarations_per_instance() {
+    for header in [".C({a,b})", "{a,b}"] {
+        let source = format!(
+            "module leaf #(parameter W=2)({header}); input [W-1:0] a; wire [1:0] a; input b; endmodule
+             module top; wire [2:0] w; leaf u(w); leaf #(4) v(w), v2(w); endmodule"
+        );
+        let found = plain(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert!(
+            error
+                .message
+                .contains("declared as `logic [3:0]` and as `logic [1:0]`"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(selects(&found, "top.u"), [Some("{a, b}".to_owned())]);
+        for path in ["top.v", "top.v2"] {
+            assert_eq!(selects(&found, path), [None]);
+            assert_eq!(
+                found
+                    .design
+                    .object(object(&found, &format!("{path}.a")))
+                    .port,
+                Some(Direction::Input)
+            );
         }
     }
 }
