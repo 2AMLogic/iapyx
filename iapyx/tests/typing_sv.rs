@@ -16774,6 +16774,96 @@ fn foreach_header_check_reuses_local_parameters_within_the_statement_budget() {
 }
 
 #[test]
+fn foreach_headers_are_checked_once_per_function_declaration() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        width_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("width_of_row") {
+                self.width_calls.set(self.width_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "function automatic int width_of_row(); return 2; endfunction
+             function automatic int count(input int start);
+                 localparam int N = width_of_row();
+                 int rows[N];
+                 foreach (rows[i]) start++;
+                 return start;
+             endfunction
+             function automatic int twice(input int n); return count(count(n)); endfunction",
+        ),
+        width_calls: Cell::new(0),
+    };
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("twice(1) + twice(2)"), None);
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(11), "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(scope.width_calls.get(), 1);
+}
+
+#[test]
+fn nested_foreach_header_checks_share_one_statement_budget() {
+    let scope = scope_of_sv(
+        "function automatic int width_of_row();
+             int n = 0;
+             repeat (2) n++;
+             return n;
+         endfunction
+         function automatic int inner_width();
+             localparam int N = width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction
+         function automatic int outer_width();
+             localparam int N = inner_width() + width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction",
+    );
+    // Checking outer_width spends six steps in each width_of_row call
+    // and three executing inner_width. Executing outer_width spends three.
+    for (max_steps, expected) in [(15, Some(4)), (14, None)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        )
+        .evaluate(&expr_sv("outer_width()"), None);
+        assert_eq!(value.and_then(|v| v.to_i128()), expected, "{diagnostics:?}");
+        if expected.is_some() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert!(
+                diagnostics.errors().iter().any(|error| error
+                    .message
+                    .contains("did not finish within 14 statements")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn foreach_header_check_keeps_the_execution_statement_budget() {
     // The header pass reads declarations the call may never execute. It
     // shall not charge the budget that execution alone met before.

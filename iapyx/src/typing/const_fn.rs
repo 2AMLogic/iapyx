@@ -12,6 +12,7 @@ mod validate;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -79,7 +80,10 @@ enum FrameMode {
     CheckForeach,
 }
 
-type ResolvedParameters = HashMap<TextRange, Vec<(String, Binding)>>;
+type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
+/// Separate syntax trees can contain function declarations at the same range.
+pub(super) type CheckedForeachHeaders =
+    HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
 /// The bindings of a function body.
 struct Frame {
@@ -91,7 +95,7 @@ struct Frame {
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
     /// Parameter declarations resolved while checking the foreach headers of
-    /// this call. Rebind them in the same lexical scopes during execution.
+    /// this function. Rebind them in the same lexical scopes during execution.
     parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
     constant_function: bool,
@@ -395,11 +399,12 @@ impl Evaluator<'_> {
         mode: FrameMode,
     ) -> Result<ResolvedParameters, ()> {
         let errors = self.diags.error_count();
-        let mut parameters = ResolvedParameters::new();
-        if let Some(mut frame) = self.typing_frame(function, mode) {
+        let parameters = if let Some(mut frame) = self.typing_frame(function, mode) {
             frame.check_statement_types(self, function, mode)?;
-            parameters = frame.parameters;
-        }
+            frame.parameters
+        } else {
+            ResolvedParameters::default()
+        };
         (self.diags.error_count() == errors)
             .then_some(parameters)
             .ok_or(())
@@ -435,7 +440,7 @@ impl Evaluator<'_> {
             &return_type,
             validate::DisableTargets::new(),
             mode,
-            ResolvedParameters::new(),
+            ResolvedParameters::default(),
         )
     }
 
@@ -505,22 +510,7 @@ impl Evaluator<'_> {
         // Declarations can call another constant function too, including
         // while typing the foreach headers.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let parameters = if function
-            .syntax()
-            .descendants()
-            .any(|node| node.kind() == SyntaxKind::FOREACH_STMT)
-        {
-            // The header pass reads declarations that execution may skip, so it
-            // spends a budget of its own and leaves the execution count as it
-            // was: a call that finished within `max_steps` still does.
-            let executed = self.spendings.steps.replace(0);
-            let parameters = self.check_body_types(function, FrameMode::CheckForeach);
-            self.spendings.steps.set(executed);
-            parameters
-        } else {
-            Ok(ResolvedParameters::new())
-        };
-        let result = match parameters {
+        let result = match self.check_foreach_headers(function) {
             Ok(parameters) => {
                 let value = self
                     .frame(
@@ -538,6 +528,44 @@ impl Evaluator<'_> {
         };
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         result
+    }
+
+    /// Header validity and local parameters depend on declarations in the
+    /// function's scope. Calls still bind fresh variables and execute the body.
+    fn check_foreach_headers(
+        &mut self,
+        function: &ast::FunctionDecl,
+    ) -> Result<ResolvedParameters, ()> {
+        let range = function.syntax().text_range();
+        if let Some((_, parameters)) = self
+            .checked_foreach_headers
+            .borrow()
+            .get(&range)
+            .and_then(|entries| entries.iter().find(|(decl, _)| decl == function))
+        {
+            return Ok(Rc::clone(parameters));
+        }
+
+        let parameters = if function
+            .syntax()
+            .descendant(SyntaxKind::FOREACH_STMT)
+            .is_some()
+        {
+            // Nested calls made while checking declarations share the same
+            // allowance, including calls that check headers of their own.
+            let checking = std::mem::replace(&mut self.checking_foreach_headers, true);
+            let result = self.check_body_types(function, FrameMode::CheckForeach);
+            self.checking_foreach_headers = checking;
+            result?
+        } else {
+            ResolvedParameters::default()
+        };
+        self.checked_foreach_headers
+            .borrow_mut()
+            .entry(range)
+            .or_default()
+            .push((function.clone(), Rc::clone(&parameters)));
+        Ok(parameters)
     }
 
     /// Match positional and named actuals to their ports before reading any
@@ -855,7 +883,7 @@ impl Frame {
             self.bind(&name, Local::ConstantOrType(binding));
         }
         if mode == FrameMode::CheckForeach {
-            self.parameters.insert(range, parameters);
+            Rc::make_mut(&mut self.parameters).insert(range, parameters);
         }
         Ok(())
     }
@@ -1029,8 +1057,13 @@ impl Frame {
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let steps = evaluator.spendings.steps.get() + 1;
-        evaluator.spendings.steps.set(steps);
+        let spent = if evaluator.checking_foreach_headers {
+            &evaluator.spendings.foreach_steps
+        } else {
+            &evaluator.spendings.steps
+        };
+        let steps = spent.get() + 1;
+        spent.set(steps);
         if steps > evaluator.options.max_steps {
             evaluator.diags.evaluation_limited = true;
             fail(

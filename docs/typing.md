@@ -368,6 +368,9 @@ value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
 The header's named dimensions and unsupported nested forms are checked from
 the declared array type, including in untaken statements and calls.
+Repeated calls in one evaluation reuse the checked headers and local parameters
+of the same function declaration. Constant functions run while checking those
+headers share a second statement budget of the same size as the execution budget.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
