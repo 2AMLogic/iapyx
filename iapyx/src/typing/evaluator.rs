@@ -317,6 +317,8 @@ pub struct Evaluator<'a> {
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
+    /// Functions called by a variable initializer or by one of its callees.
+    pub(super) initializer_calls: Option<&'a RefCell<Vec<ast::FunctionDecl>>>,
     pub(crate) diags: &'a mut Diagnostics,
     /// The name currently being resolved, for diagnostics from lazy elaboration.
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
@@ -358,6 +360,7 @@ impl<'a> Evaluator<'a> {
             in_elaboration_constant: false,
             call_value_for_type: false,
             in_type_reference: false,
+            initializer_calls: None,
             diags,
             lookup_site: None,
             on_undefined_escape: None,
@@ -546,6 +549,7 @@ impl<'a> Evaluator<'a> {
             in_elaboration_constant: false,
             call_value_for_type: false,
             in_type_reference: false,
+            initializer_calls: self.initializer_calls,
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,

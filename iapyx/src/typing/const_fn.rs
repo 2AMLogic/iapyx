@@ -24,8 +24,8 @@ use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unw
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_written, deferred_array_method, dotted_method_name, gives_no_value, method_of, putc,
-    string_byte, string_written, writing_method, ArrayMethod, Method,
+    array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
+    method_of, putc, string_byte, string_written, writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -54,7 +54,14 @@ enum Flow {
     Disabled(TextRange),
 }
 
-/// The bindings of one call of a constant function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameMode {
+    Execute,
+    CheckConstant,
+    CheckRuntime,
+}
+
+/// The bindings of a function body.
 struct Frame {
     /// The function's name, which holds its result.
     name: String,
@@ -64,6 +71,7 @@ struct Frame {
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
     disable_targets: validate::DisableTargets,
+    constant_function: bool,
 }
 
 enum Local {
@@ -88,12 +96,13 @@ impl Local {
 }
 
 /// The scope of a call: the frame's bindings, above the scope where the
-/// function was declared. One name is read in the frame; a path of several names is
-/// not read at all (§10.3.5: no hierarchical reference).
+/// function was declared. Locals shadow bindings in that scope. A runtime
+/// function can also look up hierarchical names in the declaring scope.
 struct Locals<'a> {
     parent: &'a dyn Resolver,
     bindings: &'a RefCell<BTreeMap<String, Local>>,
     read_values: bool,
+    constant_function: bool,
 }
 
 impl Resolver for Locals<'_> {
@@ -106,18 +115,18 @@ impl Resolver for Locals<'_> {
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        let [name] = path else {
-            return None;
-        };
+        let (name, rest) = path.split_first()?;
         let bindings = self.bindings.borrow();
         match bindings.get(identifier_key(name)) {
+            Some(_) if !rest.is_empty() => None,
             Some(
                 Local::Variable(binding, _)
                 | Local::FunctionResult(binding, _)
                 | Local::ReadOnly(binding),
             ) if !self.read_values => binding.ty().cloned().map(Binding::variable),
             Some(local) => Some(local.binding().clone()),
-            None => self.parent.lookup(path),
+            None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
+            None => None,
         }
     }
 
@@ -126,15 +135,23 @@ impl Resolver for Locals<'_> {
     }
 
     fn is_constant_function(&self) -> bool {
-        true
+        self.constant_function
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        matches!(
+            self.bindings.borrow().get(identifier_key(name)),
+            Some(Local::ReadOnly(_))
+        )
     }
 
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        let [name] = path else {
+        let (name, rest) = path.split_first()?;
+        if self.constant_function && !rest.is_empty() {
             return None;
-        };
+        }
         let is_result = matches!(
             self.bindings.borrow().get(identifier_key(name)),
             None | Some(Local::FunctionResult(..))
@@ -242,7 +259,10 @@ impl Evaluator<'_> {
     /// Read a query operand for its type. Elaboration also needs to know
     /// which function declarations this use checks, including nested callees.
     pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
+        // Calls in a query supply their declared types to the initializer.
+        let initializer_calls = self.initializer_calls.take();
         let operand = self.eval(node, SELF, false);
+        self.initializer_calls = initializer_calls;
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
             && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
@@ -250,6 +270,73 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         operand
+    }
+
+    /// Check a variable initializer and the bodies it calls without running
+    /// them. Typing each body can discover more callees, including itself.
+    pub(super) fn check_variable_initializer(&mut self, value: &SyntaxNode, target: &DataType) {
+        let calls = RefCell::new(Vec::new());
+        let mut inner = self.in_scope(self.scope);
+        inner.initializer_calls = Some(&calls);
+        inner.check_assignment(value, target);
+        for index in 0.. {
+            let function = calls.borrow().get(index).cloned();
+            let Some(function) = function else { break };
+            inner.check_body_types(&function, FrameMode::CheckRuntime);
+        }
+    }
+
+    pub(super) fn check_writable(&mut self, path: &ast::PathExpr) -> bool {
+        if let Some(name) = path.segments().next() {
+            if self.scope.is_const_variable(&name) {
+                self.diags.error(
+                    path.syntax().text_range(),
+                    format!("cannot assign to const variable `{name}`"),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Check a write and its operator in a function body without running it.
+    fn check_update(&mut self, node: &SyntaxNode) {
+        use SyntaxKind::*;
+        let Some(target) = node
+            .child_node(LVALUE)
+            .and_then(|lvalue| ast::Lvalue::from_syntax(lvalue).expr())
+        else {
+            return;
+        };
+        if ast::PathExpr::cast(target.clone()).is_some_and(|path| !self.check_writable(&path)) {
+            return;
+        }
+        let ty = self.type_of(&target);
+        if ty == DataType::Error {
+            return;
+        }
+        let operator = node
+            .children_with_tokens()
+            .find_map(|child| match child.kind() {
+                PLUS2 => Some(PLUS),
+                DASH2 => Some(DASH),
+                kind => kind.compound_assignment_operator(),
+            });
+        let value = ast::BlockingAssign::cast(node.clone()).and_then(|assign| assign.value());
+        match (operator, value) {
+            (Some(operator), Some(value)) => {
+                let rhs = SyntaxElement::Node(value);
+                let lhs = Operand::Value(&ty, None, target.text_range());
+                let _ =
+                    self.assignment_operator(operator, lhs, Operand::Expression(&rhs), &ty, false);
+            }
+            (Some(operator), None) => {
+                let operand = Operand::Value(&ty, None, node.text_range());
+                let _ = self.assignment_operator(operator, operand, operand, &ty, false);
+            }
+            (None, Some(value)) => self.check_assignment(&value, &ty),
+            (None, None) => {}
+        }
     }
 
     /// Check each referenced body once, including calls reached through
@@ -261,7 +348,7 @@ impl Evaluator<'_> {
         match bodies {
             Ok(functions) => functions
                 .iter()
-                .all(|function| self.check_body_types(function)),
+                .all(|function| self.check_body_types(function, FrameMode::CheckConstant)),
             Err(error) => {
                 self.invalid_function_body(error);
                 false
@@ -271,7 +358,7 @@ impl Evaluator<'_> {
 
     /// Type the declarations and expressions in their lexical scopes without
     /// executing any statements of the referenced function (§13.4.3).
-    fn check_body_types(&mut self, function: &ast::FunctionDecl) -> bool {
+    fn check_body_types(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> bool {
         let Some(name) = function.name() else {
             return true;
         };
@@ -306,7 +393,7 @@ impl Evaluator<'_> {
             variables,
             &return_type,
             validate::DisableTargets::new(),
-            true,
+            mode,
         ) else {
             return self.diags.error_count() == errors;
         };
@@ -348,6 +435,12 @@ impl Evaluator<'_> {
             return Self::poison();
         };
         if !want {
+            if let Some(calls) = self.initializer_calls {
+                let mut calls = calls.borrow_mut();
+                if !calls.contains(function) {
+                    calls.push(function.clone());
+                }
+            }
             return Evaluated::new(return_type, None);
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
@@ -379,7 +472,7 @@ impl Evaluator<'_> {
                 variables,
                 &return_type,
                 disable_targets,
-                false,
+                FrameMode::Execute,
             )
             .and_then(|mut frame| frame.run(self, function));
         self.spendings.calls.set(self.spendings.calls.get() - 1);
@@ -528,7 +621,7 @@ impl Evaluator<'_> {
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
-        type_only: bool,
+        mode: FrameMode,
     ) -> Option<Frame> {
         let mut frame = Frame {
             name: name.to_owned(),
@@ -540,6 +633,7 @@ impl Evaluator<'_> {
             ),
             shadowed: Vec::new(),
             disable_targets,
+            constant_function: mode != FrameMode::CheckRuntime,
         };
         frame.bind(
             name,
@@ -590,7 +684,7 @@ impl Evaluator<'_> {
                 // is sealed after it.
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
-                    if type_only {
+                    if mode != FrameMode::Execute {
                         frame.read_declarations(self, |inner| {
                             inner.check_assignment(&init, &item_type);
                         });
@@ -723,6 +817,7 @@ impl Frame {
             parent: declared_in,
             bindings: &self.bindings,
             read_values: true,
+            constant_function: self.constant_function,
         };
         // A pattern key may use a local's type, but its current value is
         // available only to expressions executed by this call (§10.9.1).
@@ -931,18 +1026,23 @@ impl Frame {
                     self.declare(evaluator, &node, true)?;
                     continue;
                 }
-                BLOCKING_ASSIGN => {
-                    if let Some((lvalue, value)) = assigned_constructor(&node) {
-                        self.read_declarations(evaluator, |inner| {
-                            let target = inner.type_of(&lvalue);
-                            if target != DataType::Error {
+                BLOCKING_ASSIGN | INC_DEC_STMT => {
+                    self.read_declarations(evaluator, |inner| inner.check_update(&node));
+                    continue;
+                }
+                RETURN_STMT => {
+                    if let Some(value) = ast::ReturnStmt::from_syntax(node.clone()).value() {
+                        let target = self.declared(&self.name).unwrap_or(DataType::Error);
+                        if target != DataType::Error {
+                            self.read_declarations(evaluator, |inner| {
                                 inner.check_assignment(&value, &target);
-                            }
-                        });
+                            });
+                        }
                         continue;
                     }
                 }
-                TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                // A disable target names a block and is not a value expression.
+                DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
                 _ if ast::is_expr(&node) => {
                     // A pattern, constructor or type operand needs its enclosing context.
                     if !std::iter::once(node.clone())
@@ -2047,7 +2147,7 @@ impl Frame {
                     if writing.pops() {
                         "a queue"
                     } else {
-                        "a dynamic array or a queue"
+                        array_receiver(&ty)
                     }
                 ),
             );
@@ -2239,7 +2339,12 @@ impl Frame {
         if !method.writes() {
             return Ok(None);
         }
-        if path.parts.iter().any(Part::appends) {
+        if path
+            .parts
+            .iter()
+            .take_while(|part| !part.missing())
+            .any(|part| matches!(part, Part::Append(..)))
+        {
             evaluator.diags.unsupported(
                 callee.syntax().text_range(),
                 "a method that writes an array through a select that appends an element to a \
@@ -2289,19 +2394,28 @@ impl Frame {
         let Some(array) = ty.array() else {
             return Err(());
         };
-        // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
-        let capacity = match array.dims.first() {
-            Some(ArrayDimension::Queue { bound: Some(bound) }) => {
-                Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+        let element = array.element_type();
+        let pop_default = || {
+            if method.pops() {
+                Value::initial(&element)
+            } else {
+                None
             }
-            _ => None,
         };
-        let default = Value::initial(&array.element_type());
-        let none = match (method.pops(), &default) {
-            (true, Some(default)) => Some(default.clone()),
-            _ => None,
+        let mut bindings = self.bindings.borrow_mut();
+        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
+            bindings.get_mut(identifier_key(name))
+        else {
+            return Err(());
         };
-        if !self.variable_has_value(name) {
+        let Binding::Value {
+            ty: declared,
+            value: slot,
+        } = binding
+        else {
+            return Err(());
+        };
+        let Some(mut current) = slot.as_mut() else {
             if path.reaches() {
                 return report(
                     evaluator,
@@ -2309,130 +2423,121 @@ impl Frame {
                     format!("the array `{name}` has no constant value to update"),
                 );
             }
-            // A select that names no element takes nothing from the write.
-            return Ok(none);
-        }
-        // The width a variable-size array stores is the sum of what its
-        // elements store, as `AggregateSize::replace` counts it.
-        let element = array.element_type();
-        let bits = |value: &Value| value.unaccounted_bits_of(&element, false);
-        // What the variable holds now is charged before the write, so that
-        // a variable nothing has charged yet starts from what it holds.
-        self.charge_array(evaluator, name, 0, range)?;
-        let written = match self.with_elements_at(name, path, |elements| {
-            array_written(*method, elements, args, capacity, default, bits)
-        }) {
-            Some(written) => written,
-            None => Ok((none, 0)),
+            return Ok(pop_default());
         };
-        if written.is_err() {
-            return report(
-                evaluator,
-                range,
-                "the array element has no default constant value",
-            );
+        let size = size.get_or_insert_with(|| AggregateSize::of(declared, current));
+        size.grow_by(0)
+            .map_err(|message| evaluator.diags.error(range, message))?;
+        for part in &path.parts {
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
+                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
+                (Part::Key(Some(key), ty), Value::Assoc(entries)) => Some(
+                    Self::ensure_entry(entries, key, ty, Some(size))
+                        .map_err(|message| evaluator.diags.error(range, message))?,
+                ),
+                _ => None,
+            };
+            let Some(next) = next else {
+                return Ok(pop_default());
+            };
+            current = next;
         }
-        let (popped, added) = written?;
-        self.charge_array(evaluator, name, added, range)?;
+        let (popped, added) = match current {
+            Value::Assoc(entries) => {
+                let key = args.first().and_then(Option::as_ref);
+                (None, -Self::delete_entries(entries, key, &element))
+            }
+            Value::Array(elements) => {
+                // A bounded queue keeps its first `bound + 1` elements (§7.10.3).
+                let capacity = match array.dims.first() {
+                    Some(ArrayDimension::Queue { bound: Some(bound) }) => {
+                        Some(usize::try_from(bound.saturating_add(1)).unwrap_or(usize::MAX))
+                    }
+                    _ => None,
+                };
+                array_written(*method, elements, args, capacity, pop_default(), |value| {
+                    value.unaccounted_bits_of(&element, false)
+                })
+                .map_err(|_| {
+                    evaluator
+                        .diags
+                        .error(range, "the array element has no default constant value")
+                })?
+            }
+            _ => return Err(()),
+        };
+        size.grow_by(added)
+            .map_err(|message| evaluator.diags.error(range, message))?;
         Ok(popped)
     }
 
-    /// Whether the variable `name` holds a value a write can update.
-    fn variable_has_value(&self, name: &str) -> bool {
-        self.bindings
-            .borrow()
-            .get(identifier_key(name))
-            .is_some_and(|local| local.binding().value().is_some())
+    /// Remove the selected entries and return the width they occupied (§7.8).
+    fn delete_entries(
+        entries: &mut Vec<(Value, Value)>,
+        key: Option<&Value>,
+        ty: &DataType,
+    ) -> i128 {
+        if key.is_some_and(Value::is_unknown) {
+            return 0;
+        }
+        let mut removed = 0;
+        entries.retain(|(stored, value)| {
+            if key.is_none_or(|key| Value::key_names(key, stored)) {
+                removed += Value::entry_bits(stored, value, ty);
+                false
+            } else {
+                true
+            }
+        });
+        removed as i128
     }
 
-    /// How many elements the array the selects `parts` reach in what the
-    /// variable `name` holds now has, when each of them reaches a part its
-    /// value holds and the last one an array.
-    fn reached_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
+    /// A write through a key creates and charges its default element once (§7.8).
+    fn ensure_entry<'a>(
+        entries: &'a mut Vec<(Value, Value)>,
+        key: &Value,
+        ty: &DataType,
+        size: Option<&mut AggregateSize>,
+    ) -> Result<&'a mut Value, String> {
+        if let Some(position) = Value::entry_position(entries, key) {
+            return Ok(&mut entries[position].1);
+        }
+        let initial = Value::initial(ty)
+            .ok_or_else(|| "the array element has no default constant value".to_owned())?;
+        if let Some(size) = size {
+            size.grow_by(Value::entry_bits(key, &initial, ty) as i128)?;
+        }
+        entries.push((key.clone(), initial));
+        Ok(&mut entries.last_mut().expect("just added").1)
+    }
+
+    /// The length of a dynamic array or queue reached by these selects. In
+    /// a new entry or appended element, every variable-size array starts empty.
+    fn variable_array_len(&self, name: &str, parts: &[Part]) -> Option<usize> {
         let bindings = self.bindings.borrow();
         let mut current = bindings.get(identifier_key(name))?.binding().value()?;
         for part in parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get(*position)?,
-                (Part::Last { .. }, Value::Array(elements)) => elements.last()?,
-                (Part::Member(index), Value::Struct(members)) => members.get(*index)?,
+            let next = match (part, current) {
+                (Part::Element(position), Value::Array(elements)) => elements.get(*position),
+                (Part::Last { .. }, Value::Array(elements)) => elements.last(),
+                (Part::Key(key, _), Value::Assoc(entries)) => {
+                    key.as_ref().and_then(|key| Value::entry(entries, key))
+                }
+                (Part::Append(..) | Part::Missing(_), _) => None,
+                (Part::Member(index), Value::Struct(members)) => members.get(*index),
                 _ => return None,
             };
+            // Below a select that reads its element's default, all queues
+            // and dynamic arrays are empty, including those inside aggregates.
+            let Some(next) = next else { return Some(0) };
+            current = next;
         }
         match current {
             Value::Array(elements) => Some(elements.len()),
             _ => None,
         }
-    }
-
-    /// Gives `write` the elements of the unpacked array the selects of
-    /// `path` reach in the variable `name`, and what it gives back, when
-    /// each of them reaches a part its value holds and the last one an
-    /// array; `None` otherwise.
-    fn with_elements_at<R>(
-        &self,
-        name: &str,
-        path: &Target,
-        write: impl FnOnce(&mut Vec<Value>) -> R,
-    ) -> Option<R> {
-        let mut bindings = self.bindings.borrow_mut();
-        let Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _)) =
-            bindings.get_mut(identifier_key(name))
-        else {
-            return None;
-        };
-        let Binding::Value { value: slot, .. } = binding else {
-            return None;
-        };
-        let mut current = slot.as_mut()?;
-        for part in &path.parts {
-            current = match (part, current) {
-                (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position)?,
-                (Part::Last { .. }, Value::Array(elements)) => elements.last_mut()?,
-                (Part::Member(index), Value::Struct(members)) => members.get_mut(*index)?,
-                _ => return None,
-            };
-        }
-        match current {
-            Value::Array(elements) => Some(write(elements)),
-            _ => None,
-        }
-    }
-
-    /// Charges what a method's write adds to the width of the constant the
-    /// variable `name` holds, as `store` charges an element a write appends
-    /// to a queue. A variable nothing has charged yet is charged for what
-    /// it holds now first.
-    fn charge_array(
-        &self,
-        evaluator: &mut Evaluator<'_>,
-        name: &str,
-        added: i128,
-        range: TextRange,
-    ) -> Result<(), ()> {
-        let charged = {
-            let mut bindings = self.bindings.borrow_mut();
-            let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
-                bindings.get_mut(identifier_key(name))
-            else {
-                return Err(());
-            };
-            let Binding::Value {
-                ty: declared,
-                value: slot,
-            } = binding
-            else {
-                return Err(());
-            };
-            if size.is_none() {
-                *size = Some(AggregateSize::of(declared, slot.as_ref().ok_or(())?));
-            }
-            size.as_mut().ok_or(())?.grow_by(added)
-        };
-        if let Err(message) = charged {
-            return report(evaluator, range, message);
-        }
-        Ok(())
     }
 
     /// Resolve each select and each member name once, using the type the
@@ -2449,7 +2554,6 @@ impl Frame {
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.declared(name).ok_or(())?;
         let mut path = Target::default();
-        let mut in_new_element = false;
         // A bit select leaves one bit, which no select writes again (IEEE
         // 1364-2005 §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1).
         let mut bit = false;
@@ -2463,23 +2567,6 @@ impl Frame {
                 );
             }
             bit = false;
-            if !member
-                && ty.array().is_some_and(|array| {
-                    matches!(
-                        array.dims.first(),
-                        Some(ArrayDimension::Any | ArrayDimension::Associative(_))
-                    )
-                })
-            {
-                evaluator.diags.unsupported(
-                    step.text_range(),
-                    format!(
-                        "an element write to the associative array `{name}` of type `{ty}` \
-                         in a constant function"
-                    ),
-                );
-                return Err(());
-            }
             let packed = ty.is_integral() && !member;
             let selected = self
                 .read(evaluator, |inner| {
@@ -2501,18 +2588,16 @@ impl Frame {
                 Selected::Element(position) => {
                     let array = ty.array().expect("an array");
                     let element = array.element_type();
-                    // Below an append, a dynamic array or queue in the new
-                    // element's default value starts empty (§7.5.1, §7.10.2).
-                    let len = match self.reached_len(name, &path.parts) {
-                        Some(len) => Some(len),
-                        None if in_new_element => Some(0),
-                        None => None,
+                    let len = match array.dims.first() {
+                        Some(ArrayDimension::Dynamic | ArrayDimension::Queue { .. }) => {
+                            self.variable_array_len(name, &path.parts)
+                        }
+                        _ => None,
                     };
                     let part = match (position, len, array.dims.first()) {
                         (Some(pos), Some(len), Some(ArrayDimension::Queue { bound }))
                             if pos == len && bound.is_none_or(|b| (pos as i128) <= b) =>
                         {
-                            in_new_element = true;
                             Part::Append(pos, element.clone())
                         }
                         (
@@ -2528,11 +2613,16 @@ impl Frame {
                 }
                 Selected::Last => {
                     let element = ty.array().expect("a queue").element_type();
-                    let empty = self.reached_len(name, &path.parts) == Some(0);
+                    let empty = self.variable_array_len(name, &path.parts) == Some(0);
                     path.parts.push(Part::Last {
                         ty: element.clone(),
                         empty,
                     });
+                    ty = element;
+                }
+                Selected::Key(key) => {
+                    let element = ty.array().expect("an array").element_type();
+                    path.parts.push(Part::Key(key, element.clone()));
                     ty = element;
                 }
                 Selected::Member(index, member_type) => {
@@ -2615,6 +2705,19 @@ impl Frame {
                     reached = elements.last();
                     ty = element;
                 }
+                // A key names the same entry whatever the right-hand side
+                // wrote; a write gives it an entry if it has none.
+                Part::Key(key, _) => {
+                    let Some(array) = ty.array() else {
+                        return;
+                    };
+                    let element = array.element_type();
+                    let Some(Value::Assoc(entries)) = reached else {
+                        return;
+                    };
+                    reached = key.as_ref().and_then(|key| Value::entry(entries, key));
+                    ty = element;
+                }
                 Part::Member(index) => {
                     let DataType::Struct(record) = &ty else {
                         return;
@@ -2681,6 +2784,21 @@ impl Frame {
                     }
                 },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                // A key no write has given an element reads the default
+                // value of the element type (IEEE 1800-2017 §7.8).
+                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                    match key.as_ref().and_then(|key| Value::entry(entries, key)) {
+                        Some(value) => value,
+                        None => {
+                            initial = Value::initial(ty).ok_or_else(|| {
+                                evaluator
+                                    .diags
+                                    .error(range, "the array element has no default constant value")
+                            })?;
+                            &initial
+                        }
+                    }
+                }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (bits, sign) = string_byte(bytes, *index);
                     return path.read_bits(Value::Int(bits, sign));
@@ -2802,7 +2920,10 @@ impl Frame {
         // changed element.
         if size.is_none()
             && (ty.value_bits().is_none()
-                || matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)))
+                || matches!(
+                    value,
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_)
+                ))
         {
             *size = Some(AggregateSize::of(ty, current));
         }
@@ -2812,7 +2933,7 @@ impl Frame {
         while let Some(part) = parts.next() {
             let inner_ty = match part {
                 Part::Missing(_) => return Ok(Flow::Next),
-                Part::Append(_, ty) => Some(ty.clone()),
+                Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
                 Part::Element(_) | Part::Last { .. } => {
                     reached_ty.array().map(|array| array.element_type())
                 }
@@ -2862,6 +2983,16 @@ impl Frame {
                 },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
+                }
+                // A write gives the key an entry if it has none, its
+                // element the default value of the element type, charged
+                // for the key and for it (IEEE 1800-2017 §7.8).
+                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                    let Some(key) = key else {
+                        return Ok(Flow::Next);
+                    };
+                    Self::ensure_entry(entries, key, ty, size.as_mut())
+                        .map_err(|message| evaluator.diags.error(range, message))?
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (mut byte, _) = string_byte(bytes, *index);
@@ -3071,14 +3202,21 @@ enum Part {
     /// A member of an unpacked struct at its index among the declared
     /// members.
     Member(usize),
+    /// The entry of an associative array a key names (IEEE 1800-2017 §7.8),
+    /// in the type of its element. A read takes the element the key names,
+    /// or the default value where no write gave it one; a write gives the
+    /// key an entry. A key that is not known names none.
+    Key(Option<Value>, DataType),
     /// A character of a string. Only packed selects can follow it.
     StringByte(Option<i128>),
 }
 
 impl Part {
-    /// An element a write would append to a queue.
-    fn appends(part: &Self) -> bool {
-        matches!(part, Self::Append(..))
+    fn missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Missing(_) | Self::Key(None, _) | Self::Last { empty: true, .. }
+        )
     }
 }
 
@@ -3090,13 +3228,13 @@ impl Target {
         Ok(value)
     }
 
-    /// An append grows the queue even if a later select of the new
-    /// element is out of range. A missing element before it ignores the write.
+    /// An append or a known key can create an element even if a later
+    /// select is out of range. A missing element before it ignores the write.
     fn reaches(&self) -> bool {
         for part in &self.parts {
             match part {
-                Part::Append(..) => return true,
-                Part::Missing(_) | Part::Last { empty: true, .. } => return false,
+                Part::Append(..) | Part::Key(Some(_), _) => return true,
+                part if part.missing() => return false,
                 _ => {}
             }
         }
@@ -3106,20 +3244,6 @@ impl Target {
 
 fn invalid_target(name: &str) -> String {
     format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
-}
-
-/// A plain assignment supplies the target type of a dynamic-array constructor.
-fn assigned_constructor(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
-    if !node
-        .children_with_tokens()
-        .any(|child| child.kind() == SyntaxKind::EQ)
-    {
-        return None;
-    }
-    let assign = ast::BlockingAssign::from_syntax(node.clone());
-    let value = assign.value()?;
-    whole_expression::<ast::NewExpr>(&value)?;
-    Some((assign.lvalue()?.expr()?, value))
 }
 
 /// The whole expression, through its wrapper and grouping parentheses.
