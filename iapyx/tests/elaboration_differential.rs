@@ -19,6 +19,11 @@
 //! refusing the program or Icarus Verilog accepting it and printing what it
 //! holds for the literal.
 //!
+//! An ANSI-style port written `input .EXT(sig)` is one both references
+//! refuse, Icarus Verilog with a syntax error and Verilator as a complex
+//! port. Its test pins each refusal beside the report elaboration makes at
+//! the declaration, which leaves the design incomplete.
+//!
 //! Two sets hold the programs one reference does not read: `ICARUS_ONLY`,
 //! compared with Icarus Verilog, and `VERILATOR_ONLY`, compared with
 //! Verilator. Each program names the disagreement, which is recorded in
@@ -1908,6 +1913,60 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An ANSI-style header may write a port as `direction .name(expr)`, which
+/// names the port apart from the object it binds (IEEE 1800 §23.2.2.1/2).
+/// Icarus Verilog 13.0 refuses the form with a syntax error in the port
+/// declarations and Verilator 5.054 with `Unsupported: complex ports`.
+/// Elaboration reads no such binding either: it reports the port at its
+/// declaration, and the design is incomplete. `elaboration-coverage.md`
+/// records the three.
+#[test]
+fn an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ansi-port-apart");
+    let program = "module leaf(input .EXT(sig));\nendmodule\n";
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, program).expect("the source");
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let changed = "reads an ANSI-style port written `input .EXT(sig)` otherwise than \
+                  docs/elaboration-coverage.md records; make the record again";
+    assert_eq!(
+        elaborated.render(),
+        "top.sv:1:13: error: the ANSI-style port `input .EXT( ... )` with a name apart \
+         from its object (IEEE 1364-2005 §12.3; IEEE 1800 clause 23) is not elaborated \
+         yet\n",
+        "iapyx {changed}"
+    );
+    assert!(!elaborated.design.is_complete(), "iapyx {changed}");
+    for (simulator, _path, version) in &references {
+        let (flags, expected): (&[&str], &[&str]) = if *simulator == "iverilog" {
+            (
+                &["-g2012"],
+                &["syntax error", "Errors in port declarations."],
+            )
+        } else {
+            (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "leaf",
+                ],
+                &[":1:19: Unsupported: complex ports"],
+            )
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            !accepted && expected.iter().all(|text| printed.contains(text)),
+            "{simulator} {version} {changed}: {printed}"
+        );
+    }
 }
 
 /// Elaborates `program` read as IEEE 1800 and fails unless its only errors
