@@ -3870,6 +3870,43 @@ fn a_conditional_of_two_array_arms_is_the_array() {
     }
 }
 
+/// An operator reads the typical `min:typ:max` value in its own context, not
+/// widened by the other two values, and a skipped conditional whose predicate
+/// is a constant call still leaves its untaken arm unread (IEEE 1800-2017
+/// §11.11, §11.4.11).
+#[test]
+fn operators_keep_the_typical_value_width_and_skipped_predicate_calls_fold() {
+    let found = systemverilog(
+        "module top; string s;
+           function automatic bit choose(); return 1'b1; endfunction
+           localparam bit YES = choose();
+           localparam V = (16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam A = +(16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam B = 1'b0 | (16'd0 : ((4'd8 + 4'd8) >> 1) : 16'd0);
+           localparam C = |(16'd0 : (4'd8 + 4'd8) : 16'd0);
+           localparam D = 0 && (choose() ? 1 : $bits(s));
+           localparam E = 1 || (choose() ? 1 : $bits(s));
+           localparam F = 0 -> (choose() ? 1 : $bits(s));
+           localparam OK = 0 && (YES ? 1 : $bits(s));
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["V", "A", "B", "C", "D", "OK"] {
+        let value = top_parameter(&found, name).and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u64(),
+            _ => None,
+        });
+        assert_eq!(value, Some(0), "{name}");
+    }
+    for name in ["E", "F"] {
+        let value = top_parameter(&found, name).and_then(|value| match value {
+            Const::Int { value, .. } => value.to_u64(),
+            _ => None,
+        });
+        assert_eq!(value, Some(1), "{name}");
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
     const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
