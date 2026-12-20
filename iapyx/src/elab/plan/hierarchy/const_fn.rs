@@ -669,10 +669,13 @@ impl Resolver for ScopeView<'_, '_> {
                 let ty = self.object_type(id, name, &base, &declarator);
                 Some(Binding::variable(ty))
             }
-            Declaration::DefiningParameter
-            | Declaration::Nonconstant
-            | Declaration::NoValue(_)
-            | Declaration::Other => Some(Binding::variable(DataType::Error)),
+            Declaration::DefiningParameter | Declaration::NoValue(_) => {
+                Some(Binding::variable(DataType::Error))
+            }
+            // A declaration outside the value/type namespace has no binding.
+            // No diagnostic has been reported for this use yet, so leave the
+            // lookup site undiagnosed even when only its type is needed.
+            Declaration::Nonconstant | Declaration::Other => return None,
         };
         if binding.is_none() {
             if let Some(site) = self.evaluation.lookup_site.borrow_mut().as_mut() {
@@ -1196,9 +1199,8 @@ fn read_name(
     if matches!(value, Value::Error) && !evaluated.is_type {
         if let Some((_, Declaration::Nonconstant | Declaration::Other)) = declared {
             // An instance, a generate block, an event or a genvar outside
-            // its loop is no value to read at all. The resolver binds it as
-            // a variable of no type, so that a type query stops quietly; a
-            // read of its value says what it names.
+            // its loop is no value to read at all. The resolver leaves it
+            // without a binding; report what a read of its value requires.
             let at = reported.first().and_then(|diagnostic| diagnostic.loc);
             reported.retain(|diagnostic| diagnostic.code == Code::Unsupported);
             if let (Some(at), Some(name)) = (at, name) {

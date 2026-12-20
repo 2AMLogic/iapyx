@@ -2559,6 +2559,51 @@ fn a_select_requires_constant_operands_in_both_conditional_branches() {
     }
 }
 
+/// A declaration outside the value/type namespace cannot supply a select
+/// index, even when the evaluator needs only its type (IEEE 1800-2017 §11.5.1).
+#[test]
+fn a_select_reports_a_name_that_has_no_value_or_type() {
+    for name in ["u", "g", "e", "i"] {
+        for select in [
+            format!("V[{name}]"),
+            format!("V[1 ? 0 : {name}]"),
+            format!("V[$bits({name})]"),
+            format!("V[{name}:0]"),
+            format!("V[7:{name}]"),
+            format!("V[{name}+:2]"),
+            format!("V[0+:{name}]"),
+            format!("A[{name}]"),
+        ] {
+            for expr in [select.clone(), format!("1 ? 7 : {select}")] {
+                let source = format!(
+                    "module leaf; endmodule\nmodule top; leaf u();
+                       if (1) begin : g wire w; end event e; genvar i;
+                       localparam [7:0] V = 8'hA5; localparam int A[2] = '{{1, 2}};
+                       localparam P = {expr}; endmodule"
+                );
+                let found = systemverilog(&source);
+                let [diagnostic] = found.diagnostics.as_slice() else {
+                    panic!("{expr}: {}", found.render());
+                };
+                assert_eq!(diagnostic.code, Code::Parameter, "{expr}");
+                assert_eq!(
+                    diagnostic.message,
+                    format!("`{name}` is not a name this scope knows"),
+                    "{expr}"
+                );
+                let loc = diagnostic.loc.unwrap();
+                assert_eq!(
+                    loc.start as usize,
+                    source.find(&expr).unwrap() + expr.rfind(name).unwrap(),
+                    "{expr}"
+                );
+                assert_eq!(found.design.sources().text(loc), Some(name), "{expr}");
+                assert_eq!(top_parameter(&found, "P"), None, "{expr}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_select_preserves_the_diagnostic_for_an_invalid_index_name() {
     for select in ["V[IDX]", "V[0+:IDX]", "A[IDX]", "V[A[IDX]]"] {
