@@ -27,6 +27,7 @@ use super::{
     SourceFile, SymbolId, TextRange,
 };
 use crate::elab::plan;
+use crate::typing::{ArrayDimension, Range};
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -41,6 +42,8 @@ pub(super) struct PendingTarget {
     pub symbol: SymbolId,
     /// The name of the module or interface instantiated.
     pub node: SyntaxNode,
+    /// Shared by all instances of one declaration; collected once.
+    pub parameters: Option<SyntaxNode>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -52,9 +55,52 @@ pub(super) struct PendingType {
     /// Every name declared with that type.
     pub symbols: Vec<SymbolId>,
     pub interface_candidate: bool,
-    /// The `class_type` the name is written in, with its parameter
-    /// assignment, when the type is one (IEEE 1800 §8.25).
-    pub class_type: Option<SyntaxNode>,
+    /// The written type, including its packed dimensions and class arguments.
+    pub data_type: Option<DataType>,
+}
+
+/// Dimensions surrounding the element type, retained across typedef substitution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ArrayShape {
+    /// Innermost first, including dimensions contributed by typedefs.
+    pub packed: Vec<PackedDimension>,
+    /// Innermost first. A dimension of unknown extent still requires an index.
+    pub unpacked: Vec<UnpackedDimension>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum PackedDimension {
+    Written { scope: ScopeId, node: SyntaxNode },
+    Known(Range),
+}
+
+/// Associative dimensions retain their key declaration across typedef
+/// substitution. Fixed, dynamic, queue and wildcard dimensions are evaluated.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum UnpackedDimension {
+    IndexType(TypeRef),
+    Evaluated(ArrayDimension),
+    Unknown,
+}
+
+impl ArrayShape {
+    pub(super) fn of_type(scope: ScopeId, ty: &DataType) -> Self {
+        Self::of_node(scope, ty.syntax())
+    }
+
+    /// A simple built-in typedef writes the type directly in its declaration.
+    pub(super) fn of_node(scope: ScopeId, node: &SyntaxNode) -> Self {
+        Self {
+            packed: node
+                .child_nodes(DIMENSION)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|node| PackedDimension::Written { scope, node })
+                .collect(),
+            unpacked: Vec::new(),
+        }
+    }
 }
 
 /// A type as a declaration writes it (IEEE 1800 §8.25): the class, the
@@ -62,6 +108,7 @@ pub(super) struct PendingType {
 /// parameter assignment, the bindings of its type and value parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TypeRef {
+    pub shape: ArrayShape,
     pub name: TypeName,
     /// Actual parameters, including those of an enclosing class.
     pub arguments: ClassBindings,
@@ -194,6 +241,7 @@ pub(super) struct BoundName {
 #[derive(Clone, Copy)]
 pub(super) struct MemberQualifiers {
     pub is_static: bool,
+    pub is_rand: bool,
     pub visibility: Option<&'static str>,
 }
 
@@ -209,6 +257,7 @@ impl MemberQualifiers {
         Self {
             visibility,
             is_static: has_static_qualifier(declaration),
+            is_rand: VarDecl::cast(declaration.clone()).is_some_and(|var| var.is_rand()),
         }
     }
 }
@@ -245,6 +294,10 @@ pub(crate) struct Builder {
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
+    /// Instantiated design elements whose callers can override a type.
+    pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
+    /// Parameter lists resolved before walking function bodies.
+    pub(super) checked_parameters: BTreeSet<resolve::Use>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
     /// The source node elaboration uses for each generated scope. A loop body
@@ -353,6 +406,8 @@ pub(crate) struct Builder {
     /// The range of the expression of a `with` filter of a coverpoint bin,
     /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
     pub(super) item_in: Option<TextRange>,
+    /// Lexically nested iterator names of array method predicates (§7.12).
+    pub(super) array_iterators: Vec<resolve::ArrayIterator>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -425,6 +480,8 @@ impl Builder {
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
             targets: Vec::new(),
+            modules_with_type_parameters: BTreeSet::new(),
+            checked_parameters: BTreeSet::new(),
             guarded_scopes: BTreeSet::new(),
             generate_sources: BTreeMap::new(),
             loop_indices: BTreeMap::new(),
@@ -462,6 +519,7 @@ impl Builder {
             config_lens: None,
             checker_scope: None,
             item_in: None,
+            array_iterators: Vec::new(),
             crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
@@ -651,6 +709,27 @@ impl Builder {
             array: false,
         });
         names.insert(name.to_owned(), id);
+        // Declare an inline associative key in its lexical scope along with
+        // the array. Hierarchical uses may be walked before this declaration.
+        let declaration = self.symbols[id].node.clone();
+        for key in declaration
+            .child_nodes(UNPACKED_DIMENSION)
+            .filter_map(|dim| dim.child_node(DATA_TYPE).and_then(DataType::cast))
+        {
+            let members = self.inline_members(scope, file, None, &key);
+            let node = key.syntax().clone();
+            let location = resolve::source_loc(file, &node);
+            let ty = TypeRef {
+                shape: ArrayShape::of_type(scope, &key),
+                name: TypeName::Inline {
+                    scope,
+                    node,
+                    members,
+                },
+                arguments: Vec::new(),
+            };
+            self.class_type_uses.insert(location, (scope, ty));
+        }
         Some(id)
     }
 
@@ -972,6 +1051,7 @@ impl Builder {
         let body = entries.peek().is_none().then(|| params.syntax().clone());
         let mut local = body_local;
         let mut type_parameter = false;
+        let mut has_overridable_type = false;
         let mut ty = None;
         let mut symbols = Vec::new();
         for entry in entries.chain(body) {
@@ -985,13 +1065,14 @@ impl Builder {
                             } else {
                                 SymbolKind::Param { local }
                             };
-                            symbols.extend(self.declare(
-                                scope,
-                                name,
-                                kind,
-                                assign.syntax().clone(),
-                                file,
-                            ));
+                            if let Some(symbol) =
+                                self.declare(scope, name, kind, assign.syntax().clone(), file)
+                            {
+                                // The declaration groups below drain `symbols`.
+                                // Remember every successfully declared overridable type.
+                                has_overridable_type |= type_parameter && !local;
+                                symbols.push(symbol);
+                            }
                         }
                     }
                     child
@@ -1025,6 +1106,11 @@ impl Builder {
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(element) = self.scopes[scope].element {
+            if self.elements[element].kind.is_instantiated() && has_overridable_type {
+                self.modules_with_type_parameters.insert(element);
             }
         }
         self.bind_declared_type(scope, file, ty, symbols);
@@ -1111,10 +1197,7 @@ impl Builder {
                 node,
                 symbols,
                 interface_candidate,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         }
     }
@@ -1257,6 +1340,10 @@ impl Builder {
             Item::Instantiation(instantiation) => {
                 let gate = instantiation.is_gate();
                 let target = instantiation.syntax().child_node(PATH_EXPR);
+                let mut parameters = instantiation
+                    .syntax()
+                    .child_node(PARAM_VALUE_ASSIGNMENT)
+                    .and_then(|node| node.child_node(PARAM_VALUE_LIST));
                 for instance in instantiation.instances() {
                     let Some(name) = instance.name().map(str::to_owned) else {
                         continue;
@@ -1276,6 +1363,7 @@ impl Builder {
                             scope,
                             symbol,
                             node: target.clone(),
+                            parameters: parameters.take(),
                         });
                     }
                 }
@@ -1573,11 +1661,7 @@ impl Builder {
                 node: named,
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: node
-                    .child_node(DATA_TYPE)
-                    .and_then(DataType::cast)
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type: node.child_node(DATA_TYPE).and_then(DataType::cast),
             });
         }
     }
@@ -1732,11 +1816,25 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols,
                 interface_candidate: false,
-                class_type: ty.class_type().map(|class| class.syntax().clone()),
+                data_type: Some(ty),
             });
         } else if let Some(members) = self.inline_members(scope, file, Some(first), &ty) {
             for symbol in symbols {
                 self.symbols[symbol].members = Some(members);
+                if ty.packed_dimensions().next().is_some() {
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            shape: ArrayShape::of_type(scope, &ty),
+                            name: TypeName::Inline {
+                                scope,
+                                node: ty.syntax().clone(),
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -1760,10 +1858,7 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(DataType::class_type)
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         } else if !typedef.is_forward() {
             let members = data_type
@@ -1772,6 +1867,10 @@ impl Builder {
             self.named_types.insert(
                 symbol,
                 TypeRef {
+                    shape: data_type.as_ref().map_or_else(
+                        || ArrayShape::of_node(scope, typedef.syntax()),
+                        |ty| ArrayShape::of_type(scope, ty),
+                    ),
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
@@ -1966,9 +2065,30 @@ impl Builder {
         // A named return type is a use of that type even if no variable of
         // that type is declared in the subprogram.
         if kind == ScopeKind::Function {
-            let ty = node.child_node(DATA_TYPE).and_then(DataType::cast);
-            if ty.as_ref().is_some_and(|ty| ty.type_name().is_some()) {
-                self.bind_declared_type(inner, file, ty, vec![symbol]);
+            if let Some(ty) = node.child_node(DATA_TYPE).and_then(DataType::cast) {
+                if ty.type_name().is_some() {
+                    self.bind_declared_type(inner, file, Some(ty), vec![symbol]);
+                } else if let Some(members) = self.inline_members(scope, file, Some(symbol), &ty) {
+                    // An inline return type is declared in the enclosing
+                    // scope, including its enum literals (§6.19).
+                    // An aggregate written in place as the return type gives
+                    // the result of a call its members (§7.2, §6.19), read
+                    // through the type of the result alone: the subprogram's
+                    // own scope stays what its name denotes.
+                    let node = ty.syntax().clone();
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            shape: ArrayShape::of_type(scope, &ty),
+                            name: TypeName::Inline {
+                                scope,
+                                node,
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
             }
         }
         for list in node

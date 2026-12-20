@@ -180,12 +180,13 @@ impl Builder {
     /// of the array connected to it are (§23.3.3.5), and which the index of
     /// an instance array or of a loop generate block in a hierarchical name
     /// is (§23.6). A module parameter can also supply an argument to a
-    /// class specialization (§8.25).
+    /// class specialization (§8.25) or the type returned by a function (§13.4.1).
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
             || (self.generate_sources.is_empty()
                 && !self.declares_interface_port_arrays()
                 && !self.declares_instance_arrays()
+                && self.modules_with_type_parameters.is_empty()
                 && !self.has_module_and_class_parameters())
         {
             return None;

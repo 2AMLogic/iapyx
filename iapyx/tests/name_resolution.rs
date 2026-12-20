@@ -17722,3 +17722,1670 @@ fn an_external_method_body_can_activate_a_wildcard_reexport() {
          module top; pk::T t; endmodule\n",
     ));
 }
+
+// ---- a member read after a call (A.8.1, §13.4.1)
+
+/// What the member that ends `chain` resolved to, the chain being written
+/// once in `program`: `x` of `make().x`, or `q` of `make().d.q`.
+fn after_call(program: &str, design: &Design, chain: &str) -> Option<Target> {
+    let end = program.find(chain).expect("the chain is written") + chain.len();
+    let name = chain.rsplit('.').next().unwrap().split('(').next().unwrap();
+    let start = end - name.len();
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text_range().as_usize().0 == start)
+        .map(|reference| reference.target)
+        .unwrap_or_else(|| panic!("no name {name:?} written {chain:?}"))
+}
+
+#[test]
+fn a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns() {
+    // A select may follow a function call (IEEE 1800 A.8.1), and the result
+    // has the type the header of the function declares (§13.4.1): the
+    // member is read in it as the member of a value is. A property, a
+    // method called on the result, a method called on the result of a
+    // method, the field of a struct, a type named through a typedef, a
+    // function of a package, a static method after `::`, a method declared
+    // outside its class, a struct written in place as the return type, a
+    // select of a result and the member of a member.
+    let program = concat!(
+        "class D; int q; endclass\n",
+        "class C;\n",
+        "  int x;\n",
+        "  D d;\n",
+        "  function int m(int a); return x; endfunction\n",
+        "  static function C again(); again = new; endfunction\n",
+        "  extern function C once();\n",
+        "endclass\n",
+        "function C C::once(); once = new; endfunction\n",
+        "package p; class P; int y; endclass function P make(); make = new; endfunction endpackage\n",
+        "module top;\n",
+        "  typedef C H;\n",
+        "  typedef struct packed {int a; int b;} S;\n",
+        "  typedef struct packed {int y;} T;\n",
+        "  typedef struct packed {T x[2];} U;\n",
+        "  function H make(); make = new; endfunction\n",
+        "  function S pack(); pack = 0; endfunction\n",
+        "  typedef S SA[2]; function SA packs(); endfunction\n",
+        "  function U bundle(); endfunction\n",
+        "  function struct packed {int c; int e;} inline(); endfunction\n",
+        "  C c;\n",
+        "  int i;\n",
+        "  initial $display(make().x, make().m(1), c.once().d.q, C::again().x, p::make().y);\n",
+        "  initial $display(pack().a, packs()[i].b, bundle().x[i].y, inline().e);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let fields = |typedef: &str| match design.symbol(symbol_of(&design, "top", typedef)).kind {
+        SymbolKind::Typedef { members } => members.expect("an aggregate typedef"),
+        _ => panic!("`{typedef}` is a typedef"),
+    };
+    for (chain, member) in [
+        ("make().x", symbol_of(&design, "C", "x")),
+        ("make().m", symbol_of(&design, "C", "m")),
+        ("c.once().d", symbol_of(&design, "C", "d")),
+        ("c.once().d.q", symbol_of(&design, "D", "q")),
+        ("C::again().x", symbol_of(&design, "C", "x")),
+        (
+            "p::make().y",
+            design.symbols_of(design.element_by_id(named_element(&design, "P")).scope)["y"],
+        ),
+        ("pack().a", design.symbols_of(fields("S"))["a"]),
+        ("packs()[i].b", design.symbols_of(fields("S"))["b"]),
+        ("bundle().x[i].y", design.symbols_of(fields("T"))["y"]),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The members of a struct written in place belong to the type of the
+    // result, and to no other name of the function: a hierarchical name
+    // still reads what the function declares.
+    assert!(after_call(program, &design, "inline().e").is_some());
+    let design = resolve(concat!(
+        "function struct packed {int a; int b;} make(); int c; make.c = 1; endfunction\n",
+        "module top; initial $display(make.c, make().a); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name() {
+    // What the call returns names the type in the diagnostic: the type the
+    // header names, a built-in type as the header writes it, or that none
+    // is written, which is a one-bit value (IEEE 1364-2005 §10.3.1).
+    let class = concat!(
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    one_error_at(
+        &format!("{class}module top; initial $display(make().y); endmodule\n"),
+        3,
+        "y)",
+        &["`make()` returns `C`, which has no member `y` (make().y)"].map(str::to_owned),
+    );
+    // A member after a member is read in the type of that member, and
+    // reported as the member of a value is when it lacks it.
+    one_error_at(
+        &format!("{class}module top; initial $display(make().x.y); endmodule\n"),
+        3,
+        "y)",
+        &["`x` is a variable and has no member `y` (make().x.y)"].map(str::to_owned),
+    );
+    for (header, called, written) in [
+        (
+            "function int make(); make = 1; endfunction\n",
+            "make()",
+            "`int`",
+        ),
+        (
+            "function [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`[7:0]`",
+        ),
+        (
+            "function signed [7:0] make(); make = 1; endfunction\n",
+            "make()",
+            "`signed [7:0]`",
+        ),
+        (
+            "function string make(); make = \"a\"; endfunction\n",
+            "make()",
+            "`string`",
+        ),
+        (
+            "function make(); make = 1; endfunction\n",
+            "make()",
+            "a one-bit value",
+        ),
+    ] {
+        one_error_at(
+            &format!("{header}module top; initial $display(make().x); endmodule\n"),
+            2,
+            "x)",
+            &[format!(
+                "`{called}` returns {written}, which has no member `x` (make().x)"
+            )],
+        );
+    }
+    one_error_at(
+        concat!(
+            "module top;\n",
+            "  typedef struct packed {int a; int b;} S;\n",
+            "  function S make(); make = 0; endfunction\n",
+            "  initial $display(make().c);\n",
+            "endmodule\n",
+        ),
+        4,
+        "c)",
+        &["`make()` returns `S`, which has no member `c` (make().c)".to_owned()],
+    );
+    for (aggregate, kind) in [("struct", "a struct"), ("union", "a union")] {
+        one_error_at(
+            &format!(
+                "module top;\n  function {aggregate} packed {{int a; int b;}} make(); make = 0; endfunction\n  initial $display(make().c);\nendmodule\n"
+            ),
+            3,
+            "c)",
+            &[format!("`make()` returns {kind} written in place, which has no member `c` (make().c)")],
+        );
+    }
+    // A member of the result of a method is read in the type that method
+    // returns.
+    one_error_at(
+        concat!(
+            "class D; function int g(); return 1; endfunction endclass\n",
+            "class C; D d; function D f(int a); return d; endfunction endclass\n",
+            "module top; C u; initial $display(u.f(1).h()); endmodule\n",
+        ),
+        3,
+        "h()",
+        &["`f()` returns `D`, which has no member `h` (u.f(1).h())".to_owned()],
+    );
+    // A type the header names that resolved to none is reported at its
+    // name alone, and the member of the result is not read.
+    one_error_at(
+        "module top; int v; function v f(); endfunction initial $display(f().x); endmodule\n",
+        1,
+        "v f",
+        &["`v` is a variable, not a type".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported() {
+    // A task returns no value (IEEE 1800 §13.3), and neither does a function
+    // declared `void` (§13.4.1), so a name read after the call is no member.
+    one_error_at(
+        "task t(); $display(\"t\"); endtask\nmodule top; initial $display(t().x); endmodule\n",
+        2,
+        "x)",
+        &["`t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"]
+            .map(str::to_owned),
+    );
+    one_error_at(
+        "function void f(); $display(\"f\"); endfunction\nmodule top; initial $display(f().x); endmodule\n",
+        2,
+        "x)",
+        &["`f()` is declared `void`, which returns no value, so it has no member `x` (f().x)"]
+            .map(str::to_owned),
+    );
+}
+
+#[test]
+fn a_member_of_the_result_follows_the_access_rules_of_its_class() {
+    // The result is an object of the class the function returns, so a
+    // member declared `local` or `protected` is read in the classes that
+    // may read it alone (§8.18).
+    for (qualifier, readers) in [
+        ("local", "that class alone"),
+        ("protected", "that class and in a class derived from it"),
+    ] {
+        one_error_at(
+            &format!(
+                "class B; {qualifier} int p; endclass\nfunction B make(); make = new; endfunction\nmodule top; initial $display(make().p); endmodule\n"
+            ),
+            3,
+            "p)",
+            &[format!(
+                "`p` is `{qualifier}` in the class `B`, so it is read in {readers}, and this name is written in module `top` (make().p)"
+            )],
+        );
+    }
+    let program = concat!(
+        "class C;\n",
+        "  local int s;\n",
+        "  function C make(); make = new; endfunction\n",
+        "  function void f(); make().s = 1; endfunction\n",
+        "endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().s"),
+        Some(Target::Member(symbol_of(&design, "C", "s")))
+    );
+}
+
+#[test]
+fn a_named_argument_of_a_method_called_on_a_result_names_its_formal() {
+    // A method called on the result of a call is a call like another: a
+    // named argument names a formal of that method (§13.5.2.1).
+    let head = concat!(
+        "class C; function int m(int a); return a; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top; int q;\n",
+    );
+    let design = resolve(&format!(
+        "{head}  initial $display(make().m(.a(q)));\nendmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q"),
+        Target::Symbol(symbol_of(&design, "top", "q"))
+    );
+    one_error_at(
+        &format!("{head}  initial $display(make().m(.b(q)));\nendmodule\n"),
+        4,
+        "b(",
+        &["argument `b` is not declared by `m`".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_of_a_result_whose_type_a_type_parameter_gives_is_read_in_each_specialization() {
+    // What members the result has depends on what a type parameter of the
+    // generic class enclosing the function is given (§8.25): the member is
+    // read in each specialization the design uses, and one a specialization
+    // lacks is reported for it alone.
+    let class = concat!(
+        "class G #(type T = int);\n",
+        "  T x;\n",
+        "  function T make();\n",
+        "  endfunction\n",
+        "  function void f(); make().a = 1; endfunction\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{class}module top; G #(struct packed {{int a;}}) s; initial $display(1); endmodule\n"
+    ));
+    clean(&design);
+    assert!(after_call(class, &design, "make().a").is_some());
+    for instances in ["G g;", "G g; G #(struct packed {int a;}) s;"] {
+        one_error_at(
+            &format!("{class}module top; {instances} initial $display(1); endmodule\n"),
+            5,
+            "a = 1",
+            &["`make()` is the result of a function call and has no member `a` where `T` is `int` (make().a)"]
+                .map(str::to_owned),
+        );
+    }
+}
+
+#[test]
+fn the_coverage_members_of_a_result_of_a_covergroup_type_are_read() {
+    // The result of a function of a covergroup type has the built-in
+    // structures of a covergroup (§19.7), as a variable of the type has.
+    let design = resolve(concat!(
+        "covergroup cg; endgroup\n",
+        "function cg make(); make = new; endfunction\n",
+        "module top; initial make().sample(); initial $display(make().get_coverage()); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "get_coverage"), Target::Builtin);
+    one_error_at(
+        concat!(
+            "covergroup cg; endgroup\n",
+            "function cg make(); make = new; endfunction\n",
+            "module top; initial $display(make().nosuch()); endmodule\n",
+        ),
+        3,
+        "nosuch",
+        &["`make()` returns `cg`, which has no member `nosuch` (make().nosuch())".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_a_call_of_no_function_is_not_read() {
+    // Nothing is known of the result of a call that names no function of
+    // the design, so the member after it is not read: the callee that did
+    // not resolve is reported, and an instance called is left to the type
+    // system.
+    one_error_at(
+        "module top; initial $display(nosuch().x); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+    let program =
+        "module leaf(); endmodule\nmodule top; leaf u(); initial $display(u().x); endmodule\n";
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(after_call(program, &design, "u().x"), None);
+}
+
+#[test]
+fn a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack() {
+    // Each member of the chain is read in the type of the one before it.
+    // The chain is collected before it is read, from the call outward, so
+    // no link costs a frame of the stack, and the diagnostic of each quotes
+    // a text built link by link.
+    let n = 20_000;
+    let source = format!(
+        "class C; C c; int x; endclass\nfunction C make(); make = new; endfunction\nmodule top; initial $display(make(){}.x); endmodule\n",
+        ".c".repeat(n),
+    );
+    resolve_on_stack(source, 1 << 20, move |design| {
+        clean(design);
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.kind() == iapyx_syntax::SyntaxKind::PATH_NAME)
+            .collect();
+        assert_eq!(members.len(), n + 1, "one name per link and the last");
+        assert!(
+            members.iter().all(|reference| reference.target.is_some()),
+            "{}",
+            design.render()
+        );
+    });
+}
+
+#[test]
+fn call_result_uses_the_receivers_type_arguments() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(U) h; function void f(); $display(h.get().x); endfunction endclass\n",
+        "module top; G#(Item) g; Reader#(Item) r; function G#(Item) make(); endfunction\n",
+        "  initial $display(g.get().x, make().get().x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["g.get().x", "make().get().x", "h.get().x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(symbol_of(&design, "Item", "x"))),
+            "{chain}"
+        );
+    }
+    let unused = concat!(
+        "class Item; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(Item) g; function int f(); return g.get().missing; endfunction endclass\n",
+        "module top; endmodule\n",
+    );
+    one_error_at(unused, 3, "missing", &["has no member `missing`".into()]);
+}
+
+#[test]
+fn call_result_uses_the_module_instances_type_argument() {
+    for params in [
+        "parameter type T = int",
+        "parameter int N = 1, parameter type T = int",
+        "parameter type T = int, parameter int N = 1",
+    ] {
+        let program = format!(
+            "typedef struct packed {{ int x; }} Item;\n\
+             module box #({params}) (); T v;\n\
+               function automatic T get(); return v; endfunction\n\
+               initial $display(get().x); endmodule\n\
+             module middle #(type U = int); box#(.T(U)) b(); endmodule\n\
+             module top; middle#(Item) m(); initial $display(m.b.get().x); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        assert_eq!(after_call(&program, &design, "get().x"), field);
+        assert_eq!(after_call(&program, &design, "m.b.get().x"), field);
+    }
+}
+
+#[test]
+fn call_result_reports_only_the_module_instance_missing_the_field() {
+    for params in [
+        "parameter type T = Item",
+        "parameter int N = 1, parameter type T = Item",
+        "parameter type T = Item, parameter int N = 1",
+    ] {
+        let source = format!(
+            "typedef struct packed {{ int x; }} Item;\n\
+             typedef struct packed {{ int y; }} Other;\n\
+             module box #({params}) (); T v;\n\
+               function automatic T get(); return v; endfunction\n\
+               initial $display(get().x); endmodule\n"
+        );
+        for instances in [
+            "box good(); box#(.T(Other)) bad();",
+            "box#(.T(Other)) bad(); box good();",
+        ] {
+            let program = format!("{source}module top; {instances} endmodule");
+            let design = resolve(&program);
+            one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+            let member = reference(&design, "x");
+            assert_eq!(design.diagnostics()[0].range, member.node.text_range());
+            let item = design.symbols_of(design.unit())["Item"];
+            let fields = design.symbol(item).members.unwrap();
+            let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+            assert_eq!(member.sites.len(), 2);
+            for (path, target) in [("top.good", field), ("top.bad", None)] {
+                assert!(member.sites.iter().any(|site| {
+                    site.instance == instance_at(&design, path) && site.target == target
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn call_result_in_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) (); T v;\n",
+        "  function automatic T get(); return v; endfunction\n",
+        "  class Reader; function int read(); return get().x; endfunction endclass\n",
+        "  Reader reader;\n",
+        "  initial begin reader = new; $display(reader.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    assert_eq!(
+        after_call(&program, &design, "get().x"),
+        Some(Target::Member(design.symbols_of(fields)["x"]))
+    );
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let program = format!("{source}module top; {instances} endmodule");
+        let design = resolve(&program);
+        one_error(&design, &["has no member `x`", "in the instance `top.bad`"]);
+        let member = reference(&design, "x");
+        assert_eq!(design.diagnostics()[0].range, member.node.text_range());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        assert_eq!(member.sites.len(), 2);
+        for (path, target) in [("top.good", field), ("top.bad", None)] {
+            assert!(member.sites.iter().any(|site| {
+                site.instance == instance_at(&design, path) && site.target == target
+            }));
+        }
+    }
+}
+
+#[test]
+fn call_result_of_a_class_method_uses_the_enclosing_module_instances() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "    function int read(); return get().x; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  initial begin r = new; $display(r.get().x, r.read()); end\n",
+        "endmodule\n",
+    );
+    let program = format!("{source}module top; box#(Item) b(); endmodule");
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for call in ["return get().x", "r.get().x"] {
+        assert_eq!(after_call(&program, &design, call), field, "{call}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 2);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
+fn call_result_chain_uses_the_enclosing_module_instances_type_argument() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "class Wrapper #(type R = int); R r; function R get(); return r; endfunction endclass\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  Wrapper#(Reader) w;\n",
+        "  function automatic Reader make(); return r; endfunction\n",
+        "  function automatic Wrapper#(Reader) wrap(); return w; endfunction\n",
+        "  initial begin r = new; $display(make().get().x, make().get.x, make().v.x); end\n",
+        "  initial $display(wrap().get().v.x);\n",
+        "endmodule\n",
+    );
+    let program = format!(
+        "{source}module top; box#(Item) b(); initial $display(b.make().get().x); endmodule"
+    );
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for chain in [
+        "make().get().x",
+        "make().get.x",
+        "make().v.x",
+        "b.make().get().x",
+        "wrap().get().v.x",
+    ] {
+        assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 4, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 4);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
+fn call_result_chain_continues_in_each_used_specialization() {
+    let program = concat!(
+        "class Leaf; int last; endclass\n",
+        "class Item; Leaf x; endclass\n",
+        "class Other; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); $display(get().x.last); endfunction endclass\n",
+        "module top; G#(Item) good; G#(Other) bad; endmodule\n",
+    );
+    one_error_at(program, 5, "last", &["has no member `last`".into()]);
+    let design = resolve(program);
+    assert_eq!(
+        after_call(program, &design, "get().x.last"),
+        Some(Target::Member(symbol_of(&design, "Leaf", "last")))
+    );
+}
+
+#[test]
+fn call_result_of_a_chained_method_uses_its_return_type() {
+    for (method, problem) in [
+        (
+            "function int value(int argument); return argument; endfunction",
+            "returns `int`",
+        ),
+        (
+            "function void value(int argument); endfunction",
+            "declared `void`",
+        ),
+        ("task value(int argument); endtask", "call of a task"),
+    ] {
+        let program = format!("class C; {method} endclass\nfunction C make(); endfunction\nmodule top; initial $display(make().value(3).argument); endmodule\n");
+        one_error_at(
+            &program,
+            3,
+            "argument",
+            &[problem.into(), "has no member `argument`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_parameterless_methods_use_their_return_type() {
+    for child in ["child", "child()"] {
+        // A parameterless method may omit its argument list (A.8.1). Its
+        // result's members come from the declared return type (§13.4.1).
+        let program = format!(
+            concat!(
+                "class D; int x; endclass\n",
+                "class C; function D child(); int x; endfunction endclass\n",
+                "function C make(); endfunction\n",
+                "module top; initial $display(make().{}.x); endmodule\n",
+            ),
+            child
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            after_call(&program, &design, &format!("make().{child}.x")),
+            Some(Target::Member(symbol_of(&design, "D", "x")))
+        );
+        let missing = program.replace(&format!("{child}.x"), &format!("{child}.missing"));
+        one_error_at(
+            &missing,
+            4,
+            "missing",
+            &["`child()` returns `D`, which has no member `missing`".into()],
+        );
+    }
+    // The same selection is replayed when the receiver's type is deferred
+    // until a generic class is specialized.
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class C; function D child(); endfunction endclass\n",
+        "class G #(type T = int); function T make(); endfunction\n",
+        "  function int f(); return make().child.x; endfunction endclass\n",
+        "module top; G#(C) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "make().child.x"),
+        Some(Target::Member(symbol_of(&design, "D", "x")))
+    );
+}
+
+#[test]
+fn call_result_string_methods_resolve_to_builtins() {
+    // The string methods taking no arguments may omit parentheses (§6.16).
+    for method in [
+        "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
+    ] {
+        for suffix in ["", "()"] {
+            for header in [
+                "function string word(); endfunction",
+                "typedef string S; function S word(); endfunction",
+            ] {
+                let program = format!(
+                    "{header}\nmodule top; initial $display(word().{method}{suffix}); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(target(&design, method), Target::Builtin, "{program}");
+            }
+        }
+    }
+    for suffix in ["", "()"] {
+        let program = format!("function string word(); endfunction\nmodule top; initial $display(word().missing{suffix}); endmodule\n");
+        one_error_at(
+            &program,
+            2,
+            "missing",
+            &["`word()` returns `string`, which has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_typedef_names_no_object() {
+    // A typedef of the returned class names no object, as after any other
+    // dotted name; the field is read through a value of the type (§7.2).
+    let head = concat!(
+        "class C; typedef struct packed {int x;} T; T value; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    let program = format!("{head}module top; initial $display(make().value.x); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert!(matches!(
+        after_call(&program, &design, "make().value.x"),
+        Some(Target::Member(_))
+    ));
+    one_error_at(
+        &format!("{head}module top; initial $display(make().T.x); endmodule\n"),
+        3,
+        "x)",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+    // The same check applies when the chain is replayed for each
+    // specialization of a generic class.
+    one_error_at(
+        &format!(
+            concat!(
+                "{}class G #(type U = int); function U get(); endfunction\n",
+                "  function int f(); return get().T.x; endfunction endclass\n",
+                "module top; G#(C) g; endmodule\n",
+            ),
+            head
+        ),
+        4,
+        "x;",
+        &["`x` is not read after `T`, which names a type and no object".into()],
+    );
+}
+
+#[test]
+fn call_result_parameterless_builtin_methods_may_omit_parentheses() {
+    // The array and coverage methods that take no argument may omit their
+    // parentheses (A.8.2), as the string methods do.
+    let cover = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    let queue = "typedef int Q[$];\nfunction Q make(); return {1, 2}; endfunction\n";
+    let fixed = "typedef int A[3];\nfunction A make(); endfunction\n";
+    for (head, method) in [
+        (queue, "size"),
+        (queue, "pop_front"),
+        (queue, "reverse"),
+        (fixed, "sum"),
+        (fixed, "product"),
+        (cover, "get_inst_coverage"),
+        (cover, "get_coverage"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+        }
+    }
+    for (head, method) in [
+        (queue, "sizee"),
+        (fixed, "summ"),
+        (cover, "get_inst_coverag"),
+    ] {
+        for suffix in ["", "()"] {
+            let program =
+                format!("{head}module top; initial $display(make().{method}{suffix}); endmodule\n");
+            one_error_at(&program, 3, method, &[format!("has no member `{method}`")]);
+        }
+    }
+}
+
+#[test]
+fn call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements() {
+    let class_queue = concat!(
+        "class C; int x; endclass\n",
+        "typedef C CQ[$];\n",
+        "function CQ make(); endfunction\n",
+    );
+    let struct_array = concat!(
+        "typedef struct packed { int x; } S;\n",
+        "typedef S SA[4];\n",
+        "typedef SA Alias;\n",
+        "function Alias make(); endfunction\n",
+    );
+    let member_queue = concat!(
+        "class D; int x; endclass\n",
+        "class C; D d[$]; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    for (head, receiver, method, misspelled) in [
+        (class_queue, "make()", "size", "sizee"),
+        (struct_array, "make()", "sum", "summ"),
+        (member_queue, "make().d", "size", "sizee"),
+    ] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{method}{suffix}); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{misspelled}{suffix}); endmodule\n"
+            );
+            one_error_at(
+                &program,
+                head.lines().count() + 1,
+                misspelled,
+                &[format!("has no member `{misspelled}`")],
+            );
+        }
+    }
+
+    // A scalar class still needs a declaration for a name that merely
+    // resembles an array method.
+    one_error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "function C make(); endfunction\n",
+            "module top; initial $display(make().size); endmodule\n",
+        ),
+        3,
+        "size",
+        &["has no member `size`".into()],
+    );
+}
+
+#[test]
+fn call_result_array_fields_require_a_fully_indexed_element() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function automatic Holder makeh(Holder h); return h; endfunction\n",
+        "typedef Item Grid[2][2]; function automatic Grid makeg(Grid g); return g; endfunction\n",
+        "module top; Q q; Holder h; Grid g;\n",
+    );
+    for (array, element) in [
+        ("makeq(q)", "makeq(q)[0]"),
+        ("makeh(h).q", "makeh(h).q[0]"),
+        ("makeg(g)[0]", "makeg(g)[0][0]"),
+    ] {
+        let program = format!("{head}  initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 6, "x)", &["has no member `x`".into()]);
+
+        let program = format!("{head}  initial $display({element}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_packed_array_fields_require_an_element_index() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+        "function Pair make(); endfunction\n",
+        "class Holder; Pair pair; S [1:0] direct; endclass function Holder makeh(); endfunction\n",
+        "typedef Pair Grid[2]; function Grid makeg(); endfunction\n",
+    );
+    for array in ["make()", "makeh().pair", "makeh().direct", "makeg()[0]"] {
+        let program = format!("{head}module top; initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 5, "x)", &["has no member `x`".into()]);
+        let program = format!("{head}module top; initial $display({array}[0].x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let members = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(design.symbols_of(members)["x"])
+        );
+
+        let bit = program.replace("[0].x", "[0][0].x");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_packed_struct_bit_select_has_no_fields() {
+    let head = concat!(
+        "typedef struct packed { logic [7:0] x; } S;\n",
+        "function S make(); endfunction\n",
+        "class Holder; S s; endclass function Holder makeh(); endfunction\n",
+        "function struct packed { logic [7:0] x; } inline_make(); endfunction\n",
+    );
+    for receiver in ["make()", "makeh().s", "inline_make()"] {
+        let program = format!("{head}module top; initial $display({receiver}.x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert!(matches!(target(&design, "x"), Target::Member(_)));
+
+        let bit = program.replace(".x)", "[0].x)");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_array_of_enums_exposes_enum_methods_only_on_an_element() {
+    let head = concat!(
+        "typedef enum {RED, BLUE} Color; typedef Color Colors[$];\n",
+        "function automatic Colors palette(Colors q); return q; endfunction\n",
+        "module top; Colors q;\n",
+    );
+    let program = format!("{head}  initial $display(palette(q).name()); endmodule\n");
+    one_error_at(
+        &program,
+        4,
+        "name",
+        &["returns `Colors`, which has no member `name`".into()],
+    );
+    let program = format!("{head}  initial $display(palette(q)[0].name()); endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    assert_eq!(target(&design, "name"), Target::Builtin);
+}
+
+#[test]
+fn call_result_queue_methods_take_precedence_over_element_members() {
+    let head = concat!(
+        "class Item; local int size; endclass\n",
+        "typedef Item Q[$]; function Q makeq(); endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(); endfunction\n",
+    );
+    for receiver in ["makeq()", "makeh().q"] {
+        let program = format!(
+            "{head}module top; initial $display({receiver}.size, {receiver}.size()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        let program =
+            format!("{head}module top; initial $display({receiver}[0].size); endmodule\n");
+        let design = resolve(&program);
+        one_error_at(&program, 4, "size", &["local".into()]);
+        assert_eq!(
+            target(&design, "size"),
+            Target::Member(symbol_of(&design, "Item", "size"))
+        );
+    }
+}
+
+#[test]
+fn call_result_associative_traversal_methods_take_precedence_over_element_members() {
+    // `first`, `last`, `next` and `prev` are methods of the array (§7.9),
+    // answered before a same-named element field.
+    let head = concat!(
+        "class Item; local int first, last, next, prev; endclass\n",
+        "typedef Item A[int]; function A makea(A a); return a; endfunction\n",
+    );
+    let program = format!(
+        "{head}module top; A a; int i; initial begin\n  {}\nend endmodule\n",
+        ["first", "last", "next", "prev"]
+            .map(|method| format!("void'(makea(a).{method}(i));"))
+            .join(" ")
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for method in ["first", "last", "next", "prev"] {
+        assert_eq!(nth_reference(&design, method, 0), Some(Target::Builtin));
+    }
+    let program =
+        format!("{head}module top; A a; initial $display(makea(a)[0].first); endmodule\n");
+    one_error_at(&program, 3, "first", &["local".into()]);
+}
+
+#[test]
+fn call_result_of_a_typedef_of_a_covergroup_has_its_coverage_members() {
+    // A typedef of a covergroup type carries the covergroup's scope to the
+    // result of a call (§19.3, §19.7), as the direct type does.
+    for (alias, name) in [("", "cg"), ("typedef cg Alias;\n", "Alias")] {
+        let program = format!(
+            "covergroup cg; cp: coverpoint 1; endgroup\n{alias}function {name} make({name} value); return value; endfunction\nmodule top; {name} c; initial begin make(c).sample(); $display(make(c).option.weight); end endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, "sample"), Target::Builtin);
+        assert_eq!(target(&design, "weight"), Target::Builtin);
+    }
+}
+
+#[test]
+fn generic_call_result_array_shape_survives_specialization() {
+    let head = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item Q[$]; typedef Q Alias;\n",
+    );
+    let external = format!(
+        "{head}class G #(type T = int); function T get(); endfunction endclass\nmodule top; G#(Alias) g; initial $display(g.get().size, g.get().size(), g.get()[0].x); endmodule\n"
+    );
+    let deferred = format!(
+        "{head}class G #(type T = int); function T get(); endfunction\nfunction int f(); return get().size + get().size() + get()[0].x; endfunction endclass\nmodule top; G#(Alias) g; endmodule\n"
+    );
+    for program in [external, deferred] {
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, "size", index), Some(Target::Builtin));
+        }
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(symbol_of(&design, "Item", "x"))
+        );
+        let unindexed = program.replace("get()[0].x", "get().x");
+        one_error_at(&unindexed, 4, "x", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
+fn call_result_associative_num_filter_and_covergroup_sample_are_implicit_calls() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "typedef Item A[int]; function A makea(); endfunction\n",
+        "typedef int Q[$]; function Q makeq(); endfunction\n",
+        "covergroup cg; cp: coverpoint 1; endgroup\n",
+        "function cg makec(); endfunction\n",
+        "module top; Q filtered; initial begin\n",
+        "  $display(makea().num, makea().num());\n",
+        "  filtered = makeq().find with (1);\n",
+        "  filtered = makeq().find() with (1);\n",
+        "  makec().sample; makec().sample();\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for method in ["num", "find", "sample"] {
+        for index in 0..2 {
+            assert_eq!(nth_reference(&design, method, index), Some(Target::Builtin));
+        }
+    }
+}
+
+#[test]
+fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
+    let head = concat!(
+        "module top;\n",
+        "  function enum {RED, BLUE} f(); return RED; endfunction\n",
+    );
+    let program = format!("{head}  initial $display(RED, BLUE, f().name());\nendmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    let red = symbol_of(&design, "top", "RED");
+    assert_eq!(design.symbol(red).kind, SymbolKind::EnumLiteral);
+    assert_eq!(
+        design.symbol(symbol_of(&design, "top", "BLUE")).kind,
+        SymbolKind::EnumLiteral
+    );
+    assert_eq!(nth_reference(&design, "RED", 0), Some(Target::Symbol(red)));
+    assert_eq!(nth_reference(&design, "RED", 1), Some(Target::Symbol(red)));
+    assert_eq!(target(&design, "name"), Target::Builtin);
+
+    one_error_at(
+        &format!("{head}  initial $display(f.RED);\nendmodule\n"),
+        3,
+        "RED",
+        &["`RED` is not declared in `f`".into()],
+    );
+    one_error_at(
+        &format!("{head}  initial $display(f().RED);\nendmodule\n"),
+        3,
+        "RED",
+        &[
+            "`f()` returns a value of an enum type and has no member `RED`".into(),
+            "use `RED` from its declaring scope".into(),
+        ],
+    );
+}
+
+#[test]
+fn call_result_visibility_compares_the_returned_specialization() {
+    for value in [1, 2] {
+        let program = format!("class C #(int N = 1); local int s;\n  function C#({value}) other(); endfunction\n  function int f(); return other().s; endfunction endclass\nmodule top; C#(1) c; endmodule\n");
+        if value == 1 {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 3, "s;", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_array_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Item", "Item", true),
+        ("Q", "Q", true),
+        ("Q", "Alias", true),
+        ("Fixed", "Same", true),
+        ("Item", "Q", false),
+        ("Q", "Fixed", false),
+        ("Fixed", "Longer", false),
+    ] {
+        let program = format!(
+            concat!(
+                "class Item; endclass\n",
+                "typedef Item Q[$]; typedef Q Alias; typedef Item Fixed[2];\n",
+                "typedef Item Same[0:1]; typedef Item Longer[3];\n",
+                "class G #(type T = Item); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_packed_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Nibble", "Nibble", true),
+        ("Nibble", "Alias", true),
+        ("Nibble", "Direct", true),
+        ("Direct", "Nibble", true),
+        ("Nibble", "ByteT", false),
+        ("Nibble", "Grid", false),
+        ("Nibble", "Ascending", false),
+        ("Nibble", "Widths#(4)::Word", true),
+        ("Nibble", "Widths#(8)::Word", false),
+    ] {
+        let program = format!(
+            concat!(
+                "typedef logic E; typedef E [3:0] Nibble; typedef E [7:0] ByteT;\n",
+                "typedef E [1:0][1:0] Grid; typedef Nibble Alias; typedef logic [3:0] Direct;\n",
+                "typedef E [0:3] Ascending; class Widths #(int W=4); typedef E [W-1:0] Word; endclass\n",
+                "class G #(type T = E); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_binds_its_iterator() {
+    let head = "typedef int Q[$]; function Q makeq(Q q); return q; endfunction\nmodule top; Q q; int limit;\n";
+    for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+        let program =
+            format!("{head}  initial q = makeq(q).{method} with ({iterator} > limit); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "top", "limit"))
+        );
+        let missing = program.replace("> limit", "> missing");
+        one_error_at(
+            &missing,
+            3,
+            "missing",
+            &["`missing` is not declared".into()],
+        );
+    }
+    let out_of_scope = format!("{head}  initial begin q = makeq(q).find(n) with (n > 0);\n    $display(n); end endmodule\n");
+    one_error_at(&out_of_scope, 4, "n)", &["`n` is not declared".into()]);
+}
+
+#[test]
+fn call_result_locator_predicate_resolves_element_members() {
+    let head = concat!(
+        "typedef struct { int x; } S; typedef S Q[$];\n",
+        "function automatic Q makeq(Q q); return q; endfunction\n",
+        "class Holder; Q q; endclass function Holder makeh(Holder h); return h; endfunction\n",
+        "module top; Q q; Holder h;\n",
+    );
+    for receiver in ["makeq(q)", "makeh(h).q"] {
+        for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+            let program = format!(
+                "{head}  initial q = {receiver}.{method} with ({iterator}.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let structure = design.symbols_of(design.unit())["S"];
+            let members = design.symbol(structure).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.x")),
+                Target::Member(design.symbols_of(members)["x"])
+            );
+
+            let missing = program.replace(".x >", ".missing >");
+            one_error_at(&missing, 5, "missing", &["has no member `missing`".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_uses_each_element_specialization() {
+    let head = concat!(
+        "typedef struct { int x; } Inner; typedef struct { Inner child; } S; typedef S Q[$];\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); T q; q = get().find(n) with (n.child.x > 0); endfunction endclass\n",
+        "module top; G#(Q) g; endmodule\n",
+    );
+    let design = resolve(head);
+    clean(&design);
+    let structure = design.symbols_of(design.unit())["Inner"];
+    let members = design.symbol(structure).members.unwrap();
+    assert_eq!(
+        target(&design, "n.child.x"),
+        Target::Member(design.symbols_of(members)["x"])
+    );
+    let missing = head.replace(".x >", ".missing >");
+    one_error_at(&missing, 3, "missing", &["has no member `missing`".into()]);
+}
+
+#[test]
+fn call_result_coverage_options_check_names_and_levels() {
+    let head = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    for field in ["option.goal", "type_option.strobe", "cp.option.weight"] {
+        clean(&resolve(&format!(
+            "{head}module top; initial $display(make().{field}); endmodule"
+        )));
+    }
+    for (field, at, problem) in [
+        (
+            "option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "type_option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "cp.type_option.strobe",
+            "strobe",
+            "not an option of a coverpoint",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; initial $display(make().{field}); endmodule"),
+            3,
+            at,
+            &[problem.into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_of_a_parameterized_static_call_keeps_the_callee() {
+    let program = concat!(
+        "class C; int x; endclass\n",
+        "class G #(int P = 1); static function C make(); endfunction endclass\n",
+        "module top; localparam N = 2; initial $display(G#(N)::make().missing); endmodule\n",
+    );
+    one_error_at(
+        program,
+        3,
+        "missing",
+        &["`make()` returns `C`, which has no member `missing`".into()],
+    );
+}
+
+#[test]
+fn call_result_keeps_each_upward_callees_members() {
+    let source = concat!(
+        "module leaf1; function struct packed {int x;} f(); endfunction endmodule\n",
+        "module leaf2; function struct packed {int y;} f(); endfunction endmodule\n",
+        "module p1; leaf1 l(); child c(); endmodule\n",
+        "module p2; leaf2 l(); child c(); endmodule\n",
+        "module child; int z; initial z = l.f().x; endmodule\n",
+    );
+    for instances in ["p1 a(); p2 b();", "p2 b(); p1 a();"] {
+        let program = format!("{source}module top; {instances} endmodule");
+        one_error_at(
+            &program,
+            5,
+            "x;",
+            &["has no member `x`".into(), "top.b.c".into()],
+        );
+        let design = resolve(&program);
+        let sites = &reference(&design, "x").sites;
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.iter().filter(|site| site.target.is_some()).count(), 1);
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_reads_the_iterator_index() {
+    for (element, method, iterator) in [
+        ("int", "find", "item"),
+        ("struct { int x; }", "find(n)", "n"),
+    ] {
+        let program = format!(
+            "typedef {element} E; typedef E Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).{method} with ({iterator}.index > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, &format!("{iterator}.index")),
+            Target::Builtin
+        );
+        one_error_at(
+            &program.replace(".index", ".missing"),
+            3,
+            "missing",
+            &["has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_distinguishes_scopes_from_the_iterator() {
+    for owner in [
+        "package n; parameter int x = 0; endpackage",
+        "class n; static int x; endclass",
+    ] {
+        let program = format!(
+            "{owner}\ntypedef struct {{ int x; }} S; typedef S Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).find(n) with (n.x > n::x); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let fields = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "n.x"),
+            Target::Member(design.symbols_of(fields)["x"])
+        );
+        assert_eq!(
+            target(&design, "n::x"),
+            Target::Symbol(symbol_of(&design, "n", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_associative_key_types() {
+    for (first, second, allow) in [
+        ("int", "string", false),
+        ("int", "I", true),
+        ("int", "int", true),
+        ("enum { P }", "enum { R }", false),
+        ("enum { P }", "I", true),
+        (
+            "struct packed { int x; }",
+            "struct packed { int x; }",
+            false,
+        ),
+        ("struct packed { int x; }", "I", true),
+        (
+            "struct packed { Field x; }",
+            "struct packed { Field x; }",
+            false,
+        ),
+        ("struct packed { Field x; }", "I", true),
+    ] {
+        let program = format!(
+            "typedef int Field; typedef {first} I; typedef {second} J;\ntypedef int A[I]; typedef int B[J];\nclass G #(type T = int); local int hidden;\n  function G#(A) other(); endfunction\n  function int f(); return other().hidden; endfunction endclass\nmodule top; G#(B) g; endmodule\n"
+        );
+        if allow {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_iterator_shadows_wildcard_candidates() {
+    for (method, iterator) in [("find(n)", "n"), ("find", "item")] {
+        let program = format!(
+            "package p; parameter int {iterator} = 1, limit = 1; endpackage\n\
+             typedef int Q[$]; function automatic Q make(Q q); return q; endfunction\n\
+             module top; import p::*; Q q;\n\
+               initial q = make(q).{method} with ({iterator} > limit);\n\
+               int {iterator}; endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "p", "limit"))
+        );
+
+        // A genuine wildcard use inside the same predicate still imports its name.
+        let conflicting = program.replace(
+            &format!("int {iterator}; endmodule"),
+            "int limit; endmodule",
+        );
+        one_error_at(&conflicting, 5, "limit", &["limit".into(), "import".into()]);
+    }
+}
+
+#[test]
+fn call_result_locator_index_members_use_the_associative_key() {
+    for (method, iterator) in [("find", "item"), ("find(n)", "n")] {
+        for receiver in ["make(m)", "holder(h).map", "g.get()", "make_rows(r)[0]"] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} Key; typedef int Map[Key];\n\
+                 function automatic Map make(Map m); return m; endfunction\n\
+                 class H; int map[Key]; endclass function H holder(H h); return h; endfunction\n\
+                 typedef Map Rows[2]; function automatic Rows make_rows(Rows r); return r; endfunction\n\
+                 class G #(type T = int); function T get(); endfunction endclass\n\
+                 module top; Map m; H h; G#(Map) g; Rows r; int q[$];\n\
+                   initial q = {receiver}.{method} with ({iterator}.index.x > 0); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            let key = design.symbols_of(design.unit())["Key"];
+            let fields = design.symbol(key).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.index.x")),
+                Target::Member(design.symbols_of(fields)["x"])
+            );
+            one_error_at(
+                &program.replace(".index.x", ".index.missing"),
+                7,
+                "missing",
+                &["has no member `missing`".into()],
+            );
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_index_uses_the_specialized_key() {
+    let program = concat!(
+        "typedef struct packed { int x; } Key;\n",
+        "class G #(type K = int); typedef int Map[K]; function Map get(); endfunction\n",
+        "  function void f(); int q[$]; q = get().find with (item.index.x > 0); endfunction endclass\n",
+        "module top; G#(Key) g; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let key = design.symbols_of(design.unit())["Key"];
+    let fields = design.symbol(key).members.unwrap();
+    assert_eq!(
+        target(&design, "item.index.x"),
+        Target::Member(design.symbols_of(fields)["x"])
+    );
+    one_error_at(
+        &program.replace("G#(Key)", "G#(int)"),
+        3,
+        "x >",
+        &["has no member `x`".into()],
+    );
+}
+
+#[test]
+fn call_result_class_random_state_methods_resolve_to_builtins() {
+    let program = concat!(
+        "class C; endclass function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; string s; initial begin\n",
+        "  s = make(c).get_randstate(); make(c).set_randstate(s); make(c).srandom(1);\n",
+        "end endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for name in ["get_randstate", "set_randstate", "srandom"] {
+        assert_eq!(target(&design, name), Target::Builtin);
+    }
+    one_error_at(
+        &program.replace("get_randstate", "no_such_method"),
+        3,
+        "no_such_method",
+        &["has no member `no_such_method`".into()],
+    );
+}
+
+#[test]
+fn nested_array_predicates_bind_each_receivers_element() {
+    let declarations = concat!(
+        "typedef struct packed { int x; } A; typedef A As[$];\n",
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; Bs b;\n",
+    );
+    for (outer, u, inner, v) in [
+        ("find", "item", "sum", "item"),
+        ("find(u)", "u", "sum(v)", "v"),
+    ] {
+        let program = format!("{declarations}  initial q = make(a).{outer} with ((b.{inner} with ({v}.y) + {u}.x) > 0); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        for (ty, iterator, field) in [("A", u, "x"), ("B", v, "y")] {
+            let ty = design.symbols_of(design.unit())[ty];
+            let fields = design.symbol(ty).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.{field}")),
+                Target::Member(design.symbols_of(fields)[field])
+            );
+        }
+        one_error_at(
+            &program.replace(&format!("{v}.y"), &format!("{v}.x")),
+            5,
+            "x)",
+            &["has no member `x`".into()],
+        );
+    }
+    // A named outer iterator remains visible inside the inner predicate,
+    // including when it supplies the inner array.
+    let nested = concat!(
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "class A; int x; Bs values; endclass typedef A As[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; initial q = make(a).find(u) with (u.values.sum(v) with (v.y + u.x) > 0); endmodule\n",
+    );
+    let design = resolve(nested);
+    clean(&design);
+    assert_eq!(
+        target(&design, "u.x"),
+        Target::Member(symbol_of(&design, "A", "x"))
+    );
+    let b = design.symbols_of(design.unit())["B"];
+    let fields = design.symbol(b).members.unwrap();
+    assert_eq!(
+        target(&design, "v.y"),
+        Target::Member(design.symbols_of(fields)["y"])
+    );
+}
+
+#[test]
+fn inline_associative_index_fields_bind_to_their_declaration() {
+    for kind in ["struct", "union"] {
+        let key = format!("{kind} packed {{ int x; }}");
+        for (declaration, receiver) in [
+            (format!("typedef int M[{key}];"), "make(m)"),
+            (format!("class M; int a[{key}]; endclass"), "make(m).a"),
+        ] {
+            for (method, name) in [("find", "item"), ("find(k)", "k")] {
+                let program = format!(
+                    "{declaration}\n\
+                     function automatic M make(M m); return m; endfunction\n\
+                     module top; M m; int q[$];\n  initial q = {receiver}.{method} with ({name}.index.x > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                let Target::Member(field) = target(&design, &format!("{name}.index.x")) else {
+                    panic!("expected a declared key field");
+                };
+                let field = design.symbol(field);
+                assert_eq!(field.name, "x");
+                assert_eq!(
+                    field.node.text_range().start.as_usize(),
+                    program.find("x;").unwrap()
+                );
+                one_error_at(
+                    &program.replace(".index.x", ".index.missing"),
+                    4,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn returned_class_randomization_methods_check_the_receiver() {
+    let header = concat!(
+        "class C; rand int x, arr[2]; randc bit y; int plain; constraint con { x > 0; } endclass\n",
+        "function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; int r; initial begin\n",
+    );
+    for (statement, method) in [
+        ("if (make(c).randomize) r = 1;", "randomize"),
+        ("r = make(c).randomize();", "randomize"),
+        ("make(c).constraint_mode(0);", "constraint_mode"),
+        ("make(c).con.constraint_mode(0);", "constraint_mode"),
+        ("r = make(c).con.constraint_mode();", "constraint_mode"),
+        ("make(c).rand_mode(0);", "rand_mode"),
+        ("make(c).x.rand_mode(0);", "rand_mode"),
+        ("r = make(c).y.rand_mode();", "rand_mode"),
+        ("make(c).arr.rand_mode(0);", "rand_mode"),
+    ] {
+        let design = resolve(&format!("{header}  {statement} end endmodule"));
+        clean(&design);
+        assert_eq!(target(&design, method), Target::Builtin);
+    }
+    for (receiver, method) in [
+        ("make(c)", "no_such_method"),
+        ("make(c).plain", "rand_mode"),
+        ("make(c).x", "constraint_mode"),
+        ("make(c).con", "rand_mode"),
+    ] {
+        one_error_at(
+            &format!("{header}  r = {receiver}.{method}(); end endmodule"),
+            4,
+            method,
+            &[format!("has no member `{method}`")],
+        );
+    }
+}
