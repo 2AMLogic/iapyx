@@ -14534,7 +14534,8 @@ fn block_parameter_self_reference_with_an_escaped_identifier() {
 const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V = 8'hA5; \
  localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
  parameter type T = logic [3:0]; wire [7:0] w; localparam bit [3:0] B = 4'b1010; \
- localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3;";
+ localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3; \
+ localparam real NAN = $sqrt(-1.0);";
 
 /// The constant functions a probe may call, declared in the module only
 /// when the probe calls them: a function no constant expression calls is
@@ -15305,6 +15306,31 @@ fn a_string_index_requires_constant_operands_in_untaken_arms() {
 /// and a system function takes no named argument (IEEE 1800-2017 Annex
 /// A.8.2); `docs/elaboration-coverage.md` records where the references
 /// read otherwise.
+/// A real NaN keeps the value the base gave inside a numeric call: `NAN !=
+/// NAN` is 1 and `NAN` is a true condition, as Icarus Verilog 13.0 and
+/// Verilator 5.050 print them.
+#[test]
+fn a_real_nan_compares_and_tests_the_same_inside_a_numeric_call() {
+    let found = systemverilog(
+        "module top;\n  localparam real NAN = $sqrt(-1.0);\n  \
+         localparam A = NAN != NAN, B = $itor(NAN != NAN), C = $sqrt(NAN != NAN), \
+         D = NAN ? 1 : 2, E = $rtoi(NAN ? 1 : 2), F = $sqrt(NAN ? 1 : 2);\nendmodule\n",
+    );
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    // Every one of the six reads 1 (or 1.0): the base values.
+    for name in ["A", "B", "C", "D", "E", "F"] {
+        let value = match top_parameter(&found, name).unwrap() {
+            Const::Real(value) => value,
+            other => typed_constant(&other).to_i128().unwrap() as f64,
+        };
+        assert_eq!(value, 1.0, "{name}");
+    }
+}
+
 #[test]
 fn mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use() {
     use iapyx::typing::{Binding, Diagnostics, Evaluator};
@@ -15325,6 +15351,14 @@ fn mathematical_functions_and_conversions_give_one_value_in_parameter_and_consta
         ("$realtobits(-2.0)", "time"),
         ("$realtobits(X)", "time"),
         ("$bitstoreal(64'h7ff0000000000000)", "real"),
+        // A real NaN compares and tests as in IEEE 754, nested in a call or not.
+        ("NAN != NAN", "logic"),
+        ("$itor(NAN != NAN)", "real"),
+        ("$sqrt(NAN != NAN)", "real"),
+        ("$rtoi(NAN == NAN)", "integer"),
+        ("NAN ? 1 : 2", "integer"),
+        ("$rtoi(NAN ? 1 : 2)", "integer"),
+        ("$sqrt(NAN ? 1 : 2)", "real"),
     ];
     for (expression, returns) in probes {
         let declarations = format!(

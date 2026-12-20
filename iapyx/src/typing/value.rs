@@ -238,13 +238,13 @@ impl Value {
         }
     }
 
-    /// Whether the value is true: `None` when an unknown bit decides it
+    /// Whether the value is true (a real NaN is nonzero, so true): `None` when an unknown bit decides it
     /// (IEEE 1364-2005 §5.1.4), and for an aggregate, which no condition
     /// reads.
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
-            Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
+            Value::Real(real) => Some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
             Value::Array(_) | Value::Struct(_) => None,
         }
@@ -943,7 +943,7 @@ mod tests {
         );
         assert_eq!(Value::from_bit(Bit::X).to_string(), "1'bx");
         assert_eq!(Value::real(0.0).truth(), Some(false));
-        assert_eq!(Value::real(f64::NAN).truth(), None);
+        assert_eq!(Value::real(f64::NAN).truth(), Some(true));
         assert_eq!(Value::string("A").truth(), Some(true));
         assert_eq!(Value::string_bits("A").to_string(), "01000001");
         assert_eq!(Value::string("A").to_string(), "\"A\"");
