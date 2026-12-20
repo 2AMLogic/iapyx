@@ -903,14 +903,18 @@ fn iverilog(source: &Path, work: &Path, index: usize) -> Result<(), String> {
 }
 
 fn verilator(source: &Path) -> Result<(), String> {
+    lint_with_verilator(source, &[])
+}
+
+fn verilator_strict(source: &Path) -> Result<(), String> {
+    lint_with_verilator(source, &["-Werror-NONSTD"])
+}
+
+fn lint_with_verilator(source: &Path, warnings: &[&str]) -> Result<(), String> {
     let linted = Command::new("verilator")
-        .args([
-            "--lint-only",
-            "--timing",
-            "-Wno-fatal",
-            "--top-module",
-            "top",
-        ])
+        .args(["--lint-only", "--timing", "-Wno-fatal"])
+        .args(warnings)
+        .args(["--top-module", "top"])
         .arg(source)
         .output()
         .map_err(|error| format!("verilator: {error}"))?;
@@ -3860,23 +3864,9 @@ fn parameterized_external_method_return_types_agree_with_verilator() {
     let work = Scratch::new("iapyx-names", "parameterized-method-return-types");
     let source = work.path().join("top.sv");
     fs::write(&source, program).expect("the source");
-    let linted = Command::new("verilator")
-        .args([
-            "--lint-only",
-            "--timing",
-            "-Wno-fatal",
-            "-Werror-NONSTD",
-            "--top-module",
-            "top",
-        ])
-        .arg(&source)
-        .output()
-        .expect("run Verilator");
-    assert!(
-        linted.status.success(),
-        "Verilator {version}: {}",
-        String::from_utf8_lossy(&linted.stderr)
-    );
+    if let Err(error) = verilator_strict(&source) {
+        panic!("Verilator {version}: {error}");
+    }
     assert_eq!(ours(program), Ok(Vec::new()));
 }
 
@@ -4121,23 +4111,7 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
         if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let linted = Command::new("verilator")
-            .args([
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "-Werror-NONSTD",
-                "--top-module",
-                "top",
-            ])
-            .arg(&source)
-            .output()
-            .expect("run Verilator");
-        let verdict = if linted.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
-        };
+        let verdict = verilator_strict(&source);
         if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
@@ -4968,22 +4942,7 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let linted = Command::new("verilator")
-            .args([
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ])
-            .arg(&source)
-            .output()
-            .expect("run Verilator");
-        let verdict = if linted.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
-        };
+        let verdict = verilator(&source);
         if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
@@ -5506,22 +5465,7 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
         if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let linted = Command::new("verilator")
-            .args([
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ])
-            .arg(&source)
-            .output()
-            .expect("run Verilator");
-        let verdict = if linted.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
-        };
+        let verdict = verilator(&source);
         if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
@@ -5765,22 +5709,7 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
         if !ours_as_expected(&ours, ours_expected) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let linted = Command::new("verilator")
-            .args([
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ])
-            .arg(&source)
-            .output()
-            .expect("run Verilator");
-        let verdict = if linted.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&linted.stderr).into_owned())
-        };
+        let verdict = verilator(&source);
         if !verdict_as_expected(&verdict, verilator_expected) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"

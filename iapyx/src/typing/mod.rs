@@ -70,11 +70,11 @@ pub use data_type::{
 };
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{
-    ConstantOperands, Context as EvaluationContext, Evaluated, LookupSite, PreparedOperand,
-    StandaloneOperands, SELF,
+    ConstantOperands, Context as EvaluationContext, Evaluated, LookupSite, StandaloneOperands, SELF,
 };
 pub use evaluator::{Evaluator, Options};
 pub use iapyx_value::Sign;
+pub(crate) use operators::compound_step;
 pub use scope::{Binding, MapScope, Resolver};
 pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;
