@@ -245,7 +245,13 @@ impl Elaborator<'_> {
     /// tokens have no syntax node and lower directly to their expression.
     fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr, driven: bool) -> Option<ExprId> {
         let expr = match written.node() {
-            Some(node) => self.lvalue(ctx, node, true),
+            Some(node) => {
+                let expr = self.lvalue(ctx, node, true);
+                if ctx.array_actual && !self.validate_array_actual(ctx, node, expr) {
+                    return None;
+                }
+                expr
+            }
             None => self.written(ctx, written),
         };
         if driven && ctx.array_actual {

@@ -7473,6 +7473,84 @@ fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
     }
 }
 
+/// Select indices and indexed part-select bases must have integral type
+/// (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
+#[test]
+fn instance_array_input_selectors_must_be_integral() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-input-select");
+    for (connection, operand) in [
+        ("leaf u[1:0](a[1.5]);", Some("1.5")),
+        ("leaf u[1:0](a[r]);", Some("r")),
+        ("leaf u[1:0](a[k + r]);", Some("k + r")),
+        ("buf g[1:0](y, a[1.5 +: 2]);", Some("1.5")),
+        ("buf g[1:0](y, a[r -: 2]);", Some("r")),
+        ("leaf u[1:0](a[k]);", None),
+        ("buf g[1:0](y, a[k +: 2]);", None),
+        ("buf g[1:0](y, a[k -: 2]);", None),
+    ] {
+        let program = format!(
+            "module leaf(input a); endmodule\n\
+             module top(input [1:0] k, input [3:0] a, output wire [1:0] y);\n\
+               real r;\n\
+               {connection}\n\
+             endmodule\n"
+        );
+        let source = work.path().join("top.v");
+        fs::write(&source, &program).expect("the source");
+        for (language, iv, vl) in [
+            (Language::Verilog2005, "-g2005", "1364-2005"),
+            (Language::SystemVerilog, "-g2012", "1800-2012"),
+        ] {
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            if let Some(operand) = operand {
+                assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+                let diagnostic = &found.diagnostics[0];
+                assert_eq!(diagnostic.severity, Severity::Error);
+                assert_eq!(diagnostic.code, Code::Connection);
+                assert_eq!(
+                    found
+                        .design
+                        .sources()
+                        .text(diagnostic.loc.expect("index location")),
+                    Some(operand)
+                );
+                assert!(
+                    diagnostic.message.contains("integral index"),
+                    "{}",
+                    found.render()
+                );
+            } else {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            }
+
+            for (simulator, _, version) in &references {
+                let flags: &[&str] = if *simulator == "iverilog" {
+                    &[iv, "-s", "top"]
+                } else {
+                    &[
+                        "--lint-only",
+                        "--language",
+                        vl,
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                };
+                let (ok, log) =
+                    reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+                assert_eq!(
+                    ok,
+                    operand.is_none(),
+                    "{simulator} {version} {vl} {connection}: {log}"
+                );
+            }
+        }
+    }
+}
+
 /// Icarus requires a constant bit index or indexed part-select base on a
 /// driven net (IEEE 1800 Annex A.8.3). Verilator also accepts variable
 /// selectors. Both accept variable selectors on inputs and constant

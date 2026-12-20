@@ -5,6 +5,7 @@
 //! written takes the most significant bits. An actual of another width is
 //! an error.
 
+use iapyx_syntax::{ast, SyntaxKind::SELECT, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::plan::{self, ArrayElement};
@@ -53,15 +54,6 @@ impl Elaborator<'_> {
             // every element takes it whole (IEEE 1800 §5.7.1).
             return Share::Whole;
         }
-        if let Some(object) = self.selected_scalar(actual) {
-            let name = &self.design().object(object).name;
-            self.error(
-                Code::Connection,
-                loc,
-                format!("cannot select from scalar `{name}`"),
-            );
-            return Share::Unconnected;
-        }
         let Some(found) = self.connection_width(actual) else {
             return self.unread(actual, loc);
         };
@@ -78,6 +70,67 @@ impl Elaborator<'_> {
             Some(part) => Share::Part(part),
             None => self.unread(actual, loc),
         }
+    }
+
+    /// Validate select operands before broadcasting or splitting an actual.
+    /// A runtime selector is allowed on an input, but its type must be
+    /// integral (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
+    pub(super) fn validate_array_actual(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        actual: ExprId,
+    ) -> bool {
+        if let Some(object) = self.selected_scalar(actual) {
+            let name = &self.design().object(object).name;
+            self.error(
+                Code::Connection,
+                self.design().expr(actual).loc,
+                format!("cannot select from scalar `{name}`"),
+            );
+            return false;
+        }
+
+        // Read nested selectors first, so a bad index inside another
+        // index is reported at the operand that caused the error.
+        let selects: Vec<_> = node
+            .descendants()
+            .filter(|node| node.kind() == SELECT)
+            .collect();
+        for select in selects.iter().rev() {
+            for operand in ast::exprs(select) {
+                let ty = plan::expression_type_resolved(
+                    self.hierarchy,
+                    ctx.plan_scope,
+                    &operand,
+                    plan::Site {
+                        reference: None,
+                        in_specparam: true,
+                        declaration: &|name| {
+                            let design = self.design();
+                            let id = self.lookup(ctx, name)?;
+                            let ty = plan::data_type(design.r#type(design.object(id).ty));
+                            Some(match constant_of(design, id) {
+                                Some(constant) => plan::Declaration::LoweredConstant {
+                                    ty,
+                                    value: constant.value,
+                                },
+                                None => plan::Declaration::LoweredVariable(ty),
+                            })
+                        },
+                    },
+                );
+                if !ty.is_integral() {
+                    self.error(
+                        Code::Connection,
+                        self.loc(&operand),
+                        "an instance-array select requires an integral index or bound".to_owned(),
+                    );
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// A driven bit or indexed part select must identify its destination

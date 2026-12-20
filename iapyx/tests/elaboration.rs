@@ -2705,6 +2705,71 @@ fn instance_arrays_split_indexed_part_selects_with_variable_bases() {
 }
 
 #[test]
+fn instance_arrays_require_integral_input_selectors() {
+    let found = plain(concat!(
+        "module leaf(input a); endmodule\n",
+        "module top(input [3:0] a, input [1:0] k, output wire [1:0] y, z, w);\n",
+        "  real r; localparam real R = 1.5;\n",
+        "  leaf literal[1:0](a[1.5]);\n",
+        "  leaf variable[1:0](a[r]);\n",
+        "  leaf arithmetic[1:0](a[k + R]);\n",
+        "  leaf nested[1:0](a[k[r]]);\n",
+        "  buf up[1:0](y, a[1.5 +: 2]);\n",
+        "  buf down[1:0](z, a[r -: 2]);\n",
+        "  leaf integral[1:0](a[k]);\n",
+        "  leaf comparison[1:0](a[r > 0.0]);\n",
+        "  buf good[1:0](w, a[k +: 2]);\n",
+        "endmodule\n",
+    ));
+    let expected = ["1.5", "r", "k + R", "r", "1.5", "r"];
+    assert_eq!(
+        found.diagnostics.len(),
+        expected.len(),
+        "{}",
+        found.render()
+    );
+    for (diagnostic, operand) in found.diagnostics.iter().zip(expected) {
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert_eq!(diagnostic.code, Code::Connection);
+        assert_eq!(
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("index location")),
+            Some(operand)
+        );
+        assert!(
+            diagnostic.message.contains("integral index"),
+            "{}",
+            found.render()
+        );
+    }
+    for i in 0..2 {
+        for module in ["literal", "variable", "arithmetic", "nested"] {
+            assert_eq!(
+                connected(&found, &format!("top.{module}[{i}]")),
+                ["<unconnected>"]
+            );
+        }
+        assert_eq!(connected(&found, &format!("top.integral[{i}]")), ["a[k]"]);
+        assert_eq!(
+            connected(&found, &format!("top.comparison[{i}]")),
+            ["a[r > 0.0]"]
+        );
+        for (gate, wire) in [("up", "y"), ("down", "z")] {
+            assert_eq!(
+                connected(&found, &format!("top.{gate}[{i}]")),
+                [format!("{wire}[{i}]"), "<unconnected>".to_owned()]
+            );
+        }
+        assert_eq!(
+            connected(&found, &format!("top.good[{i}]")),
+            [format!("w[{i}]"), format!("a[k +: 2][{i}]")]
+        );
+    }
+}
+
+#[test]
 fn instance_arrays_leave_variable_destination_selects_unconnected() {
     let found = plain(concat!(
         "module leaf(output p, inout [1:0] io); endmodule\n",

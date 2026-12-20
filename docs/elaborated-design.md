@@ -297,8 +297,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the bounds `[0:N-1]`. The bits are read of a name, a select of a name,
   a concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
   §28.3.6, numbered as Verilator 5.054 cites them). An input can have a
-  variable bit index or indexed part-select base. Splitting an indexed part
-  select on an input preserves the base expression. A driven bit select or
+  variable integral bit index or indexed part-select base. A non-integral
+  select operand is reported at its source and leaves the connection empty
+  on every element. Splitting an indexed part select on an input preserves
+  the base expression. A driven bit select or
   indexed part select requires a known constant index or base, respectively.
   The elaborator reports a variable select once and leaves the destination
   unconnected for every element. The width of a port is

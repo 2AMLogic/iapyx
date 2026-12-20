@@ -1617,6 +1617,29 @@ pub(in crate::elab) fn expression_resolved(
     )
 }
 
+/// The self-determined type of a process expression in the finished plan.
+/// Unlike a constant-expression read, its operands may be runtime variables.
+pub(in crate::elab) fn expression_type_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    site: Site<'_>,
+) -> DataType {
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let ty = Scopes::resolved(plan, &site).with_evaluator(
+        scope,
+        &evaluation,
+        &mut diagnostics,
+        |evaluator| evaluator.type_of(node),
+    );
+    if diagnostics.has_errors() {
+        DataType::Error
+    } else {
+        ty
+    }
+}
+
 /// A delegated constant expression evaluated by the typing layer over the scope `id`.
 /// With a `target`, the type of the parameter the expression initializes,
 /// the value is converted to it as an assignment
