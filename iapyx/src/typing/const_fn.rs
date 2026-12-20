@@ -231,7 +231,7 @@ impl Evaluator<'_> {
     /// to name variables. The evaluator itself checks conditional operands in
     /// their selected or unevaluated contexts.
     pub(crate) fn check_constant_expression(&mut self, node: &SyntaxNode) -> bool {
-        match validate::constant_expression(node, self.scope) {
+        match validate::constant_expression(node, self.scope, self.constant_operands) {
             Ok(()) => true,
             Err(error) => {
                 self.invalid_function_body(error);

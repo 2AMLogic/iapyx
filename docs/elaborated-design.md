@@ -289,7 +289,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
 - **Fixed-size queries of nets and variables.** `$bits` of an operand that
   names a net or a variable reads its declared type and none of its value,
   in a parameter initializer, a range bound, a generate condition, an
-  instance override and a defparam (IEEE 1800 §11.2.1, §20.6.2), as it does
+  instance override, a defparam and a `$display` probe (IEEE 1800 §11.2.1,
+  §20.6.2), as it does
   for a specparam: the typing layer types the operand, alone, selected,
   concatenated or as an unpacked array. The nearest declaration decides how
   a name is read, so a localparam of a generate block is read by its value
@@ -324,22 +325,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   their arguments (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The array
   query functions `$size`, `$left`, `$right`, `$high`, `$low`,
   `$increment`, `$dimensions` and `$unpacked_dimensions` give a dimension
-  of the declared type of a parameter, of a data type or of a type
-  parameter, and of the width of another integral value (IEEE 1800-2017
-  §20.7): the unpacked dimensions first and the packed ones after, an
-  integer type's implicit bit range included, and dimension 1 the
-  outermost. A query of a fixed-size function result reads the return
-  shape without executing the function. String dimensions are read from
-  the value, with a minimum of one packed byte for an empty string.
+  of the declared type of a parameter, of a net or a variable, of a data
+  type or of a type parameter, and of the width of another integral value
+  (IEEE 1800-2017 §20.7): the unpacked dimensions first and the packed
+  ones after, an integer type's implicit bit range included, and dimension
+  1 the outermost. A query of a fixed-size function result reads the
+  return shape without executing the function. A string value is read from
+  the value as the packed constant of its characters, with a minimum of
+  one packed byte for an empty string, and a type parameter written with a
+  packed dimension, `T [1:0]`, as a packed array of it.
   `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
   integer and a real and between a real and its bits (IEEE 1364-2005
   §17.4; IEEE 1800-2017 §20.4). Each is read in a parameter initializer, a
   range bound, a generate condition, an instance override, a defparam
-  value and a probe; the mathematical functions and the conversions by
-  the typing layer's evaluator, in the scope of the call, as the same
-  call inside a constant function is (#524), so a string parameter, a
-  type parameter, a real argument of `$itor` and a named argument are
-  errors at the argument. `$rtoi` of an integral argument extends it by its
+  value and a probe; `$bits`, `$clog2`, the mathematical functions, the
+  conversions and the array query functions by the typing layer's
+  evaluator, in the scope of the call, as the same call inside a constant
+  function is (#523, #524), so a string parameter, a type parameter, a
+  real argument of `$itor` and a named argument are errors at the
+  argument. `$rtoi` of an integral argument extends it by its
   signedness or keeps the low 32 bits directly. An integral value becomes
   a real by reading `x` and `z` bits as zero and rounding the whole
   magnitude once. This applies to real operators, real conditionals, a

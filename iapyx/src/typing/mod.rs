@@ -74,6 +74,5 @@ pub(crate) use evaluator::{
 pub use evaluator::{Evaluator, Options};
 pub use iapyx_value::Sign;
 pub use scope::{Binding, MapScope, Resolver};
-pub(crate) use system::bits_of;
 pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;
