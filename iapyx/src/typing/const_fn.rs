@@ -171,19 +171,6 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
 }
 
 impl Evaluator<'_> {
-    /// Check an untaken constant call's arguments and referenced bodies, then
-    /// determine its return type without executing it.
-    pub(crate) fn constant_call_type(
-        &mut self,
-        call: &ast::Call,
-        function: &ast::FunctionDecl,
-    ) -> Evaluated {
-        if !self.check_call_bodies(validate::call_tree(call, self.scope)) {
-            return Self::poison();
-        }
-        self.call_function(call, function, false)
-    }
-
     /// Type an unevaluated operand and check the constant functions it references
     /// without running them (IEEE 1800-2017 §11.4.11, §13.4.3).
     pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
@@ -194,6 +181,19 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         typed
+    }
+
+    /// Check constant reads after evaluation, permitting type-query operands
+    /// to name variables. The evaluator itself checks conditional operands in
+    /// their selected or unevaluated contexts.
+    pub(crate) fn check_constant_expression(&mut self, node: &SyntaxNode) -> bool {
+        match validate::constant_expression(node, self.scope) {
+            Ok(()) => true,
+            Err(error) => {
+                self.invalid_function_body(error);
+                false
+            }
+        }
     }
 
     /// The conditional has already typed both operands. Check the skipped

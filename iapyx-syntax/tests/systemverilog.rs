@@ -7061,6 +7061,432 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
     }
 }
 
+/// After the argument list of a call, IEEE 1800 reads a member of the
+/// result of the call, `make().x`, a method called on it, `u.f(1).g()`, and
+/// a select of it, `f()[3:0]` (Annex A.8.1). Each is a node whose first
+/// child is the expression it applies to, the call or the suffix before
+/// it, so a chain nests to the left: in `u.f(1).g()` the result of `u.f(1)`
+/// is the receiver of `g()`. An attribute instance may stand before the
+/// argument list of the method, as before that of any call (A.8.2), and a
+/// `with` clause follows it (§7.12). IEEE 1364-2005 has none of these
+/// readings: read as Verilog-2005, the `.` and the `[` are errors where
+/// they stand. Verilator 5.054 lints the first program below without an
+/// error and Icarus Verilog 13.0 reports a syntax error at each of its
+/// forms.
+#[test]
+fn a_member_a_method_call_or_a_select_after_a_call() {
+    let parsed = ok(concat!(
+        "class D; int z[3]; function int g(input int a); g = a; endfunction endclass\n",
+        "class C; int x; function D f(input int a); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  C u;\n",
+        "  function int f(input int a); f = a; endfunction\n",
+        "  wire [3:0] w = f(8'hA5)[3:0];\n",
+        "  initial begin\n",
+        "    $display(make().x);\n",
+        "    $display(u.f(1).g(2));\n",
+        "    $display(u.f(3).z[1]);\n",
+        "    $display(u.f(5).g(6)[1]);\n",
+        "    $display(f(8'hA5)[7:4]);\n",
+        "    u.f(7).g(8);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // The first node of a kind under `parsed` whose text is `text`.
+    fn found(parsed: &iapyx_syntax::Parse, text: &str, kind: SyntaxKind) -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    }
+    let call = |text: &str| ast::Call::cast(found(&parsed, text, CALL)).unwrap();
+
+    // A member of the result of a call, which is not called: the call is
+    // the receiver, and the member has no argument list.
+    let member = ast::MemberExpr::cast(found(&parsed, "make().x", MEMBER_EXPR)).unwrap();
+    let receiver = member.receiver().unwrap();
+    assert_eq!(receiver.text(), "make()");
+    assert!(matches!(receiver, Expr::Node(ExprKind::Call(_))));
+    assert_eq!(call("make()").callee().unwrap().name(), Some("make"));
+    assert_eq!(member.name(), Some("x"));
+    assert!(member.args().is_none());
+
+    // The result of `u.f(1)` is the receiver of `g()`: the call keeps its
+    // callee and its argument, and the member keeps its name and its own
+    // list.
+    let member = ast::MemberExpr::cast(found(&parsed, "u.f(1).g(2)", MEMBER_EXPR)).unwrap();
+    let receiver = call("u.f(1)");
+    assert_eq!(member.receiver().unwrap().text(), "u.f(1)");
+    assert_eq!(member.receiver().unwrap().node(), Some(receiver.syntax()));
+    assert_eq!(
+        receiver.callee().unwrap().segments().collect::<Vec<_>>(),
+        ["u", "f"]
+    );
+    assert_eq!(receiver.args().unwrap().exprs().count(), 1);
+    assert_eq!(member.name(), Some("g"));
+    assert_eq!(member.args().unwrap().exprs().count(), 1);
+
+    // A member is selected in its turn, and so is a method call.
+    let select = ast::SelectExpr::cast(found(&parsed, "u.f(3).z[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "u.f(3).z");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+    let select = ast::SelectExpr::cast(found(&parsed, "u.f(5).g(6)[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "u.f(5).g(6)");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+
+    // A select of the result of a call, in an expression and in the
+    // initializer of a net: its range stays a `SELECT` of two expressions.
+    for text in ["f(8'hA5)[3:0]", "f(8'hA5)[7:4]"] {
+        let select = ast::SelectExpr::cast(found(&parsed, text, SELECT_EXPR)).unwrap();
+        assert_eq!(select.receiver().unwrap().text(), "f(8'hA5)");
+        let range = select.select().unwrap();
+        assert_eq!(range.child_nodes(EXPR).count(), 2, "{text}");
+        assert_eq!(range.text(), &text["f(8'hA5)".len()..]);
+    }
+
+    // Called as a statement, the chain is what the statement enables.
+    let statement = ast::TaskEnable::cast(found(&parsed, "u.f(7).g(8);", TASK_ENABLE)).unwrap();
+    assert_eq!(
+        statement.syntax().child_node(MEMBER_EXPR).unwrap().text(),
+        "u.f(7).g(8)"
+    );
+
+    // A member named by a keyword, a `with` clause after a method called on
+    // the result of a call, an attribute instance before the argument list
+    // of that method, and a select of the result of a system call.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  typedef int q_t[$];\n",
+        "  function q_t bag(); bag = {1, 2}; endfunction\n",
+        "  function int f(input int x); f = x; endfunction\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    $display(bag().unique);\n",
+        "    $display(bag().sum() with (item > 0));\n",
+        "    $display(bag().sum() with (item > 0)[0]);\n",
+        "    $display(f(1).f (* keep *) (2));\n",
+        "    $display($clog2(n)[0]);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let keyword = ast::MemberExpr::cast(found(&parsed, "bag().unique", MEMBER_EXPR)).unwrap();
+    assert_eq!(keyword.name(), Some("unique"));
+    assert_eq!(
+        keyword
+            .syntax()
+            .child_node(PATH_NAME)
+            .unwrap()
+            .first_token()
+            .unwrap()
+            .kind(),
+        KW_unique
+    );
+    let with =
+        ast::MemberExpr::cast(found(&parsed, "bag().sum() with (item > 0)", MEMBER_EXPR)).unwrap();
+    assert_eq!(with.name(), Some("sum"));
+    assert!(with.args().is_some());
+    assert!(with.syntax().child_node(WITH_CLAUSE).is_some());
+    // The chain goes on after the `with` clause.
+    let after = ast::SelectExpr::cast(found(
+        &parsed,
+        "bag().sum() with (item > 0)[0]",
+        SELECT_EXPR,
+    ))
+    .unwrap();
+    assert_eq!(
+        after.receiver().unwrap().text(),
+        "bag().sum() with (item > 0)"
+    );
+    assert_eq!(after.select().unwrap().text(), "[0]");
+    let attributed =
+        ast::MemberExpr::cast(found(&parsed, "f(1).f (* keep *) (2)", MEMBER_EXPR)).unwrap();
+    assert_eq!(attributed.name(), Some("f"));
+    assert_eq!(attributed.args().unwrap().exprs().count(), 1);
+    assert_eq!(
+        attributed.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    let system = ast::SelectExpr::cast(found(&parsed, "$clog2(n)[0]", SELECT_EXPR)).unwrap();
+    let receiver = ast::Call::cast(system.receiver().unwrap().node().unwrap().clone()).unwrap();
+    assert!(receiver.callee().unwrap().is_system());
+    assert_eq!(system.select().unwrap().text(), "[0]");
+
+    // A repetition of a sequence is not a select: `f(1)[*2]` repeats the call.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  logic clk;\n",
+        "  function int f(input int x); f = x; endfunction\n",
+        "  assert property (@(posedge clk) f(1)[*2]);\n",
+        "endmodule\n",
+    ));
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .all(|node| node.kind() != SELECT_EXPR));
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SEQUENCE_REPEAT)
+            .count(),
+        1
+    );
+
+    // A method called on the result of a call is a sequence match item, as
+    // a call is; a select of the result is none.
+    let parsed = ok(concat!(
+        "module m(input clk, a);\n",
+        "  function void f(input int x); endfunction\n",
+        "  sequence s; first_match(a, f(1).f(2)); endsequence\n",
+        "  assert property (@(posedge clk) s);\n",
+        "endmodule\n",
+    ));
+    let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+    let expression = sequence.spec().unwrap().expression().unwrap();
+    let Expr::Node(ExprKind::FirstMatch(first)) = expression else {
+        panic!("expected a first_match in {}", expression.text());
+    };
+    let items = first.sequence_match_items().collect::<Vec<_>>();
+    let [ast::SequenceMatchItem::Member(member)] = items.as_slice() else {
+        panic!("expected one member call among the match items");
+    };
+    assert_eq!(member.receiver().unwrap().text(), "f(1)");
+    assert_eq!(member.name(), Some("f"));
+    assert_eq!(member.args().unwrap().exprs().count(), 1);
+    let source = concat!(
+        "module m(input clk, a);\n",
+        "  function void f(input int x); endfunction\n",
+        "  sequence s; first_match(a, f(1)[0]); endsequence\n",
+        "  assert property (@(posedge clk) s);\n",
+        "endmodule\n",
+    );
+    let parsed = round_trip(source);
+    assert!(
+        parsed
+            .render("test.sv")
+            .contains("error: expected a sequence match item"),
+        "{}",
+        parsed.render("test.sv")
+    );
+
+    // A `.` with no name after it is reported at what stands there, and
+    // the tree round-trips.
+    let source = "module top; initial $display(f(1).); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected a name\n",
+            position(source, ".)").1 + 1
+        )
+    );
+
+    // A suffix is read after an argument list that closed: the `[` an
+    // argument left open is reported there and is no select of the result.
+    let source = "module top; initial $display(f(1][0]); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected `)`, found `]`\n",
+            position(source, "]").1
+        ),
+        "{}",
+        dump(&parsed.syntax())
+    );
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .all(|node| node.kind() != SELECT_EXPR));
+
+    // IEEE 1364-2005 has none of the readings: the `.` and the `[` after the
+    // argument list are errors where they stand, and the tree holds no node
+    // of the chain.
+    for (source, at, message) in [
+        (
+            "module top; initial $display(make().x); endmodule",
+            ".x",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; initial $display(u.f(1).g()); endmodule",
+            ".g",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; wire w = f()[3:0]; endmodule",
+            "[3:0]",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let verilog = parse(source);
+        let rendered = verilog.render("test.sv");
+        let column = position(source, at).1;
+        assert!(
+            rendered.starts_with(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert!(verilog
+            .syntax()
+            .descendants()
+            .all(|node| { !matches!(node.kind(), MEMBER_EXPR | SELECT_EXPR) }));
+        ok(source);
+    }
+}
+
+#[test]
+fn a_method_after_a_root_qualified_call_takes_its_own_attribute() {
+    let parsed = ok(concat!(
+        "class C; function int g(); return 1; endfunction endclass\n",
+        "module top; function C make(); make = new; endfunction\n",
+        "  int out; initial out = $root.top.make().g (* keep *) (); endmodule",
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.receiver().unwrap().text(), "$root.top.make()");
+    assert_eq!(member.name(), Some("g"));
+    assert_eq!(
+        member.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(member.args().unwrap().syntax().text(), "()");
+}
+
+#[test]
+fn a_bracket_with_clause_belongs_to_the_stream_expression() {
+    let parsed = ok(
+        "module m; initial out = {>>{make().a with [0:1], f() with [2], a with [3]}}; endmodule",
+    );
+    let stream = ast::StreamConcat::cast(node(&parsed, STREAM_CONCAT)).unwrap();
+    let mut parts = stream.expressions();
+    for (kind, value, range) in [
+        (MEMBER_EXPR, "make().a", "[0:1]"),
+        (CALL, "f()", "[2]"),
+        (PATH_EXPR, "a", "[3]"),
+    ] {
+        let expr = parts.next().unwrap();
+        assert_eq!(expr.child_node(kind).unwrap().text(), value);
+        let clause = parts.next().unwrap();
+        assert_eq!(clause.kind(), WITH_CLAUSE);
+        assert_eq!(clause.child_node(SELECT).unwrap().text(), range);
+    }
+    assert!(parts.next().is_none());
+
+    for value in ["make().g()", "f()", "a"] {
+        let source = format!("module m; initial out = {value} with [0:1]; endmodule");
+        let parsed = round_trip(&source);
+        assert!(parsed.render("test.sv").starts_with(&format!(
+            "test.sv:1:{}: error: expected `;`, found `with`",
+            position(&source, "with").1
+        )));
+    }
+}
+
+#[test]
+fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
+    for value in ["f()[0]", "c.m().args[0]"] {
+        let source = format!("module m; initial begin {value}; c.m().t(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a select of a call result cannot be a statement\n",
+                position(&source, "; c.m()").1
+            )
+        );
+        assert_eq!(
+            node(&parsed, ERROR).child_node(SELECT_EXPR).unwrap().text(),
+            value
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "c.m().t();");
+    }
+    ok("module m; initial begin out = f()[0]; c.m().args[0].t(); end endmodule");
+}
+
+#[test]
+fn a_write_through_a_call_requires_a_member_that_can_name_a_variable() {
+    for (target, write) in [
+        ("f()[0]", "= 1"),
+        ("f()[0]", "+= 1"),
+        ("f()[0]", "<= 1"),
+        ("f()[0]", "++"),
+        ("make().g()", "= 1"),
+        ("make().g()[0][1]", "--"),
+        ("bag().unique", "= 1"),
+        ("bag().sum with (item)", "+= 1"),
+        ("{a, f()[0]}", "= 1"),
+        ("{>>{a, make().g()}}", "= 1"),
+    ] {
+        let source =
+            format!("module m; initial begin {target} {write}; next_stmt(); end endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:1:{}: error: a call result is not a variable\n",
+                position(&source, write).1
+            ),
+            "{target} {write}"
+        );
+        assert_eq!(node(&parsed, TASK_ENABLE).text(), "next_stmt();");
+    }
+    for body in [
+        "initial ++f()[0];",
+        "initial out = f()[0]++;",
+        "initial out = --make().g();",
+        "initial out = (f()[0] = 0);",
+        "sequence s; (a, make().g() += 1); endsequence",
+    ] {
+        let parsed = round_trip(&format!("module m; {body} endmodule"));
+        assert!(
+            parsed
+                .render("test.sv")
+                .contains("a call result is not a variable"),
+            "{body}"
+        );
+    }
+    ok(concat!(
+        "module m; initial begin out = f()[0]; make().x[0] = 1; ",
+        "make().g()[0].x[f()]++; out = f()[0] <= 1; ",
+        "{a[f()], make().x} = 0; end endmodule",
+    ));
+}
+
+#[test]
+fn only_builtin_method_keywords_can_name_a_member_after_a_call() {
+    for receiver in ["make()", "obj", "$root.top", "$root.top.make()"] {
+        for member in ["endmodule", "if()", "this", "super", "new()"] {
+            let source = format!("module m; initial out = {receiver}.{member}; endmodule");
+            let parsed = round_trip(&source);
+            let column = position(&source, &format!(".{member}")).1 + 1;
+            assert!(
+                parsed
+                    .render("test.sv")
+                    .starts_with(&format!("test.sv:1:{column}: error: expected a name")),
+                "{source}\n{}",
+                parsed.render("test.sv")
+            );
+        }
+        for method in ["unique", "and", "or", "xor", "sum", r"\if "] {
+            ok(&format!(
+                "module m; initial out = {receiver}.{method}(); endmodule"
+            ));
+        }
+    }
+    let parsed = ok(concat!(
+        r"class C; function int \if (); return 1; endfunction endclass ",
+        r"module m; function C make(); make = new; endfunction int out; initial out = make().\if (); endmodule"
+    ));
+    let member = ast::MemberExpr::cast(node(&parsed, MEMBER_EXPR)).unwrap();
+    assert_eq!(member.name(), Some(r"\if"));
+    assert!(member.args().is_some());
+    ok(concat!(
+        "class A; endclass class B extends A; function new(); super.new(); endfunction endclass ",
+        "module m; B b; initial b = B::new(); endmodule"
+    ));
+}
+
 #[test]
 fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     for (source, keyword, arms) in [

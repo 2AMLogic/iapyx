@@ -283,6 +283,15 @@ node_type!(
     Call = CALL
 );
 node_type!(
+    /// A member of the value of an expression, `make().x`, or a method
+    /// called on it, `u.f(1).g()` (§A.8.1).
+    MemberExpr = MEMBER_EXPR
+);
+node_type!(
+    /// A select of the value of an expression, `f()[3:0]` (§A.8.1).
+    SelectExpr = SELECT_EXPR
+);
+node_type!(
     /// The `( ... )` of a call.
     ArgList = ARG_LIST
 );
@@ -446,6 +455,10 @@ pub enum ExprKind {
     Concat(Concat),
     Replication(Replication),
     Call(Call),
+    /// A member of the value of an expression, or a method called on it.
+    Member(MemberExpr),
+    /// A select of the value of an expression.
+    Select(SelectExpr),
     Paren(ParenExpr),
     MinTypMax(MinTypMax),
     Macro(MacroItem),
@@ -487,6 +500,8 @@ impl ExprKind {
             ExprKind::Concat(node) => node.syntax(),
             ExprKind::Replication(node) => node.syntax(),
             ExprKind::Call(node) => node.syntax(),
+            ExprKind::Member(node) => node.syntax(),
+            ExprKind::Select(node) => node.syntax(),
             ExprKind::Paren(node) => node.syntax(),
             ExprKind::MinTypMax(node) => node.syntax(),
             ExprKind::Macro(node) => node.syntax(),
@@ -542,6 +557,8 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
         CONCAT => ExprKind::Concat(Concat::from_syntax(node)),
         REPLICATION => ExprKind::Replication(Replication::from_syntax(node)),
         CALL => ExprKind::Call(Call::from_syntax(node)),
+        MEMBER_EXPR => ExprKind::Member(MemberExpr::from_syntax(node)),
+        SELECT_EXPR => ExprKind::Select(SelectExpr::from_syntax(node)),
         PAREN_EXPR => ExprKind::Paren(ParenExpr::from_syntax(node)),
         MIN_TYP_MAX => ExprKind::MinTypMax(MinTypMax::from_syntax(node)),
         MACRO_ITEM => ExprKind::Macro(MacroItem::from_syntax(node)),
@@ -2242,6 +2259,36 @@ impl Call {
     }
 }
 
+impl MemberExpr {
+    /// The expression whose value has the member, and on which the method is
+    /// called: the call, or the member or select, written before the `.`.
+    pub fn receiver(&self) -> Option<Expr> {
+        self.0.children().next().and_then(expr_of)
+    }
+
+    /// The name of the member or of the method.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(PATH_NAME)
+    }
+
+    /// The arguments of the method call, when it has a list.
+    pub fn args(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+}
+
+impl SelectExpr {
+    /// The expression whose value is selected.
+    pub fn receiver(&self) -> Option<Expr> {
+        self.0.children().next().and_then(expr_of)
+    }
+
+    /// The `[ ... ]` of the select.
+    pub fn select(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SELECT)
+    }
+}
+
 impl ArgList {
     /// The arguments of the list, empty ones included.
     pub fn args(&self) -> impl Iterator<Item = Arg> + use<> {
@@ -3490,7 +3537,9 @@ impl CastExpr {
     /// The expression cast.
     pub fn expression(&self) -> Option<SyntaxNode> {
         self.0
-            .children()
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != APOSTROPHE)
+            .filter_map(SyntaxElement::into_node)
             .find(|node| matches!(node.kind(), PAREN_EXPR | MIN_TYP_MAX))
     }
 }
@@ -4556,6 +4605,8 @@ impl SequenceRepeat {
 pub enum SequenceMatchItem {
     Assignment(BlockingAssign),
     Call(Call),
+    /// A method called on the result of a call.
+    Member(MemberExpr),
     Prefix(UnaryExpr),
     Postfix(PostfixExpr),
 }
@@ -4566,6 +4617,7 @@ impl SequenceMatchItem {
         match self {
             Self::Assignment(node) => node.syntax(),
             Self::Call(node) => node.syntax(),
+            Self::Member(node) => node.syntax(),
             Self::Prefix(node) => node.syntax(),
             Self::Postfix(node) => node.syntax(),
         }
@@ -4577,6 +4629,7 @@ fn sequence_match_items(node: &SyntaxNode) -> impl Iterator<Item = SequenceMatch
         Some(match child.kind() {
             BLOCKING_ASSIGN => SequenceMatchItem::Assignment(BlockingAssign::from_syntax(child)),
             CALL => SequenceMatchItem::Call(Call::from_syntax(child)),
+            MEMBER_EXPR => SequenceMatchItem::Member(MemberExpr::from_syntax(child)),
             UNARY_EXPR => SequenceMatchItem::Prefix(UnaryExpr::from_syntax(child)),
             POSTFIX_EXPR => SequenceMatchItem::Postfix(PostfixExpr::from_syntax(child)),
             _ => return None,

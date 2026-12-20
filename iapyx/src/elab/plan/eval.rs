@@ -36,9 +36,11 @@
 //! A constant system function is read with the definition the typing layer
 //! gives it (`crate::typing::system`): the mathematical functions, the
 //! array query functions, the conversions between an integer and a real,
-//! `$bits` and `$clog2`, and the bit-vector queries. An integral value
-//! becomes a real by its bits, an `x` or a `z` bit reading 0, as the
-//! references read it.
+//! `$bits` and `$clog2`. An integral value becomes a real by its bits, an
+//! `x` or a `z` bit reading 0, as the references read it. The bit-vector
+//! queries and `$countbits` (IEEE 1800-2017 §20.9) are read by the typing
+//! layer's evaluator itself, through [`Constants::typed_expression`], as a
+//! call of a constant function is.
 //!
 //! The index of a string, `S[i]`, is not read here: the scope has the
 //! typing layer's `Evaluator` read it whole ([`Constants::string_index`]),
@@ -51,6 +53,8 @@
 //! typing layer over the scope ([`Constants::string_method`]), as a call of
 //! a constant function is.
 
+use std::cell::RefCell;
+
 use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{
@@ -60,14 +64,15 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
-use crate::typing::data_type::{ArrayDimension, DataType, Range};
+use crate::typing::data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
+};
 use crate::typing::literal::digits;
 use crate::typing::system::{
-    array_query as query_dimensions, bitstoreal, clog2_of, control_bit, count_matching_bits,
-    is_array_query, math_arguments, math_value, rtoi, rtoi_integral, string_operand, ArrayQuery,
-    BitQuery, Dimension, COUNTBITS_ARGUMENTS,
+    array_query as query_dimensions, bitstoreal, clog2_of, is_array_query, math_arguments,
+    math_value, rtoi, rtoi_integral, ArrayQuery, BitQuery, Dimension,
 };
-use crate::typing::Evaluator;
+use crate::typing::{Binding, Diagnostics, Evaluator, Resolver};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -277,16 +282,15 @@ pub enum ConditionalRead {
     },
 }
 
-/// A concatenation, a replication or the select after one (IEEE 1800-2017
-/// §11.4.12, Annex A.8.1), as the scope reads it through the typing layer:
-/// the value, and whether a two-state type gives the expression, which the
-/// operands of an enclosing operator and a select past its range read (IEEE
-/// 1800-2017 §6.11.2, §11.5.1).
+/// A delegated constant expression's value and the state type of its result.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Concatenated {
+pub struct TypedExpression {
     pub value: Value,
     pub two_state: bool,
 }
+
+/// The result of a concatenation, replication or select (IEEE 1800 §11.4.12).
+pub use TypedExpression as Concatenated;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -296,7 +300,26 @@ pub trait Constants {
     /// or the name a method call writes after its receiver. A name that
     /// names no value gives `None`; the scope reports it, unless the
     /// declaration it names carries its own diagnostic.
-    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant>;
+    fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
+        let mut names = path.child_nodes(PATH_NAME).take_while(|name| {
+            before.is_none_or(|before| name.text_range().start < before.text_range().start)
+        });
+        let name = names.next()?;
+        if names.next().is_some() {
+            self.report(
+                path,
+                "a hierarchical name is not a constant expression".to_owned(),
+            );
+            return None;
+        }
+        self.constant(name.first_token_text()?, path)
+    }
+
+    /// The constant a simple name denotes. Retained for callers that supply
+    /// constants directly, without implementing the typing-layer name reader.
+    fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
+        None
+    }
 
     /// Reads the conditional expression `node`, `c ? a : b`, through the
     /// typing layer's evaluator (IEEE 1364-2005 §5.1.9; IEEE 1800-2017
@@ -332,6 +355,19 @@ pub trait Constants {
         &mut self,
         _node: &SyntaxNode,
     ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        None
+    }
+
+    /// Read a constant expression through the typing evaluator in this scope.
+    /// Concatenations, replications, their selects and bit-vector queries
+    /// share this entry point. An untaken operand is checked without running
+    /// it. A scope without a typing evaluator returns `None`.
+    fn typed_expression(
+        &mut self,
+        _node: &SyntaxNode,
+        _target: Option<&crate::typing::DataType>,
+        _want_value: bool,
+    ) -> Option<TypedExpression> {
         None
     }
 
@@ -414,14 +450,17 @@ pub trait Constants {
     fn concatenated(
         &mut self,
         node: &SyntaxNode,
-        _target: Option<&crate::typing::DataType>,
-        _want_value: bool,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
     ) -> Concatenated {
-        self.unsupported(node, "a concatenation or a replication");
-        Concatenated {
-            value: Value::Error,
-            two_state: false,
-        }
+        self.typed_expression(node, target, want_value)
+            .unwrap_or_else(|| {
+                self.unsupported(node, "a concatenation or a replication");
+                Concatenated {
+                    value: Value::Error,
+                    two_state: false,
+                }
+            })
     }
 
     /// Reports an error at `node`.
@@ -1050,11 +1089,6 @@ fn based(
     Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
-/// The rule a hierarchical name breaks in a constant expression (IEEE
-/// 1800-2017 §6.20.2, §11.2.1).
-const HIERARCHICAL_NAME: &str =
-    "is a hierarchical name: a constant expression reads none (IEEE 1800-2017 §6.20.2, §11.2.1)";
-
 /// The methods of a string a constant expression reads through the typing
 /// layer (IEEE 1800-2017 §6.16.1, §6.16.3 to §6.16.8).
 const STRING_METHODS: [&str; 7] = [
@@ -1078,11 +1112,12 @@ fn joined_name(
     names: &[SyntaxNode],
     call: Option<&iapyx_syntax::ast::Call>,
 ) -> (Value, State) {
-    let receiver = names
-        .first()
-        .and_then(SyntaxNode::first_token_text)
-        .filter(|name| cx.scope.has_value_name(&super::simple_name(name)));
-    if let (Some(_), [_, name]) = (&receiver, names) {
+    if let Some(message) =
+        crate::typing::scope::hierarchical_name_error(node, |name| cx.scope.has_value_name(name))
+    {
+        return (invalid(cx.scope, node, &message), State::FOUR_STATE);
+    }
+    if let [_, name] = names {
         let method = name
             .first_token_text()
             .map(crate::typing::scope::identifier_key)
@@ -1144,15 +1179,17 @@ fn joined_name(
     }
 
     let text: String = node.text().split_whitespace().collect();
-    let value = if receiver.is_some() {
+    let value = if names
+        .first()
+        .and_then(SyntaxNode::first_token_text)
+        .is_some_and(|name| cx.scope.has_value_name(&super::simple_name(name)))
+    {
         let member = if call.is_some() {
             "a method call"
         } else {
             "a member select of a constant"
         };
         unsupported(cx.scope, node, &format!("{member} (`{text}`)"))
-    } else if node.children_with_tokens().any(|child| child.kind() == DOT) {
-        invalid(cx.scope, node, &format!("`{text}` {HIERARCHICAL_NAME}"))
     } else {
         unsupported(
             cx.scope,
@@ -2150,184 +2187,6 @@ fn string_constant(mut bytes: Vec<u8>) -> Value {
     Value::Int(bits, Sign::Unsigned)
 }
 
-/// An elaborated array has fixed bounds, and its converted elements
-/// preserve their declared type. It is a bit-stream value only when every
-/// element (including those of nested arrays) is integral.
-fn is_fixed_bit_stream(value: &Value) -> bool {
-    match value {
-        Value::Int(..) => true,
-        Value::Array { elements, .. } => elements.iter().all(is_fixed_bit_stream),
-        _ => false,
-    }
-}
-
-fn bit_query(
-    cx: &mut Preparation<'_, impl Constants>,
-    call: &iapyx_syntax::ast::Call,
-    name: &str,
-    query: BitQuery,
-) -> Value {
-    let argument = call.args().and_then(|list| {
-        // A comma also counts when one of its arguments is omitted.
-        if list
-            .syntax()
-            .children_with_tokens()
-            .any(|item| item.kind() == COMMA)
-        {
-            return None;
-        }
-        list.args().next()
-    });
-    let Some(argument) = argument else {
-        return invalid(
-            cx.scope,
-            call.syntax(),
-            &format!("`{name}` takes one argument"),
-        );
-    };
-    if argument.name().is_some() {
-        return unsupported(
-            cx.scope,
-            argument.syntax(),
-            &format!("a named argument to `{name}`"),
-        );
-    }
-    let expression = argument.expr();
-    let (at, value) = match &expression {
-        Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
-        Some(Expr::Str(token)) => (
-            argument.syntax(),
-            Value::Int(
-                packed_string(&read_string(cx.scope, argument.syntax(), token)),
-                Sign::Unsigned,
-            ),
-        ),
-        _ => {
-            return invalid(
-                cx.scope,
-                argument.syntax(),
-                &format!("`{name}` requires a bit-stream expression"),
-            )
-        }
-    };
-    match value {
-        Value::Int(bits, _) => {
-            let (bits, sign) = query.evaluate(&bits);
-            Value::Int(bits, sign)
-        }
-        Value::Error => Value::Error,
-        Value::Array { .. } if is_fixed_bit_stream(&value) => {
-            unsupported(cx.scope, at, &format!("`{name}` of an unpacked value"))
-        }
-        // A string operand is an error of the design at the operand, as the
-        // typing evaluator reports it.
-        Value::Str(_) => invalid(cx.scope, at, &string_operand(name.trim_start_matches('$'))),
-        Value::Real(_) | Value::Type(_) | Value::Array { .. } => invalid(
-            cx.scope,
-            at,
-            &format!("`{name}` requires a bit-stream expression"),
-        ),
-    }
-}
-
-/// `$countbits(V, '0, '1, ...)`: the number of bits of `V` whose value is
-/// one of the control bits, an `int` (IEEE 1800-2017 §20.9). The value is
-/// read as [`bit_query`] reads it, and each control by its least
-/// significant bit.
-fn count_bits(cx: &mut Preparation<'_, impl Constants>, call: &iapyx_syntax::ast::Call) -> Value {
-    const CONTROL: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
-    let Some(list) = call.args() else {
-        return invalid(cx.scope, call.syntax(), COUNTBITS_ARGUMENTS);
-    };
-    let arguments: Vec<_> = list.args().collect();
-    let Some((value, controls)) = arguments.split_first() else {
-        return invalid(cx.scope, call.syntax(), COUNTBITS_ARGUMENTS);
-    };
-    if controls.is_empty() {
-        return invalid(cx.scope, call.syntax(), COUNTBITS_ARGUMENTS);
-    }
-    // The comma of `(V, '1,)` is an omitted argument the list holds as a
-    // token alone.
-    if list.has_trailing_comma() || arguments.iter().any(iapyx_syntax::ast::Arg::is_empty) {
-        return invalid(
-            cx.scope,
-            call.syntax(),
-            "`$countbits` takes no empty argument",
-        );
-    }
-    for argument in &arguments {
-        if argument.name().is_some() {
-            return unsupported(
-                cx.scope,
-                argument.syntax(),
-                "a named argument to `$countbits`",
-            );
-        }
-    }
-    let expression = value.expr();
-    let (at, value) = match &expression {
-        Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
-        Some(Expr::Str(token)) => (
-            value.syntax(),
-            Value::Int(
-                packed_string(&read_string(cx.scope, value.syntax(), token)),
-                Sign::Unsigned,
-            ),
-        ),
-        _ => {
-            return invalid(
-                cx.scope,
-                value.syntax(),
-                "`$countbits` requires a bit-stream expression",
-            )
-        }
-    };
-    let bits = match value {
-        Value::Int(bits, _) => bits,
-        Value::Error => return Value::Error,
-        Value::Array { .. } if is_fixed_bit_stream(&value) => {
-            return unsupported(cx.scope, at, "`$countbits` of an unpacked value");
-        }
-        Value::Str(_) => return invalid(cx.scope, at, &string_operand("countbits")),
-        Value::Real(_) | Value::Type(_) | Value::Array { .. } => {
-            return invalid(
-                cx.scope,
-                at,
-                "`$countbits` requires a bit-stream expression",
-            );
-        }
-    };
-    let mut wanted = Vec::with_capacity(controls.len());
-    for control in controls {
-        // A string literal is a packed constant, read by its low bit
-        // whether or not it is parenthesized.
-        let expression = control.expr();
-        let (at, value) = match &expression {
-            Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
-            Some(Expr::Str(token)) => (
-                control.syntax(),
-                Value::Int(
-                    packed_string(&read_string(cx.scope, control.syntax(), token)),
-                    Sign::Unsigned,
-                ),
-            ),
-            _ => return invalid(cx.scope, control.syntax(), CONTROL),
-        };
-        match value {
-            Value::Int(bits, _) => match control_bit(&bits) {
-                Some(bit) => wanted.push(bit),
-                None => return invalid(cx.scope, at, CONTROL),
-            },
-            Value::Error => return Value::Error,
-            _ => return invalid(cx.scope, at, CONTROL),
-        }
-    }
-    Value::Int(
-        Vec4::from_u64(32, u64::from(count_matching_bits(&bits, &wanted))),
-        Sign::Signed,
-    )
-}
-
 /// `$signed(x)` and `$unsigned(x)`: the bits of `x`, read at the width of
 /// `x` and with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
 /// §11.7). A string literal is the unsigned constant it stands for (IEEE
@@ -2494,6 +2353,133 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     (value.clone(), State::of_type(two_state, &value))
 }
 
+/// Adapt the public constant evaluator's standalone scopes to the typing
+/// evaluator. Full elaboration scopes supply `typed_expression` directly.
+struct ConstantResolver<'a, C> {
+    scope: RefCell<&'a mut C>,
+    expression: &'a SyntaxNode,
+}
+
+impl<C: Constants> Resolver for ConstantResolver<'_, C> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let [name] = path else { return None };
+        let node = self.expression.descendants().find(|node| {
+            node.kind() == PATH_EXPR
+                && node
+                    .child_nodes(PATH_NAME)
+                    .next()
+                    .is_some_and(|part| part.first_token_text() == Some(*name))
+        })?;
+        let before = node
+            .child_node(SELECT)
+            .or_else(|| node.child_nodes(PATH_NAME).nth(1));
+        let mut scope = self.scope.borrow_mut();
+        if let Some(Value::Type(ty)) = scope.lookup(name) {
+            return Some(Binding::Type(super::data_type(&ty)));
+        }
+        let constant = scope.name(&node, before.as_ref())?;
+        if let Value::Type(ty) = &constant.value {
+            return Some(Binding::Type(super::data_type(ty)));
+        }
+        let dimensions = if constant.dimensions.ranges.is_empty() {
+            constant.range.as_slice()
+        } else {
+            constant.dimensions.ranges.as_slice()
+        };
+        let ty = constant_type(
+            &constant.value,
+            dimensions,
+            constant.dimensions.unpacked,
+            constant.two_state,
+        )?;
+        Some(Binding::constant(
+            ty,
+            super::hierarchy::const_fn::typed_value(&constant.value)?,
+        ))
+    }
+}
+
+fn constant_type(
+    value: &Value,
+    dimensions: &[(i128, i128)],
+    unpacked: usize,
+    two_state: bool,
+) -> Option<DataType> {
+    Some(match value {
+        Value::Int(bits, sign) => {
+            if dimensions.is_empty() {
+                DataType::vector_of(bits.width(), *sign, two_state)
+            } else {
+                DataType::Vector(VectorType {
+                    element: if two_state {
+                        ElementType::Bit
+                    } else {
+                        ElementType::Logic
+                    },
+                    sign: *sign,
+                    dims: dimensions
+                        .iter()
+                        .map(|&(left, right)| Range::new(left, right))
+                        .collect(),
+                })
+            }
+        }
+        Value::Real(_) => DataType::real(),
+        Value::Str(_) => DataType::String,
+        Value::Array {
+            left,
+            right,
+            elements,
+        } => {
+            let nested = if unpacked > 0 {
+                dimensions.get(1..)?
+            } else {
+                dimensions
+            };
+            DataType::Array(ArrayType {
+                element: Box::new(constant_type(
+                    elements.first()?,
+                    nested,
+                    unpacked.saturating_sub(1),
+                    two_state,
+                )?),
+                dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
+            })
+        }
+        Value::Error | Value::Type(_) => return None,
+    })
+}
+
+fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
+    let mut diagnostics = Diagnostics::new();
+    let value = {
+        let resolver = ConstantResolver {
+            scope: RefCell::new(scope),
+            expression: node,
+        };
+        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        let has_value_name = |name: &str| resolver.scope.borrow().has_value_name(name);
+        evaluator.has_value_name = Some(&has_value_name);
+        if want {
+            let value = evaluator.evaluate(node, None);
+            value.filter(|_| evaluator.check_constant_expression(node))
+        } else {
+            crate::typing::Value::initial(&evaluator.type_of_untaken(node).ty)
+        }
+    };
+    for diagnostic in diagnostics
+        .errors()
+        .iter()
+        .chain(diagnostics.unsupported_constructs())
+    {
+        scope.report_range(diagnostic.range, diagnostic.message.clone());
+    }
+    match value {
+        Some(crate::typing::Value::Int(bits, sign)) => Value::Int(bits, sign),
+        _ => Value::Error,
+    }
+}
+
 /// A call of a system function in a constant expression: `$bits`, `$clog2`
 /// (IEEE 1800-2017 §20.6, §20.8), the bit-vector queries (§20.9), the
 /// mathematical functions (§20.8), the array query functions (§20.7) and
@@ -2506,16 +2492,20 @@ fn system_call(
     callee: &iapyx_syntax::ast::PathExpr,
     name: &str,
 ) -> Value {
-    let query = name.strip_prefix('$').and_then(BitQuery::from_name);
-    if query.is_some() || name == "$countbits" {
-        if let Err(diagnostic) = BitQuery::validate_call(callee, Some(call), name) {
-            cx.scope.report_range(diagnostic.range, diagnostic.message);
-            return Value::Error;
-        }
-        return match query {
-            Some(query) => bit_query(cx, call, name, query),
-            None => count_bits(cx, call),
-        };
+    // The bit-vector queries and `$countbits` are read by the typing
+    // layer's evaluator, which checks the call too (IEEE 1800-2017 §20.9,
+    // Annex A.8.2).
+    if name
+        .strip_prefix('$')
+        .and_then(BitQuery::from_name)
+        .is_some()
+        || name == "$countbits"
+    {
+        return cx
+            .scope
+            .typed_expression(call.syntax(), None, cx.want_value)
+            .map(|read| read.value)
+            .unwrap_or_else(|| read_bit_query(cx.scope, node, cx.want_value));
     }
     let bare = &name[1..];
     let math = math_arguments(bare);

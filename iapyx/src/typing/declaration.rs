@@ -165,6 +165,49 @@ impl Evaluator<'_> {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
+        // The casting type may itself be a constant expression. A path
+        // that names a type still takes the ordinary named-type path.
+        let before: Vec<_> = node
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
+            .filter(|element| !element.is_trivia())
+            .collect();
+        if let [SyntaxElement::Node(size)] = before.as_slice() {
+            let is_size = ast::is_expr(size)
+                && size.kind() != SyntaxKind::TYPE_EXPR
+                && (size.kind() != SyntaxKind::PATH_EXPR || {
+                    let names = path_of(size);
+                    let names: Vec<_> = names.iter().map(String::as_str).collect();
+                    matches!(self.scope.lookup_type(&names), Some(Binding::Value { .. }))
+                });
+            if is_size {
+                let width = match self.index(size) {
+                    Index::Known { number, .. }
+                        if number > 0
+                            && number <= i128::from(crate::typing::literal::MAX_WIDTH) =>
+                    {
+                        number as u32
+                    }
+                    Index::Broken => return (DataType::Error, None),
+                    _ => {
+                        return (
+                            self.error(
+                                size.text_range(),
+                                "the size of a cast shall be a positive constant",
+                            )
+                            .ty,
+                            None,
+                        )
+                    }
+                };
+                let sign = if operand.is_real() {
+                    Sign::Signed
+                } else {
+                    operand.sign().unwrap_or_default()
+                };
+                return (DataType::vector(width, sign), None);
+            }
+        }
         let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
         if !started || const_cast {
             return (operand.clone(), None);
