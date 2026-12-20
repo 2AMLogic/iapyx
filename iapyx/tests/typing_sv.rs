@@ -1199,6 +1199,68 @@ fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
     assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
 }
 
+/// An input of a constant function is a variable in the size of a size
+/// cast, whatever value the call supplied (IEEE 1800-2017 §6.24.1,
+/// §11.2.1): `n'(8'hAB)` and `(n + 1)'(8'hAB)` report the input alone and
+/// give no value, as a formal does in the key of an assignment pattern, and
+/// so do a local of the function and a formal read by a nested call, which
+/// Icarus Verilog 13.0 and Verilator 5.050 refuse the same way. What the
+/// function reads as a constant elsewhere, it reads as a size: a module
+/// localparam, a localparam of its own, the type `$bits` sizes and a nested
+/// call of constant arguments; and a formal stays legal as the operand of a
+/// size cast (`tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`).
+#[test]
+fn a_function_input_is_no_size_of_a_size_cast() {
+    let decls = "localparam int N = 4, M = 3; \
+         function automatic int step(input int x); return x + 1; endfunction \
+         function automatic int size(input int n); return n'(8'hAB); endfunction \
+         function automatic int sum(input int n); return (n + 1)'(8'hAB); endfunction \
+         function automatic int from_local(input int n); int w = 4; return w'(8'hAB); endfunction \
+         function automatic int nested(input int n); return step(n)'(8'hAB); endfunction \
+         function automatic int by_name(); return N'(8'hAB); endfunction \
+         function automatic int by_sum(); return (M + 1)'(8'hAB); endfunction \
+         function automatic int by_localparam(); localparam int P = 4; return P'(8'hAB); endfunction \
+         function automatic int by_bits(input int n); return $bits(n)'(8'hAB); endfunction \
+         function automatic int by_call(); return step(3)'(8'hAB); endfunction \
+         function automatic int operand(input int n); return 4'(n); endfunction";
+    let scope = scope_of_sv(decls);
+    let source = format!("module m;\n{decls}\nendmodule\n");
+    for (call, name) in [
+        ("size(4)", "n"),
+        ("sum(3)", "n"),
+        ("from_local(4)", "w"),
+        ("nested(3)", "n"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+            "{call}"
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{call}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].message,
+            format!(
+                "`{name}` is a variable: a constant expression may only read parameters, \
+                 localparams, specparams, genvars and the members of enums"
+            ),
+            "{call}"
+        );
+        let (start, end) = errors[0].range.as_usize();
+        assert_eq!(&source[start..end], name, "{call}");
+    }
+    for (call, value) in [
+        ("by_name()", 11),
+        ("by_sum()", 11),
+        ("by_localparam()", 11),
+        ("by_bits(4)", 171),
+        ("by_call()", 11),
+        ("operand(8'hAB)", -5),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(value), "{call}");
+    }
+}
+
 /// A size cast of a real rounds the real to the nearest integer, away from
 /// zero at a half, and writes that integer in two's complement in the
 /// cast's width (IEEE 1364-2005 §4.8.2, §5.4.1; IEEE 1800-2017 §6.24.1),

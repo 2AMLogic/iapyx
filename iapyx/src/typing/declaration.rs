@@ -165,8 +165,12 @@ impl Evaluator<'_> {
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
-        // The casting type may itself be a constant expression. A path
-        // that names a type still takes the ordinary named-type path.
+        // The casting type may itself be a constant expression (IEEE
+        // 1800-2017 §6.24.1). A path that names a type still takes the
+        // ordinary named-type path. The size is read among the
+        // declaration-time constants of the scope, as a replication count
+        // is: an input of a constant function is a variable in it, whatever
+        // value the call supplied.
         let before: Vec<_> = node
             .children_with_tokens()
             .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE)
@@ -181,7 +185,7 @@ impl Evaluator<'_> {
                     matches!(self.scope.lookup_type(&names), Some(Binding::Value { .. }))
                 });
             if is_size {
-                let width = match self.index(size) {
+                let width = match self.in_constant_scope().index(size) {
                     Index::Known { number, .. }
                         if number > 0
                             && number <= i128::from(crate::typing::literal::MAX_WIDTH) =>
