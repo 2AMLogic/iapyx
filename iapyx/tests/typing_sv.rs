@@ -19223,6 +19223,18 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
     r = a.first(k);
     return r * 10 + int'(k);
   endfunction
+  function automatic int wide_signed_keys();
+    int a[logic signed [255:0]]; logic signed [255:0] k; int r;
+    a[256'd1 << 200] = 3; a[-1] = 1; a[0] = 2;
+    if (!a.first(k)) return -1;
+    r = a[k];
+    if (!a.next(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.last(k)) return -1;
+    r = r * 10 + a[k];
+    if (!a.prev(k)) return -1;
+    return r * 10 + a[k];
+  endfunction
   function automatic int unknown_from();
     int a[integer]; integer k = 'x; int r;
     a[1] = 1; a[5] = 5;
@@ -19263,6 +19275,12 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
   function automatic int fe_ints();
     int a[int]; int n = 0;
     a[30] = 3; a[3] = 1; a[100] = 2;
+    foreach (a[i]) n = n * 10 + a[i];
+    return n;
+  endfunction
+  function automatic int fe_unsigned_128();
+    int a[logic [127:0]]; int n = 0;
+    a[128'd1 << 127] = 3; a[1] = 2; a[0] = 1;
     foreach (a[i]) n = n * 10 + a[i];
     return n;
   endfunction
@@ -19361,6 +19379,7 @@ fn first_last_next_and_prev_find_the_keys_of_an_associative_array() {
         ("element()", 1_111_511),
         ("element_argument()", 1_111_210),
         ("wider()", 15),
+        ("wide_signed_keys()", 1232),
         ("unknown_from()", 0),
         ("through_call()", 11),
         ("walked()", 331),
@@ -19398,6 +19417,7 @@ fn foreach_over_an_associative_array_takes_its_keys_in_order() {
     for (text, expected) in [
         ("fe_strings()", 1_231_113),
         ("fe_ints()", 132),
+        ("fe_unsigned_128()", 123),
         ("fe_assigned()", 1_234),
         ("fe_deleted()", 11_223_044),
         ("fe_break()", 12_134),

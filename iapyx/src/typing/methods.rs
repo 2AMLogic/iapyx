@@ -1340,15 +1340,21 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
 /// values by their size, read with the signedness of their index type. A
 /// key that is not known orders after every other.
 pub(crate) fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
     match (earlier, later) {
-        (Value::Str(x), Value::Str(y)) => x.cmp(y),
-        _ => match (earlier.to_i128(), later.to_i128()) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
+        (Value::Str(x), Value::Str(y)) => return x.cmp(y),
+        // Stored keys and iterator arguments both have the declared index width and sign.
+        (Value::Int(x, sign), Value::Int(y, _)) => match x.lt(y, *sign) {
+            Bit::One => return Ordering::Less,
+            Bit::Zero if x == y => return Ordering::Equal,
+            Bit::Zero => return Ordering::Greater,
+            Bit::X | Bit::Z => {}
         },
+        _ => {}
     }
+    let known_integer = |key: &Value| key.bits().is_some_and(Vec4::is_two_state);
+    known_integer(later).cmp(&known_integer(earlier))
 }
 
 /// The keys of the entries of an associative array in the order of its
