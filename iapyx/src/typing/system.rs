@@ -1211,6 +1211,14 @@ impl Evaluator<'_> {
             ArrayQuery::Value(value) => int(value),
             // A legal runtime size query has type int even without a value.
             ArrayQuery::NotConstant if !want && runtime_length => {
+                // The selected bound needs the argument's runtime length, so
+                // a skipped read of it is a value read (§11.4.11).
+                if let Some(reads) = &self.skipped_reads {
+                    reads
+                        .borrow_mut()
+                        .string_query_args
+                        .push(arg.syntax().clone());
+                }
                 Evaluated::new(DataType::int(), None)
             }
             // Legal at run time: an optional constant fold may fall back.

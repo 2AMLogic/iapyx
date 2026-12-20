@@ -1631,12 +1631,31 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
             self.conditionals.borrow_mut().insert(key, value.clone());
             return value;
         }
+        // A conditional reads its own arms (§11.4.11), so a cast there is typed
+        // by the conditional's read, not delegated again.
+        let in_conditional = || {
+            let range = node.text_range();
+            std::iter::once(self.expression.clone())
+                .chain(self.expression.descendants())
+                .any(|conditional| {
+                    conditional.kind() == CONDITIONAL_EXPR
+                        && conditional.text_range().start <= range.start
+                        && range.end <= conditional.text_range().end
+                        && conditional.text_range() != range
+                })
+        };
         match node.kind() {
             CONCAT | REPLICATION => (),
+            CAST_EXPR if !in_conditional() => (),
+            CAST_EXPR => return None,
             CALL => {
                 let callee = iapyx_syntax::ast::Call::from_syntax(node.clone()).callee()?;
                 let bare = callee.name()?.strip_prefix('$')?;
-                if !callee.is_system() || !(is_numeric_call(bare) || is_query_call(bare)) {
+                if !callee.is_system()
+                    || !(is_numeric_call(bare)
+                        || is_query_call(bare)
+                        || (matches!(bare, "signed" | "unsigned") && !in_conditional()))
+                {
                     return None;
                 }
             }
@@ -1747,6 +1766,24 @@ fn has_operand_callback(node: &SyntaxNode, preparing: bool) -> bool {
 }
 
 /// A simple function name whose value a standalone caller supplies.
+/// A cast or signing function is the caller's cast context: the caller's
+/// hook reads it, user calls inside it included.
+fn is_cast_context(node: &SyntaxNode) -> bool {
+    match node.kind() {
+        CAST_EXPR => true,
+        CALL => ast::Call::from_syntax(node.clone())
+            .callee()
+            .is_some_and(|callee| {
+                callee.is_system()
+                    && matches!(
+                        callee.name().and_then(|name| name.strip_prefix('$')),
+                        Some("signed" | "unsigned")
+                    )
+            }),
+        _ => false,
+    }
+}
+
 fn callback_name(call: &ast::Call) -> Option<String> {
     let callee = call.callee()?;
     if callee.is_system() || callee.segments().count() != 1 {
@@ -1864,10 +1901,11 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
         let operator = matches!(self.expression.kind(), UNARY_EXPR | BINARY_EXPR);
         (node != self.expression
             && has_operand_callback(node, operator)
-            && !std::iter::once(node.clone())
-                .chain(node.descendants())
-                .filter_map(ast::Call::cast)
-                .any(|call| callback_name(&call).is_some()))
+            && (is_cast_context(node)
+                || !std::iter::once(node.clone())
+                    .chain(node.descendants())
+                    .filter_map(ast::Call::cast)
+                    .any(|call| callback_name(&call).is_some())))
         .then(|| self.prepare_operand(node, want))
     }
 }

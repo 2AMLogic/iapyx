@@ -21517,6 +21517,111 @@ fn skipped_calls_check_their_default_arguments() {
     }
 }
 
+/// A skipped array query whose selected bound needs a runtime length is a
+/// value read of a variable, so it builds no generate instance; one whose
+/// answer is independent of the length does not read it (§11.4.11, §20.7).
+#[test]
+fn a_skipped_array_query_of_a_runtime_length_reads_the_variable() {
+    for (decl, query) in [
+        ("string s;", "$size(s)"),
+        ("string s;", "$left(s)"),
+        ("string s;", "$high(s)"),
+        ("int q[$];", "$size(q)"),
+        ("int a[];", "$high(a)"),
+    ] {
+        for (left, operator) in [("0", "&&"), ("1", "||"), ("0", "->")] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule module top; {decl} \
+                 localparam A = {left} {operator} {query}; \
+                 if (A == {}) begin : g leaf u(); end endmodule",
+                u8::from(operator != "&&" || left != "0")
+            ));
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains("is a variable")),
+                "{left} {operator} {query}: {}",
+                found.render()
+            );
+            assert!(
+                found.design.find("top.g.u").is_none(),
+                "{left} {operator} {query}"
+            );
+        }
+    }
+    let found = systemverilog(
+        "module leaf; endmodule module top; string s; localparam A = 0 && $low(s); \
+         if (A == 0) begin : g leaf u(); end endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.find("top.g.u").is_some());
+}
+
+/// A cast or signing function under a logical operator reaches the standalone
+/// caller's typing hook, whether the operand is reached or skipped.
+#[test]
+fn standalone_logical_operators_keep_the_callers_casts_with_calls() {
+    use iapyx::elab::eval::{eval, Constants, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value as Typed};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    struct Scope(MapScope);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn typed_expression(
+            &mut self,
+            node: &SyntaxNode,
+            target: Option<&DataType>,
+            want_value: bool,
+        ) -> Option<TypedExpression> {
+            let mut diagnostics = Diagnostics::new();
+            let mut evaluator = Evaluator::new(&self.0, &mut diagnostics);
+            let ty = evaluator.type_of(node);
+            let value = if want_value {
+                evaluator.evaluate(node, target)
+            } else {
+                Some(Typed::Int(Vec4::zero(ty.bit_width()?), ty.sign()?))
+            };
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            let Typed::Int(bits, sign) = value? else {
+                panic!("unexpected operand");
+            };
+            Some(TypedExpression {
+                value: Value::Int(bits, sign),
+                two_state: ty.is_two_state(),
+            })
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    let logical = |bit| Value::Int(Vec4::from_u128(1, bit), iapyx_value::Sign::Unsigned);
+    let mut scope = Scope(typing::scope_of_sv(
+        "function automatic int f(); return 7; endfunction",
+    ));
+    for (expression, expected) in [
+        ("int'(f())", Value::int32(7)),
+        ("-int'(f())", Value::int32(-7)),
+        ("1 && int'(f())", logical(1)),
+        ("0 || int'(f())", logical(1)),
+        ("0 && int'(f())", logical(0)),
+        ("1 && $signed(f())", logical(1)),
+    ] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
 /// An operand read by a standalone caller's typing hook sees that caller's
 /// declarations both on its own and under a unary or binary operator.
 #[test]
