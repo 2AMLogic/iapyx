@@ -260,8 +260,16 @@ pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
+/// Operations a standalone elaboration scope provides without a function
+/// declaration or a typed binding for the operand of `$bits`.
+pub(crate) trait ConstantOperands {
+    fn call(&self, call: &ast::Call, name: &str, want: bool) -> Evaluated;
+    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>>;
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
+    pub(crate) constant_operands: Option<&'a dyn ConstantOperands>,
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
@@ -304,6 +312,7 @@ impl<'a> Evaluator<'a> {
         options: Options,
     ) -> Self {
         Self {
+            constant_operands: None,
             scope,
             constant_scope: scope,
             probing_constant: false,
@@ -460,6 +469,7 @@ impl<'a> Evaluator<'a> {
     /// of a constant function, above the scope the function was called in.
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
+            constant_operands: self.constant_operands,
             scope,
             constant_scope: scope,
             probing_constant: false,

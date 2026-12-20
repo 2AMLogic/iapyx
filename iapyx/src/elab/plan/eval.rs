@@ -72,7 +72,8 @@ use crate::typing::system::{
     math_arguments, ArrayQuery, BitQuery, Dimension,
 };
 use crate::typing::{
-    Binding, Diagnostics, Evaluated, EvaluationContext, Evaluator, Resolver, Value as Typed, SELF,
+    Binding, ConstantOperands, Diagnostics, Evaluated, EvaluationContext, Evaluator, Resolver,
+    Value as Typed, SELF,
 };
 
 /// The constant a name denotes in a scope, with what a select of it reads
@@ -345,6 +346,7 @@ pub trait Constants {
                 expression: node,
             };
             let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+            evaluator.constant_operands = Some(&resolver);
             match read {
                 ConditionalRead::Type { check_calls: true } => evaluator.type_of_untaken(node),
                 ConditionalRead::Type { check_calls: false } => evaluator.eval(node, SELF, false),
@@ -2005,6 +2007,9 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         operand: operand_two_state,
         known: true,
     };
+    if ty == DataType::Error {
+        return (Prepared::Value(Value::Error), state);
+    }
     if !cx.want_value {
         // Shape-only operands, including those nested in an array query,
         // need the type's dimensions without running either branch.
@@ -2498,6 +2503,36 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
+}
+
+impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
+    fn call(&self, call: &iapyx_syntax::ast::Call, name: &str, want: bool) -> Evaluated {
+        let mut scope = self.scope.borrow_mut();
+        let called = if want {
+            scope.constant_function(call.syntax(), call, name)
+        } else {
+            scope.constant_function_type(call.syntax(), call, name)
+        };
+        let dimensions = called.dimensions.unwrap_or_default();
+        let Some(ty) = constant_type(
+            &called.value,
+            &dimensions.ranges,
+            dimensions.unpacked,
+            called.two_state.unwrap_or(false),
+        ) else {
+            return Evaluated::error();
+        };
+        let value = if want {
+            super::hierarchy::const_fn::typed_value(&called.value)
+        } else {
+            None
+        };
+        Evaluated::new(ty, value)
+    }
+
+    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        self.scope.borrow_mut().operand_bits(operand)
+    }
 }
 
 impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {

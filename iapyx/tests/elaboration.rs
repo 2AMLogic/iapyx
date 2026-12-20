@@ -11026,6 +11026,93 @@ fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
     );
 }
 
+/// A caller can supply the return shape of a skipped call without running
+/// its body (§11.4.11), and the width of a value that only `$bits` may read.
+#[test]
+fn conditionals_use_the_callers_constant_functions_and_operand_widths() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, Diagnostic, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope {
+        type_read: bool,
+        reports: Vec<(TextRange, String)>,
+        runs: usize,
+    }
+
+    fn result(value: i128) -> Called {
+        Called {
+            value: Value::int32(value),
+            two_state: Some(true),
+            dimensions: None,
+        }
+    }
+
+    impl Constants for Scope {
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.runs += 1;
+            result(7)
+        }
+
+        fn constant_function_type(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.type_read = true;
+            result(0)
+        }
+
+        fn operand_bits(&mut self, operand: &SyntaxNode) -> Option<Result<u32, Diagnostic>> {
+            match operand.text() {
+                "v" => Some(Ok(13)),
+                "bad" => Some(Err(Diagnostic::error(
+                    operand.text_range(),
+                    "width unavailable",
+                ))),
+                _ => None,
+            }
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "v"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.reports.push((range, message));
+        }
+    }
+
+    for (expr, expected, runs, type_read) in [
+        ("f()", 7, 1, false),
+        ("1 ? f() : 0", 7, 1, true),
+        ("0 ? f() : 5", 5, 0, true),
+        ("$bits(v)", 13, 0, false),
+        ("1 ? $bits(v) : 0", 13, 0, false),
+        ("0 ? 0 : $bits(f())", 32, 0, true),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expr)),
+            Value::int32(expected),
+            "{expr}"
+        );
+        assert_eq!(scope.runs, runs, "{expr}");
+        assert_eq!(scope.type_read, type_read, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    for expr in ["$bits(bad)", "1 ? $bits(bad) : 0", "0 ? $bits(bad) : 5"] {
+        let mut scope = Scope::default();
+        let node = typing::expr_sv(expr);
+        assert_eq!(eval(&mut scope, &node), Value::Error, "{expr}");
+        let [(range, message)] = scope.reports.as_slice() else {
+            panic!("{expr}: {:?}", scope.reports);
+        };
+        assert_eq!(node.text_at(*range), "bad");
+        assert_eq!(message, "width unavailable");
+    }
+}
+
 /// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8)
 /// and `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005
 /// §17.4; IEEE 1800-2017 §20.4) are read where a constant expression
@@ -11682,6 +11769,62 @@ fn array_queries_of_a_string_parameter_agree_across_contexts() {
     };
     assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
     assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+/// A string constant supplies a packed byte range (§2.6.1 of IEEE 1364-2005)
+/// in a selected arm just as it does in a bare query.
+#[test]
+fn conditionals_keep_the_packed_dimensions_of_string_values() {
+    let mut source = String::from(
+        r#"module top;
+           localparam string S = "abc", E = "";
+           localparam string T[0:1] = '{"a", "abcd"};
+           function automatic int recurse(input int n);
+             if (n == 0) return 1;
+             return recurse(n - 1);
+           endfunction
+           localparam int SKIPPED = 1 ? 42 : $size(recurse(100) ? S : E);
+           localparam int RANK = 1 ? $dimensions(recurse(100) ? S : E) : 0;
+        "#,
+    );
+    let cases = [
+        ("$size(S)", 24),
+        ("$left(S)", 23),
+        ("$high(S)", 23),
+        ("$right(S)", 0),
+        ("$low(S)", 0),
+        ("$increment(S)", 1),
+        ("$dimensions(S)", 1),
+        ("$unpacked_dimensions(S)", 0),
+        ("$size(E, 1)", 8),
+        ("$size(T[1])", 32),
+        ("$size(T, 2)", 8),
+        ("$dimensions(T)", 2),
+        ("$unpacked_dimensions(T)", 1),
+    ];
+    for (index, (query, _)) in cases.iter().enumerate() {
+        source.push_str(&format!(
+            "localparam int B{index} = {query}, L{index} = 1 ? {query} : 0, R{index} = 0 ? 0 : {query};\n"
+        ));
+    }
+    source.push_str("endmodule");
+    let found = systemverilog(&source);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "SKIPPED"),
+        Some(Const::int(42, 32, true))
+    );
+    assert_eq!(top_parameter(&found, "RANK"), Some(Const::int(1, 32, true)));
+    for (index, (query, expected)) in cases.iter().enumerate() {
+        for prefix in ["B", "L", "R"] {
+            let name = format!("{prefix}{index}");
+            assert_eq!(
+                top_parameter(&found, &name),
+                Some(Const::int(*expected, 32, true)),
+                "{name}: {query}"
+            );
+        }
+    }
 }
 
 /// The declared bounds of a name survive its parentheses, and an element
