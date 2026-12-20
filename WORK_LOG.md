@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #74**: chore: add release workflow, changelog and version agreement check
+- **PR #537**: refactor(elab): read math functions and conversions through typing
+- **PR #563**: fix(names): walk long expressions without one stack frame per level
+- **PR #561**: fix(names): report a member read after a type or class name
+- **PR #557**: feat: read a pop of a queue as an operand of a larger expression in constant functions
+- **Issue #71** (closed): [Epic #2] Release workflow and changelog for the first functional crate version
+- **Issue #524** (closed): Retire the elaborator evaluator: math functions and conversions (#481)
+- **Issue #553** (closed): names: resolving a long binary chain overflows the stack
 - **PR #556**: fix(typing): report a hierarchical name the evaluator reaches as one
 - **Issue #550** (closed): Typing evaluator misreports a hierarchical name in a constant expression and leaks its `error` placeholder
 
