@@ -163,6 +163,15 @@ enum ConcatContext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PathStart {
+    Name,
+    /// A `$unit::` statement target or task name takes ordinary call arguments.
+    UnitScope,
+    /// An expression starting with a system identifier uses system call arguments.
+    SystemExpr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExprContext {
     Normal,
     /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
@@ -461,6 +470,8 @@ impl<'s> Parser<'s> {
             {
                 true
             }
+            // A declaration whose type is named in `$unit`, `$unit::T x;`.
+            SYSTEM_IDENT if self.sv_at_declaration() => true,
             kind => {
                 kind.is_port_direction()
                     || kind.is_net_type()
@@ -1655,7 +1666,7 @@ impl<'s> Parser<'s> {
     fn lvalue(&mut self) {
         let target = self.range();
         let mark = self.start(LVALUE);
-        self.lvalue_expr();
+        self.lvalue_expr(PathStart::Name);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
@@ -2126,12 +2137,16 @@ impl<'s> Parser<'s> {
 
     /// The name of a function or a task: a name, in IEEE 1800 the `new` of
     /// a constructor or a name in the scope of its class, `C::m` (§8.7,
-    /// §8.24).
+    /// §8.24), the class named through `$unit` or its package.
     fn method_name(&mut self) {
-        if self.is_sv() && self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2 {
+        if self.is_sv()
+            && (self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope())
+            && self.nth(1) == COLON2
+        {
             let name = self.start(NAME);
             let path = self.start(PATH_EXPR);
-            loop {
+            self.scope_name();
+            while self.eat(COLON2) {
                 let part = self.start(PATH_NAME);
                 if self.at(KW_new) {
                     // `C::new`, the constructor declared outside its class.
@@ -2140,9 +2155,6 @@ impl<'s> Parser<'s> {
                     self.name();
                 }
                 self.complete(part);
-                if !self.eat(COLON2) {
-                    break;
-                }
             }
             self.complete(path);
             self.complete(name);
@@ -3090,10 +3102,12 @@ impl<'s> Parser<'s> {
                 self.expect(SEMI);
                 self.complete(mark);
             }
+            SYSTEM_IDENT if self.at_unit_scope() => self.assignment_or_enable(PathStart::UnitScope),
             SYSTEM_IDENT => self.system_task_enable(),
             MACRO_CALL => self.macro_stmt(),
-            IDENT | ESCAPED_IDENT | LBRACE => self.assignment_or_enable(),
-            KW_this | KW_super => self.assignment_or_enable(),
+            IDENT | ESCAPED_IDENT | LBRACE | KW_this | KW_super => {
+                self.assignment_or_enable(PathStart::Name)
+            }
             _ => {
                 self.error(format!("expected a statement, found {}", self.found()));
                 self.recover_stmts();
@@ -3460,13 +3474,13 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// A statement that starts with a name or a `{`: a blocking or a
-    /// nonblocking assignment, or a call of a task (§9.2).
-    fn assignment_or_enable(&mut self) {
+    /// A statement that starts with a name, a `$unit ::` scope or a `{`:
+    /// a blocking or a nonblocking assignment, or a call of a task (§9.2).
+    fn assignment_or_enable(&mut self, path_start: PathStart) {
         let mark = self.start(TASK_ENABLE);
         self.flush_trivia();
         let start = self.events.len();
-        self.lvalue_expr();
+        self.lvalue_expr(path_start);
         match self.kind() {
             EQ => {
                 self.retype(mark, BLOCKING_ASSIGN);
@@ -3518,13 +3532,13 @@ impl<'s> Parser<'s> {
     /// nonblocking assignment, never the operator. A task called as a
     /// statement takes an attribute instance before its arguments in
     /// IEEE 1800 only (A.6.9, A.8.2 `tf_call`); IEEE 1364 has none there.
-    fn lvalue_expr(&mut self) {
+    fn lvalue_expr(&mut self, path_start: PathStart) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
             self.concat(ConcatContext::Bare);
         } else {
-            self.path_from(false, self.is_sv());
+            self.path_from(path_start, self.is_sv());
         }
     }
 
@@ -3876,7 +3890,7 @@ impl<'s> Parser<'s> {
 
     /// `$name(args)`: a system function call (§A.8.1).
     fn system_call(&mut self) {
-        self.path_from(true, false);
+        self.path_from(PathStart::SystemExpr, false);
     }
 
     /// A hierarchical identifier with selects, or a call of it (§4.3,
@@ -3885,18 +3899,17 @@ impl<'s> Parser<'s> {
     /// instance may stand between the name and the argument list of a call,
     /// `f (* k *) (b)` (IEEE 1800 §A.8.2).
     fn path_or_call(&mut self) {
-        self.path_from(false, true);
+        self.path_from(PathStart::Name, true);
     }
 
-    /// A hierarchical identifier with selects, or a call of it, whose first
-    /// segment is a system identifier when `system` is set. An attribute
+    /// A hierarchical identifier with selects, or a call of it. An attribute
     /// instance before the argument list is read when `attribute` is set.
     /// In IEEE 1800 a member, a method call or a select may follow the
     /// argument list of the call; `call_suffixes` reads them.
-    fn path_from(&mut self, system: bool, attribute: bool) {
+    fn path_from(&mut self, path_start: PathStart, attribute: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
-        self.path_segments(system);
+        self.path_segments(path_start != PathStart::Name);
         self.complete(mark);
         if attribute {
             self.attributes_before_args();
@@ -3904,7 +3917,7 @@ impl<'s> Parser<'s> {
         let mut called = false;
         let mut closed = true;
         if self.at_paren_expr() {
-            closed = self.call_args(system);
+            closed = self.call_args(path_start == PathStart::SystemExpr);
             called = true;
         }
         if self.is_sv() && self.call_with_clause() {
