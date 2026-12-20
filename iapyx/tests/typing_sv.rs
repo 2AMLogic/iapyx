@@ -3550,18 +3550,17 @@ fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
     assert_eq!(diagnostics.errors().len(), 1);
 }
 
-/// A branch of the string type makes `?:` a string (IEEE 1800-2017 §6.16,
-/// §11.4.11), as an operand of the string type makes a concatenation one:
-/// the other branch is read as a string as an assignment reads it (§6.16.3).
-/// Verilator 5.054 reads `P ? S : 66` and `P ? 66 : S` so, `abc` and `B`;
-/// Icarus Verilog 13.0 reads a 32-bit integral. A string literal is the
-/// packed constant of its characters (§5.9), so a literal beside an
-/// integral value stays integral, as both references read it.
+/// IEEE 1800-2017 §11.4.11 and Table 7-1 give two string arms their common
+/// value if they agree and the empty string otherwise under an ambiguous
+/// condition. A cast such as `string'(66)` makes the integral value a string
+/// (§6.16). As an extension, iapyx also accepts a bare packed integral arm
+/// beside a string and converts it before comparison.
 #[test]
 fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
     let scope = scope_of_sv(
         "localparam bit P = 1, N = 0; localparam string S = \"abc\"; localparam [7:0] V = 8'hA5; \
-         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\";",
+         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\", \
+         PART = \"ab\"; logic runtime_pick; string runtime_arm;",
     );
     assert_eq!(typed_sv(&scope, "P ? S : 66"), DataType::String);
     assert_eq!(typed_sv(&scope, "P ? V : S"), DataType::String);
@@ -3571,24 +3570,47 @@ fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
     assert_eq!(eval_sv(&scope, "N ? S : V"), Value::Str(vec![0xA5]));
 
     for condition in ["X", "Z"] {
-        for arms in ["S : S", "S : SAME", "S : \"abc\"", "24'h616263 : S"] {
+        for arms in [
+            "S : S",
+            "S : SAME",
+            "S : \"abc\"",
+            "string'(32'h00616263) : S",
+            "24'h616263 : S",
+            "S : 24'h616263",
+            // A byte that is 0 gives no character, so these agree as strings
+            // though their vectors differ in width.
+            "32'h00616263 : S",
+            "S : 32'h00616263",
+        ] {
             let expression = format!("{condition} ? {arms}");
             assert_eq!(typed_sv(&scope, &expression), DataType::String);
             assert_eq!(eval_sv(&scope, &expression), Value::string("abc"));
         }
-        for arms in ["S : OTHER", "S : 66", "V : S"] {
+        for arms in [
+            "S : OTHER",
+            "S : PART",
+            "S : string'(66)",
+            "S : 66",
+            "66 : S",
+            "V : S",
+        ] {
             let expression = format!("{condition} ? {arms}");
-            let mut diagnostics = Diagnostics::new();
-            assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+            assert_eq!(typed_sv(&scope, &expression), DataType::String);
             assert_eq!(
-                diagnostics.unsupported_constructs().len(),
-                1,
-                "{diagnostics:?}"
-            );
-            assert!(
-                diagnostics.messages()[0].contains("branches differ under an ambiguous condition")
+                eval_sv(&scope, &expression),
+                Value::string(""),
+                "{expression}"
             );
         }
+    }
+    // A missing constant operand cannot supply a four-state value.
+    for expression in ["runtime_pick ? S : OTHER", "X ? S : runtime_arm"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
     }
     assert_eq!(eval_sv(&scope, "P ? S : 8'hx1"), Value::string("abc"));
     assert_eq!(eval_sv(&scope, "N ? 8'hz1 : S"), Value::string("abc"));
