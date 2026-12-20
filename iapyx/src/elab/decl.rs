@@ -16,7 +16,8 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::{eval, param, Value};
 use super::{
-    direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
+    direction_of, element_of, explicit_port, interface_port, net_type, Ctx, DefId, Elaborator,
+    LexicalDeclaration,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
@@ -138,6 +139,13 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
+            // `direction .name(expr)` declares no object here: it names the
+            // port apart from the object it binds, and `header_ports` reports
+            // it (IEEE 1800 §23.2.2.1/2). A port after it inherits the
+            // direction all the same.
+            if explicit_port(&decl) {
+                continue;
+            }
             let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
