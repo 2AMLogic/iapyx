@@ -25,7 +25,8 @@ use crate::typing::expr::{integral_bits, signs_together, value_selections, Selec
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
     array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
-    method_of, putc, string_byte, string_written, writing_method, ArrayMethod, Method,
+    iterated_key, method_of, putc, sorted_keys, string_byte, string_written, writing_method,
+    ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -42,6 +43,18 @@ struct ArrayCall {
     path: Target,
     method: ArrayMethod,
     args: Vec<Option<Value>>,
+}
+
+/// A call that finds a key of an associative array, as the evaluator reads
+/// it (IEEE 1800-2017 §7.8): the method, the call, where its name is
+/// written, the value it is called on, and its arguments read in the type
+/// of its formal argument.
+struct KeyCall<'a> {
+    method: ArrayMethod,
+    call: &'a ast::Call,
+    name: &'a SyntaxNode,
+    receiver: &'a Evaluated,
+    args: &'a [Option<Value>],
 }
 
 /// What a statement leaves the function in.
@@ -830,10 +843,32 @@ impl Frame {
         inner.constant_scope = &declarations;
         inner.probing_constant = probing_constant;
         // A pop written as an operand of a larger expression writes the
-        // queue while the expression is read (`pop_operand`).
+        // queue while the expression is read (`pop_operand`), and `first`,
+        // `last`, `next` and `prev` of an associative array write the key
+        // they find into their argument (`iterator_operand`).
         let pops =
             |evaluator: &mut Evaluator<'_>, call: &ast::Call| self.pop_operand(evaluator, call);
         inner.pops = Some(&pops);
+        let iterator = |evaluator: &mut Evaluator<'_>,
+                        method: ArrayMethod,
+                        call: &ast::Call,
+                        name: &SyntaxNode,
+                        receiver: &Evaluated,
+                        args: &[Option<Value>],
+                        want: bool| {
+            self.iterator_operand(
+                evaluator,
+                &KeyCall {
+                    method,
+                    call,
+                    name,
+                    receiver,
+                    args,
+                },
+                want,
+            )
+        };
+        inner.iterator = Some(&iterator);
         body(&mut inner)
     }
 
@@ -843,7 +878,14 @@ impl Frame {
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
         self.read(evaluator, |inner| {
-            body(&mut inner.in_scope(inner.constant_scope))
+            // The inner scope keeps the two writes of the frame: a pop and
+            // a key written into its argument are checked where no value
+            // is read too.
+            let (pops, iterator) = (inner.pops, inner.iterator);
+            let mut declarations = inner.in_scope(inner.constant_scope);
+            declarations.pops = pops;
+            declarations.iterator = iterator;
+            body(&mut declarations)
         })
     }
 
@@ -1005,16 +1047,18 @@ impl Frame {
                     self.shadowed.push(Vec::new());
                     pending.push(Visit::LeaveScope);
                     if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
-                        if let Some(array) = foreach.array() {
-                            self.read_declarations(evaluator, |inner| {
-                                inner.type_of(array.syntax())
-                            });
-                        }
-                        for name in foreach.loop_variables() {
-                            self.bind(
-                                name,
-                                Local::Variable(Binding::variable(DataType::int()), None),
-                            );
+                        let ty = foreach.array().map(|array| {
+                            self.read_declarations(evaluator, |inner| inner.type_of(array.syntax()))
+                        });
+                        for (dimension, slot) in loop_variable_slots(&node).into_iter().enumerate()
+                        {
+                            let Some(name) = slot else {
+                                continue;
+                            };
+                            let ty = ty
+                                .as_ref()
+                                .map_or_else(DataType::int, |ty| loop_variable_type(ty, dimension));
+                            self.bind(name.text(), Local::Variable(Binding::variable(ty), None));
                         }
                         if let Some(body) = foreach.body() {
                             pending.push(Visit::Node(body.syntax().clone()));
@@ -1316,6 +1360,9 @@ impl Frame {
                     if let Some(flow) = self.array_write(evaluator, &call)? {
                         return Ok(flow);
                     }
+                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
+                        return Ok(flow);
+                    }
                     if let Some(callee) = call.callee() {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
@@ -1355,6 +1402,9 @@ impl Frame {
                         return Ok(flow);
                     }
                     if let Some(flow) = self.array_write(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
                     if let Some(callee) = call.callee() {
@@ -1502,18 +1552,50 @@ impl Frame {
             };
             match dimensions.get(index) {
                 Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
+                Some(Iterated::Values(Values::Associative)) => {
+                    // The keys of an associative array are read from its
+                    // value when the loop starts, in the order of its index
+                    // type, and the loop variable has that type (IEEE
+                    // 1800-2017 §12.7.5, §7.8). Only the outermost dimension
+                    // is read: the others are not gone into for each pass of
+                    // the loop over it, as a dynamic array or a queue is not.
+                    if index != 0 {
+                        evaluator.diags.unsupported(
+                            variable.text_range(),
+                            "`foreach` over an associative array, nested in another dimension of \
+                             its array, in a constant function",
+                        );
+                        return Err(());
+                    }
+                    let index_type = match ty.array().and_then(|array| array.dims.first()) {
+                        Some(ArrayDimension::Associative(index)) => (**index).clone(),
+                        // The keys of a wildcard array have no one type to
+                        // order them by (§7.8.1).
+                        _ => {
+                            evaluator.diags.unsupported(
+                                variable.text_range(),
+                                "`foreach` over an associative array with the index type `*` in \
+                                 a constant function",
+                            );
+                            return Err(());
+                        }
+                    };
+                    let value = self.value_of(evaluator, path.syntax(), None).ok();
+                    let Some(Value::Assoc(entries)) = value else {
+                        return Err(());
+                    };
+                    if entries.is_empty() {
+                        holds_none = true;
+                        slots.push(Slot::Skipped);
+                        continue;
+                    }
+                    slots.push(Slot::Key(variable, index_type, sorted_keys(&entries)));
+                }
                 // The elements a dynamic array or a queue holds are read
                 // from its value when the loop starts (IEEE 1800-2017
                 // §12.7.5, §7.5.1, §7.10.1); none have been indexed by a
                 // loop variable of their own only when the dimension is the
                 // first the loop variables name.
-                Some(Iterated::Values(Values::Associative)) => {
-                    evaluator.diags.unsupported(
-                        variable.text_range(),
-                        "`foreach` over an associative array in a constant function",
-                    );
-                    return Err(());
-                }
                 Some(Iterated::Values(kind)) => {
                     let value = if index == 0 {
                         self.value_of(evaluator, path.syntax(), None).ok()
@@ -1562,7 +1644,11 @@ impl Frame {
                 }
             }
         }
-        if holds_none || !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
+        if holds_none
+            || !slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::Variable(..) | Slot::Key(..)))
+        {
             return Ok(Flow::Next);
         }
         let loops = Loops {
@@ -1585,13 +1671,18 @@ impl Frame {
         loops: &Loops<'_>,
         level: usize,
     ) -> Ran {
-        let (variable, bound) = match loops.slots.get(level) {
+        let slot = match loops.slots.get(level) {
             None => {
                 self.step(evaluator, loops.range)?;
                 return self.body(evaluator, loops.statement.body());
             }
             Some(Slot::Skipped) => return self.foreach_level(evaluator, loops, level + 1),
-            Some(Slot::Variable(variable, bound)) => (variable, *bound),
+            Some(slot) => slot,
+        };
+        let (variable, bound) = match slot {
+            Slot::Key(..) => return self.foreach_keys(evaluator, loops, level),
+            Slot::Variable(variable, bound) => (variable, *bound),
+            Slot::Skipped => return Err(()),
         };
         let name = variable.text();
         let step = if bound.is_ascending() { 1 } else { -1 };
@@ -1616,6 +1707,41 @@ impl Frame {
             }
             index = next;
         }
+    }
+
+    /// One slot of a `foreach` whose loop variable takes the keys of an
+    /// associative array, in the order of its index type, each read when
+    /// the loop starts (IEEE 1800-2017 §12.7.5, §7.8): the body runs once
+    /// for each key in that order, whatever the body assigns the loop
+    /// variable, as Verilator reads it, and an entry the body deletes is
+    /// still visited.
+    fn foreach_keys(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Ran {
+        let Some(Slot::Key(variable, ty, keys)) = loops.slots.get(level) else {
+            return Err(());
+        };
+        let ty = ty.clone();
+        for key in keys {
+            self.bind(
+                variable.text(),
+                Local::Variable(
+                    Binding::Value {
+                        ty: ty.clone(),
+                        value: Some(key.clone()),
+                    },
+                    None,
+                ),
+            );
+            match self.foreach_level(evaluator, loops, level + 1)? {
+                Flow::Next | Flow::Continued => {}
+                exit => return Ok(exit),
+            }
+        }
+        Ok(Flow::Next)
     }
 
     /// A `case ... inside` (IEEE 1800-2017 §12.5.2, §11.4.13): each value of
@@ -2153,6 +2279,17 @@ impl Frame {
             );
             return Ok(true);
         }
+        if ArrayMethod::iterates_name(text) {
+            evaluator.diags.error(
+                method.text_range(),
+                format!(
+                    "`{text}` is a method of {}: call it with parentheses and its required \
+                     arguments",
+                    array_receiver(&ty)
+                ),
+            );
+            return Ok(true);
+        }
         if method_of(&ty, text).is_some() {
             return Ok(false);
         }
@@ -2250,6 +2387,148 @@ impl Frame {
             .map(|array| array.element_type())
             .ok_or(())?;
         Ok(Some(Evaluated::new(element, popped)))
+    }
+
+    /// `first`, `last`, `next` or `prev` of an associative array in a
+    /// constant function (IEEE 1800-2017 §7.8): the key the method finds is
+    /// written into the variable that is its argument, a variable of the
+    /// function, or a member or an element of one, and the call gives
+    /// whether one was found. The argument was read in the index type
+    /// before, as the argument of `exists` is; where no value is read, the
+    /// variable is checked alone.
+    fn iterator_operand(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        found: &KeyCall<'_>,
+        want: bool,
+    ) -> Evaluated {
+        self.iterator_in_frame(evaluator, found, want)
+            .unwrap_or_else(|()| Evaluator::poison())
+    }
+
+    fn iterator_in_frame(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        found: &KeyCall<'_>,
+        want: bool,
+    ) -> Result<Evaluated, ()> {
+        let KeyCall {
+            method,
+            call,
+            name,
+            receiver,
+            args,
+        } = *found;
+        let dimension = receiver.ty.array().and_then(|array| array.dims.first());
+        let index = match dimension {
+            Some(ArrayDimension::Associative(index)) => (**index).clone(),
+            // The keys of a wildcard array have no one type to order them
+            // by, and no integral variable is the type of each (§7.8.1).
+            Some(ArrayDimension::Any) => {
+                evaluator.diags.unsupported(
+                    name.text_range(),
+                    format!(
+                        "the `{}` method of an associative array with the index type `*` in a \
+                         constant function",
+                        Method::Array(method).name()
+                    ),
+                );
+                return Err(());
+            }
+            _ => return Err(()),
+        };
+        let Some(argument) = Evaluator::arguments(call).into_iter().next() else {
+            return Err(());
+        };
+        let Some(expression) = argument.expr() else {
+            return Err(());
+        };
+        let at = expression.text_range();
+        let path = match expression
+            .node()
+            .and_then(|node| ast::PathExpr::cast(node.clone()))
+        {
+            Some(path) => path,
+            None => {
+                return report(
+                    evaluator,
+                    at,
+                    format!(
+                        "the argument of `{}` shall be a variable of the function, which takes the \
+                         key the method finds",
+                        Method::Array(method).name()
+                    ),
+                );
+            }
+        };
+        // The argument is written as the left-hand side of an assignment is,
+        // and takes a key in the index type.
+        if !evaluator.check_writable(&path) {
+            return Err(());
+        }
+        let (variable, steps) = self.variable_of(evaluator, &path)?;
+        let declared = self.read(evaluator, |inner| inner.type_of(path.syntax()));
+        if Evaluated::new(index.clone(), None).incompatible_assignment(&declared, false) {
+            return report(
+                evaluator,
+                at,
+                format!(
+                    "the argument of `{}` is a variable of type `{declared}`, and the method \
+                     writes into it an index of type `{index}`",
+                    Method::Array(method).name()
+                ),
+            );
+        }
+        if !want {
+            return Ok(Evaluated::new(DataType::int(), None));
+        }
+        let (ty, target) = self.selection_path(evaluator, &variable, &steps)?;
+        let Some(Value::Assoc(entries)) = receiver.value.as_ref() else {
+            return Err(());
+        };
+        let keys = sorted_keys(entries);
+        let found = iterated_key(method, &keys, args.first().and_then(Option::as_ref));
+        // An argument whose selects reach no element takes no key, as an
+        // assignment to it gives none a value.
+        if let Some(key) = found.clone().filter(|_| target.reaches()) {
+            self.store(
+                evaluator,
+                &variable,
+                &target,
+                key.convert_to(&ty),
+                name.text_range(),
+            )?;
+        }
+        Ok(Evaluated::new(
+            DataType::int(),
+            Some(Value::int(i128::from(found.is_some()), 32, Sign::Signed)),
+        ))
+    }
+
+    /// A statement that calls `first`, `last`, `next` or `prev` of an
+    /// associative array of the function (IEEE 1800-2017 §7.8),
+    /// `a.first(s);` or `void'(a.next(s));`: the call is read as an operand
+    /// of an expression is, and the bit it gives is done without.
+    /// `Ok(None)` when the call is not one.
+    fn iterator_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(method) = dotted_method_name(&callee) else {
+            return Ok(None);
+        };
+        if !ArrayMethod::iterates_name(identifier_key(
+            method.first_token_text().unwrap_or_default(),
+        )) {
+            return Ok(None);
+        }
+        self.read(evaluator, |inner| inner.evaluate(call.syntax(), None))
+            .ok_or(())?;
+        Ok(Some(Flow::Next))
     }
 
     /// `q.pop_front()` or `q.pop_back()` of a `const` queue of the function,
@@ -2865,7 +3144,7 @@ impl Frame {
     /// of its arrays or the member of one of its structs that the selects
     /// and member names reach, or in the packed select of one.
     fn store(
-        &mut self,
+        &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         path: &Target,
@@ -3072,6 +3351,11 @@ enum Slot {
     /// The name of a loop variable, and the range of the dimension it
     /// iterates.
     Variable(SyntaxNode, Range),
+    /// The name of a loop variable over the keys of an associative array,
+    /// the index type it has, and the keys in the order of that type, as
+    /// the array holds them when the loop starts (IEEE 1800-2017 §12.7.5,
+    /// §7.8).
+    Key(SyntaxNode, DataType, Vec<Value>),
 }
 
 /// A loop variable of a `foreach`, an `int` that holds `index`.
@@ -3083,6 +3367,17 @@ fn loop_variable(index: i128) -> Local {
         },
         None,
     )
+}
+
+/// The type a loop variable of a `foreach` over a value of type `ty` has
+/// for the dimension `dimension` (IEEE 1800-2017 §12.7.5): the index type
+/// of an associative array, and `int` for every other dimension; the
+/// wildcard `*` is not iterated.
+fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
+    match ty.array().and_then(|array| array.dims.get(dimension)) {
+        Some(ArrayDimension::Associative(index)) => (**index).clone(),
+        _ => DataType::int(),
+    }
 }
 
 /// The slots between the brackets of the header of a `foreach`, in order:

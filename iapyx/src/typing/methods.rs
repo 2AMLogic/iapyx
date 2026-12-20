@@ -72,9 +72,14 @@ pub(crate) enum ArrayMethod {
     PopBack,
     PushFront,
     PushBack,
-    /// `num` and `exists`, of an associative array alone (§7.8).
+    /// `num`, `exists`, and the methods that find a key, `first`, `last`,
+    /// `next` and `prev`, of an associative array alone (§7.8).
     Num,
     Exists,
+    First,
+    Last,
+    Next,
+    Prev,
 }
 
 impl ArrayMethod {
@@ -89,13 +94,34 @@ impl ArrayMethod {
             "push_back" => Self::PushBack,
             "num" => Self::Num,
             "exists" => Self::Exists,
+            "first" => Self::First,
+            "last" => Self::Last,
+            "next" => Self::Next,
+            "prev" => Self::Prev,
             _ => return None,
         })
     }
 
     /// Whether the method is one an associative array alone has (§7.8).
     fn associative_only(self) -> bool {
-        matches!(self, Self::Num | Self::Exists)
+        matches!(
+            self,
+            Self::Num | Self::Exists | Self::First | Self::Last | Self::Next | Self::Prev
+        )
+    }
+
+    /// Whether the method finds a key of an associative array and writes
+    /// it into its argument, giving whether it found one (IEEE 1800-2017
+    /// §7.8): `first`, `last`, `next` and `prev`.
+    fn iterates(self) -> bool {
+        matches!(self, Self::First | Self::Last | Self::Next | Self::Prev)
+    }
+
+    /// Whether `first`, `last`, `next` or `prev` of an associative array is
+    /// written: the frame of a constant function is asked for it before the
+    /// method is read, as it writes the variable that is its argument.
+    pub(crate) fn iterates_name(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|method| method.iterates())
     }
 
     /// The method of a dynamic array, of a queue or of an associative array
@@ -108,7 +134,16 @@ impl ArrayMethod {
     /// Whether the method writes the array it is called on (§7.8, §7.10.2;
     /// the `delete` of a dynamic array).
     pub(crate) fn writes(self) -> bool {
-        !matches!(self, Self::Size | Self::Num | Self::Exists)
+        !matches!(
+            self,
+            Self::Size
+                | Self::Num
+                | Self::Exists
+                | Self::First
+                | Self::Last
+                | Self::Next
+                | Self::Prev
+        )
     }
 
     /// Whether the method gives the element it removes.
@@ -124,8 +159,9 @@ impl ArrayMethod {
     }
 
     /// The methods of the dimension `name` names: `size` and `delete` of a
-    /// dynamic array, the seven of a queue, and `num`, `exists` and
-    /// `delete` of an associative array (IEEE 1800-2017 §7.8).
+    /// dynamic array, the seven of a queue, and `num`, `exists`, `delete`,
+    /// `first`, `last`, `next` and `prev` of an associative array (IEEE
+    /// 1800-2017 §7.8).
     fn of(dimension: &ArrayDimension, name: &str) -> Option<Self> {
         match dimension {
             ArrayDimension::Dynamic => {
@@ -339,6 +375,10 @@ impl Method {
             Method::Array(ArrayMethod::PushBack) => "push_back",
             Method::Array(ArrayMethod::Num) => "num",
             Method::Array(ArrayMethod::Exists) => "exists",
+            Method::Array(ArrayMethod::First) => "first",
+            Method::Array(ArrayMethod::Last) => "last",
+            Method::Array(ArrayMethod::Next) => "next",
+            Method::Array(ArrayMethod::Prev) => "prev",
         }
     }
 
@@ -354,6 +394,15 @@ impl Method {
     pub(crate) fn array_write(self) -> Option<ArrayMethod> {
         match self {
             Method::Array(method) if method.writes() => Some(method),
+            _ => None,
+        }
+    }
+
+    /// The method of an associative array that finds a key and writes it
+    /// into its argument, when it is one (IEEE 1800-2017 §7.8).
+    pub(crate) fn array_iterates(self) -> Option<ArrayMethod> {
+        match self {
+            Method::Array(method) if method.iterates() => Some(method),
             _ => None,
         }
     }
@@ -393,7 +442,13 @@ impl Method {
             Method::String(StringMethod::Realtoa) => &[(Formal::Real, false)],
             Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
             Method::Array(ArrayMethod::Delete) => &[(Formal::Int, true)],
-            Method::Array(ArrayMethod::Exists) => &[(Formal::Index, false)],
+            Method::Array(
+                ArrayMethod::Exists
+                | ArrayMethod::First
+                | ArrayMethod::Last
+                | ArrayMethod::Next
+                | ArrayMethod::Prev,
+            ) => &[(Formal::Index, false)],
             _ => &[],
         }
     }
@@ -509,6 +564,19 @@ impl Evaluator<'_> {
             },
             None => Vec::new(),
         };
+        // `first`, `last`, `next` and `prev` of an associative array write
+        // the key they find into the variable that is their argument (IEEE
+        // 1800-2017 §7.8): the frame of a constant function reads them, and
+        // checks the variable where no value is read.
+        if let Some(iterating) = method.array_iterates() {
+            if let Some(path) = receiver_path {
+                receiver = path.read(self);
+                if receiver.ty == DataType::Error {
+                    return receiver;
+                }
+            }
+            return self.iterate_from_frame(iterating, call, name, &receiver, &values, want);
+        }
         if !want {
             return Evaluated::new(ty, None);
         }
@@ -651,6 +719,38 @@ impl Evaluator<'_> {
             values.push(value);
         }
         Ok(values)
+    }
+
+    /// `first`, `last`, `next` or `prev` of an associative array (IEEE
+    /// 1800-2017 §7.8): the frame of a constant function writes the key the
+    /// method finds into the variable that is its argument and gives whether
+    /// it found one. Outside a constant function no variable takes the key,
+    /// so the method is reported as unsupported where it is written.
+    fn iterate_from_frame(
+        &mut self,
+        method: ArrayMethod,
+        call: Option<&ast::Call>,
+        name: &SyntaxNode,
+        receiver: &Evaluated,
+        args: &[Option<Value>],
+        want: bool,
+    ) -> Evaluated {
+        let Some(call) = call else {
+            return Self::poison();
+        };
+        match self.iterator {
+            Some(iterate) => iterate(self, method, call, name, receiver, args, want),
+            // Where no value is read, outside a constant function, the
+            // call is typed and its argument is not asked for.
+            None if !want => Evaluated::new(DataType::int(), None),
+            None => self.unsupported(
+                name.text_range(),
+                format!(
+                    "the `{}` method of an associative array outside a constant function",
+                    Method::Array(method).name()
+                ),
+            ),
+        }
     }
 
     /// One argument of a method, read in the type of its formal argument
@@ -1217,7 +1317,7 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
         | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
         | "unique_index" => false,
-        "size" | "first" | "last" | "next" | "prev"
+        "size"
             if matches!(
                 dimension,
                 ArrayDimension::Any | ArrayDimension::Associative(_)
@@ -1231,6 +1331,63 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
     Some(format!(
         "the `{name}` method of {receiver}{action} in a constant function"
     ))
+}
+
+/// The order of the keys of an associative array (IEEE 1800-2017 §7.8):
+/// whether `earlier` comes before `later`, as `first`, `next`, `last` and
+/// `prev` find keys and a `foreach` over the array takes them, two strings
+/// by their characters as `compare` orders them (§6.16.6) and two integral
+/// values by their size, read with the signedness of their index type. A
+/// key that is not known orders after every other.
+pub(crate) fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+    match (earlier, later) {
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        _ => match (earlier.to_i128(), later.to_i128()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+        },
+    }
+}
+
+/// The keys of the entries of an associative array in the order of its
+/// index type, the smallest first (IEEE 1800-2017 §7.8).
+pub(crate) fn sorted_keys(entries: &[(Value, Value)]) -> Vec<Value> {
+    let mut keys: Vec<Value> = entries.iter().map(|(key, _)| key.clone()).collect();
+    keys.sort_by(key_before);
+    keys
+}
+
+/// The key `method` finds among the keys of an associative array, which
+/// are in the order of its index type (IEEE 1800-2017 §7.8): `first` the
+/// smallest and `last` the largest, and `next` and `prev` the smallest key
+/// greater than, or the largest key smaller than, the one their argument
+/// read. A key that is not known, and an argument that is not known, name
+/// none: the method gives 0 and its argument keeps its value.
+pub(crate) fn iterated_key(
+    method: ArrayMethod,
+    keys: &[Value],
+    from: Option<&Value>,
+) -> Option<Value> {
+    match method {
+        ArrayMethod::First => keys.first().cloned(),
+        ArrayMethod::Last => keys.last().cloned(),
+        ArrayMethod::Next => {
+            let from = from.filter(|from| !from.is_unknown())?;
+            keys.iter()
+                .find(|key| key_before(key, from) == std::cmp::Ordering::Greater)
+                .cloned()
+        }
+        ArrayMethod::Prev => {
+            let from = from.filter(|from| !from.is_unknown())?;
+            keys.iter()
+                .rev()
+                .find(|key| key_before(key, from) == std::cmp::Ordering::Less)
+                .cloned()
+        }
+        _ => None,
+    }
 }
 
 /// The diagnostic for a method that writes an array where a value is read:
@@ -1323,7 +1480,13 @@ pub(crate) fn array_written(
             added -= bits(&removed) as i128;
             removed
         }),
-        ArrayMethod::Size | ArrayMethod::Num | ArrayMethod::Exists => None,
+        ArrayMethod::Size
+        | ArrayMethod::Num
+        | ArrayMethod::Exists
+        | ArrayMethod::First
+        | ArrayMethod::Last
+        | ArrayMethod::Next
+        | ArrayMethod::Prev => None,
     };
     // The capacity bounds the number of elements, whatever the bits they
     // store: an element of no bits still takes a place in the queue.

@@ -150,31 +150,31 @@ const PROBES: [Probe; 29] = [
     Probe {
         section: "§7.8",
         construct: "first",
-        source: "function automatic int f(); int a[string]; string s; return a.first(s); endfunction \
+        source: "function automatic int f(); int a[*]; int i; return a.first(i); endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.8",
         construct: "last",
-        source: "function automatic int f(); int a[string]; string s; return a.last(s); endfunction \
+        source: "function automatic int f(); int a[*]; int i; return a.last(i); endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.8",
         construct: "next",
-        source: "function automatic int f(); int a[string]; string s; return a.next(s); endfunction \
+        source: "function automatic int f(); int a[*]; int i; return a.next(i); endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.8",
         construct: "prev",
-        source: "function automatic int f(); int a[string]; string s; return a.prev(s); endfunction \
+        source: "function automatic int f(); int a[*]; int i; return a.prev(i); endfunction \
                  localparam P = f();",
     },
     Probe {
         section: "§7.8",
         construct: "foreach",
-        source: "function automatic int f(); int a[string]; int n = 0; foreach (a[i]) n++; return n; \
+        source: "function automatic int f(); int a[*]; int n = 0; foreach (a[i]) n++; return n; \
                  endfunction localparam P = f();",
     },
     Probe {

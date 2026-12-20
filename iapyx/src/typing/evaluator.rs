@@ -42,6 +42,7 @@ use iapyx_value::Sign;
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::methods::ArrayMethod;
 use crate::typing::scope::{FunctionReturnTypes, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -268,6 +269,21 @@ pub(crate) struct LookupSite {
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
+/// A method that finds a key of an associative array a constant function's
+/// frame holds and writes it into the variable that is its argument (IEEE
+/// 1800-2017 §7.8): the arguments are the method, the call, the name of the
+/// method, the value the method is called on, its arguments as read in the
+/// type of its formal argument, and whether a value is read.
+pub(super) type ArrayIterate<'a> = &'a dyn Fn(
+    &mut Evaluator<'_>,
+    ArrayMethod,
+    &ast::Call,
+    &SyntaxNode,
+    &Evaluated,
+    &[Option<Value>],
+    bool,
+) -> Evaluated;
+
 /// Operations a standalone elaboration scope provides without a function
 /// declaration or a typed binding for the operand of `$bits`.
 pub(crate) trait ConstantOperands {
@@ -310,6 +326,12 @@ pub struct Evaluator<'a> {
     /// expression (IEEE 1800-2017 §7.10.2). `Ok(None)` when the call is no
     /// such pop; `Err` after its diagnostic.
     pub(super) pops: Option<QueuePop<'a>>,
+    /// Set only while the body of a constant function is read: it is what
+    /// `first`, `last`, `next` and `prev` of an associative array write
+    /// their key through, into the variable that is the argument of the
+    /// call (IEEE 1800-2017 §7.8). `None` outside one, where the method is
+    /// reported as unsupported.
+    pub(super) iterator: Option<ArrayIterate<'a>>,
     pub(crate) spendings: Rc<Spendings>,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -343,6 +365,7 @@ impl<'a> Evaluator<'a> {
             lookup_site: None,
             on_undefined_escape: None,
             pops: None,
+            iterator: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
             function_returns: scope
@@ -531,6 +554,7 @@ impl<'a> Evaluator<'a> {
             on_undefined_escape: self.on_undefined_escape,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
+            iterator: None,
             spendings: Rc::clone(&self.spendings),
             selector_reads: None,
             function_returns: Cow::Borrowed(
