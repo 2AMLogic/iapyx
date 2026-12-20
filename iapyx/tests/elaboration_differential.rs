@@ -2427,6 +2427,55 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A signing cast keeps the state its operand contributes to an enclosing
+/// operator (IEEE 1800-2017 §6.24.1, §11.3.4). iapyx retains its computed
+/// state rule for known literals inside operators, matching Verilator 5.054
+/// for this probe. Icarus Verilog 13.0 reads the out-of-range bits as x.
+#[test]
+fn signing_casts_contribute_one_operand_state_in_both_scopes() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "signing-cast-state");
+    let program = r#"module top;
+  localparam bit [7:0] A = 8'h5a;
+  localparam P = !(signed'(A + 8'd0)), U = !(unsigned'(A + 8'd0));
+  localparam Q = {P,P}, V = {U,U};
+  function automatic logic signed_fn();
+    localparam P = !(signed'(A + 8'd0));
+    localparam Q = {P,P};
+    return Q[9];
+  endfunction
+  function automatic logic unsigned_fn();
+    localparam U = !(unsigned'(A + 8'd0));
+    localparam V = {U,U};
+    return V[9];
+  endfunction
+  localparam logic [(Q[9] === 1'b0 ? 2 : 1):0] module_signed = '0;
+  localparam logic [(signed_fn() === 1'b0 ? 2 : 1):0] function_signed = '0;
+  localparam logic [(V[9] === 1'b0 ? 2 : 1):0] module_unsigned = '0;
+  localparam logic [(unsigned_fn() === 1'b0 ? 2 : 1):0] function_unsigned = '0;
+  initial $display("%m %0d %0d %0d %0d", $bits(module_signed), $bits(function_signed),
+                   $bits(module_unsigned), $bits(function_unsigned));
+endmodule"#;
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top 3 3 3 3"]
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        let (printed, expected) = if *simulator == "iverilog" {
+            (run_iverilog(&source, work.path(), 0), "top 2 2 2 2")
+        } else {
+            (run_verilator(&source, work.path(), 0), "top 3 3 3 3")
+        };
+        assert_eq!(
+            lines(&printed.unwrap()),
+            [expected],
+            "{simulator} {version}: signing cast state differs from the recorded reading"
+        );
+    }
+}
+
 /// A size cast of a real rounds the real and gives the low `N` bits of the
 /// integer, extended with ones above bit 127 for a negative value, as below
 /// it (IEEE 1364-2005 §4.8.2; IEEE 1800 §6.24.1). Icarus Verilog 13.0

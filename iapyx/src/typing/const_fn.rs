@@ -198,16 +198,15 @@ impl Evaluator<'_> {
         self.call_function(call, function, false)
     }
 
-    /// [`Self::type_of`] for an operand that a known condition leaves in a
-    /// conditional another layer reads (IEEE 1800-2017 §11.4.11): the
-    /// constant functions it calls are checked without running, as the
-    /// branches of a conditional this evaluator reads are.
-    pub(crate) fn type_of_untaken(&mut self, operand: &SyntaxNode) -> DataType {
-        let ty = self.type_of(operand);
-        if ty != DataType::Error && !self.check_constant_expression(operand, true) {
-            return DataType::Error;
+    /// The type and operand state of a branch that a known condition leaves
+    /// in a conditional another layer reads (IEEE 1800-2017 §11.4.11).
+    /// Check referenced constant functions without running them.
+    pub(crate) fn evaluate_untaken(&mut self, operand: &SyntaxNode) -> Evaluated {
+        let evaluated = self.eval(operand, SELF, false);
+        if evaluated.ty != DataType::Error && !self.check_constant_expression(operand, true) {
+            return Self::poison();
         }
-        ty
+        evaluated
     }
 
     /// Check value reads, including those in skipped branches, while

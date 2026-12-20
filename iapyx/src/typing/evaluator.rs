@@ -429,7 +429,7 @@ impl<'a> Evaluator<'a> {
                     .or_else(|| evaluator.new_array(expr, None, true))
                     .unwrap_or_else(|| evaluator.eval(expr, SELF, true))
             } else {
-                Evaluated::new(evaluator.type_of_untaken(expr), None)
+                evaluator.evaluate_untaken(expr)
             }
         })
     }

@@ -12488,6 +12488,128 @@ fn standalone_casts_use_the_callers_value_and_type_callbacks() {
     }
 }
 
+/// Signing casts preserve the declared type and the state the operand
+/// contributes to enclosing operators (IEEE 1800-2017 §6.24.1, §11.3.4).
+#[test]
+fn signing_casts_contribute_the_same_state_in_parameters_and_constant_functions() {
+    for (expression, index, expected) in [
+        ("!(signed'(A + 8'd0))", 9, 2),
+        ("!(unsigned'(A + 8'd0))", 9, 2),
+        ("!(signed'(A + 8'd0) + 8'd0)", 9, 2),
+        ("!(1'b1 ? A : unsigned'(A + 8'd0))", 9, 2),
+        ("!(signed'(A / 8'd0 & 8'd0))", 9, 2),
+        ("!(signed'(A / 8'd0))", 9, 1),
+        ("!(signed'(C + 8'd0))", 9, 1),
+        ("!(signed'(8'h5a))", 9, 1),
+        ("signed'(A + 8'd0)", 19, 1),
+        ("unsigned'(A + 8'd0)", 19, 1),
+        ("signed'(A)", 19, 2),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+              localparam bit [7:0] A = 8'h5a;
+              localparam logic [7:0] C = 8'h5a;
+              localparam P = {expression};
+              localparam Q = {{P,P}};
+              function automatic logic fn();
+                localparam P = {expression};
+                localparam Q = {{P,P}};
+                return Q[{index}];
+              endfunction
+              wire [(Q[{index}] === 1'b0 ? 2 : 1):0] module_result;
+              wire [(fn() === 1'b0 ? 2 : 1):0] fn_result;
+            endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        for name in ["module_result", "fn_result"] {
+            let object = found.design.object(object(&found, &format!("top.{name}")));
+            assert_eq!(
+                found.design.r#type(object.ty).packed,
+                vec![Dim::new(expected, 0)],
+                "{expression}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn standalone_casts_keep_the_callers_declared_function_dimensions() {
+    use iapyx::elab::eval::{eval, Called, Constants, Dimensions};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Scope {
+        ranges: Vec<(i128, i128)>,
+        types: usize,
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, _: &str) -> Called {
+            panic!("a fixed-size bounds query must not run the function");
+        }
+
+        fn constant_function_type(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.types += 1;
+            Called {
+                value: Value::Int(Vec4::from_u128(4, 0), Sign::Unsigned),
+                two_state: Some(true),
+                dimensions: Some(Dimensions {
+                    ranges: self.ranges.clone(),
+                    unpacked: 0,
+                }),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (ranges, cases) in [
+        (
+            vec![(1, 4)],
+            vec![
+                ("int'($left(f()))", 1),
+                ("$unsigned($right(f()))", 4),
+                ("int'($increment(f()))", -1),
+                ("int'($low((f())))", 1),
+                ("int'($high(f()))", 4),
+                ("$left(f())'(8'hAB)", 1),
+                ("($right(f()) + 1)'(8'hAB)", 11),
+            ],
+        ),
+        (
+            vec![(1, 2), (5, 6)],
+            vec![
+                ("int'($dimensions(f()))", 2),
+                ("int'($size(f(),2))", 2),
+                ("int'($left(f(),2))", 5),
+                ("$right(f(),2)'(8'hAB)", 43),
+            ],
+        ),
+    ] {
+        for (expression, expected) in cases {
+            let mut scope = Scope {
+                ranges: ranges.clone(),
+                types: 0,
+            };
+            let result = eval(&mut scope, &typing::expr_sv(expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            assert!(scope.types > 0, "{expression}");
+        }
+    }
+}
+
 #[test]
 fn standalone_casts_use_the_callers_operand_callbacks() {
     use iapyx::elab::eval::{eval, Called, Concatenated, Constant, Constants, Dimensions};
