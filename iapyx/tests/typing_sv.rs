@@ -18907,6 +18907,12 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
+            "return a.exists;",
+            "exists",
+            "`exists` is a method of an associative array: call it with parentheses and its required arguments",
+            false,
+        ),
+        (
             "return a.exists(\"a\", \"b\");",
             "a.exists(\"a\", \"b\")",
             "the `exists` method of an associative array takes 1 argument, not 2",
@@ -19392,6 +19398,28 @@ fn associative_array_wildcard_keys_have_one_identity_in_either_write_order() {
     let scope = scope_of_sv(common::ASSOCIATIVE_KEYS);
     for call in ["wildcard_key(0)", "wildcard_key(1)"] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(1), "{call}");
+    }
+}
+
+#[test]
+fn associative_array_num_evaluates_its_receiver_once() {
+    for method in ["num()", "num"] {
+        for (index, expected) in [("keys.pop_front()", 11), ("pick()", 12)] {
+            let scope = scope_of_sv(&format!(
+                "function automatic int pick(); return 1; endfunction
+                 function automatic int count();
+                   int a[2][int]; int keys[$] = '{{1, 0}}; int n;
+                   a[1][3] = 7;
+                   n = a[{index}].{method};
+                   return 10*n + keys.size();
+                 endfunction"
+            ));
+            assert_eq!(
+                eval_sv(&scope, "count()").to_i128(),
+                Some(expected),
+                "a[{index}].{method}"
+            );
+        }
     }
 }
 

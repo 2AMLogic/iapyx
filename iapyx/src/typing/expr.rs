@@ -1037,33 +1037,40 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
-        if let Some(result) = want.then(|| self.bare_enum_query(path, ctx)).flatten() {
-            return result;
+        if want {
+            if let Some(result) =
+                dotted_method_name(path).and_then(|name| self.enum_query(path, &name, None))
+            {
+                return self.leaf(result.ty, result.value, ctx);
+            }
         }
         self.path_before(path, ctx, want, None)
     }
 
     /// An enum query can read the type of a receiver without evaluating it.
-    fn bare_enum_query(&mut self, path: &ast::PathExpr, ctx: Context) -> Option<Evaluated> {
-        let name = dotted_method_name(path)?;
+    pub(super) fn enum_query(
+        &mut self,
+        path: &ast::PathExpr,
+        name: &SyntaxNode,
+        call: Option<&ast::Call>,
+    ) -> Option<Evaluated> {
         let method = EnumMethod::type_query(identifier_key(name.first_token_text()?))?;
-        // A binding of the whole path takes precedence over a method.
-        if path.selects().next().is_none() {
+        // A binding of the whole path takes precedence over a bare method.
+        if call.is_none() && path.selects().next().is_none() {
             let segments: Vec<_> = path.segments().collect();
             let names: Vec<_> = segments.iter().map(String::as_str).collect();
             if self.scope.lookup_type(&names).is_some() {
                 return None;
             }
         }
-        let receiver = self.path_before(path, SELF, false, Some(&name));
+        let receiver = self.path_before(path, SELF, false, Some(name));
         if receiver.ty == DataType::Error {
             return Some(receiver);
         }
         if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
             return None;
         }
-        let result = self.method_call(receiver, Method::Enum(method), &name, None, true, None);
-        Some(self.leaf(result.ty, result.value, ctx))
+        Some(self.method_call(receiver, Method::Enum(method), name, call, true, None))
     }
 
     /// The name a path starts with, read as a value on its own and without

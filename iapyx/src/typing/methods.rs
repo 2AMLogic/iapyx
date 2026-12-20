@@ -492,12 +492,13 @@ impl Evaluator<'_> {
         }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
-        if call.is_none() && matches!(method, Method::String(_)) && method.takes_arguments() {
+        if call.is_none() && method.takes_arguments() {
             return self.error(
                 name.text_range(),
                 format!(
-                    "`{}` is a method of a string: call it with parentheses and its required arguments",
-                    method.name()
+                    "`{}` is a method of {}: call it with parentheses and its required arguments",
+                    method.name(),
+                    method.receiver(&receiver.ty)
                 ),
             );
         }
@@ -1081,7 +1082,11 @@ impl Evaluator<'_> {
                 return Some(popped);
             }
         }
-        let needs_value = EnumMethod::type_query(text).is_none();
+        if want {
+            if let Some(query) = self.enum_query(callee, &method, Some(call)) {
+                return Some(query);
+            }
+        }
         // A queue pop in the key can create an entry in this same array.
         // Capture the receiver selectors before evaluating the key.
         let mut receiver_path = None;
@@ -1090,7 +1095,7 @@ impl Evaluator<'_> {
         let receiver = self.resolve_path(
             callee,
             SELF,
-            want && needs_value,
+            want,
             Some(&method),
             save_path.then_some(&mut receiver_path),
         );
