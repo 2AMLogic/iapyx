@@ -164,6 +164,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   connects by `SEL`. A select in a `ref` formal is reported as unsupported
   and leaves that connection unbound. A concatenation, an empty pair of
   parentheses or another expression in place of `sig` is reported as unread.
+  In a header of port declarations, a port expression such as a
+  concatenation, a select or `.EXT(sig)` is reported where it stands and
+  the design is incomplete (IEEE 1800 §23.2.2, A.2.1.2). A leading
+  `.EXT(sig)` keeps its name in the port list and has no direction of its
+  own.
   An input declared in an ANSI-style module header can have a default,
   such as `input logic [7:0] a = D` (IEEE 1800 §23.2.2.4). An instance
   that leaves the input unconnected takes that default. Elaboration

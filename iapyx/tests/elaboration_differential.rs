@@ -86,7 +86,11 @@
 //! the body of a module whose header lists names: Icarus Verilog 13.0 reads
 //! it under `-g2005` and Verilator 5.054 as 1364-2005, and read as
 //! Verilog-2005, elaboration declares it an output variable of that type.
-//! A twenty-second pins a select in a port of
+//! A twenty-second pins a concatenation in a header of port declarations,
+//! which Icarus Verilog 13.0 refuses with a syntax error and Verilator 5.054
+//! reads: elaboration follows the standard and Icarus Verilog, and reports
+//! the concatenation.
+//! A twenty-third pins a select in a port of
 //! a non-ANSI header: Icarus Verilog 13.0 binds the selected bits, Verilator
 //! binds the whole object of a plain select port and refuses the alias form,
 //! and elaboration binds the bits with Icarus Verilog; an indexed part select
@@ -2101,6 +2105,56 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A header of port declarations takes no concatenation: each of its ports
+/// is a declaration or `dir .name(expr)` (IEEE 1800 §23.2.2, A.2.1.2), and a
+/// concatenation is a port of a header of names. Icarus Verilog 13.0
+/// refuses `module m(input a, {b, c});` with a syntax error and Verilator
+/// 5.054 reads it. Elaboration follows the standard and Icarus Verilog: the
+/// concatenation is reported where it stands, and the design is incomplete.
+/// `elaboration-coverage.md` records the disagreement.
+#[test]
+fn a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "header-concatenation");
+    let program = "module m(input a, {b, c});\nendmodule\n";
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, program).expect("the source");
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let changed = "reads a concatenation in a header of port declarations otherwise than \
+                  docs/elaboration-coverage.md records; make the record again";
+    assert_eq!(
+        elaborated.render(),
+        "top.sv:1:19: error: a concatenated port expression (IEEE 1364-2005 §12.3; IEEE 1800 \
+         clause 23) is not elaborated yet\n",
+        "iapyx {changed}"
+    );
+    assert!(!elaborated.design.is_complete(), "iapyx {changed}");
+    for (simulator, _path, version) in &references {
+        let (flags, refused): (&[&str], bool) = if *simulator == "iverilog" {
+            (&["-g2012"], true)
+        } else {
+            (
+                &["--lint-only", "--timing", "-Wno-fatal", "--top-module", "m"],
+                false,
+            )
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        if refused {
+            assert!(
+                !accepted
+                    && printed.contains("syntax error")
+                    && printed.contains("Errors in port declarations."),
+                "iverilog {version} {changed}: {printed}"
+            );
+        } else {
+            assert!(accepted, "verilator {version} {changed}: {printed}");
+        }
+    }
 }
 
 #[test]
