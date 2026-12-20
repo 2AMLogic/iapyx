@@ -14,6 +14,7 @@ use crate::design::{
     Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjKind, ObjectId, Port, Section,
     Select,
 };
+use crate::typing::value::convert_string_bits;
 
 /// What an element of an instance array connects to a port of `width` bits.
 #[derive(Debug)]
@@ -195,6 +196,9 @@ impl Elaborator<'_> {
         let design = self.design();
         match &design.expr(expr).kind {
             ExprKind::Const(Const::Int { value, .. }) => Some(u64::from(value.width())),
+            // Each decoded byte has eight bits. The empty literal stands
+            // for one zero byte (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
+            ExprKind::Const(Const::Str(bytes)) => (bytes.len().max(1) as u64).checked_mul(8),
             // An unbased literal inside a concatenation or replication is
             // self-determined: one bit (IEEE 1800 §5.7.1).
             ExprKind::Const(Const::Fill(_)) => Some(1),
@@ -264,9 +268,10 @@ impl Elaborator<'_> {
     /// bit, as Verilog writes them; `None` for an actual whose bits
     /// elaboration does not read.
     fn array_part(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
-        match self.design().expr(actual).kind.clone() {
-            ExprKind::Ref(object) => self.vector_part(object, actual, low, width, loc),
+        match &self.design().expr(actual).kind {
+            ExprKind::Ref(object) => self.vector_part(*object, actual, low, width, loc),
             ExprKind::Select { base, select } => {
+                let base = *base;
                 // Only selects of names with a single bit range are sized.
                 let ExprKind::Ref(object) = self.design().expr(base).kind else {
                     return None;
@@ -277,7 +282,7 @@ impl Elaborator<'_> {
                     return Some(actual);
                 }
                 if matches!(
-                    &select,
+                    select,
                     Select::Up { base, .. } | Select::Down { base, .. }
                         if self.design_constant(*base).is_none()
                 ) {
@@ -292,14 +297,15 @@ impl Elaborator<'_> {
                         loc,
                     ));
                 }
-                let (select_low, select_width) = self.select_offset(object, &select)?;
+                let (select_low, select_width) = self.select_offset(object, select)?;
                 if low.checked_add(width)? > select_width {
                     return None;
                 }
                 self.vector_part(object, base, select_low.checked_add(low)?, width, loc)
             }
-            ExprKind::Concat(parts) => self.parts_share(&parts, low, width, loc),
+            ExprKind::Concat(parts) => self.parts_share(&parts.clone(), low, width, loc),
             ExprKind::Replicate { parts, .. } => {
+                let parts = parts.clone();
                 let one = self.parts_width(&parts)?;
                 if one == 0 {
                     return None;
@@ -314,25 +320,26 @@ impl Elaborator<'_> {
                 }
                 self.concatenation(found, loc)
             }
-            ExprKind::Const(Const::Int { value, .. }) => {
-                let mut bits = Vec::with_capacity(usize::try_from(width).ok()?);
-                // `Vec4::from_bits` takes the most significant bit first.
-                for index in (low..low + width).rev() {
-                    bits.push(value.bit(u32::try_from(index).ok()?));
-                }
-                let value = Vec4::from_bits(&bits);
+            ExprKind::Const(literal) => {
+                let value = match literal {
+                    Const::Int { value, .. } => value.part_select(
+                        u32::try_from(low + width - 1).ok()?,
+                        u32::try_from(low).ok()?,
+                    )?,
+                    Const::Str(bytes) => {
+                        // Drop whole bytes below the share, then take its
+                        // bits from the low end of the remaining prefix.
+                        let end = bytes.len().checked_sub(usize::try_from(low / 8).ok()?)?;
+                        let offset = (low % 8) as u32;
+                        let keep = u32::try_from(width).ok()?.checked_add(offset)?;
+                        convert_string_bits(&bytes[..end], keep).part_select(keep - 1, offset)?
+                    }
+                    Const::Fill(bit) if low == 0 && width == 1 => Vec4::filled(1, *bit),
+                    _ => return None,
+                };
                 Some(self.builder.add_expr(Expr {
                     kind: ExprKind::Const(Const::Int {
                         value,
-                        signed: false,
-                    }),
-                    loc,
-                }))
-            }
-            ExprKind::Const(Const::Fill(bit)) if low == 0 && width == 1 => {
-                Some(self.builder.add_expr(Expr {
-                    kind: ExprKind::Const(Const::Int {
-                        value: Vec4::from_bits(&[bit]),
                         signed: false,
                     }),
                     loc,

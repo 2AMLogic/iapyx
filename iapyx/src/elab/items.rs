@@ -424,6 +424,7 @@ impl Elaborator<'_> {
                 }
                 None => None,
             };
+            located[index] = Some(loc);
             if let Some(expr) = expr {
                 if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
                     let name = ports[index].name.clone();
@@ -434,10 +435,12 @@ impl Elaborator<'_> {
                         at,
                         format!("`{text}` cannot take the value of the port `{name}`"),
                     );
+                    if ctx.array_actual {
+                        continue;
+                    }
                 }
             }
             found[index] = expr;
-            located[index] = Some(loc);
         }
         if let Some(loc) = star {
             for (index, port) in ports.iter().enumerate() {
@@ -721,6 +724,9 @@ impl Elaborator<'_> {
                     self.design().expr(expr).loc,
                     format!("`{text}` cannot take the output of the gate"),
                 );
+                if ctx.array_actual {
+                    return None;
+                }
             }
             return Some(expr);
         } else {

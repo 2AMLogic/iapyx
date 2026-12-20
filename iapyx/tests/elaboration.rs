@@ -1279,6 +1279,8 @@ fn decimal_probes_preserve_the_packed_bytes_of_string_literals() {
         localparam A = "A\000B";
         initial $display("%m literal=%0d parens=%0d parameter=%0d", "A\000B", ("A\000B"), A);
     endmodule"#;
+    let found = systemverilog(program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(
         block_probe(program).unwrap(),
         ["top literal=4259906 parens=4259906 parameter=4259906"]
@@ -2604,25 +2606,21 @@ fn instance_arrays_split_literals_in_declared_bit_order() {
 }
 
 #[test]
-fn instance_arrays_keep_the_slots_of_unsupported_string_actuals() {
+fn instance_arrays_leave_mismatched_string_actuals_unconnected() {
     let found = plain(concat!(
         "module leaf(input a); endmodule\n",
-        "module top; wire [7:0] y;\n",
-        "  buf b[7:0](y, \"A\");\n",
-        "  leaf u[7:0](\"B\");\n",
+        "module top; wire [3:0] y;\n",
+        "  buf b[3:0](y, \"\");\n",
+        "  leaf u[3:0](\"B\");\n",
         "endmodule\n",
     ));
     let errors = problems(&found, Severity::Error);
     assert_eq!(errors.len(), 2, "{}", found.render());
-    for (error, (location, literal)) in errors.iter().zip([("3:17", "\"A\""), ("4:15", "\"B\"")]) {
+    for (error, (location, literal)) in errors.iter().zip([("3:17", "\"\""), ("4:15", "\"B\"")]) {
         assert!(error.starts_with(&format!("top.v:{location}: ")), "{error}");
-        assert!(
-            error.contains(literal) && error.contains("not elaborated yet"),
-            "{error}"
-        );
+        assert!(error.contains(&format!("`{literal}` has 8")), "{error}");
     }
-    assert!(!found.design.is_complete());
-    for index in 0..8 {
+    for index in 0..4 {
         assert_eq!(
             connected(&found, &format!("top.b[{index}]")),
             [format!("y[{index}]"), "<unconnected>".to_owned()]
@@ -2630,6 +2628,39 @@ fn instance_arrays_keep_the_slots_of_unsupported_string_actuals() {
         assert_eq!(
             connected(&found, &format!("top.u[{index}]")),
             ["<unconnected>"]
+        );
+    }
+}
+
+#[test]
+fn instance_arrays_leave_driven_string_literals_unconnected() {
+    let found = systemverilog(
+        r#"
+        module leaf(output [3:0] a); endmodule
+        module top;
+          wire x;
+          leaf u[1:0]("A");
+          buf b[7:0]("A", x);
+        endmodule"#,
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("cannot take the value of the port")));
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("cannot take the output of the gate")));
+    for index in 0..2 {
+        assert_eq!(
+            connected(&found, &format!("top.u[{index}]")),
+            ["<unconnected>"]
+        );
+    }
+    for index in 0..8 {
+        assert_eq!(
+            connected(&found, &format!("top.b[{index}]")),
+            ["<unconnected>", "x"]
         );
     }
 }
