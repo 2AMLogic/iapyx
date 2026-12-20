@@ -268,17 +268,32 @@ pub(crate) struct LookupSite {
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
+/// Operations a standalone elaboration scope provides without a function
+/// declaration or a typed binding for the operand of `$bits`.
+pub(crate) trait ConstantOperands {
+    /// `selected` allows a reached call's value to supply its return type,
+    /// including in the predicate or either arm of an ambiguous conditional.
+    fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
+    fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>>;
+    /// Missing return types collected during a speculative type read.
+    fn pending_calls(&self) -> usize;
+    fn discard_pending_calls(&self, from: usize);
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
+    pub(crate) constant_operands: Option<&'a dyn ConstantOperands>,
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
     /// An optional constant fold may encounter a runtime system call.
     /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
-    /// A constant expression delegated by elaboration checks constant reads
-    /// in untaken arms and records functions used only in type queries.
+    /// A constant expression delegated by elaboration records functions
+    /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
+    /// Typing an operand reached by a conditional's value evaluation.
+    pub(super) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -314,10 +329,12 @@ impl<'a> Evaluator<'a> {
         options: Options,
     ) -> Self {
         Self {
+            constant_operands: None,
             scope,
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            call_value_for_type: false,
             in_type_reference: false,
             diags,
             lookup_site: None,
@@ -391,11 +408,11 @@ impl<'a> Evaluator<'a> {
         result.value.map(|value| value.convert_to(target))
     }
 
-    /// [`Self::evaluate`] of `expr` with no target, and the type the
-    /// expression has on its own beside its value (IEEE 1800-2017 §11.6.1):
+    /// The type and value of `expr` with no assignment target (IEEE
+    /// 1800-2017 §11.6.1):
     /// what elaboration asks for a construct family it reads through this
     /// evaluator, since it keeps the state type of each value it holds.
-    /// Check types, constant operands and referenced function bodies in
+    /// Check types and referenced function bodies in
     /// untaken conditional arms without evaluating them (§11.4.11, §13.4.3).
     pub(crate) fn evaluate_with_type(&mut self, expr: &SyntaxNode, want: bool) -> Evaluated {
         self.with_elaboration_constant(|evaluator| {
@@ -405,13 +422,13 @@ impl<'a> Evaluator<'a> {
                     .or_else(|| evaluator.new_array(expr, None, true))
                     .unwrap_or_else(|| evaluator.eval(expr, SELF, true))
             } else {
-                Evaluated::new(evaluator.type_of_untaken(expr), None)
+                evaluator.type_of_untaken(expr)
             }
         })
     }
 
     /// Keep elaboration's constant-read and function checks active while reading an operand.
-    pub(super) fn with_elaboration_constant(
+    pub(crate) fn with_elaboration_constant(
         &mut self,
         read: impl FnOnce(&mut Self) -> Evaluated,
     ) -> Evaluated {
@@ -498,10 +515,12 @@ impl<'a> Evaluator<'a> {
     /// of a constant function, above the scope the function was called in.
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
+            constant_operands: self.constant_operands,
             scope,
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            call_value_for_type: false,
             in_type_reference: false,
             diags: self.diags,
             lookup_site: self.lookup_site,

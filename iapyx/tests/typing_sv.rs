@@ -2536,8 +2536,8 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         // The arm a known condition leaves is typed and not run (IEEE
         // 1800-2017 §11.4.11), so an unknown bit that only its evaluation
         // would produce, in an operator, in a nested concatenation or in a
-        // call, is not seen. Elaboration reads these rows through this
-        // evaluator (#519).
+        // call, is not seen. Elaboration reads these rows through this evaluator
+        // (#518, #519).
         ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
         ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
         ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),
@@ -3548,6 +3548,99 @@ fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
         DataType::Error
     );
     assert_eq!(diagnostics.errors().len(), 1);
+}
+
+/// A branch of the string type makes `?:` a string (IEEE 1800-2017 §6.16,
+/// §11.4.11), as an operand of the string type makes a concatenation one:
+/// the other branch is read as a string as an assignment reads it (§6.16.3).
+/// Verilator 5.054 reads `P ? S : 66` and `P ? 66 : S` so, `abc` and `B`;
+/// Icarus Verilog 13.0 reads a 32-bit integral. A string literal is the
+/// packed constant of its characters (§5.9), so a literal beside an
+/// integral value stays integral, as both references read it.
+#[test]
+fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
+    let scope = scope_of_sv(
+        "localparam bit P = 1, N = 0; localparam string S = \"abc\"; localparam [7:0] V = 8'hA5; \
+         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\";",
+    );
+    assert_eq!(typed_sv(&scope, "P ? S : 66"), DataType::String);
+    assert_eq!(typed_sv(&scope, "P ? V : S"), DataType::String);
+    assert_eq!(eval_sv(&scope, "P ? S : 66"), Value::string("abc"));
+    assert_eq!(eval_sv(&scope, "P ? 66 : S"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : 66"), Value::string("B"));
+    assert_eq!(eval_sv(&scope, "N ? S : V"), Value::Str(vec![0xA5]));
+
+    for condition in ["X", "Z"] {
+        for arms in ["S : S", "S : SAME", "S : \"abc\"", "24'h616263 : S"] {
+            let expression = format!("{condition} ? {arms}");
+            assert_eq!(typed_sv(&scope, &expression), DataType::String);
+            assert_eq!(eval_sv(&scope, &expression), Value::string("abc"));
+        }
+        for arms in ["S : OTHER", "S : 66", "V : S"] {
+            let expression = format!("{condition} ? {arms}");
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);
+            assert_eq!(
+                diagnostics.unsupported_constructs().len(),
+                1,
+                "{diagnostics:?}"
+            );
+            assert!(
+                diagnostics.messages()[0].contains("branches differ under an ambiguous condition")
+            );
+        }
+    }
+    assert_eq!(eval_sv(&scope, "P ? S : 8'hx1"), Value::string("abc"));
+    assert_eq!(eval_sv(&scope, "N ? 8'hz1 : S"), Value::string("abc"));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "X ? S : 8'hx1", &mut diagnostics),
+        None
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+
+    assert_eq!(
+        typed_sv(&scope, "P ? \"abc\" : 66"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "P ? \"abc\" : 66").to_string(),
+        "32'b00000000011000010110001001100011"
+    );
+
+    // An `x` or a `z` bit names no character, and a real is no string.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "N ? S : 8'hx1", &mut diagnostics),
+        None
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "P ? S : 0.5", &mut diagnostics), None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("the branches of `?:` are `string` and `real`")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A real that is no number is no zero either: it takes the branch a
+/// nonzero real takes (IEEE 1800-2017 §11.4.11), as Icarus Verilog 13.0 and
+/// Verilator 5.054 read `NAN ? 1 : 2`, printing 1. An integral branch
+/// beside a real one reads as a real by its known bits, an `x` or a `z` bit
+/// reading 0 (IEEE 1364-2005 §4.8.2), as both references read
+/// `1 ? 8'hx1 : 2.0`: 1.0.
+#[test]
+fn a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes() {
+    let scope =
+        scope_of_sv("localparam real NAN = 0.0 / 0.0; localparam [7:0] U = 8'hx1, V = 8'hxz;");
+    assert_eq!(eval_sv(&scope, "NAN ? 1 : 2").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "NAN ? 1.5 : 2.5"), Value::Real(1.5));
+    assert_eq!(eval_sv(&scope, "1 ? U : 2.0"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : U"), Value::Real(1.0));
+    assert_eq!(eval_sv(&scope, "0 ? 2.0 : V"), Value::Real(0.0));
 }
 
 #[test]
@@ -10315,6 +10408,63 @@ fn array_query_functions_read_the_dimensions() {
     }
 }
 
+/// A dimension that calls a function is read as the shape of the call's
+/// result where no value is asked for, and which dimension it names is then
+/// unknown: it is not dimension 1, the dynamic outer one of `a`, whose size is
+/// no constant (IEEE 1800-2017 §20.7, §11.4.11). The selected and the skipped
+/// arm both type and give their values, and the dimension is checked when a
+/// value is required.
+#[test]
+fn a_deferred_array_query_dimension_is_not_dimension_one() {
+    let scope = scope_of_sv("int a []; function automatic int dim(); return 2; endfunction");
+    for (expression, expected) in [
+        ("1 ? $size(a, dim()) : 0", 32),
+        ("0 ? 0 : $size(a, dim())", 32),
+        ("1 ? 42 : $size(a, dim())", 42),
+        ("0 ? $size(a, dim()) : 42", 42),
+        ("0 + $size(a, dim())", 32),
+        ("$size(a, 2)", 32),
+    ] {
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // A skipped dimension still has to denote an integral value.
+    let scope_with_real = scope_of_sv(
+        "int a []; typedef int T; function automatic real dim(); return 2.0; endfunction",
+    );
+    for expression in ["1 ? 42 : $size(a, dim())", "1 ? 42 : $size(a, T)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope_with_real, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("positive constant")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+
+    // The dimension is still checked where a value is required.
+    for expression in ["$size(a, 0 * dim())", "$size(a, dim() - 2)", "$size(a, 1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
 /// The bits of an integral value: `$countones`, `$onehot`, `$onehot0` and
 /// `$isunknown` (IEEE 1800-2017 clause 20).
 #[test]
@@ -14330,11 +14480,7 @@ fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
         ("$bits(t)", 64),
         ("$bits(l)", 64),
     ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::int(),
-            "{expression}"
-        );
+        assert!(typed_sv(&scope, expression).is_integral(), "{expression}");
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
             Some(bits),

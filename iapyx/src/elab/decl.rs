@@ -1535,10 +1535,7 @@ impl RangeConstants<'_, '_> {
     }
 
     /// Reads a constant expression through the typing layer at its declaration site.
-    fn typed(
-        &self,
-        read: impl FnOnce(super::plan::Site<'_>) -> super::plan::ExpressionResult,
-    ) -> super::plan::ExpressionResult {
+    fn typed<T>(&self, read: impl FnOnce(super::plan::Site<'_>) -> T) -> T {
         read(super::plan::Site {
             reference: self.reference_position(),
             in_specparam: self.site.allows_specparam_values(),
@@ -1682,6 +1679,23 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.read_function(call, name, false)
     }
 
+    fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
+        let result = self.typed(|site| {
+            super::plan::conditional_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                read,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        result.read
+    }
+
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
         let result = super::plan::string_index_resolved(
             self.elaborator.hierarchy,
@@ -1714,7 +1728,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
                 want_value,
                 site,
             )
-        });
+        })?;
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
