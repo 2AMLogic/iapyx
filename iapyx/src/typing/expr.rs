@@ -19,7 +19,7 @@ use crate::typing::literal;
 use crate::typing::methods::{
     dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
 };
-use crate::typing::scope::{identifier_key, Binding, ConstantName};
+use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -153,6 +153,121 @@ pub(crate) enum Selected {
     /// The elements a slice `q[lo:hi]` of a queue takes, from its low to
     /// its high bound (IEEE 1800-2017 §7.10.1).
     Slice(Bound, Bound),
+}
+
+fn contains_call(node: &SyntaxNode) -> bool {
+    node.descendants()
+        .any(|child| child.kind() == SyntaxKind::CALL)
+}
+
+/// The binding and already evaluated selections of a path into a function frame.
+struct ReadPath<'a> {
+    names: &'a [&'a str],
+    steps: Vec<Selected>,
+}
+
+impl ReadPath<'_> {
+    fn read(&self, scope: &dyn Resolver) -> Option<Value> {
+        let Binding::Value { ty, value } = scope.lookup(self.names)? else {
+            return None;
+        };
+        let mut receiver = Evaluated::new(ty, value);
+        for step in &self.steps {
+            receiver = step.read(&receiver.ty, receiver.value, true);
+        }
+        receiver.value
+    }
+}
+
+impl Selected {
+    /// Apply the resolved selection to the receiver without evaluating an index again.
+    fn read(&self, ty: &DataType, value: Option<Value>, want: bool) -> Evaluated {
+        match self {
+            Self::Bits(selection, ty) => {
+                let selected = value
+                    .as_ref()
+                    .and_then(Value::bits)
+                    .map(|bits| selection.read(bits));
+                Evaluated::new(ty.clone(), selected)
+            }
+            Self::Element(position) => {
+                let element = ty.array().expect("an array").element_type();
+                let selected = match value {
+                    Some(Value::Array(elements)) => position
+                        .and_then(|position| elements.get(position).cloned())
+                        // An index outside the range, one with an `x` or a
+                        // `z`, or one past the elements a dynamic array or a
+                        // queue holds, reads the default value of the
+                        // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
+                        // §11.5.1).
+                        .or_else(|| Value::initial(&element)),
+                    _ => None,
+                };
+                Evaluated::new(element, selected)
+            }
+            // The last element of a queue; a queue that holds none reads the
+            // default value of the element type (IEEE 1800-2017 §7.10.1,
+            // §7.10.2).
+            Self::Last => {
+                let element = ty.array().expect("a queue").element_type();
+                let selected = match value {
+                    Some(Value::Array(elements)) => elements
+                        .last()
+                        .cloned()
+                        .or_else(|| Value::initial(&element)),
+                    _ => None,
+                };
+                Evaluated::new(element, selected)
+            }
+            // A member of an unpacked struct is a value of its own.
+            Self::Member(index, ty) => Evaluated::new(
+                ty.clone(),
+                match value {
+                    Some(Value::Struct(members)) => members.into_iter().nth(*index),
+                    _ => None,
+                },
+            ),
+            // An index of a string reads a byte, the ASCII code at the index,
+            // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
+            // outside the string or one that is not known reads 0.
+            Self::StringByte(index) => Evaluated::new(
+                DataType::Vector(VectorType::scalar(ElementType::Byte)),
+                match value {
+                    Some(Value::Str(bytes)) if want => {
+                        let (bits, sign) = string_byte(&bytes, *index);
+                        Some(Value::Int(bits, sign))
+                    }
+                    _ => None,
+                },
+            ),
+            // A slice of a queue is a queue of the same type with the
+            // elements at the indices from its low to its high bound, `$`
+            // the last one; a range that names no element the queue holds
+            // gives a queue that holds none (IEEE 1800-2017 §7.10.1). The
+            // slice is a value of its own and shares nothing with the
+            // queue.
+            Self::Slice(low, high) => {
+                let selected = match value {
+                    Some(Value::Array(elements)) => {
+                        let (Some(low), Some(high)) =
+                            (low.index(elements.len()), high.index(elements.len()))
+                        else {
+                            return Evaluated::new(ty.clone(), None);
+                        };
+                        let start = low.max(0);
+                        let end = high.min(elements.len() as i128 - 1);
+                        let range = match (usize::try_from(start), usize::try_from(end)) {
+                            (Ok(start), Ok(end)) if start <= end => Some(start..=end),
+                            _ => None,
+                        };
+                        Some(range.map_or_else(Vec::new, |range| elements[range].to_vec()))
+                    }
+                    _ => None,
+                };
+                Evaluated::new(ty.clone(), selected.map(Value::Array))
+            }
+        }
+    }
 }
 
 /// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): a constant
@@ -1105,6 +1220,16 @@ impl Evaluator<'_> {
         // select follows an element of an unpacked array, and a part select
         // leaves a vector.
         let mut bit = false;
+        // Only a call in an index or bound can change the frame while this
+        // path is being read. Keep its resolved selects for that read.
+        let mut holder = (want
+            && self.pops.is_some()
+            && !is_type_binding
+            && path.selects().any(|select| contains_call(&select)))
+        .then(|| ReadPath {
+            names: &names[..len],
+            steps: Vec::new(),
+        });
         for step in value_selections(node, rest) {
             let child = match step {
                 Ok(child) => child,
@@ -1120,7 +1245,7 @@ impl Evaluator<'_> {
                 );
             }
             let packed = ty.is_integral();
-            let selected = self.select(&ty, value, &child, want);
+            let selected = self.select_of(&ty, value, &mut holder, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -1223,6 +1348,22 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
+        self.select_of(ty, value, &mut None, select, want)
+    }
+
+    /// [`Self::select`] of the value a name holds. An index that pops the
+    /// queue the name holds, as `q[q.pop_front()]`, is read before the
+    /// element is chosen, so the element is chosen from what the queue holds
+    /// after the pop, not from the value read before the index (IEEE
+    /// 1800-2017 §7.10.2, §11.3.6). `holder` names the variable to read again.
+    fn select_of(
+        &mut self,
+        ty: &DataType,
+        value: Option<Value>,
+        holder: &mut Option<ReadPath<'_>>,
+        select: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
         // A name after a string, an enum value or an array is a method of
         // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
         if select.kind() == SyntaxKind::PATH_NAME
@@ -1231,6 +1372,7 @@ impl Evaluator<'_> {
                 DataType::String | DataType::Enum(_) | DataType::Array(_)
             )
         {
+            *holder = None;
             return self.named_method(ty, value, select, want);
         }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
@@ -1238,92 +1380,22 @@ impl Evaluator<'_> {
         } else {
             self.selection(ty, select, want)
         };
-        match selected {
-            Ok(Selected::Bits(selection, ty)) => {
-                let selected = value
-                    .as_ref()
-                    .and_then(Value::bits)
-                    .map(|bits| selection.read(bits));
-                Evaluated::new(ty, selected)
-            }
-            Ok(Selected::Element(position)) => {
-                let element = ty.array().expect("an array").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => position
-                        .and_then(|position| elements.get(position).cloned())
-                        // An index outside the range, one with an `x` or a
-                        // `z`, or one past the elements a dynamic array or a
-                        // queue holds, reads the default value of the
-                        // element type (IEEE 1800-2017 §7.5.1, §7.10.1,
-                        // §11.5.1).
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
-            }
-            // The last element of a queue; a queue that holds none reads the
-            // default value of the element type (IEEE 1800-2017 §7.10.1,
-            // §7.10.2).
-            Ok(Selected::Last) => {
-                let element = ty.array().expect("a queue").element_type();
-                let selected = match value {
-                    Some(Value::Array(elements)) => elements
-                        .last()
-                        .cloned()
-                        .or_else(|| Value::initial(&element)),
-                    _ => None,
-                };
-                Evaluated::new(element, selected)
-            }
-            // A member of an unpacked struct is a value of its own.
-            Ok(Selected::Member(index, ty)) => Evaluated::new(
-                ty,
-                match value {
-                    Some(Value::Struct(members)) => members.into_iter().nth(index),
-                    _ => None,
-                },
-            ),
-            // An index of a string reads a byte, the ASCII code at the index,
-            // as `getc` does (IEEE 1800-2017 §6.16, Table 6-9): an index
-            // outside the string or one that is not known reads 0.
-            Ok(Selected::StringByte(index)) => Evaluated::new(
-                DataType::Vector(VectorType::scalar(ElementType::Byte)),
-                match value {
-                    Some(Value::Str(bytes)) if want => {
-                        let (bits, sign) = string_byte(&bytes, index);
-                        Some(Value::Int(bits, sign))
-                    }
-                    _ => None,
-                },
-            ),
-            // A slice of a queue is a queue of the same type with the
-            // elements at the indices from its low to its high bound, `$`
-            // the last one; a range that names no element the queue holds
-            // gives a queue that holds none (IEEE 1800-2017 §7.10.1). The
-            // slice is a value of its own and shares nothing with the
-            // queue.
-            Ok(Selected::Slice(low, high)) => {
-                let selected = match value {
-                    Some(Value::Array(elements)) => {
-                        let (Some(low), Some(high)) =
-                            (low.index(elements.len()), high.index(elements.len()))
-                        else {
-                            return Evaluated::new(ty.clone(), None);
-                        };
-                        let start = low.max(0);
-                        let end = high.min(elements.len() as i128 - 1);
-                        let range = match (usize::try_from(start), usize::try_from(end)) {
-                            (Ok(start), Ok(end)) if start <= end => Some(start..=end),
-                            _ => None,
-                        };
-                        Some(range.map_or_else(Vec::new, |range| elements[range].to_vec()))
-                    }
-                    _ => None,
-                };
-                Evaluated::new(ty.clone(), selected.map(Value::Array))
-            }
-            Err(reported) => reported,
+        let selected = match selected {
+            Ok(selected) => selected,
+            Err(reported) => return reported,
+        };
+        let value = match holder {
+            Some(path) if contains_call(select) => path.read(self.scope),
+            _ => value,
+        };
+        let result = selected.read(ty, value, want);
+        if matches!(selected, Selected::Slice(..)) {
+            // A slice produces an independent queue.
+            *holder = None;
+        } else if let Some(path) = holder {
+            path.steps.push(selected);
         }
+        result
     }
 
     /// A bound of a slice of a queue (IEEE 1800-2017 §7.10.1): `$` is the
