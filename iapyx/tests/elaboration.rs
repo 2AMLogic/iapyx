@@ -2979,6 +2979,83 @@ fn an_untaken_if_arm_types_a_new_in_the_call_it_skips() {
     }
 }
 
+/// A mathematical function or a conversion in an arm a known condition
+/// leaves is checked as a constant call is: a function it reaches is checked
+/// without running, an argument that needs a value is constant, and a type
+/// query of a variable stays legal (IEEE 1800-2017 §11.4.11, §20.6, §20.8).
+#[test]
+fn an_untaken_mathematical_function_or_conversion_checks_its_arguments_and_bodies() {
+    // A function no call reaches is not elaborated, so each case declares
+    // only the functions it names.
+    let declarations = |arm: &str| {
+        let mut text = String::from(
+            "int runtime_signal; localparam string S = \"abc\"; localparam [1:0] N = 2'b10;",
+        );
+        if arm.contains("plain()") {
+            text += " function automatic int plain(); return 3; endfunction";
+        }
+        if arm.contains("timed()") {
+            text += " function automatic int timed(); #1 return 3; endfunction";
+        }
+        text
+    };
+    for call in ["$rtoi", "$itor", "$sqrt", "$ln", "$bitstoreal"] {
+        for arm in [
+            format!("1 ? 42 : {call}(plain())"),
+            format!("0 ? {call}(plain()) : 42"),
+            format!("1 ? 42 : {call}($bits(runtime_signal))"),
+            format!("1 ? 42 : {call}(S[$bits(runtime_signal)])"),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; {} localparam P = {arm}; endmodule",
+                declarations(&arm)
+            ));
+            assert!(found.diagnostics.is_empty(), "{arm}: {}", found.render());
+            // Only `$rtoi` gives an integer; the conditional of an integer and a real is a real.
+            let expected = if call == "$rtoi" {
+                Const::int(42, 32, true)
+            } else {
+                Const::Real(42.0)
+            };
+            assert_eq!(top_parameter(&found, "P"), Some(expected), "{arm}");
+        }
+        for (arm, message) in [
+            (
+                format!("1 ? 42 : {call}(timed())"),
+                "a timing control in a constant function",
+            ),
+            (
+                format!("1 ? 42 : {call}(runtime_signal)"),
+                "`runtime_signal` is a variable",
+            ),
+            (
+                format!("0 ? {call}(runtime_signal) : 42"),
+                "`runtime_signal` is a variable",
+            ),
+            (
+                format!("1 ? 42 : {call}(S[N[runtime_signal]])"),
+                "`runtime_signal` is a variable",
+            ),
+            (
+                format!("1 ? 42 : {call}($time)"),
+                "`$time` is not a constant system function",
+            ),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; {} localparam P = {arm}; endmodule",
+                declarations(&arm)
+            ));
+            assert!(
+                problems(&found, Severity::Error)
+                    .iter()
+                    .any(|error| error.contains(message)),
+                "{arm}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 #[test]
 fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
     const DECLARATIONS: &str = "int runtime_signal;
@@ -6806,6 +6883,12 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
             Uncalled,
         }
         let programs = [
+            (After::Nothing, module("  localparam T = $sqrt(1 ? 4 : @top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = $sqrt($itor(@top.P0));\n".into())),
+            (After::Nothing, module("  localparam T = $sqrt(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = $itor(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = 1 ? 4.0 : $sqrt(@top.P0);\n".into())),
+            (After::Nothing, module("  localparam T = 0 ? $itor(@top.P0) : 4.0;\n".into())),
             (After::Nothing, module(format!(
                 "{open}  if (1) begin : g localparam G = 1; wire w; end\n{close}  localparam T = @g.G;\n"
             ))),
@@ -8495,6 +8578,304 @@ fn an_ansi_output_initializer_lowers_to_a_variable_initialization() {
     let (kind, body) = procedural(&found, "m", 0);
     assert_eq!(kind, Construct::VariableInit);
     assert_eq!(found.design.stmt_text(body), "q = 1;");
+}
+
+/// An `input`, an `inout` and an `output` net declared in the body of a
+/// module whose header lists names take names alone, so an initializer of one
+/// is an error at the initializer, in a port left unconnected as in one an
+/// instance connects (IEEE 1364-2005 A.2.1.2; IEEE 1800-2017 A.2.1.2). The
+/// verdicts are Icarus Verilog 13.0's on 2026-12-19; Verilator 5.054 reads
+/// the input and the output nets as defaults it drives, and refuses the inout.
+#[test]
+fn a_non_ansi_port_initializer_is_an_error_at_the_initializer() {
+    let input = |name: &str| {
+        format!(
+            "the non-ANSI `input` port `{name}` takes no initializer \
+             (IEEE 1364-2005 A.2.1.2; IEEE 1800 A.2.1.2)"
+        )
+    };
+    let output = |name: &str| {
+        format!(
+            "the non-ANSI `output` port `{name}` is a net and takes no initializer: \
+             only an output variable takes one (IEEE 1364-2005 A.2.1.2)"
+        )
+    };
+    let cases = [
+        (
+            concat!(
+                "module m(a, y);\n",
+                "  input wire [3:0] a = 4'h6;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:22: {}", input("a"))],
+        ),
+        (
+            concat!("module m(a);\n", "  input a = 1'b0;\n", "endmodule\n"),
+            vec![format!("2:11: {}", input("a"))],
+        ),
+        (
+            concat!(
+                "module m(a, b, y);\n",
+                "  input wire [3:0] a = 4'h6, b = 4'h5;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![
+                format!("2:22: {}", input("a")),
+                format!("2:32: {}", input("b")),
+            ],
+        ),
+        (
+            concat!(
+                "module m(a, b, y);\n",
+                "  input wire [3:0] a, b = 4'h5;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:25: {}", input("b"))],
+        ),
+        (
+            concat!(
+                "module m(y);\n",
+                "  output wire [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:23: {}", output("y"))],
+        ),
+        (
+            concat!("module m(y);\n", "  output y = 1'b0;\n", "endmodule\n"),
+            vec![format!("2:12: {}", output("y"))],
+        ),
+        (
+            concat!(
+                "module m(y);\n",
+                "  output [3:0] y = 4'h6;\n",
+                "endmodule\n"
+            ),
+            vec![format!("2:18: {}", output("y"))],
+        ),
+        (
+            concat!("module m(y);\n", "  inout wire y = 1'b0;\n", "endmodule\n",),
+            vec![
+                "2:16: the non-ANSI `inout` port `y` takes no initializer (IEEE 1364-2005 A.2.1.2)"
+                    .to_owned(),
+            ],
+        ),
+    ];
+    for (text, wanted) in &cases {
+        for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors,
+                wanted
+                    .iter()
+                    .map(|problem| format!("{file}:{problem}"))
+                    .collect::<Vec<_>>(),
+                "{text} read as {file}: {}",
+                found.render()
+            );
+        }
+    }
+    for (text, wanted) in [
+        (
+            concat!(
+                "module m(y);\n",
+                "  output wire logic [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            format!("top.sv:2:29: {}", output("y")),
+        ),
+        (
+            concat!(
+                "module m(a);\n",
+                "  input logic [3:0] a = 4'h6;\n",
+                "endmodule\n",
+            ),
+            format!("top.sv:2:23: {}", input("a")),
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert!(
+            problems(&found, Severity::Error).contains(&wanted),
+            "{text}: {wanted:?} is not in {:?}",
+            problems(&found, Severity::Error)
+        );
+    }
+    // A name the port list does not hold is reported there, and its
+    // initializer with it; the port nothing declares is reported as well.
+    let found = plain(concat!(
+        "module m(x);\n",
+        "  input a = 1'b0;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:2:9: `a` is not in the port list of the module".to_owned(),
+            "top.v:1:10: the port `x` has no input, output or inout declaration".to_owned(),
+            format!("top.v:2:11: {}", input("a")),
+        ]
+    );
+    // The port is initialized in the module, so the error stands once,
+    // whether an instance connects the port or leaves it out.
+    let found = plain(concat!(
+        "module leaf(a, y);\n",
+        "  input wire [3:0] a = 4'h6;\n",
+        "  output wire [3:0] y;\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+        "module top; wire [3:0] z, q; leaf u(, z), v(4'h3, q); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:2:22: {}", input("a"))]
+    );
+}
+
+/// An output variable declared in the body of a module whose header lists
+/// names takes an initializer, the declaration assignment of a variable
+/// (IEEE 1364-2005 A.2.1.2): it initializes the port of each instance, as the
+/// initializer of an output declared in a header does. Icarus Verilog 13.0 and
+/// Verilator 5.054 each read `output reg [3:0] y = 4'h6;` on 2026-12-19,
+/// printing `z=0110`; Icarus Verilog 13.0 reads `output integer y = 6;` too.
+#[test]
+fn a_non_ansi_output_variable_initializer_initializes_the_port() {
+    let found = plain(concat!(
+        "module m(y);\n",
+        "  output reg [3:0] y = 4'h6;\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let (kind, body) = procedural(&found, "m", 0);
+    assert_eq!(
+        (kind, found.design.stmt_text(body)),
+        (Construct::VariableInit, "y = 4'd6;".to_owned())
+    );
+    // An output with an explicit data type is a variable (IEEE 1800 §23.2.2.3).
+    for (text, statement) in [
+        (
+            concat!(
+                "module m(y);\n",
+                "  output logic [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            "y = 4'd6;",
+        ),
+        (
+            concat!("module m(y);\n", "  output integer y = 6;\n", "endmodule\n"),
+            "y = 6;",
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert!(!found.has_errors(), "{text}: {}", found.render());
+        let (kind, body) = procedural(&found, "m", 0);
+        assert_eq!(
+            (kind, found.design.stmt_text(body)),
+            (Construct::VariableInit, statement.to_owned()),
+            "{text}"
+        );
+    }
+    // Each instance initializes its own port, and a declaration without an
+    // initializer adds no process.
+    let found = plain(concat!(
+        "module leaf(y);\n",
+        "  output reg [3:0] y = 4'h6;\n",
+        "endmodule\n",
+        "module bare(y);\n",
+        "  output reg [3:0] y;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire [3:0] p, q, r;\n",
+        "  leaf a(p), b(q);\n",
+        "  bare c(r);\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for path in ["top.a", "top.b"] {
+        let processes: Vec<_> = found.design.processes_of(instance(&found, path)).collect();
+        assert_eq!(processes.len(), 1, "{path}");
+        let ProcessKind::Procedural { construct, body } = found.design.process(processes[0]).kind
+        else {
+            panic!("{path} holds no variable initialization");
+        };
+        assert_eq!(
+            (construct, found.design.stmt_text(body)),
+            (Construct::VariableInit, "y = 4'd6;".to_owned())
+        );
+    }
+    assert!(
+        found
+            .design
+            .processes_of(instance(&found, "top.c"))
+            .next()
+            .is_none(),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn a_non_ansi_output_variable_initializer_requires_a_constant_in_verilog_2005() {
+    let source = concat!(
+        "module leaf(a, y, q);\n",
+        "  parameter P = 1'b1;\n",
+        "  input wire a;\n",
+        "  output reg y = a, q = P;\n",
+        "endmodule\n",
+        "module top; wire z, w; leaf u(1'b1, z, w); endmodule\n",
+    );
+    let verilog = plain(source);
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        [
+            "top.v:4:18: `a` is a variable: a constant expression may only read parameters, \
+          localparams, specparams, genvars and the members of enums"
+        ]
+    );
+    let sv = systemverilog(source);
+    assert!(!sv.has_errors(), "{}", sv.render());
+    for (found, expected) in [
+        (&verilog, &["q = P;"][..]),
+        (&sv, &["y = a;", "q = P;"][..]),
+    ] {
+        assert_eq!(
+            found.design.processes_of(instance(found, "top.u")).count(),
+            expected.len()
+        );
+        for (index, &statement) in expected.iter().enumerate() {
+            let (kind, body) = procedural(found, "top.u", index);
+            assert_eq!(kind, Construct::VariableInit);
+            assert_eq!(found.design.stmt_text(body), statement);
+        }
+    }
+}
+
+#[test]
+fn a_non_ansi_output_initializer_can_read_an_earlier_specparam_in_verilog_2005() {
+    for rhs in ["D", "D + 1", "1 ? D : 0", "{D{1'b1}}"] {
+        let source = format!(
+            "module leaf(y); specparam D = 5; output reg [3:0] y = {rhs}; endmodule\n\
+             module top; wire [3:0] z; leaf u(z); endmodule"
+        );
+        let found = plain(&source);
+        assert!(!found.has_errors(), "{source}\n{}", found.render());
+        let (kind, body) = procedural(&found, "top.u", 0);
+        assert_eq!(kind, Construct::VariableInit);
+        let mut objects = Vec::new();
+        references(&found, body, &mut objects);
+        assert_eq!(
+            objects,
+            [object(&found, "top.u.y"), object(&found, "top.u.D")],
+            "{rhs}"
+        );
+    }
+
+    let forward = plain("module m(y); output reg y = D; specparam D = 1; endmodule");
+    assert_eq!(
+        problems(&forward, Severity::Error),
+        ["top.v:1:29: `D` is used before its specparam declaration"]
+    );
 }
 
 #[test]
@@ -10731,32 +11112,109 @@ fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
     );
 }
 
-/// The mathematical functions give a real of their arguments (IEEE
-/// 1364-2005 §17.11; IEEE 1800-2017 §20.8), in a parameter initializer, a
-/// declaration range, a generate condition, an instance override and a
-/// defparam value, in either language. An integral argument becomes a real
-/// by its value, an `x` or a `z` bit of it reading 0, and a string literal
-/// is the unsigned constant it stands for (§2.6.1). The values are those
-/// Icarus Verilog 13.0 and Verilator 5.054 give.
 #[test]
-fn mathematical_functions_give_a_real_of_their_arguments() {
+fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
+    use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+
+    impl Constants for Scope {
+        fn name(&mut self, path: &SyntaxNode, _: Option<&SyntaxNode>) -> Option<Constant> {
+            assert_eq!(path.first_token_text(), Some("N"));
+            Some(Constant {
+                value: Value::integer(9),
+                range: None,
+                two_state: false,
+                dimensions: Dimensions::default(),
+            })
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "N"
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    let mut scope = Scope::default();
+    for (call, expected) in [
+        ("$sqrt(9)", Value::Real(3.0)),
+        ("$itor(7)", Value::Real(7.0)),
+        ("$rtoi(2.75)", Value::int32(2)),
+        ("$sqrt(N)", Value::Real(3.0)),
+        ("$itor(N + 1)", Value::Real(10.0)),
+        (r#"$itor("A")"#, Value::Real(65.0)),
+        ("0 ? $sqrt(N) : 2.0", Value::Real(2.0)),
+        ("$pow($sqrt(N), 2)", Value::Real(9.0)),
+        ("$bitstoreal($realtobits(2.75))", Value::Real(2.75)),
+    ] {
+        assert_eq!(eval(&mut scope, &typing::expr(call)), expected, "{call}");
+        assert!(scope.0.is_empty(), "{call}: {:?}", scope.0);
+    }
+    let expr = typing::expr("$itor(2.75)");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0)
+    };
+    assert_eq!(expr.text_at(*range), "2.75");
+    assert_eq!(
+        message,
+        "`$itor` needs an integral argument, and this is a real"
+    );
+}
+
+/// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8)
+/// and `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005
+/// §17.4; IEEE 1800-2017 §20.4) are read where a constant expression
+/// stands, in a parameter initializer, a declaration range, a generate
+/// condition, an instance override and a defparam value, in either language:
+/// elaboration reads them with the typing layer's evaluator, in the scope
+/// of the call (#524). An `x` or a `z` bit of an integral argument reads 0
+/// where it becomes a real (§4.8.2), as Icarus Verilog 13.0 and Verilator
+/// 5.054 read it. `$rtoi` truncates a real toward zero and keeps the low 32
+/// bits of a real beyond an `integer` or of an integral operand wider than
+/// one, as Icarus Verilog 13.0 reads it, where Verilator 5.054 gives
+/// -2147483648; `$realtobits` and `$bitstoreal` are read as Verilator 5.054
+/// reads them, where Icarus Verilog 13.0 refuses them in a parameter
+/// initializer. `docs/elaboration-coverage.md` records each disagreement.
+#[test]
+fn mathematical_functions_and_conversions_are_read_where_a_constant_expression_stands() {
     let text = concat!(
         "module inner #(parameter V = 1); endmodule\n",
         "module top;\n",
         "  parameter N = 10;\n",
+        "  localparam XN = 4'bx010;\n",
         "  localparam real LN = $ln(N), LOG = $log10(1000.0), EXP = $exp(1.0), SQRT = $sqrt(144.0);\n",
         "  localparam real POW = $pow(2, 10), FLOOR = $floor(2.7), CEIL = $ceil(2.3), HYPOT = $hypot(3, 4);\n",
         "  localparam real SIN = $sin(2), COS = $cos(2), TAN = $tan(0.5), ATAN2 = $atan2(1, 1);\n",
         "  localparam real ASIN = $asin(0.5), ACOS = $acos(0.5), ATAN = $atan(2);\n",
         "  localparam real SINH = $sinh(1), COSH = $cosh(1), TANH = $tanh(1);\n",
         "  localparam real ASINH = $asinh(1), ACOSH = $acosh(2), ATANH = $atanh(0.5);\n",
-        "  localparam real SIGNED = $ln(-8'sd1), UNKNOWN = $ln(8'hx1), TEXT = $ln(\"A\"), NESTED = $sqrt($pow(3, 2));\n",
+        "  localparam real SIGNED = $ln(-8'sd1), UNKNOWN = $ln(8'hx1), LNX = $ln(XN), TEXT = $ln(\"A\"), NESTED = $sqrt($pow(3, 2));\n",
         "  localparam int BITS = $clog2($rtoi($pow(2, 10)));\n",
+        "  localparam [7:0] A = 8'hFF;\n",
+        "  localparam signed [7:0] S = -8'sd1;\n",
+        "  localparam real R = -2.5;\n",
+        "  localparam real I = $itor(3), IS = $itor(S), IA = $itor(A), IX = $itor(8'hx1), IXN = $itor(XN), IT = $itor(\"A\");\n",
+        "  localparam integer T = $rtoi(2.7), TN = $rtoi(-2.7), TR = $rtoi(R), TX = $rtoi($ln(-1));\n",
+        "  localparam integer TW = $rtoi(1.5e18), TI = $rtoi(64'd8589934593), TT = $rtoi(\"A\");\n",
+        "  localparam integer TK = $rtoi(8'hx1), TA = $rtoi(A), TS = $rtoi(S), TB = $rtoi(\"\\377\");\n",
+        "  localparam [63:0] B = $realtobits(1.5), BN = $realtobits(R), BI = $realtobits(A), BX = $realtobits(8'hx), BXN = $realtobits(XN);\n",
+        "  localparam [31:0] BL = $realtobits(1.5);\n",
+        "  localparam real D = $bitstoreal(64'hC000400000000000), DB = $bitstoreal(B), DA = $bitstoreal(A);\n",
+        "  localparam real DX = $bitstoreal(64'hxxxx000000000000), INF = $bitstoreal(64'h7FF0000000000000);\n",
         "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
+        "  wire [$rtoi(64'd8589934593):0] wide;\n",
         "  inner #($rtoi($pow(2, 4))) u();\n",
         "  inner d();\n",
         "  defparam d.V = $rtoi($sqrt(256.0));\n",
-        "  if ($ceil(2.3) == 3.0 && $floor(2.7) == 2.0) begin : taken end\n",
+        "  if ($itor(3) == 3.0 && $rtoi(2.7) == 2 && $bitstoreal($realtobits(R)) == R && $ln(8'hx1) == 0.0)\n",
+        "    begin : taken end\n",
         "  else begin : skipped end\n",
         "endmodule\n",
     );
@@ -10784,32 +11242,77 @@ fn mathematical_functions_give_a_real_of_their_arguments() {
         ("ASINH", 1f64.asinh()),
         ("ACOSH", 2f64.acosh()),
         ("ATANH", 0.5f64.atanh()),
-        // The logarithm of -1 is not a number; of `8'hx1`, which reads 1,
-        // it is 0.
-        ("SIGNED", f64::NAN),
         ("UNKNOWN", 0.0),
+        // The unknown bit reads 0 and the known one is kept: `4'bx010` is 2.
+        ("LNX", 2f64.ln()),
         ("TEXT", 65f64.ln()),
         ("NESTED", 3.0),
+        ("I", 3.0),
+        ("IS", -1.0),
+        ("IA", 255.0),
+        ("IX", 1.0),
+        ("IXN", 2.0),
+        ("IT", 65.0),
+        ("D", -2.03125),
+        ("DB", 1.5),
+        ("DA", f64::from_bits(255)),
     ] {
         let value = real_parameter(&found, name);
-        let same = if expected.is_nan() {
-            value.is_nan()
-        } else {
-            (value - expected).abs() <= 1e-9 * expected.abs().max(1.0)
-        };
-        assert!(same, "top.{name} is {value}, not {expected}");
+        assert!(
+            (value - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+            "top.{name} is {value}, not {expected}"
+        );
     }
+    assert_eq!(real_parameter(&found, "INF"), f64::INFINITY);
+    // The logarithm of -1 is not a number, and the bits of an `x` are not
+    // the bits of a real.
+    assert!(real_parameter(&found, "SIGNED").is_nan());
+    assert!(real_parameter(&found, "DX").is_nan());
     assert_eq!(
-        top_parameter(&found, "BITS"),
-        Some(Const::int(10, 32, true))
+        top_parameter(&found, "TX"),
+        Some(Const::Int {
+            value: Vec4::parse(&"x".repeat(32)).unwrap(),
+            signed: true,
+        })
     );
-    assert_eq!(
-        found
-            .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(7, 0)]
-    );
+    for (name, expected) in [
+        ("BITS", Const::int(10, 32, true)),
+        ("T", Const::int(2, 32, true)),
+        ("TN", Const::int(-2i64 as u64, 32, true)),
+        ("TR", Const::int(-2i64 as u64, 32, true)),
+        // 1.5e18 keeps its low 32 bits, and the wide literal its low ones.
+        ("TW", Const::int(0x7b16_0000, 32, true)),
+        ("TI", Const::int(1, 32, true)),
+        ("TT", Const::int(65, 32, true)),
+        ("TK", Const::int(1, 32, true)),
+        ("TA", Const::int(255, 32, true)),
+        ("TS", Const::int(u32::MAX as u64, 32, true)),
+        ("TB", Const::int(255, 32, true)),
+        ("B", Const::int(0x3FF8_0000_0000_0000, 64, false)),
+        ("BN", Const::int(0xC004_0000_0000_0000, 64, false)),
+        ("BI", Const::int(0x406F_E000_0000_0000, 64, false)),
+        ("BX", Const::int(0, 64, false)),
+        // `4'bx010` reads 2.
+        ("BXN", Const::int(0x4000_0000_0000_0000, 64, false)),
+        ("BL", Const::int(0, 32, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    for (name, bound) in [("w", (7, 0)), ("wide", (1, 0))] {
+        assert_eq!(
+            found
+                .design
+                .r#type(
+                    found
+                        .design
+                        .object(object(&found, &format!("top.{name}")))
+                        .ty
+                )
+                .packed,
+            vec![Dim::new(bound.0, bound.1)],
+            "top.{name}"
+        );
+    }
     for name in ["u.V", "d.V"] {
         assert_eq!(
             top_parameter(&found, name),
@@ -10827,6 +11330,9 @@ fn mathematical_functions_give_a_real_of_their_arguments() {
         "  localparam real Q = $ln(10) + $log10(10) + $hypot(3, 4) + $sin(0) + $cos(0) + $tan(0);\n",
         "  localparam real R = $asin(0) + $acos(1) + $atan(0) + $atan2(0, 1);\n",
         "  localparam real S = $sinh(0) + $cosh(0) + $tanh(0) + $asinh(0) + $acosh(1) + $atanh(0);\n",
+        "  localparam real I = $itor(5), U = $itor(8'hx1), D = $bitstoreal(64'h4014000000000000);\n",
+        "  localparam integer T = $rtoi(-7.5);\n",
+        "  localparam [63:0] B = $realtobits(5.0);\n",
         "endmodule\n",
     ));
     assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
@@ -10837,121 +11343,8 @@ fn mathematical_functions_give_a_real_of_their_arguments() {
             "{name} is {value}, not {expected}"
         );
     }
-}
-
-/// `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` convert between an
-/// integer and a real, and between a real and the bits of it (IEEE
-/// 1364-2005 §17.4; IEEE 1800-2017 §20.4), in a parameter initializer, a
-/// declaration range, a generate condition, an instance override and a
-/// defparam value, in either language. An `x` or a `z` bit of an integral
-/// argument reads 0 where it becomes a real, as the references read it.
-/// `$itor` of a real rounds it to the nearest integer first, and `$rtoi`
-/// of a real truncates it toward zero and keeps the low 32 bits, as Icarus
-/// Verilog 13.0 reads them. The other values are those Icarus Verilog 13.0
-/// and Verilator 5.054 give.
-#[test]
-fn conversions_between_an_integer_and_a_real_are_read_in_a_constant_expression() {
-    let text = concat!(
-        "module inner #(parameter V = 1); endmodule\n",
-        "module top;\n",
-        "  localparam [7:0] A = 8'hFF;\n",
-        "  localparam signed [7:0] S = -8'sd1;\n",
-        "  localparam real R = -2.5;\n",
-        "  localparam real I = $itor(3), IS = $itor(S), IA = $itor(A), IX = $itor(8'hx1), IR = $itor(R), IT = $itor(\"A\");\n",
-        "  localparam integer T = $rtoi(2.7), TN = $rtoi(-2.7), TR = $rtoi(R), TX = $rtoi($ln(-1));\n",
-        "  localparam integer TW = $rtoi(1.5e18), TI = $rtoi(64'd8589934593), TT = $rtoi(\"A\");\n",
-        "  localparam integer TK = $rtoi(8'hx1), TA = $rtoi(A), TS = $rtoi(S), TB = $rtoi(\"\\377\");\n",
-        "  localparam [63:0] B = $realtobits(1.5), BN = $realtobits(R), BI = $realtobits(A), BX = $realtobits(8'hx);\n",
-        "  localparam [31:0] BL = $realtobits(1.5);\n",
-        "  localparam real D = $bitstoreal(64'hC000400000000000), DB = $bitstoreal(B), DA = $bitstoreal(A);\n",
-        "  localparam real DX = $bitstoreal(64'hxxxx000000000000), INF = $bitstoreal(64'h7FF0000000000000);\n",
-        "  wire [$rtoi($pow(2, 3)) - 1:0] w;\n",
-        "  inner #($rtoi($pow(2, 4))) u();\n",
-        "  inner d();\n",
-        "  defparam d.V = $rtoi($sqrt(256.0));\n",
-        "  if ($itor(3) == 3.0 && $rtoi(2.7) == 2 && $bitstoreal($realtobits(R)) == R)\n",
-        "    begin : taken end\n",
-        "  else begin : skipped end\n",
-        "endmodule\n",
-    );
-    let found = systemverilog(text);
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, expected) in [
-        ("I", 3.0),
-        ("IS", -1.0),
-        ("IA", 255.0),
-        // The unknown bit reads 0 and the known one is kept.
-        ("IX", 1.0),
-        ("IR", -3.0),
-        ("IT", 65.0),
-        ("D", -2.03125),
-        ("DB", 1.5),
-        ("DA", f64::from_bits(255)),
-        ("DX", f64::NAN),
-        ("INF", f64::INFINITY),
-    ] {
-        let value = real_parameter(&found, name);
-        let same = if expected.is_nan() {
-            value.is_nan()
-        } else {
-            value == expected
-        };
-        assert!(same, "top.{name} is {value}, not {expected}");
-    }
-    for (name, expected) in [
-        ("T", Const::int(2, 32, true)),
-        ("TN", Const::int(-2i64 as u64, 32, true)),
-        ("TR", Const::int(-2i64 as u64, 32, true)),
-        // 1.5e18 keeps its low 32 bits, and the wide literal its low ones.
-        ("TW", Const::int(0x7b16_0000, 32, true)),
-        ("TI", Const::int(1, 32, true)),
-        ("TT", Const::int(65, 32, true)),
-        ("TK", Const::int(1, 32, true)),
-        ("TA", Const::int(255, 32, true)),
-        ("TS", Const::int(u32::MAX as u64, 32, true)),
-        ("TB", Const::int(255, 32, true)),
-        ("B", Const::int(0x3FF8_0000_0000_0000, 64, false)),
-        ("BN", Const::int(0xC004_0000_0000_0000, 64, false)),
-        ("BI", Const::int(0x406F_E000_0000_0000, 64, false)),
-        ("BX", Const::int(0, 64, false)),
-        ("BL", Const::int(0, 32, false)),
-    ] {
-        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
-    }
-    assert_eq!(
-        top_parameter(&found, "TX"),
-        Some(Const::Int {
-            value: Vec4::parse(&"x".repeat(32)).unwrap(),
-            signed: true,
-        })
-    );
-    assert_eq!(
-        found
-            .design
-            .r#type(found.design.object(object(&found, "top.w")).ty)
-            .packed,
-        vec![Dim::new(7, 0)]
-    );
-    for name in ["u.V", "d.V"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(16, 32, true)),
-            "top.{name}"
-        );
-    }
-    assert!(found.design.find("top.taken").is_some());
-    assert!(found.design.find("top.skipped").is_none());
-
-    // The same functions, read as Verilog-2005.
-    let verilog = plain(concat!(
-        "module top;\n",
-        "  localparam real I = $itor(5), D = $bitstoreal(64'h4014000000000000);\n",
-        "  localparam integer T = $rtoi(-7.5);\n",
-        "  localparam [63:0] B = $realtobits(5.0);\n",
-        "endmodule\n",
-    ));
-    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
     assert_eq!(real_parameter(&verilog, "I"), 5.0);
+    assert_eq!(real_parameter(&verilog, "U"), 1.0);
     assert_eq!(real_parameter(&verilog, "D"), 5.0);
     assert_eq!(
         top_parameter(&verilog, "T"),
@@ -11145,8 +11538,13 @@ fn array_queries_give_the_dimensions_of_a_constant() {
 
 /// The constant system functions take the arguments the standard gives
 /// them. Icarus Verilog 13.0 and Verilator 5.054 refuse another number of
-/// arguments and an argument of another kind: each is an error at the call
-/// or at the argument. A dimension shall be a positive constant within the
+/// arguments, a named argument, and an argument of another kind: each is an
+/// error at the call or at the argument. A mathematical function and
+/// `$rtoi` with `$realtobits` take a number, `$itor` an integer (IEEE
+/// 1364-2005 §17.4, §17.11; IEEE 1800-2017 §20.4, §20.8), and a string is
+/// neither (§6.16); Verilator 5.054 refuses the string where Icarus Verilog
+/// 13.0 reads its bytes, and reads `$itor(R)` not at all, where Icarus
+/// Verilog rounds it. A dimension shall be a positive constant within the
 /// type's dimensions (IEEE 1800-2017 §20.7), which Icarus Verilog 13.0
 /// cannot answer and Verilator 5.054 answers as it does dimension 1; each
 /// is an error where it is written. The array query functions are of IEEE
@@ -11157,10 +11555,13 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
         format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
     };
     const NUMBER: &str = "needs an integral or a real argument";
+    const INTEGER: &str = "needs an integral argument";
     const DIMENSION: &str = "the dimension shall be a positive constant";
     let vector = "localparam [7:0] D = 8'h12;";
     let typed = "localparam type T = int;";
     let array = "localparam int M[2] = '{1, 2};";
+    let string = "localparam string S = \"ab\";";
+    let real = "localparam real R = 1.5;";
     for (declarations, call, column, message) in [
         ("", "$ln()", 18, "`$ln` takes one argument".to_owned()),
         ("", "$ln(1, 2)", 18, "`$ln` takes one argument".to_owned()),
@@ -11180,6 +11581,18 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
             "`$pow` takes no named argument".to_owned(),
         ),
         (
+            "",
+            "$ln(.x(1.0))",
+            22,
+            "`$ln` takes no named argument".to_owned(),
+        ),
+        (
+            "",
+            "$itor(.x(1))",
+            24,
+            "`$itor` takes no named argument".to_owned(),
+        ),
+        (
             typed,
             "$ln(int)",
             22,
@@ -11195,37 +11608,87 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
             array,
             "$sqrt(M)",
             24,
-            format!("`$sqrt` {NUMBER}, and this is an unpacked array"),
+            format!("`$sqrt` {NUMBER}, and this is a int $ [0:1]"),
+        ),
+        // A string is no number (IEEE 1800-2017 §20.4, §20.8, §6.16).
+        (
+            string,
+            "$ln(S)",
+            22,
+            format!("`$ln` {NUMBER}, and this is a string"),
         ),
         (
-            "localparam real R = 1.5;",
+            string,
+            "$itor(S)",
+            24,
+            format!("`$itor` {INTEGER}, and this is a string"),
+        ),
+        (
+            string,
+            "$rtoi(S)",
+            24,
+            format!("`$rtoi` {NUMBER}, and this is a string"),
+        ),
+        (
+            string,
+            "$realtobits(S)",
+            30,
+            format!("`$realtobits` {NUMBER}, and this is a string"),
+        ),
+        (
+            string,
+            "$bitstoreal(S)",
+            30,
+            format!("`$bitstoreal` {INTEGER}, and this is a string"),
+        ),
+        // `$itor` takes an integer (IEEE 1364-2005 §17.4).
+        (
+            real,
+            "$itor(R)",
+            24,
+            format!("`$itor` {INTEGER}, and this is a real"),
+        ),
+        (
+            real,
             "$bitstoreal(R)",
             30,
-            "`$bitstoreal` needs an integral argument, and this is a real".to_owned(),
+            format!("`$bitstoreal` {INTEGER}, and this is a real"),
         ),
         (
             typed,
             "$bitstoreal(T)",
             30,
-            "`$bitstoreal` needs an integral argument, and this is a type".to_owned(),
+            format!("`$bitstoreal` {INTEGER}, and this is a type"),
         ),
         (
             typed,
             "$itor(int)",
             24,
-            format!("`$itor` {NUMBER}, and this is a type"),
+            format!("`$itor` {INTEGER}, and this is a type"),
+        ),
+        (
+            typed,
+            "$itor(T)",
+            24,
+            format!("`$itor` {INTEGER}, and this is a type"),
         ),
         (
             array,
             "$itor(M)",
             24,
-            format!("`$itor` {NUMBER}, and this is an unpacked array"),
+            format!("`$itor` {INTEGER}, and this is a int $ [0:1]"),
         ),
         (
             array,
             "$rtoi(M)",
             24,
-            format!("`$rtoi` {NUMBER}, and this is an unpacked array"),
+            format!("`$rtoi` {NUMBER}, and this is a int $ [0:1]"),
+        ),
+        (
+            typed,
+            "$rtoi(T)",
+            24,
+            format!("`$rtoi` {NUMBER}, and this is a type"),
         ),
         (
             typed,
@@ -11571,66 +12034,6 @@ fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() 
         assert_eq!(
             top_parameter(&found, "R"),
             Some(Const::int(expected, 32, true))
-        );
-    }
-}
-
-#[test]
-fn rtoi_preserves_wide_integer_bits_inside_and_outside_constant_functions() {
-    let found = systemverilog(
-        r#"module top;
-      function automatic integer truncate(input logic [63:0] v);
-        return $rtoi(v);
-      endfunction
-      localparam logic [63:0] W = 64'h0020_0000_0000_0001;
-      localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
-      wire [DIRECT:0] a;
-      wire [INDIRECT:0] b;
-    endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for name in ["DIRECT", "INDIRECT"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(1, 32, true)),
-            "{name}"
-        );
-    }
-    for name in ["top.a", "top.b"] {
-        assert_eq!(
-            found
-                .design
-                .r#type(found.design.object(object(&found, name)).ty)
-                .packed,
-            vec![Dim::new(1, 0)],
-            "{name}"
-        );
-    }
-}
-
-#[test]
-fn wide_integer_real_conversion_rounds_the_whole_magnitude_once() {
-    let found = systemverilog(
-        r#"module top;
-      localparam logic [127:0] U = 128'h0020000000000001_0000000000000001;
-      localparam logic signed [127:0] S = U;
-      localparam logic [128:0] W = U;
-      localparam logic signed [128:0] N = -129'sh0020000000000001_0000000000000001;
-      localparam real RU = $itor(U), RS = $itor(S), RW = $itor(W), RN = $itor(N);
-      localparam logic [63:0] BU = $realtobits(U), BS = $realtobits(S);
-    endmodule"#,
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    let expected = f64::from_bits(0x4740_0000_0000_0001);
-    for name in ["RU", "RS", "RW"] {
-        assert_eq!(real_parameter(&found, name), expected, "{name}");
-    }
-    assert_eq!(real_parameter(&found, "RN"), -expected);
-    for name in ["BU", "BS"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(expected.to_bits(), 64, false)),
-            "{name}"
         );
     }
 }
@@ -13850,6 +14253,86 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
     assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
 }
 
+/// A `$display` probe reads a mathematical function or a conversion in the
+/// scope of the process it stands in, as the typing layer reads it in a
+/// parameter initializer (#524): of a parameter of the module and of a
+/// parameter of a block around the call (IEEE 1364-2005 §9.8.1), with an
+/// unknown bit of an integral argument reading 0 (§4.8.2). A call neither
+/// layer reads fails the probe with the same words.
+#[test]
+fn a_display_probe_reads_the_mathematical_functions_and_the_conversions() {
+    let program = concat!(
+        "module top;\n",
+        "  parameter real R = 2.5;\n",
+        "  localparam X = 4'bx010;\n",
+        "  initial begin : b\n",
+        "    localparam real L = 1.5;\n",
+        "    $display(\"%m %0d %0d %0d %0d\", $rtoi($ln(R) * 1000), $itor(X), $rtoi($floor(L)), $realtobits(1.5));\n",
+        "  end\n",
+        "  initial $display(\"%m %0d %0d\", $bitstoreal($realtobits(X)), $ln(\"A\"));\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let mut lines = iapyx::elab::probe::lines(files, Some("top")).unwrap();
+    lines.sort();
+    assert_eq!(lines, ["top 2 4", "top.b 916 2 1 4609434218613702656"]);
+    for (declarations, call, message) in [
+        (
+            "localparam string S = \"ab\";",
+            "$ln(S)",
+            "`$ln` needs an integral or a real argument, and this is a string",
+        ),
+        (
+            "localparam real R = 2.5;",
+            "$itor(R)",
+            "`$itor` needs an integral argument, and this is a real",
+        ),
+        (
+            "parameter type T = logic [3:0];",
+            "$rtoi(T)",
+            "`$rtoi` needs an integral or a real argument, and this is a type",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n  {declarations}\n  initial $display(\"%m %0d\", {call});\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        let shown = format!("{lines:?}");
+        assert!(shown.contains(message), "{call}: {shown}");
+    }
+}
+
+/// A `$display` probe is a process expression, so a mathematical function or
+/// a conversion in it reads the value of a specparam, as a concatenation of
+/// the same name does, and as the call reads it whether or not a concatenation
+/// stands inside it (IEEE 1364-2005 §4.10.3, §17.4).
+#[test]
+fn a_display_probe_reads_a_specparam_inside_a_mathematical_function_or_a_conversion() {
+    for (specparam, operand, expected) in [
+        ("SP = 2.5", "$rtoi(SP)", "top 2"),
+        ("SP = 8'd9", "$rtoi({SP})", "top 9"),
+        ("SP = 8'd9", "{SP}", "top 9"),
+        ("SP = 8'd9", "SP", "top 9"),
+    ] {
+        let program = format!(
+            "module top;\n  specparam {specparam};\n  initial $display(\"%m %0d\", {operand});\nendmodule\n"
+        );
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        let lines = iapyx::elab::probe::lines(files, Some("top"));
+        assert_eq!(lines, Ok(vec![expected.to_string()]), "{operand}");
+    }
+}
+
 /// A `$display` probe reads the bit-vector queries and `$countbits` through
 /// the typing layer's evaluator, as a parameter initializer does (IEEE
 /// 1800-2017 §20.9): of a parameter of the instance, and of a parameter a
@@ -13874,6 +14357,10 @@ fn a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it() {
     lines.sort();
     // Three ones, one `x` and one `z` in the parameter of the instance;
     // two ones and nothing unknown in the parameter of the block.
+    assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
+    let mixed = program.replace("$countones(V)", "$rtoi($itor($countones(V)))");
+    let mut lines = block_probe(&mixed).unwrap();
+    lines.sort();
     assert_eq!(lines, ["top 3 4 1", "top.b 2 2 0"]);
 }
 
@@ -14032,7 +14519,7 @@ fn bit_query_inline_operands_agree_with_parameters() {
         ("(W+1)'(7)", 3),
         ("$rtoi($itor(4'bx011))", 2),
         ("$rtoi($itor(4'bz011))", 2),
-        ("$rtoi($itor(3.7))", 1),
+        ("$rtoi($itor(4))", 1),
         ("$realtobits(4'bx011)", 2),
     ] {
         let source = format!(
@@ -14065,6 +14552,16 @@ fn bit_query_inline_operands_agree_with_parameters() {
             [format!("top {expected} {expected}")]
         );
     }
+    let source = "module top; localparam Q = $countones($rtoi($itor(3.7))); endmodule";
+    let found = systemverilog(source);
+    assert!(problems(&found, Severity::Error)
+        .iter()
+        .any(|error| error.contains("`$itor` needs an integral argument, and this is a real")));
+    let probe =
+        r#"module top; initial $display("%m %0d", $countones($rtoi($itor(3.7)))); endmodule"#;
+    assert!(block_probe(probe)
+        .unwrap_err()
+        .contains("`$itor` needs an integral argument, and this is a real"));
 }
 
 #[test]
@@ -14990,7 +15487,8 @@ fn block_parameter_self_reference_with_an_escaped_identifier() {
 const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V = 8'hA5; \
  localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
  parameter type T = logic [3:0]; wire [7:0] w; localparam bit [3:0] B = 4'b1010; \
- localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3;";
+ localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3; \
+ localparam real NAN = $sqrt(-1.0);";
 
 /// The constant functions a probe may call, declared in the module only
 /// when the probe calls them: a function no constant expression calls is
@@ -15379,15 +15877,6 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             ],
         ),
         (
-            "mathematical functions",
-            &[
-                "$ln(\"A\")",
-                "$pow(2.0, 10.0)",
-                "$floor(-1.5)",
-                "$ln(8'hxFF)",
-            ],
-        ),
-        (
             "array query functions",
             &[
                 "$left(V, 1)",
@@ -15395,15 +15884,6 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "$size(A[1])",
                 "$size(T)",
                 "$size(12'(V))",
-            ],
-        ),
-        (
-            "conversions",
-            &[
-                "$itor(\"A\")",
-                "$rtoi(-2.5)",
-                "$realtobits(-2.0)",
-                "$bitstoreal(64'h7ff0000000000000)",
             ],
         ),
         (
@@ -15762,6 +16242,190 @@ fn a_string_index_requires_constant_operands_in_untaken_arms() {
                 found.render()
             );
         }
+    }
+}
+
+/// The mathematical functions and the conversions between an integer and a
+/// real give one value in each use (#524): elaboration reads a parameter
+/// initializer through the typing layer's evaluator, in the scope of the
+/// call, and a constant function that returns the same expression runs in
+/// the typing layer; the typing layer reading the same declarations gives
+/// it too. An `x` or a `z` bit of an integral argument reads 0 where it
+/// becomes a real (IEEE 1364-2005 §4.8.2, §17.11, §17.4), as Icarus Verilog
+/// 13.0 and Verilator 5.054 read it. A call neither layer reads is one
+/// verdict in both: the same words at the argument, and no value. A string
+/// parameter and a type parameter are no number (IEEE 1800-2017 §20.4,
+/// §20.8, §6.16, §6.20.3), `$itor` takes an integer (IEEE 1364-2005 §17.4),
+/// and a system function takes no named argument (IEEE 1800-2017 Annex
+/// A.8.2); `docs/elaboration-coverage.md` records where the references
+/// read otherwise.
+/// A real NaN keeps the value the base gave inside a numeric call: `NAN !=
+/// NAN` is 1 and `NAN` is a true condition, as Icarus Verilog 13.0 and
+/// Verilator 5.050 print them.
+#[test]
+fn a_real_nan_compares_and_tests_the_same_inside_a_numeric_call() {
+    let found = systemverilog(
+        "module top;\n  localparam real NAN = $sqrt(-1.0);\n  \
+         localparam A = NAN != NAN, B = $itor(NAN != NAN), C = $sqrt(NAN != NAN), \
+         D = NAN ? 1 : 2, E = $rtoi(NAN ? 1 : 2), F = $sqrt(NAN ? 1 : 2);\nendmodule\n",
+    );
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    // Every one of the six reads 1 (or 1.0): the base values.
+    for name in ["A", "B", "C", "D", "E", "F"] {
+        let value = match top_parameter(&found, name).unwrap() {
+            Const::Real(value) => value,
+            other => typed_constant(&other).to_i128().unwrap() as f64,
+        };
+        assert_eq!(value, 1.0, "{name}");
+    }
+}
+
+#[test]
+fn mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use() {
+    use iapyx::typing::{Binding, Diagnostics, Evaluator};
+
+    let probes: &[(&str, &str)] = &[
+        ("$ln(\"A\")", "real"),
+        ("$ln(8'hx1)", "real"),
+        ("$ln(X)", "real"),
+        ("$pow(X, 3)", "real"),
+        ("$floor(-1.5)", "real"),
+        ("$sqrt($pow(3, 2))", "real"),
+        ("$itor(\"A\")", "real"),
+        ("$itor(8'hx1)", "real"),
+        ("$itor(X)", "real"),
+        ("$itor(N)", "real"),
+        ("$rtoi(-2.5)", "integer"),
+        ("$rtoi(8'hx1)", "integer"),
+        ("$realtobits(-2.0)", "time"),
+        ("$realtobits(X)", "time"),
+        ("$bitstoreal(64'h7ff0000000000000)", "real"),
+        // A real NaN compares and tests as in IEEE 754, nested in a call or not.
+        ("NAN != NAN", "logic"),
+        ("$itor(NAN != NAN)", "real"),
+        ("$sqrt(NAN != NAN)", "real"),
+        ("$rtoi(NAN == NAN)", "integer"),
+        ("NAN ? 1 : 2", "integer"),
+        ("$rtoi(NAN ? 1 : 2)", "integer"),
+        ("$sqrt(NAN ? 1 : 2)", "real"),
+    ];
+    for (expression, returns) in probes {
+        let declarations = format!(
+            "function automatic {returns} family(); return {expression}; endfunction\n  \
+             localparam PROBE = {expression}, VIA = family();"
+        );
+        let found = systemverilog(&format!(
+            "module top;\n  {EVALUATOR_PROBE_DECLARATIONS}{declarations}\nendmodule\n"
+        ));
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "`{expression}`: {}",
+            found.render()
+        );
+        let direct =
+            top_parameter(&found, "PROBE").unwrap_or_else(|| panic!("`{expression}` has no value"));
+        assert_eq!(
+            top_parameter(&found, "VIA"),
+            Some(direct.clone()),
+            "`{expression}` through a constant function"
+        );
+
+        let scope = typing::scope_of_sv(&format!("{EVALUATOR_PROBE_DECLARATIONS}{declarations}\n"));
+        for name in ["PROBE", "VIA"] {
+            let Binding::Value {
+                value: Some(typed), ..
+            } = scope
+                .get(name)
+                .unwrap_or_else(|| panic!("`{expression}`: `{name}` names nothing"))
+            else {
+                panic!("`{expression}`: `{name}` has no value in the typing layer");
+            };
+            assert_eq!(
+                typed_constant(&direct),
+                *typed,
+                "`{expression}` as `{name}` in the typing layer"
+            );
+            // The same expression read on its own, not as a parameter.
+            if name == "PROBE" {
+                let node = typing::expr_sv(expression);
+                let mut diagnostics = Diagnostics::new();
+                let on_its_own = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+                assert!(
+                    !diagnostics.has_errors(),
+                    "`{expression}`: {:?}",
+                    diagnostics.messages()
+                );
+                assert_eq!(
+                    on_its_own.as_ref(),
+                    Some(typed),
+                    "`{expression}` read on its own"
+                );
+            }
+        }
+    }
+
+    // A call neither layer reads: the same words, and no value.
+    const NUMBER: &str = "needs an integral or a real argument";
+    const INTEGER: &str = "needs an integral argument";
+    for (expression, message) in [
+        ("$ln(S)", format!("`$ln` {NUMBER}, and this is a string")),
+        (
+            "$itor(S)",
+            format!("`$itor` {INTEGER}, and this is a string"),
+        ),
+        (
+            "$rtoi(S)",
+            format!("`$rtoi` {NUMBER}, and this is a string"),
+        ),
+        (
+            "$realtobits(S)",
+            format!("`$realtobits` {NUMBER}, and this is a string"),
+        ),
+        (
+            "$bitstoreal(S)",
+            format!("`$bitstoreal` {INTEGER}, and this is a string"),
+        ),
+        ("$itor(R)", format!("`$itor` {INTEGER}, and this is a real")),
+        ("$ln(T)", format!("`$ln` {NUMBER}, and this is a type")),
+        ("$itor(T)", format!("`$itor` {INTEGER}, and this is a type")),
+        ("$rtoi(T)", format!("`$rtoi` {NUMBER}, and this is a type")),
+        (
+            "$realtobits(T)",
+            format!("`$realtobits` {NUMBER}, and this is a type"),
+        ),
+        ("$ln(int)", format!("`$ln` {NUMBER}, and this is a type")),
+        (
+            "$itor(int)",
+            format!("`$itor` {INTEGER}, and this is a type"),
+        ),
+        ("$ln(.x(1.0))", "`$ln` takes no named argument".to_owned()),
+        ("$itor(.x(1))", "`$itor` takes no named argument".to_owned()),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {EVALUATOR_PROBE_DECLARATIONS}\n  localparam PROBE = {expression};\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "`{expression}`: {}", found.render());
+        assert!(errors[0].ends_with(&message), "`{expression}`: {errors:?}");
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "`{expression}`");
+        assert!(
+            top_parameter(&found, "PROBE").is_none(),
+            "`{expression}` gives no value in elaboration"
+        );
+
+        let scope = typing::scope_of_sv(EVALUATOR_PROBE_DECLARATIONS);
+        let node = typing::expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        assert_eq!(
+            value, None,
+            "`{expression}` gives no value in the typing layer"
+        );
+        assert_eq!(diagnostics.messages(), [message], "`{expression}`");
     }
 }
 

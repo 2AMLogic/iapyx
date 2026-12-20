@@ -1642,10 +1642,10 @@ impl Elaborator<'_> {
             Item::Process(node) => self.process(ctx, node),
             Item::Net(node) => self.declaration_assignments(ctx, node.syntax(), false),
             Item::Var(node) => self.declaration_assignments(ctx, node.syntax(), true),
+            Item::Port(node) => self.port_initializers(ctx, node.syntax()),
             Item::Param(_)
             | Item::Defparam(_)
             | Item::Instantiation(_)
-            | Item::Port(_)
             | Item::Event(_)
             | Item::Timeunit(_)
             | Item::Generate(_)
@@ -1661,6 +1661,66 @@ impl Elaborator<'_> {
             Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
+    }
+
+    /// The initializers of a port declaration in the body of a module whose
+    /// header lists names (IEEE 1364-2005 §12.3.3). The declaration lists
+    /// names alone, except that an output variable takes an initializer, the
+    /// declaration assignment of a variable, which runs as one in a header
+    /// (IEEE 1364-2005 A.2.1.2). An initializer of an input, of an inout or
+    /// of an output net is an error at the initializer, in a port an instance
+    /// leaves unconnected as in one it connects; the non-ANSI
+    /// `input_declaration` has none in IEEE 1800 either (A.2.1.2). Verilator
+    /// 5.054 reads each as a default port value and drives it, which
+    /// `elaboration-coverage.md` records.
+    fn port_initializers(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        let decl = ast::PortDecl::from_syntax(node.clone());
+        let mut initializers = decl
+            .names()
+            .into_iter()
+            .filter_map(|item| Some((item.value()?, item)))
+            .peekable();
+        if initializers.peek().is_none() {
+            return;
+        }
+        let written = decl.direction();
+        let direction = written.and_then(direction_of);
+        let variable = direction == Some(Direction::Output)
+            && self.port_view(ctx, node, direction).net.is_none();
+        for (value, item) in initializers {
+            if variable {
+                // Verilog-2005 requires a constant expression for an output
+                // variable's initializer (A.2.1.2, list_of_variable_port_identifiers).
+                if !node.language().is_systemverilog()
+                    && matches!(
+                        self.declaration_constant(
+                            ctx,
+                            &value,
+                            decl::ConstantSite::OutputInitializer
+                        ),
+                        Value::Error
+                    )
+                {
+                    continue;
+                }
+                self.declaration_assignment(ctx, item.syntax(), &value, true);
+            } else if let Some(name) = item.name() {
+                self.error(
+                    Code::Port,
+                    self.initializer_loc(item.syntax(), &value),
+                    port_initializer_message(direction, written, name),
+                );
+            }
+        }
+    }
+
+    /// Where an initializer was written: from its `=` to the end of its value.
+    fn initializer_loc(&self, item: &SyntaxNode, value: &SyntaxNode) -> Loc {
+        let start = item
+            .children_with_tokens()
+            .find(|part| part.kind() == EQ)
+            .map_or(value.text_range().start, |equals| equals.text_range().start);
+        self.range(TextRange::new(start, value.text_range().end))
     }
 
     /// A specparam declaration. An assignment the hierarchy pass read is
@@ -1813,6 +1873,37 @@ fn specparam_outside_a_module_message(outside: &str) -> String {
         "a specparam may not be declared in {outside}: a specparam is declared in the body of \
          a module or in a specify block (IEEE 1800 §6.20.5)"
     )
+}
+
+/// The rule an initializer of a port declared in the body of a module breaks.
+/// IEEE 1364-2005 A.2.1.2 lists names alone for an `input`, an `inout` and an
+/// `output` net, and gives an initializer to an output variable alone; IEEE
+/// 1800-2017 A.2.1.2 lists names alone for the non-ANSI `input_declaration`
+/// and for an interface port, and gives a `ref` port no declaration there.
+fn port_initializer_message(
+    direction: Option<Direction>,
+    written: Option<&str>,
+    name: &str,
+) -> String {
+    match direction {
+        Some(Direction::Input) => format!(
+            "the non-ANSI `input` port `{name}` takes no initializer \
+             (IEEE 1364-2005 A.2.1.2; IEEE 1800 A.2.1.2)"
+        ),
+        Some(Direction::Output) => format!(
+            "the non-ANSI `output` port `{name}` is a net and takes no initializer: \
+             only an output variable takes one (IEEE 1364-2005 A.2.1.2)"
+        ),
+        Some(Direction::Inout) => format!(
+            "the non-ANSI `inout` port `{name}` takes no initializer (IEEE 1364-2005 A.2.1.2)"
+        ),
+        _ => match written {
+            Some(keyword) => format!(
+                "the non-ANSI `{keyword}` port `{name}` takes no initializer (IEEE 1800 A.2.1.2)"
+            ),
+            None => format!("the non-ANSI port `{name}` takes no initializer (IEEE 1800 A.2.1.2)"),
+        },
+    }
 }
 
 /// The specparam declarations and the specify blocks inside the generate

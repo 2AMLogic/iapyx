@@ -4058,19 +4058,22 @@ impl<'s> Parser<'s> {
 
     /// The `( args )` of a call; an empty argument is allowed where the
     /// grammar permits one. Returns whether the list closed on its `)`.
-    fn call_args(&mut self, allow_empty: bool) -> bool {
+    fn call_args(&mut self, system: bool) -> bool {
         let mark = self.start(ARG_LIST);
         self.expect(LPAREN);
-        let empty = allow_empty || self.is_sv();
+        let empty = system || self.is_sv();
+        let mut first = true;
         while !self.at_any(&[RPAREN, EOF]) {
             let arg = self.start(ARG);
             self.attributes();
+            let system_operand = system && first;
+            first = false;
             if empty && self.at(COMMA) {
                 self.complete(arg);
                 self.bump();
                 continue;
             }
-            if self.is_sv() && self.call_argument() {
+            if self.is_sv() && self.call_argument(system_operand) {
                 self.complete(arg);
                 if !self.eat(COMMA) {
                     break;

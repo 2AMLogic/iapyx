@@ -675,7 +675,9 @@ impl Evaluator<'_> {
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
             let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) if !left.is_nan() && !right.is_nan() => {
+                (Some(left), Some(right)) => {
+                    // A NaN compares as in IEEE 754: every relation is
+                    // false but `!=`, which is true.
                     Some(Bit::from_bool(match kind {
                         SyntaxKind::LT => left < right,
                         SyntaxKind::LE => left <= right,

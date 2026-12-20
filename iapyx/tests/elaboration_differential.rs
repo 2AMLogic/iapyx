@@ -42,9 +42,8 @@
 //! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
 //! refuses and Verilator reads as 0, and which elaboration refuses at the
 //! argument. A twelfth pins `$rtoi` of a real beyond 32 bits, which Icarus
-//! Verilog reads as the low 32 bits and Verilator as -2147483648, and
-//! `$itor` of a real argument, which Icarus Verilog rounds to an integer and
-//! Verilator cannot read. A thirteenth pins a byte at or above 0x80 read
+//! Verilog reads as the low 32 bits and Verilator as -2147483648. A
+//! thirteenth pins a byte at or above 0x80 read
 //! from a string through an index in a parameter initializer, which Verilator
 //! reads unsigned and elaboration reads as the signed `byte` the standard
 //! gives; Icarus Verilog refuses the string parameter. A fourteenth pins a
@@ -57,15 +56,24 @@
 //! refuses it at the name. A sixteenth pins where they disagree on one: a
 //! range bound and a generate condition, which Icarus Verilog 13.0 refuses
 //! and Verilator 5.054 reads, and a call through a hierarchy, the other way
-//! round; elaboration refuses each. A seventeenth pins the methods of a
+//! round; elaboration refuses each. A seventeenth pins a `string` parameter
+//! and a real given to the mathematical functions and the conversions: Icarus
+//! Verilog reads the bytes of the string and rounds the real, Verilator
+//! stops with an internal error, and elaboration reports each at the
+//! argument, as the standard reads it.
+//! An eighteenth pins the methods of a
 //! string that `len` leaves in a parameter initializer: Verilator reads
 //! each as the standard gives it, Icarus Verilog 13.0 refuses the program,
 //! and elaboration reads them as Verilator does.
 //! An eighteenth pins the default of an input port: both references read
 //! it, Verilator 5.054 as the standard does, and the forms in which Icarus
 //! Verilog 13.0 leaves the port at `z` are pinned beside the assignments
-//! elaboration lowers.
-//! A nineteenth pins a port of a non-ANSI header written `.EXT(sig)`: Icarus
+//! elaboration lowers. A nineteenth pins an initializer of a port declared
+//! in the body of a module whose header lists names: Icarus Verilog 13.0
+//! rejects it for an input, an output net and an inout and reads it for an
+//! output variable, Verilator 5.054 drives each but refuses an inout, and
+//! elaboration follows Icarus Verilog.
+//! A twentieth pins a port of a non-ANSI header written `.EXT(sig)`: Icarus
 //! Verilog 13.0 reads it and binds the `sig` the body declares, Verilator
 //! refuses the form (`Unsupported: complex ports`), and elaboration binds the
 //! object as Icarus Verilog does.
@@ -1500,6 +1508,10 @@ const REJECTED: &[&str] = &[
     "module top; localparam real R = 1.5; localparam X = $unsigned(R); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(A, A); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(.x(A)); endmodule\n",
+    "module top; localparam real A = $ln(.x(1.0)), B = $itor(.x(1)); endmodule\n",
+    "module top; parameter type T = logic [3:0]; localparam real A = $itor(T); endmodule\n",
+    "module top; localparam string S = \"abc\"; localparam [63:0] B = $realtobits(S); endmodule\n",
+    "module top; localparam string S = \"abc\"; localparam real D = $bitstoreal(S); endmodule\n",
     "module top; localparam type T = int; localparam X = 4'(T); endmodule\n",
     "module top; localparam int A[3] = '{1, 2}; endmodule\n",
     "module top; localparam int A[2] = '{0: 1}; endmodule\n",
@@ -3460,26 +3472,86 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
 /// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`
 /// (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4). Of a real beyond them
 /// Icarus Verilog 13.0 keeps the low 32 bits, as elaboration does, and
-/// Verilator 5.054 gives -2147483648. `$itor` of a real argument rounds it
-/// to the nearest integer first (IEEE 1364-2005 §4.8.2) in Icarus Verilog
-/// 13.0, and elaboration reads it so; Verilator 5.054 stops with an
-/// internal error. These are the disagreements `elaboration-coverage.md`
-/// records.
+/// Verilator 5.054 gives -2147483648. This is the disagreement
+/// `elaboration-coverage.md` records.
 #[test]
 fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "rtoi-wide");
-    let cases: [(&str, &str, &str, &str); 2] = [
+    let cases: [(&str, &str, &str, &str); 1] = [(
+        concat!(
+            "module top;\n",
+            "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
+            "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+            "endmodule\n",
+        ),
+        "top T=1410065408 U=2065039360 V=0",
+        "top T=1410065408 U=2065039360 V=0",
+        "top T=-2147483648 U=-2147483648 V=-2147483648",
+    )];
+    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
+        assert_eq!(
+            ours(program, Language::SystemVerilog, false).unwrap(),
+            [*ours_expected],
+            "case {index}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference prints, so that a moved pin which changes
+            // either reading makes the record be written again.
+            let ran = match *simulator {
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
+            };
+            let printed = match ran {
+                Ok(output) => lines(&output).join("\n"),
+                Err(error) => error,
+            };
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            assert!(
+                printed.contains(expected),
+                "{simulator} {version} reads case {index} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+}
+
+/// A string parameter is no number, so it is no argument of a mathematical
+/// function or of a conversion (IEEE 1800-2017 §20.4, §20.8; §6.16), and
+/// `$itor` takes an integer (IEEE 1364-2005 §17.4): elaboration reports
+/// each at the argument and the parameter takes no value. Verilator 5.054
+/// stops with an internal error for each, which says nothing of the
+/// language. Icarus Verilog 13.0 reads the bytes of the string for `$ln`,
+/// `$itor` and `$rtoi`, and rounds the real `$itor` takes, where the
+/// standard is followed; `docs/elaboration-coverage.md` records each
+/// disagreement. Measured on 2026-12-19.
+#[test]
+fn a_string_parameter_and_a_real_are_refused_as_the_number_functions_take_a_number() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "number-functions");
+    let cases: [(&str, &[&str], &str, &str); 2] = [
         (
             concat!(
                 "module top;\n",
-                "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
-                "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+                "  localparam string S = \"abc\";\n",
+                "  localparam real A = $ln(S), B = $itor(S);\n",
+                "  localparam integer C = $rtoi(S);\n",
+                "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
                 "endmodule\n",
             ),
-            "top T=1410065408 U=2065039360 V=0",
-            "top T=1410065408 U=2065039360 V=0",
-            "top T=-2147483648 U=-2147483648 V=-2147483648",
+            &[
+                "`$ln` needs an integral or a real argument, and this is a string",
+                "`$itor` needs an integral argument, and this is a string",
+                "`$rtoi` needs an integral or a real argument, and this is a string",
+            ],
+            "top A=16 B=6382179 C=6382179",
+            "Number operation called with non-logic (double or string) argument",
         ),
         (
             concat!(
@@ -3489,16 +3561,36 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
                 "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
                 "endmodule\n",
             ),
-            "top A=3 B=2 C=-3",
+            &[
+                "`$itor` needs an integral argument, and this is a real",
+                "`$itor` needs an integral argument, and this is a real",
+                "`$itor` needs an integral argument, and this is a real",
+            ],
             "top A=3 B=2 C=-3",
             "Number operation called with non-logic (double or string) argument",
         ),
     ];
-    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
-        assert_eq!(
-            ours(program, Language::SystemVerilog, false).unwrap(),
-            [*ours_expected],
-            "case {index}"
+    for (index, (program, reports, icarus, verilator)) in cases.iter().enumerate() {
+        // Each parameter reports its own argument, once.
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "case {index}: {}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let errors: Vec<_> = elaborated
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        let messages: Vec<&str> = errors
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(messages, *reports, "case {index}: {}", elaborated.render());
+        assert!(
+            errors
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Parameter),
+            "case {index}: {}",
+            elaborated.render()
         );
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
@@ -5912,6 +6004,192 @@ fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
                 _ => false,
             };
             assert!(agrees, "{simulator} {version}: {program} gave {result:?}");
+        }
+    }
+}
+
+/// What Icarus Verilog does with a program.
+#[derive(Clone, Copy)]
+enum Icarus {
+    /// Refuses it, printing this text.
+    Rejects(&'static str),
+    /// Accepts it and prints these lines.
+    Prints(&'static str),
+}
+
+/// An `input`, an `inout` and an `output` net declared in the body of a module
+/// whose header lists names take names alone (IEEE 1364-2005 A.2.1.2), and the
+/// non-ANSI `input_declaration` takes none in IEEE 1800-2017 either
+/// (A.2.1.2); an initializer belongs to an output variable, the declaration
+/// assignment of a variable. Icarus Verilog 13.0 rejects an initializer of an
+/// input, of an output net and of an inout, and reads one of an output
+/// variable; Verilator 5.054 reads each as a default port value, except an
+/// inout, which it refuses: the disagreement `elaboration-coverage.md`
+/// records. Elaboration follows the standard and Icarus Verilog 13.0, and
+/// lowers the initializer of an output variable as both references read it.
+#[test]
+fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "nonansi-initializer");
+    let cases = [
+        (
+            "an input",
+            concat!(
+                "module leaf(a, y);\n",
+                "  input wire [3:0] a = 4'h6;\n",
+                "  output wire [3:0] y;\n",
+                "  assign y = a;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(, z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:22: error: the non-ANSI `input` port `a` takes no initializer \
+                 (IEEE 1364-2005 A.2.1.2; IEEE 1800 A.2.1.2)"),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "an output net",
+            concat!(
+                "module leaf(y);\n",
+                "  output wire [3:0] y = 4'h6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:23: error: the non-ANSI `output` port `y` is a net and takes no \
+                 initializer: only an output variable takes one (IEEE 1364-2005 A.2.1.2)"),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "a scalar output net",
+            concat!(
+                "module leaf(y);\n",
+                "  output y = 1;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:12: error: the non-ANSI `output` port `y` is a net and takes no \
+                 initializer: only an output variable takes one (IEEE 1364-2005 A.2.1.2)"),
+            Icarus::Rejects("Incomplete port declarations cannot be initialized."),
+            Verilator::Prints("z=0001"),
+        ),
+        (
+            "an inout",
+            concat!(
+                "module leaf(y);\n",
+                "  inout wire y = 1'b0;\n",
+                "endmodule\n",
+                "module top; wire z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err(
+                "top.sv:2:16: error: the non-ANSI `inout` port `y` takes no initializer \
+                 (IEEE 1364-2005 A.2.1.2)",
+            ),
+            Icarus::Rejects("Invalid variable list in port declaration."),
+            Verilator::Refuses("Unsupported: Default value on module inout/ref/constref: 'y'"),
+        ),
+        (
+            "an output variable",
+            concat!(
+                "module leaf(y);\n",
+                "  output reg [3:0] y = 4'h6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Ok("y = 4'd6;"),
+            Icarus::Prints("z=0110"),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "an integer output variable",
+            concat!(
+                "module leaf(y);\n",
+                "  output integer y = 6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Ok("y = 6;"),
+            Icarus::Prints("z=0110"),
+            Verilator::Prints("z=0110"),
+        ),
+    ];
+    for (index, (what, program, ours, icarus, verilator)) in cases.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{what}: {}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match ours {
+            Err(expected) => assert!(
+                elaborated.render().contains(expected),
+                "{what}: {expected} is not in:\n{}",
+                elaborated.render()
+            ),
+            Ok(statement) => {
+                assert!(!elaborated.has_errors(), "{what}: {}", elaborated.render());
+                let Some(Found::Instance(leaf)) = elaborated.design.find("top.u") else {
+                    panic!("{what}: `top.u` is not an instance");
+                };
+                let processes: Vec<String> = elaborated
+                    .design
+                    .processes_of(leaf)
+                    .map(|process| match &elaborated.design.process(process).kind {
+                        ProcessKind::Procedural { body, .. } => elaborated.design.stmt_text(*body),
+                        ProcessKind::Continuous { .. } | ProcessKind::Gate { .. } => String::new(),
+                    })
+                    .collect();
+                assert_eq!(
+                    processes,
+                    [statement.to_string()],
+                    "{what}: iapyx reads the initializer otherwise"
+                );
+            }
+        }
+        for (simulator, _path, version) in &references {
+            let changed = format!(
+                "{simulator} {version} reads an initializer of {what} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            );
+            if *simulator == "iverilog" {
+                match (icarus, run_iverilog(&source, work.path(), index)) {
+                    (Icarus::Rejects(text), Err(error)) => {
+                        assert!(error.contains(text), "{changed}: {error}");
+                    }
+                    (Icarus::Prints(expected), Ok(printed)) => {
+                        assert_eq!(lines(&printed), lines(expected), "{changed}");
+                    }
+                    (_, other) => panic!("{changed}: {other:?}"),
+                }
+            } else {
+                match verilator {
+                    Verilator::Prints(expected) => {
+                        let printed = run_verilator(&source, work.path(), index)
+                            .unwrap_or_else(|error| panic!("{changed}: {error}"));
+                        assert_eq!(
+                            lines(&printed),
+                            lines(expected),
+                            "{changed}: {:?}",
+                            lines(&printed)
+                        );
+                    }
+                    Verilator::Refuses(text) => {
+                        let (accepted, printed) = reference_stderr(
+                            simulator,
+                            &[
+                                "--lint-only",
+                                "--timing",
+                                "-Wno-fatal",
+                                "--top-module",
+                                "top",
+                            ],
+                            &source,
+                            &model,
+                        );
+                        assert!(!accepted && printed.contains(text), "{changed}: {printed}");
+                    }
+                }
+            }
         }
     }
 }
