@@ -14098,6 +14098,135 @@ fn standalone_bit_queries_read_membership_with_nested_operands() {
     }
 }
 
+/// The typical expression takes the widest of all three expression types,
+/// including casts in either of the other expressions.
+#[test]
+fn standalone_queries_type_all_three_min_typ_max_expressions() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::TextRange;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+
+    for (expression, expected) in [
+        ("$countones((8'd0:'1:8'd0))", 8),
+        ("$countones((8'(0):'1:8'd0))", 8),
+        ("$countones((8'd0:'1:8'(0)))", 8),
+        ("$onehot((8'(0):'1:8'd0))", 0),
+        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 8),
+        ("$countones(int'((8'(0):'1:8'd0)))", 32),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+            Some(expected),
+            "{expression}: {:?}",
+            scope.0
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+
+    for expression in [
+        "$countones((int'(0):1:missing))",
+        "$countones((missing:1:int'(0)))",
+        "int'((int'(0):1:missing))",
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Error,
+            "{expression}"
+        );
+        assert!(
+            scope.0.iter().any(|message| message.contains("missing")),
+            "{expression}: {:?}",
+            scope.0
+        );
+    }
+}
+
+/// Nested queries share the reached callback result across type and value
+/// reads, even when the enclosing expression must be read by typing.
+#[test]
+fn standalone_nested_bit_queries_share_reached_function_reads() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(usize, Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.0 += 1;
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.1.push(message);
+        }
+    }
+
+    for operand in [
+        "$countones(f())",
+        "$countbits(f(), 1'b1)",
+        "$onehot(f())",
+        "$onehot0(f())",
+        "!$isunknown(f())",
+    ] {
+        for expression in [
+            format!("$countones({operand})"),
+            format!("$countones({operand} inside {{1}})"),
+            format!("$countones({operand} ==? 1)"),
+            format!("$countones({operand} !=? 0)"),
+            format!("int'($countones({operand} inside {{1}}))"),
+            format!("int'({operand} ==? 1)"),
+            format!("$countbits({operand} inside {{1}}, 1'b1)"),
+        ] {
+            let mut scope = Scope::default();
+            assert_eq!(
+                eval(&mut scope, &typing::expr_sv(&expression)).to_i128(),
+                Some(1),
+                "{expression}: {:?}",
+                scope.1
+            );
+            assert!(scope.1.is_empty(), "{expression}: {:?}", scope.1);
+            assert_eq!(scope.0, 1, "{expression}");
+        }
+    }
+
+    let expression = "$countones($countones(f()) inside {$countones(f())})";
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+        Some(1),
+        "{expression}: {:?}",
+        scope.1
+    );
+    assert!(scope.1.is_empty(), "{expression}: {:?}", scope.1);
+    assert_eq!(scope.0, 2, "{expression}");
+}
+
 #[test]
 fn standalone_casts_use_the_callers_value_and_type_callbacks() {
     use iapyx::elab::eval::{eval, Called, Constants};
@@ -14164,6 +14293,13 @@ fn standalone_casts_use_the_callers_value_and_type_callbacks() {
         ),
         ("int'(1 + $signed(f()))", Value::int32(5), 1, 0),
         ("int'($countones(f()))", Value::int32(1), 1, 0),
+        ("int'($countones(f()) inside {1})", Value::int32(1), 1, 1),
+        (
+            "$countones(0 ? ($countones(f()) inside {1}) : 0)",
+            Value::int32(0),
+            0,
+            1,
+        ),
         (
             "f()'({2'b10, 2'b11})",
             Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),

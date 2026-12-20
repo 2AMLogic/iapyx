@@ -2090,7 +2090,7 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
 }
 
 /// A standalone callback leaf. When preparing an operand as a whole,
-/// elaboration can also dispatch the ordinary calls, casts and size queries.
+/// elaboration can also dispatch the ordinary calls, casts and queries.
 /// Inside a typing walk those constructs stay in its resolver so they
 /// retain the current arm's reachability and previously read call results.
 fn has_operand_callback(node: &SyntaxNode, preparing: bool) -> bool {
@@ -2106,9 +2106,9 @@ fn has_operand_callback(node: &SyntaxNode, preparing: bool) -> bool {
                     .and_then(|name| name.strip_prefix('$'))
                     .is_some_and(|name| {
                         (preparing
-                            && (is_size_query(name) || matches!(name, "signed" | "unsigned")))
-                            || name == "countbits"
-                            || BitQuery::from_name(name).is_some()
+                            && (is_size_query(name)
+                                || matches!(name, "signed" | "unsigned" | "countbits")
+                                || BitQuery::from_name(name).is_some()))
                             || math_arguments(name).is_some()
                             || is_integer_real_conversion(name)
                     })
@@ -2154,7 +2154,11 @@ fn can_prepare_operand(node: &SyntaxNode, cast: bool) -> bool {
             BINARY_EXPR if matches!(operator(&node), Some(EQ_QUESTION | NE_QUESTION)) => {
                 return false
             }
-            EXPR | PAREN_EXPR | MIN_TYP_MAX | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR => {
+            // Typing reads all three types of min:typ:max and uses the
+            // widest for the typical value. Preparation reads only the
+            // middle expression, skipping both the width and name checks.
+            MIN_TYP_MAX => return false,
+            EXPR | PAREN_EXPR | UNARY_EXPR | BINARY_EXPR | CONDITIONAL_EXPR => {
                 // The elaboration operators take node operands. Typing also
                 // reads operands written as lone tokens, such as strings.
                 for expression in ast::all_exprs(node) {
