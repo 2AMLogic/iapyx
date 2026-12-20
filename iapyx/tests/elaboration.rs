@@ -12054,7 +12054,9 @@ fn a_concatenation_port_rejects_a_data_typed_direction_with_a_net_declaration() 
             assert!(control.diagnostics.is_empty(), "{}", control.render());
             for path in ["top.u", "top.v"] {
                 assert_eq!(selects(&control, path), [Some("{a, b}".to_owned())]);
-                let member = control.design.object(object(&control, &format!("{path}.a")));
+                let member = control
+                    .design
+                    .object(object(&control, &format!("{path}.a")));
                 assert_eq!(control.design.r#type(member.ty).width(), Some(32));
             }
 
