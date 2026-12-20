@@ -317,8 +317,7 @@ struct Scopes<'a, 'b> {
     site_declaration: &'a dyn Fn(&str) -> Option<Declaration>,
     /// Source order is enforced at procedural call and range sites only.
     reference: Option<Loc>,
-    /// Whether specparam values are visible at the site, in an expression
-    /// of a specparam or a procedural display probe.
+    /// Whether the expression at the use site may read a specparam's value.
     allow_specparam_values: bool,
     /// The name a read of this scope stands at, where a parameter seen
     /// while it is being resolved is reported as a cycle.
@@ -990,6 +989,7 @@ pub(in crate::elab) fn operand_bits_resolved(
     node: &SyntaxNode,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
     report: impl FnMut(Diagnostic),
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     bits(
@@ -998,7 +998,7 @@ pub(in crate::elab) fn operand_bits_resolved(
             building: None,
             site_declaration,
             reference,
-            allow_specparam_values: false,
+            allow_specparam_values,
             read_at: None,
         },
         scope,
@@ -1463,6 +1463,7 @@ pub(super) fn call(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::elab) fn call_resolved(
     plan: &Plan,
     scope: ScopeId,
@@ -1471,6 +1472,7 @@ pub(in crate::elab) fn call_resolved(
     want_value: bool,
     reference: Option<Loc>,
     site_declaration: &dyn Fn(&str) -> Option<Declaration>,
+    allow_specparam_values: bool,
 ) -> CallResult {
     run(
         Scopes {
@@ -1478,7 +1480,7 @@ pub(in crate::elab) fn call_resolved(
             building: None,
             site_declaration,
             reference,
-            allow_specparam_values: false,
+            allow_specparam_values,
             read_at: None,
         },
         scope,
