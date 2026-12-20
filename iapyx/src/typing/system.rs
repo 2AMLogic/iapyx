@@ -1149,12 +1149,31 @@ impl Evaluator<'_> {
         let number = match rest {
             [] => None,
             [dimension] => {
-                let runs =
+                let mut runs =
                     want || !Self::calls_a_function(dimension)
                         || self.skipped_reads.as_ref().is_some_and(|reads| {
                             reads.borrow().requires_query_selector(arg.syntax())
                         });
-                let evaluated = self.argument(dimension, SELF, runs);
+                let mut trial_read = None;
+                if runs && !want && self.skipped_reads.is_some() {
+                    // While a skipped call's declaration is typed, its formals
+                    // hold no values yet. A dimension that fails only for want
+                    // of a runtime value is read when the call's arguments are
+                    // bound, so defer it like a call's value.
+                    let saved = std::mem::take(self.diags);
+                    let read = self.argument(dimension, SELF, true);
+                    let trial = std::mem::replace(self.diags, saved);
+                    if trial.has_errors() && !trial.failed_constant_probe() {
+                        runs = false;
+                    } else {
+                        self.diags.extend(trial);
+                        trial_read = Some(read);
+                    }
+                }
+                let evaluated = match trial_read {
+                    Some(read) => read,
+                    None => self.argument(dimension, SELF, runs),
+                };
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
                 }

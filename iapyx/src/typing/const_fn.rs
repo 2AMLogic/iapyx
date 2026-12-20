@@ -212,7 +212,9 @@ type Ran = Result<Flow, ()>;
 /// may supply values, within the usual limits and without following recursion.
 #[derive(Default)]
 pub(super) struct SkippedCallProbe {
-    functions: RefCell<Vec<ast::FunctionDecl>>,
+    /// The invocations in progress. A repeat of a declaration with the same
+    /// argument values cannot end; one with other values may.
+    functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
     statements: RefCell<HashSet<TextRange>>,
     returned: Cell<bool>,
 }
@@ -595,7 +597,14 @@ impl Evaluator<'_> {
         return_type: DataType,
     ) -> Evaluated {
         let probe = self.skipped_call_probe;
-        if probe.is_some_and(|probe| probe.functions.borrow().contains(function)) {
+        let arguments: Vec<Binding> = variables.values().cloned().collect();
+        if probe.is_some_and(|probe| {
+            probe
+                .functions
+                .borrow()
+                .iter()
+                .any(|(active, bound)| active == function && *bound == arguments)
+        }) {
             return self.error(range, "the skipped call's value depends on recursion");
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
@@ -623,7 +632,10 @@ impl Evaluator<'_> {
         // while typing the foreach headers.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         if let Some(probe) = probe {
-            probe.functions.borrow_mut().push(function.clone());
+            probe
+                .functions
+                .borrow_mut()
+                .push((function.clone(), arguments));
         }
         let result = match self.check_foreach_headers(function) {
             Ok(parameters) => {

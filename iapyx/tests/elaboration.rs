@@ -4923,6 +4923,104 @@ fn a_skipped_recursive_return_does_not_run_or_read_the_other_arm() {
     }
 }
 
+/// A formal that selects the dimension of an array query has no value while
+/// the skipped call's declaration is typed. The call's own argument supplies
+/// it, so every operand of a short-circuit keeps its generate instance.
+#[test]
+fn a_skipped_array_query_reads_a_formal_dimension_from_the_call() {
+    for (query, value) in [
+        ("size", 8),
+        ("left", 7),
+        ("right", 0),
+        ("low", 0),
+        ("high", 7),
+        ("increment", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               function automatic int f(input int axis);
+                 logic [7:0] data;
+                 return ${query}(data, axis);
+               endfunction
+               localparam D = f(1), A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+               if (D == {value}) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{query}: {}", found.render());
+        for block in [
+            "direct_result",
+            "and_result",
+            "or_result",
+            "implication_result",
+        ] {
+            assert!(
+                found.design.find(&format!("top.{block}.u")).is_some(),
+                "{query} in {block}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// A terminating recursive call is not endless: the same declaration with
+/// other argument values may reach a return that reads nothing. The branch
+/// that reads a string is diagnosed only when a call selects it.
+#[test]
+fn a_skipped_terminating_recursion_does_not_read_the_other_arm() {
+    for (helper, call) in [
+        ("", "f"),
+        (
+            "function automatic int w(input int n); return f(n) + 0; endfunction",
+            "w",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               string s;
+               function automatic int f(input int n);
+                 if (n < 0) return $bits(s);
+                 if (n == 0) return 1;
+                 return f(n - 1);
+               endfunction
+               {helper}
+               localparam D = {call}(1), A = 0 && {call}(1), B = 1 || {call}(1),
+                          C = 0 -> {call}(1);
+               localparam BAD = 0 && {call}(-1);
+               if (D == 1) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+               if (BAD == 0) begin : bad_result leaf u(); end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{call}: {}", found.render());
+        assert!(
+            errors[0].contains("`s` is a variable"),
+            "{call}: {errors:?}"
+        );
+        for block in [
+            "direct_result",
+            "and_result",
+            "or_result",
+            "implication_result",
+        ] {
+            assert!(
+                found.design.find(&format!("top.{block}.u")).is_some(),
+                "{call} in {block}: {}",
+                found.render()
+            );
+        }
+        assert_eq!(top_parameter(&found, "BAD"), None, "{call}");
+        assert!(found.design.find("top.bad_result.u").is_none(), "{call}");
+    }
+}
+
 /// Two calls of the same function can require different reads, including
 /// when an enclosing call supplies the argument.
 #[test]

@@ -393,6 +393,14 @@ impl SkippedReads {
             .any(|(path, node)| path == &self.path && node == arg)
     }
 
+    /// A private frame ran the call that encloses `path` to its end, so the
+    /// reads of its body, recursive references included, were checked.
+    pub fn probe_checked(&self, path: &[SyntaxNode]) -> bool {
+        self.sites
+            .iter()
+            .any(|(caller, site)| site.checked_body_reads && path.starts_with(caller))
+    }
+
     pub fn needs_query_value(
         &self,
         path: Option<&[SyntaxNode]>,
@@ -400,11 +408,7 @@ impl SkippedReads {
         reads_value: bool,
     ) -> bool {
         if let Some(path) = path {
-            if self
-                .sites
-                .iter()
-                .any(|(caller, site)| site.checked_body_reads && path.starts_with(caller))
-            {
+            if self.probe_checked(path) {
                 return false;
             }
             let Some(site) = self.at(path) else {

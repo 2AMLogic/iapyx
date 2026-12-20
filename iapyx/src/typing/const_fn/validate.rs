@@ -236,9 +236,10 @@ fn referenced_bodies(
                     Some((*reads, Some(path.as_slice())))
                 } else if let Some(reads) = reads.filter(|reads| !reads.fold_predicates) {
                     Some((reads, Some(&[])))
-                } else if let Some((reads, _)) = &caller {
-                    // A recursive reference has no new argument frame.
-                    needs_body_values.then_some((*reads, None))
+                } else if let Some((reads, path)) = &caller {
+                    // A recursive reference has no new argument frame. The
+                    // probe that ran the enclosing call has followed it.
+                    (needs_body_values && !reads.probe_checked(path)).then_some((*reads, None))
                 } else {
                     None
                 },
