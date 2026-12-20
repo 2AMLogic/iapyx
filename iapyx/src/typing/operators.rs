@@ -50,12 +50,9 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) ->
     )
 }
 
-/// Whether the branches of `?:` make it a string, as an operand of the
-/// string type makes a concatenation one (IEEE 1800-2017 §6.16): one branch
-/// is of the string type and the other is a string or an integral value,
-/// which the assignment conversion of §6.16.3 reads as a string. A string
-/// literal is the packed constant of its characters (§5.9), so a literal
-/// beside an integral value stays integral.
+/// Two string arms give a string result. As an extension, a bare integral
+/// arm beside a string is converted as if cast to `string`. A string
+/// literal beside an integral value stays integral (§5.9).
 fn string_branches(if_true: &DataType, if_false: &DataType) -> bool {
     let string_or_integral = |ty: &DataType| *ty == DataType::String || ty.is_integral();
     (*if_true == DataType::String || *if_false == DataType::String)
@@ -895,9 +892,7 @@ impl Evaluator<'_> {
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
     /// are of two-state types, and gives a two-state type to the expression
-    /// it stands in when each of the three gives it one. A branch of the
-    /// string type makes the result a string (IEEE 1800-2017 §6.16), and the
-    /// other branch is read as a string as an assignment reads it (§6.16.3).
+    /// it stands in when each of the three gives it one.
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -1069,15 +1064,13 @@ impl Evaluator<'_> {
             let value = match truth {
                 Some(true) => left,
                 Some(false) => right,
-                // Compare the converted strings when both arms can contribute.
+                // Under x or z, equal strings keep their value and unequal
+                // strings give "" (IEEE 1800-2017 §11.4.11, Table 7-1).
                 None if left == right => left,
-                None if left.is_none() || right.is_none() => None,
-                None => {
-                    return self.unsupported(
-                        node.text_range(),
-                        "a string conditional whose branches differ under an ambiguous condition",
-                    );
+                None if condition.value.is_some() && left.is_some() && right.is_some() => {
+                    Some(Value::string(""))
                 }
+                None => None,
             };
             return Evaluated::new(DataType::String, value);
         }
