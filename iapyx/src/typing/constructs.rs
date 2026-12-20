@@ -52,6 +52,9 @@ impl Evaluator<'_> {
         if let Some(error) = self.hierarchical_constant_reference(callee.syntax()) {
             return error;
         }
+        if let Some(operand) = self.prepared_operand(node, want) {
+            return (operand.read)(None);
+        }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let Some(function) = self.scope.function(&names) {
@@ -114,7 +117,10 @@ impl Evaluator<'_> {
     /// Reads one argument of a call in a context.
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
+            Some(ast::Expr::Node(kind)) => match self.prepared_operand(kind.syntax(), want) {
+                Some(operand) => (operand.read)(ctx.width),
+                None => self.eval(kind.syntax(), ctx, want),
+            },
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
             None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
@@ -142,11 +148,19 @@ impl Evaluator<'_> {
             },
             None => None,
         };
-        let typed = self.value_of_node(&inner, SELF, false);
-        if typed.ty == DataType::Error {
+        let prepared = self.prepared_operand(&inner, want);
+        let operand_type = match &prepared {
+            Some(operand) => operand.ty.clone(),
+            None => self.value_of_node(&inner, SELF, false).ty,
+        };
+        let read = |ev: &mut Self, ctx: Context| match prepared {
+            Some(operand) => (operand.read)(ctx.width),
+            None => ev.value_of_node(&inner, ctx, want),
+        };
+        if operand_type == DataType::Error {
             return Self::poison();
         }
-        let (cast_type, signing) = match self.cast_type(cast, &typed.ty, &expression, size) {
+        let (cast_type, signing) = match self.cast_type(cast, &operand_type, &expression, size) {
             Ok(cast) => cast,
             Err(reported) => return reported,
         };
@@ -158,7 +172,7 @@ impl Evaluator<'_> {
         // cast gives no value, as a function declared `void` does.
         if cast_type == DataType::Void {
             if want {
-                self.value_of_node(&inner, SELF, true);
+                read(self, SELF);
             }
             return Evaluated::new(DataType::Void, None);
         }
@@ -166,17 +180,19 @@ impl Evaluator<'_> {
         // (IEEE 1800-2017 §6.24.1). A string can be assigned a string or
         // integral value (§6.16), and real and string are not cast-compatible
         // types (§6.22.4).
-        if cast_type == DataType::String && !typed.ty.is_integral() && typed.ty != DataType::String
+        if cast_type == DataType::String
+            && !operand_type.is_integral()
+            && operand_type != DataType::String
         {
             return self.error(
                 inner.text_range(),
                 format!(
                     "the operand of a cast to `string` shall be an integral value or a string, and this is {}",
-                    typed.ty
+                    operand_type
                 ),
             );
         }
-        if typed.ty.is_aggregate() {
+        if operand_type.is_aggregate() {
             // Streaming an aggregate into an integral type is not read yet;
             // it would otherwise keep its aggregate value under the scalar
             // type. A real type takes no aggregate
@@ -188,7 +204,7 @@ impl Evaluator<'_> {
                     format!(
                         "the operand of a cast to `{cast_type}` shall be an integral value, a \
                          real or a string, and this is {}",
-                        typed.ty
+                        operand_type
                     ),
                 );
             }
@@ -207,7 +223,7 @@ impl Evaluator<'_> {
             sign: None,
             zero_replication: false,
         };
-        let evaluated = self.value_of_node(&inner, at, want);
+        let evaluated = read(self, at);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }

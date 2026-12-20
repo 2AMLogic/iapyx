@@ -9,6 +9,7 @@ use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 use crate::typing::data_type::DataType;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
+use crate::typing::StandaloneOperands;
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -100,6 +101,7 @@ pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
     check_bodies: bool,
+    standalone: Option<&dyn StandaloneOperands>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
@@ -108,6 +110,7 @@ pub(super) fn constant_expression(
         site,
         true,
         Some(&mut calls),
+        standalone,
     )?;
     if check_bodies {
         referenced_bodies(calls, site)
@@ -176,6 +179,7 @@ fn referenced_bodies(
                     declaring_scope,
                     false,
                     Some(&mut callees),
+                    None,
                 )?;
             }
         }
@@ -205,7 +209,7 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, false, calls)
+    walk(pending, locals, scope, false, calls, None)
 }
 
 /// `at_site` reads the arguments of a call written where the expression
@@ -218,6 +222,7 @@ fn walk(
     scope: &dyn Resolver,
     at_site: bool,
     mut calls: Option<&mut Vec<ReferencedCall>>,
+    standalone: Option<&dyn StandaloneOperands>,
 ) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
@@ -337,6 +342,7 @@ fn walk(
                 );
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
             }
+            CALL if standalone.is_some_and(|reader| reader.checked_call(node.text_range())) => {}
             CALL => call_children(
                 ast::Call::from_syntax(node),
                 access,

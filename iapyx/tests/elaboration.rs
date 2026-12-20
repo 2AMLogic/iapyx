@@ -10758,6 +10758,159 @@ fn casts_preserve_the_public_elaboration_evaluator() {
 }
 
 #[test]
+fn standalone_casts_use_the_callers_value_and_type_callbacks() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope {
+        values: usize,
+        types: usize,
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.values += 1;
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                dimensions: None,
+            }
+        }
+
+        fn constant_function_type(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.types += 1;
+            Called {
+                value: Value::int32(0),
+                two_state: Some(true),
+                dimensions: None,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected, values, types) in [
+        ("int'(f())", Value::int32(4), 1, 0),
+        ("$signed(f())", Value::int32(4), 1, 0),
+        (
+            "f()'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            1,
+            0,
+        ),
+        ("1 ? 7 : int'(f())", Value::int32(7), 0, 1),
+        ("int'(0 ? f() : 7)", Value::int32(7), 0, 1),
+        (
+            "64'(f() << 32)",
+            Value::Int(Vec4::from_u128(64, 4 << 32), Sign::Signed),
+            1,
+            0,
+        ),
+        ("int'(1 + $signed(f()))", Value::int32(5), 1, 0),
+        ("int'($countones(f()))", Value::int32(1), 1, 0),
+        (
+            "f()'({2'b10, 2'b11})",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            1,
+            0,
+        ),
+        ("1 ? 7 : f()'(f())", Value::int32(7), 1, 1),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert_eq!((scope.values, scope.types), (values, types), "{expression}");
+    }
+}
+
+#[test]
+fn standalone_casts_report_each_undefined_escape_at_its_source() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    for (expression, sign) in [
+        (r#"8'("\q")"#, Sign::Unsigned),
+        (r#"$signed("\q")"#, Sign::Signed),
+    ] {
+        let mut scope = Scope::default();
+        let expr = typing::expr_sv(expression);
+        assert_eq!(
+            eval(&mut scope, &expr),
+            Value::Int(Vec4::from_u128(8, 113), sign)
+        );
+        let [(range, message)] = scope.0.as_slice() else {
+            panic!("{:?}", scope.0)
+        };
+        assert!(expr.text_at(*range).contains(r#""\q""#));
+        assert_eq!(message, r"unknown escape sequence `\q`");
+    }
+
+    #[derive(Default)]
+    struct Escapes {
+        occurrences: Vec<(TextRange, String)>,
+    }
+    impl Constants for Escapes {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+        fn undefined_escape(
+            &mut self,
+            literal: &SyntaxNode,
+            backslash: TextRange,
+            message: String,
+        ) {
+            assert!(literal.text_range().contains(backslash.start));
+            self.occurrences.push((backslash, message));
+        }
+    }
+    let mut scope = Escapes::default();
+    let expr = typing::expr_sv(r#"16'($unsigned("\q\q"))"#);
+    assert_eq!(
+        eval(&mut scope, &expr),
+        Value::Int(Vec4::from_u128(16, 0x7171), Sign::Unsigned)
+    );
+    let ranges: Vec<_> = scope
+        .occurrences
+        .iter()
+        .map(|(range, message)| {
+            assert_eq!(message, r"unknown escape sequence `\q`");
+            expr.text_at(*range)
+        })
+        .collect();
+    assert_eq!(ranges, [r#"\q\q""#, r#"\q""#]);
+}
+
+#[test]
 fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
     use iapyx::elab::eval::{eval, Constant, Constants, Dimensions};
     use iapyx::elab::Value;

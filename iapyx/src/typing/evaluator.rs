@@ -260,6 +260,20 @@ pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
+/// An operand prepared by a standalone caller. A function's callback runs
+/// once, but arithmetic around it still takes the width of the enclosing cast.
+pub(crate) struct PreparedOperand {
+    pub ty: DataType,
+    pub read: Box<dyn FnOnce(Option<u32>) -> Evaluated>,
+}
+
+pub(crate) trait StandaloneOperands {
+    fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<PreparedOperand>;
+
+    /// The callback checked the call and its arguments in their original scope.
+    fn checked_call(&self, range: TextRange) -> bool;
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -277,6 +291,7 @@ pub struct Evaluator<'a> {
     pub(crate) diags: &'a mut Diagnostics,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    pub(crate) standalone_operands: Option<&'a dyn StandaloneOperands>,
     /// Set only while the body of a constant function is read: it removes
     /// and gives the element of a `pop_front` or `pop_back` of a queue a
     /// variable of the function holds, written as an operand of a larger
@@ -311,6 +326,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags,
             on_undefined_escape: None,
+            standalone_operands: None,
             pops: None,
             spendings: Rc::new(Spendings::default()),
             selector_reads: None,
@@ -462,6 +478,7 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,
+            standalone_operands: None,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
             spendings: Rc::clone(&self.spendings),
@@ -481,10 +498,20 @@ impl<'a> Evaluator<'a> {
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let standalone_operands = self.standalone_operands;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.standalone_operands = standalone_operands;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner
+    }
+
+    pub(super) fn prepared_operand(
+        &self,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Option<PreparedOperand> {
+        self.standalone_operands?.prepare(node, want)
     }
 
     pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {

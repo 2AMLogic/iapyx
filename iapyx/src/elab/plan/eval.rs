@@ -58,8 +58,9 @@
 //! a constant function is.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 
-use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
+use iapyx_syntax::ast::{self, Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
@@ -74,7 +75,10 @@ use crate::typing::system::{
     array_query as query_dimensions, clog2_of, is_array_query, is_integer_real_conversion,
     math_arguments, ArrayQuery, BitQuery, Dimension,
 };
-use crate::typing::{Binding, Diagnostics, Evaluated, Evaluator, Resolver, Value as Typed};
+use crate::typing::{
+    Binding, Diagnostics, Evaluated, Evaluator, PreparedOperand, Resolver, StandaloneOperands,
+    Value as Typed,
+};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -498,9 +502,12 @@ pub trait Constants {
     /// evaluator over this scope. `node` is the whole expression. Where it
     /// stands in a branch a known condition leaves, `want_value` is clear:
     /// the expression is typed and not evaluated, and gives the initial
-    /// value of its type (§11.4.11). Standalone scopes are adapted to a
-    /// typing resolver using their constant bindings.
-    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called {
+    /// value of its type (§11.4.11). Standalone scopes provide their
+    /// bindings and prepare operands that call their functions.
+    fn cast_expression(&mut self, node: &SyntaxNode, want_value: bool) -> Called
+    where
+        Self: Sized,
+    {
         self.typed_expression(node, None, want_value)
             .unwrap_or_else(|| read_standalone_expression(self, node, want_value))
             .into()
@@ -2161,12 +2168,19 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 
 /// Adapt the public constant evaluator's standalone scopes to the typing
 /// evaluator. Full elaboration scopes supply `typed_expression` directly.
-struct ConstantResolver<'a, C: ?Sized> {
+struct ConstantResolver<'a, C> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
+    caller_functions: Vec<TextRange>,
+    checked_calls: RefCell<HashSet<TextRange>>,
 }
 
-impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
+impl<C: Constants> Resolver for ConstantResolver<'_, C> {
+    fn function(&self, _: &[&str]) -> Option<ast::FunctionDecl> {
+        // Standalone scopes implement calls through callbacks, without syntax declarations.
+        None
+    }
+
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
         !self.scope.borrow().has_value_name(name)
     }
@@ -2260,9 +2274,53 @@ fn constant_type(
     })
 }
 
+impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
+    fn prepare(&self, node: &SyntaxNode, want_value: bool) -> Option<PreparedOperand> {
+        // An opaque call has no FunctionDecl. Prepare these operands in
+        // their original scope so each call is asked only for the value or
+        // return type its position needs, including in a conditional arm.
+        let range = node.text_range();
+        let mut calls = self
+            .caller_functions
+            .iter()
+            .copied()
+            .filter(|call| range.start <= call.start && call.end <= range.end)
+            .peekable();
+        calls.peek()?;
+        let mut scope = self.scope.borrow_mut();
+        let mut cx = Preparation {
+            scope: &mut **scope,
+            want_value,
+        };
+        let (operand, state) = prepare_expr(&mut cx, node, true);
+        let (ty, operand) = match operand.into_integral() {
+            Ok(integral) => (
+                DataType::vector_of(integral.width, integral.sign, state.of_type),
+                Prepared::Integral(integral),
+            ),
+            Err(value) => (
+                constant_type(&value, &[], 0, state.of_type).unwrap_or(DataType::Error),
+                Prepared::Value(value),
+            ),
+        };
+        self.checked_calls.borrow_mut().extend(calls);
+        Some(PreparedOperand {
+            ty: ty.clone(),
+            read: Box::new(move |width| {
+                let value = operand.evaluate(width);
+                Evaluated::new(ty, super::hierarchy::const_fn::typed_value(&value))
+            }),
+        })
+    }
+
+    fn checked_call(&self, range: TextRange) -> bool {
+        self.checked_calls.borrow().contains(&range)
+    }
+}
+
 /// Read a delegated expression for callers of the standalone evaluator.
 fn read_standalone_expression(
-    scope: &mut (impl Constants + ?Sized),
+    scope: &mut impl Constants,
     node: &SyntaxNode,
     want_value: bool,
 ) -> TypedExpression {
@@ -2271,8 +2329,44 @@ fn read_standalone_expression(
         let resolver = ConstantResolver {
             scope: RefCell::new(scope),
             expression: node,
+            caller_functions: node
+                .descendants()
+                .filter_map(ast::Call::cast)
+                .filter(|call| {
+                    call.callee().is_some_and(|callee| {
+                        !callee.is_system() && callee.syntax().child_nodes(PATH_NAME).count() == 1
+                    })
+                })
+                .map(|call| call.syntax().text_range())
+                .collect(),
+            checked_calls: RefCell::default(),
+        };
+        // A typing evaluator may visit a literal both for its type and for
+        // its value. Report each source backslash exactly once.
+        let reported = RefCell::new(HashSet::new());
+        let escape = |range: TextRange, undefined: iapyx_syntax::string::Undefined| {
+            let backslash =
+                TextRange::new(range.start + TextSize::from(undefined.offset), range.end);
+            if reported.borrow_mut().insert(backslash.start) {
+                let mut literal = node.clone();
+                while let Some(child) = literal
+                    .children()
+                    .find(|n| n.text_range().contains(range.start))
+                {
+                    literal = child;
+                }
+                resolver.scope.borrow_mut().undefined_escape(
+                    &literal,
+                    backslash,
+                    undefined.message(),
+                );
+            }
         };
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.on_undefined_escape = Some(&escape);
+        if !resolver.caller_functions.is_empty() {
+            evaluator.standalone_operands = Some(&resolver);
+        }
         let evaluated = evaluator.evaluate_with_type(node, want_value);
         let value = if want_value {
             evaluated

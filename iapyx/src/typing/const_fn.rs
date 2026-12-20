@@ -222,6 +222,7 @@ impl Evaluator<'_> {
             node,
             self.scope,
             check_bodies,
+            self.standalone_operands,
         ))
     }
 
@@ -232,7 +233,7 @@ impl Evaluator<'_> {
             return true;
         };
         let bodies = if self.in_elaboration_constant {
-            validate::constant_expression(node, self.scope, true)
+            validate::constant_expression(node, self.scope, true, self.standalone_operands)
         } else {
             validate::typed_call_tree(node, self.scope)
         };

@@ -257,7 +257,14 @@ impl Evaluator<'_> {
     /// `Err` is what was reported, at the size.
     pub(super) fn cast_width(&mut self, size: &SyntaxElement) -> Result<u32, Evaluated> {
         const RULE: &str = "the size of a cast shall be a positive constant integer";
-        let evaluated = self.value_of_element(size, SELF, true);
+        let prepared = match size {
+            SyntaxElement::Node(node) => self.prepared_operand(node, true),
+            SyntaxElement::Token(_) => None,
+        };
+        let evaluated = match prepared {
+            Some(operand) => (operand.read)(None),
+            None => self.value_of_element(size, SELF, true),
+        };
         if evaluated.ty == DataType::Error {
             return Err(Self::poison());
         }
