@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
-use iapyx_syntax::{SyntaxNode, TextRange};
+use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
 use super::eval::{Conditional, ConditionalRead};
@@ -1513,6 +1513,121 @@ fn reports(file: usize, evaluation: &Evaluation, diagnostics: &Diagnostics) -> V
             }),
     );
     reported
+}
+
+/// A literal read through the typing layer's evaluator in a scope of the
+/// hierarchy: its value, and the diagnostics of the read.
+pub(in crate::elab) struct LiteralResult {
+    pub value: Value,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A number literal's node or a string literal's token in the scopes being
+/// built, read as [`read_literal`] reads one, with its diagnostics recorded
+/// in the builder.
+pub(super) fn evaluate_literal(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
+    target: Option<&DataType>,
+) -> Value {
+    let builder = RefCell::new(&mut *cx.builder);
+    let result = read_literal(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: cx.in_specparam,
+            read_at: None,
+        },
+        cx.scope,
+        node,
+        string,
+        target,
+    );
+    builder.into_inner().diagnostics.extend(result.diagnostics);
+    result.value
+}
+
+/// [`evaluate_literal`] in a finished plan.
+pub(in crate::elab) fn evaluate_literal_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    read_literal(
+        Scopes {
+            plan,
+            building: None,
+            site_declaration: &|_| None,
+            reference: None,
+            allow_specparam_values: false,
+            read_at: None,
+        },
+        scope,
+        node,
+        string,
+        target,
+    )
+}
+
+/// Read a literal with the typing evaluator configured for its scope.
+pub(in crate::elab::plan) fn literal_value(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
+    target: Option<&DataType>,
+) -> Option<Value> {
+    let value = match string {
+        Some(token) => evaluator.evaluate_token(token, target),
+        None => evaluator.evaluate(node, target),
+    }?;
+    match value {
+        Typed::Int(bits, sign) => Some(Value::Int(bits, sign)),
+        Typed::Real(real) => Some(Value::Real(real)),
+        Typed::Str(bytes) => Some(Value::Str(bytes)),
+        Typed::Array(_) | Typed::Struct(_) => unreachable!("a literal is no aggregate"),
+    }
+}
+
+/// A literal of the number, string and unbased family, read by the typing
+/// layer's evaluator over the scope `id`: the one reader of a literal
+/// (IEEE 1364-2005 §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9). With a
+/// `target`, the literal is converted to it as an assignment converts a
+/// value: an unbased literal takes the target's width (§5.7.1), and a string
+/// literal is the string it writes. A time literal is scaled to the module's
+/// scale of time (§5.8). An escape a string literal writes that neither
+/// standard defines is reported once an occurrence (IEEE 1364-2005 §2.6.1;
+/// IEEE 1800-2017 §5.9.2).
+fn read_literal(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    string: Option<&SyntaxToken>,
+    target: Option<&DataType>,
+) -> LiteralResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let read = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        literal_value(evaluator, node, string, target)
+    });
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    if read.is_none() && reported.is_empty() {
+        let range = string.map_or_else(|| node.text_range(), SyntaxToken::text_range);
+        reported.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, range),
+            "the literal cannot be read in a constant expression".to_owned(),
+        ));
+    }
+    LiteralResult {
+        value: read.unwrap_or(Value::Error),
+        diagnostics: reported,
+    }
 }
 
 /// An expression read through the typing layer over the elaboration scope:

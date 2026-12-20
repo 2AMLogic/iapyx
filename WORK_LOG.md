@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #564**: feat(elab): bind a non-ANSI port named apart from its object
+- **PR #544**: refactor(elab): read constant selects through the typing evaluator
+- **PR #560**: fix: read member uses of a generic class per used specialization
+- **PR #562**: fix(elab): read the initializers of non-ANSI port declarations
+- **Issue #515** (closed): Retire the elaborator evaluator: selects of a named constant (#481)
+- **Issue #555** (closed): A `new` initializing a property of a parameterized class is read in the default specialization
+- **Issue #552** (closed): elab: a non-ANSI port declaration's initializer is dropped without a diagnostic
 - **PR #74**: chore: add release workflow, changelog and version agreement check
 - **PR #537**: refactor(elab): read math functions and conversions through typing
 - **PR #563**: fix(names): walk long expressions without one stack frame per level

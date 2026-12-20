@@ -35,7 +35,7 @@ reported as unsupported where it is written.
 |---|---|---|---|---|---|---|
 | 1364-2005 | §2.5 | Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation | done | | `based`, `decimal` | `tests/typing.rs::decimal_literals_are_32_bits_and_signed`, `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`, `tests/typing.rs::sized_based_literals_pad_and_truncate`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
-| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax, and a literal of zero characters is the one NUL character | done | | `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`, `tests/elaboration.rs::elaboration_and_typing_agree_on_the_bytes_of_a_string_literal`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax, and a literal of zero characters is the one NUL character | done | | `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`, `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`, `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`, `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's. An untyped parameter takes the type of its value, so a two-state one, a `bit` vector, `int` or another integer atom type, only when the value holds no unknown bit; a value with an unknown bit gives it the four-state type of the same bits | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value` |
@@ -166,13 +166,29 @@ compared with neither.
 |---|---|---|---|
 | `5000000000` | 34 bits, `5000000000` | 33 bits, `-3589934592` | 32 bits, `705032704` |
 | `'h1_0000_0000` | 34 bits, `4294967296` | 32 bits, `0` | 36 bits, `4294967296` |
+| `'d4294967296` | 33 bits, `4294967296` | 33 bits, `4294967296` | 33 bits, `4294967296` |
+| `'d4_294_967_297` | 33 bits, `4294967297` | 33 bits, `4294967297` | 33 bits, `4294967297` |
+| `'d8589934593` | 34 bits, `8589934593` | 34 bits, `8589934593` | 34 bits, `8589934593` |
+| `'d18446744073709551615` | 64 bits, `18446744073709551615` | 64 bits, `18446744073709551615` | 64 bits, `18446744073709551615` |
+| `'sd4294967296` | 34 bits, `4294967296` | 33 bits, `-4294967296` | 33 bits, `-4294967296` |
 
 Table 5-22 gives an unsized constant number the width of an integer, 32
 bits, and this crate truncates the decimal literal to it. An unsized based
-number is at least 32 bits and as wide as its digits: here the crate and
-Icarus Verilog agree on the value, and Verilator truncates. Neither is in
-the differential test; `tests/typing_differential.rs` records what each
-reference printed and fails when a pin moves and the answer moves with it.
+number is at least 32 bits and as wide as its digits (IEEE 1800-2017
+§5.7.1). For the hexadecimal literal above, the crate and Icarus Verilog
+agree on the value, and Verilator truncates. For an unsigned based decimal
+(`'d`), all three preserve the magnitude. A signed based decimal (`'sd`)
+takes that same width and interprets its highest bit as the sign, as
+Verilator does; Icarus adds a clear sign bit in the example above.
+The based decimal measurements were taken on 2026-12-19 using untyped
+parameters printed with `%0d` and `$bits`. The differential test
+`tests/typing_differential.rs::known_expressions_match_both_references`
+also compares the unsigned based decimals with both references.
+A literal in a constant expression of elaboration, a parameter initializer,
+a range bound or a generate condition, is read by the same evaluator, so
+elaboration gives these values too; what each reference prints for a
+decimal past 32 bits is in
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 
 ### The size of a real variable
 
@@ -2157,8 +2173,8 @@ against the standard by the rule tests in `tests/typing_sv.rs`.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 968 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,611 comparisons with zero mismatches, the 18 calls
+  On 2026-12-19, across 974 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,623 comparisons with zero mismatches, the 18 calls
   of `array_element_assignments_match_both_references` 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16

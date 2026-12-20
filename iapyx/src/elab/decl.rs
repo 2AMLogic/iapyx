@@ -22,6 +22,7 @@ use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
     Object, ParameterOrigin, Port, Section, Type, TypeId,
 };
+use crate::typing::data_type::DataType;
 use crate::typing::scope::identifier_key;
 use iapyx_value::Sign;
 
@@ -138,6 +139,8 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
+            // An explicit .name(expr) has no declarator here, but starts a
+            // fresh declaration for any bare port that follows it.
             let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
@@ -1336,6 +1339,25 @@ impl eval::Constants for RangeConstants<'_, '_> {
             self.elaborator.report(diagnostic);
         }
         result
+    }
+
+    fn evaluate_literal(
+        &mut self,
+        node: &SyntaxNode,
+        string: Option<&iapyx_syntax::SyntaxToken>,
+        target: Option<&DataType>,
+    ) -> Option<Value> {
+        let read = super::plan::evaluate_literal_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            string,
+            target,
+        );
+        for diagnostic in &read.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        (!matches!(read.value, Value::Error)).then_some(read.value)
     }
 
     fn constant_function(

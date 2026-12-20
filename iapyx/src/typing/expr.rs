@@ -886,7 +886,7 @@ impl Evaluator<'_> {
                 }
             };
             let size = match number.size() {
-                Some(text) => match text.parse::<u32>() {
+                Some(text) => match text.replace('_', "").parse::<u32>() {
                     Ok(size) => Some(size),
                     Err(_) => {
                         return self
@@ -897,14 +897,7 @@ impl Evaluator<'_> {
             };
             literal::based(size, radix, signed, number.digits().unwrap_or_default())
         } else {
-            let text = node.first_token_text().unwrap_or_default();
-            if self.in_elaboration_constant {
-                // An elaboration constant keeps the value of a wide decimal,
-                // as the parameter that names it does.
-                literal::decimal_keeping_value(text)
-            } else {
-                literal::decimal(text)
-            }
+            literal::decimal(node.first_token_text().unwrap_or_default())
         };
         match read {
             Ok(read) => Evaluated {
