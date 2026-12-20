@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 24] = [
+const PROBES: [Probe; 29] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -148,9 +148,39 @@ const PROBES: [Probe; 24] = [
                  localparam P = f();",
     },
     Probe {
-        section: "§7.5, §7.8, §7.10",
-        construct: "an associative array element",
-        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+        section: "§7.8",
+        construct: "first",
+        source: "function automatic int f(); int a[string]; string s; return a.first(s); endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.8",
+        construct: "last",
+        source: "function automatic int f(); int a[string]; string s; return a.last(s); endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.8",
+        construct: "next",
+        source: "function automatic int f(); int a[string]; string s; return a.next(s); endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.8",
+        construct: "prev",
+        source: "function automatic int f(); int a[string]; string s; return a.prev(s); endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.8",
+        construct: "foreach",
+        source: "function automatic int f(); int a[string]; int n = 0; foreach (a[i]) n++; return n; \
+                 endfunction localparam P = f();",
+    },
+    Probe {
+        section: "§7.8",
+        construct: "size",
+        source: "function automatic int f(); int a[string]; return a.size(); endfunction \
                  localparam P = f();",
     },
     Probe {
