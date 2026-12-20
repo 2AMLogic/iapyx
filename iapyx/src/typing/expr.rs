@@ -1147,7 +1147,13 @@ impl Evaluator<'_> {
         want: bool,
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
-        self.resolve_path(path, ctx, want, before, None)
+        self.resolve_path(path, ctx, want, before, None, false)
+    }
+
+    /// The declared type of an assignment target, checked without reading
+    /// its value. A method result or a queue slice is not a writable path.
+    pub(super) fn type_of_write_target(&mut self, path: &ast::PathExpr) -> DataType {
+        self.resolve_path(path, SELF, false, None, None, true).ty
     }
 
     /// Save the resolved path when a method argument can mutate its receiver.
@@ -1158,6 +1164,7 @@ impl Evaluator<'_> {
         want: bool,
         before: Option<&SyntaxNode>,
         saved: Option<&mut Option<ReadPath<'p>>>,
+        write_target: bool,
     ) -> Evaluated {
         let node = path.syntax();
         // Only uninterrupted names can identify a binding. An index and
@@ -1237,6 +1244,19 @@ impl Evaluator<'_> {
                 )
             };
         };
+        if write_target
+            && (!matches!(&binding, Binding::Value { value: None, .. })
+                || (len == 1
+                    && matches!(
+                        self.scope.constant_name(names[0]),
+                        ConstantName::ConstantOrType | ConstantName::Specparam
+                    )))
+        {
+            return self.error(
+                node.text_range(),
+                "the assignment target shall be a variable",
+            );
+        }
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
             Binding::Type(ty) if len == names.len() => {
@@ -1338,7 +1358,14 @@ impl Evaluator<'_> {
                 );
             }
             let packed = ty.is_integral();
-            let selected = self.select_of(&ty, value, &mut holder, &child, want);
+            let selected = self.select_of(
+                &ty,
+                value,
+                &mut holder,
+                &child,
+                want,
+                write_target.then_some(node.text_range()),
+            );
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -1444,7 +1471,7 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        self.select_of(ty, value, &mut None, select, want)
+        self.select_of(ty, value, &mut None, select, want, None)
     }
 
     /// [`Self::select`] of the value a name holds. An index that pops the
@@ -1459,6 +1486,7 @@ impl Evaluator<'_> {
         holder: &mut Option<ReadPath<'_>>,
         select: &SyntaxNode,
         want: bool,
+        write_at: Option<TextRange>,
     ) -> Evaluated {
         // A name after a string, an enum value or an array is a method of
         // it, as `e.next` is (IEEE 1800-2017 §6.16, §6.19.5, §7.5.3, §7.10.2).
@@ -1468,6 +1496,9 @@ impl Evaluator<'_> {
                 DataType::String | DataType::Enum(_) | DataType::Array(_)
             )
         {
+            if let Some(at) = write_at {
+                return self.error(at, "the assignment target shall be a variable");
+            }
             *holder = None;
             return self.named_method(ty, value, select, want);
         }
@@ -1480,6 +1511,9 @@ impl Evaluator<'_> {
             Ok(selected) => selected,
             Err(reported) => return reported,
         };
+        if let Some(at) = write_at.filter(|_| matches!(selected, Selected::Slice(..))) {
+            return self.error(at, "the assignment target shall be a variable");
+        }
         let value = match holder {
             Some(path) if contains_call(select) => {
                 let receiver = path.read(self);

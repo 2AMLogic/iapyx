@@ -1347,8 +1347,19 @@ impl MapScope {
                     }
                 }
             }
-            ast::Item::Var(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
-            ast::Item::Net(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            ast::Item::Var(decl) => self.add_variables(
+                decl.names(),
+                decl.syntax(),
+                if decl.is_const() {
+                    Kind::Const
+                } else {
+                    Kind::Variable
+                },
+                diags,
+            ),
+            ast::Item::Net(decl) => {
+                self.add_variables(decl.names(), decl.syntax(), Kind::Net, diags)
+            }
             _ => {}
         }
     }
@@ -1357,6 +1368,7 @@ impl MapScope {
         &mut self,
         names: impl IntoIterator<Item = ast::DeclItem>,
         node: &SyntaxNode,
+        kind: Kind,
         diags: &mut Diagnostics,
     ) {
         let ty = Evaluator::new(self, diags)
@@ -1372,7 +1384,13 @@ impl MapScope {
                 evaluator.check_variable_initializer(&value, &item_type);
             }
             if let Some(text) = name_of(item.syntax()) {
-                self.insert(&text, Binding::variable(item_type));
+                match kind {
+                    Kind::Const => self.insert_const_variable(&text, item_type),
+                    Kind::Net => self.insert_net(&text, item_type),
+                    Kind::Variable => {
+                        self.insert(&text, Binding::variable(item_type));
+                    }
+                }
             }
         }
     }
@@ -1489,4 +1507,12 @@ fn type_reference_in(
         node = expr;
     }
     Err(node.text_range())
+}
+
+/// What a declaration of names declares them to be.
+#[derive(Clone, Copy)]
+enum Kind {
+    Variable,
+    Const,
+    Net,
 }
