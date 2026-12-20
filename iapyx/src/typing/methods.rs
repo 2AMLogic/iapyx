@@ -72,9 +72,14 @@ pub(crate) enum ArrayMethod {
     PopBack,
     PushFront,
     PushBack,
-    /// `num` and `exists`, of an associative array alone (§7.8).
+    /// `num`, `exists`, and the methods that find a key, `first`, `last`,
+    /// `next` and `prev`, of an associative array alone (§7.8).
     Num,
     Exists,
+    First,
+    Last,
+    Next,
+    Prev,
 }
 
 impl ArrayMethod {
@@ -89,13 +94,34 @@ impl ArrayMethod {
             "push_back" => Self::PushBack,
             "num" => Self::Num,
             "exists" => Self::Exists,
+            "first" => Self::First,
+            "last" => Self::Last,
+            "next" => Self::Next,
+            "prev" => Self::Prev,
             _ => return None,
         })
     }
 
     /// Whether the method is one an associative array alone has (§7.8).
     fn associative_only(self) -> bool {
-        matches!(self, Self::Num | Self::Exists)
+        matches!(
+            self,
+            Self::Num | Self::Exists | Self::First | Self::Last | Self::Next | Self::Prev
+        )
+    }
+
+    /// Whether the method finds a key of an associative array and writes
+    /// it into its argument, giving whether it found one (IEEE 1800-2017
+    /// §7.8): `first`, `last`, `next` and `prev`.
+    fn iterates(self) -> bool {
+        matches!(self, Self::First | Self::Last | Self::Next | Self::Prev)
+    }
+
+    /// Whether `first`, `last`, `next` or `prev` of an associative array is
+    /// written: the frame of a constant function is asked for it before the
+    /// method is read, as it writes the variable that is its argument.
+    pub(crate) fn iterates_name(name: &str) -> bool {
+        Self::from_name(name).is_some_and(|method| method.iterates())
     }
 
     /// The method of a dynamic array, of a queue or of an associative array
@@ -108,7 +134,16 @@ impl ArrayMethod {
     /// Whether the method writes the array it is called on (§7.8, §7.10.2;
     /// the `delete` of a dynamic array).
     pub(crate) fn writes(self) -> bool {
-        !matches!(self, Self::Size | Self::Num | Self::Exists)
+        !matches!(
+            self,
+            Self::Size
+                | Self::Num
+                | Self::Exists
+                | Self::First
+                | Self::Last
+                | Self::Next
+                | Self::Prev
+        )
     }
 
     /// Whether the method gives the element it removes.
@@ -124,8 +159,9 @@ impl ArrayMethod {
     }
 
     /// The methods of the dimension `name` names: `size` and `delete` of a
-    /// dynamic array, the seven of a queue, and `num`, `exists` and
-    /// `delete` of an associative array (IEEE 1800-2017 §7.8).
+    /// dynamic array, the seven of a queue, and `num`, `exists`, `delete`,
+    /// `first`, `last`, `next` and `prev` of an associative array (IEEE
+    /// 1800-2017 §7.8).
     fn of(dimension: &ArrayDimension, name: &str) -> Option<Self> {
         match dimension {
             ArrayDimension::Dynamic => {
@@ -339,6 +375,10 @@ impl Method {
             Method::Array(ArrayMethod::PushBack) => "push_back",
             Method::Array(ArrayMethod::Num) => "num",
             Method::Array(ArrayMethod::Exists) => "exists",
+            Method::Array(ArrayMethod::First) => "first",
+            Method::Array(ArrayMethod::Last) => "last",
+            Method::Array(ArrayMethod::Next) => "next",
+            Method::Array(ArrayMethod::Prev) => "prev",
         }
     }
 
@@ -354,6 +394,15 @@ impl Method {
     pub(crate) fn array_write(self) -> Option<ArrayMethod> {
         match self {
             Method::Array(method) if method.writes() => Some(method),
+            _ => None,
+        }
+    }
+
+    /// The method of an associative array that finds a key and writes it
+    /// into its argument, when it is one (IEEE 1800-2017 §7.8).
+    pub(crate) fn array_iterates(self) -> Option<ArrayMethod> {
+        match self {
+            Method::Array(method) if method.iterates() => Some(method),
             _ => None,
         }
     }
@@ -393,7 +442,13 @@ impl Method {
             Method::String(StringMethod::Realtoa) => &[(Formal::Real, false)],
             Method::Enum(EnumMethod::Next | EnumMethod::Prev) => &[(Formal::Int, true)],
             Method::Array(ArrayMethod::Delete) => &[(Formal::Int, true)],
-            Method::Array(ArrayMethod::Exists) => &[(Formal::Index, false)],
+            Method::Array(
+                ArrayMethod::Exists
+                | ArrayMethod::First
+                | ArrayMethod::Last
+                | ArrayMethod::Next
+                | ArrayMethod::Prev,
+            ) => &[(Formal::Index, false)],
             _ => &[],
         }
     }
@@ -501,6 +556,18 @@ impl Evaluator<'_> {
                     method.receiver(&receiver.ty)
                 ),
             );
+        }
+        // An iterator writes its argument. Check the argument list and types
+        // without reading the actual value: the frame resolves the writable
+        // selection once and uses it both to read and to write the key.
+        if let Some(iterating) = method.array_iterates() {
+            let Some(call) = call else {
+                return Self::poison();
+            };
+            if let Err(reported) = self.method_arguments(method, &receiver.ty, call, false) {
+                return reported;
+            }
+            return self.iterate_from_frame(iterating, call, name, &receiver, receiver_path, want);
         }
         let values = match call {
             Some(call) => match self.method_arguments(method, &receiver.ty, call, want) {
@@ -651,6 +718,121 @@ impl Evaluator<'_> {
             values.push(value);
         }
         Ok(values)
+    }
+
+    /// A key iterator writes through the frame of a constant function.
+    /// Outside one, a type-only read still checks its writable argument.
+    fn iterate_from_frame(
+        &mut self,
+        method: ArrayMethod,
+        call: &ast::Call,
+        name: &SyntaxNode,
+        receiver: &Evaluated,
+        receiver_path: Option<&ReadPath<'_>>,
+        want: bool,
+    ) -> Evaluated {
+        match self.iterator {
+            Some(iterate) => iterate(self, method, call, name, receiver, receiver_path, want),
+            None if !want => {
+                let Ok(path) = self.iterator_target(method, call) else {
+                    return Self::poison();
+                };
+                let declared = self.type_of_write_target(&path);
+                if declared == DataType::Error {
+                    return Self::poison();
+                }
+                match receiver.ty.array().and_then(|array| array.dims.first()) {
+                    Some(ArrayDimension::Associative(index)) => {
+                        if !self.check_iterator_assignment(method, &path, &declared, index) {
+                            return Self::poison();
+                        }
+                    }
+                    // The keys of a wildcard array have no one type to order
+                    // them by, and no integral variable is the type of each
+                    // (§7.8.1).
+                    Some(ArrayDimension::Any) => {
+                        return self.unsupported(
+                            name.text_range(),
+                            format!(
+                                "the `{}` method of an associative array with the index type `*`",
+                                Method::Array(method).name()
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+                Evaluated::new(DataType::int(), None)
+            }
+            None => self.unsupported(
+                name.text_range(),
+                format!(
+                    "the `{}` method of an associative array outside a constant function",
+                    Method::Array(method).name()
+                ),
+            ),
+        }
+    }
+
+    /// The argument of a key iterator names a writable variable or part of one.
+    pub(super) fn iterator_target(
+        &mut self,
+        method: ArrayMethod,
+        call: &ast::Call,
+    ) -> Result<ast::PathExpr, ()> {
+        let Some(argument) = Self::arguments(call).into_iter().next() else {
+            return Err(());
+        };
+        let Some(expression) = argument.expr() else {
+            return Err(());
+        };
+        let Some(path) = expression
+            .node()
+            .and_then(|node| ast::PathExpr::cast(node.clone()))
+        else {
+            let variable = if self.iterator.is_some() {
+                "a variable of the function"
+            } else {
+                "a variable"
+            };
+            self.diags.error(
+                expression.text_range(),
+                format!(
+                    "the argument of `{}` shall be {variable}, which takes the key the method finds",
+                    Method::Array(method).name()
+                ),
+            );
+            return Err(());
+        };
+        if !self.check_writable(&path) {
+            return Err(());
+        }
+        Ok(path)
+    }
+
+    /// The variable must accept the key the iterator writes into it, as
+    /// well as supplying an argument compatible with the index type.
+    pub(super) fn check_iterator_assignment(
+        &mut self,
+        method: ArrayMethod,
+        path: &ast::PathExpr,
+        declared: &DataType,
+        index: &DataType,
+    ) -> bool {
+        if *declared == DataType::Error {
+            return false;
+        }
+        if Evaluated::new(index.clone(), None).incompatible_assignment(declared, false) {
+            self.diags.error(
+                path.syntax().text_range(),
+                format!(
+                    "the argument of `{}` is a variable of type `{declared}`, and the method \
+                     writes into it an index of type `{index}`",
+                    Method::Array(method).name()
+                ),
+            );
+            return false;
+        }
+        true
     }
 
     /// One argument of a method, read in the type of its formal argument
@@ -1095,14 +1277,15 @@ impl Evaluator<'_> {
         // A queue pop in the key can create an entry in this same array.
         // Capture the receiver selectors before evaluating the key.
         let mut receiver_path = None;
-        let save_path =
-            text == "exists" && call.args().is_some_and(|args| contains_call(args.syntax()));
+        let save_path = (text == "exists" || ArrayMethod::iterates_name(text))
+            && call.args().is_some_and(|args| contains_call(args.syntax()));
         let receiver = self.resolve_path(
             callee,
             SELF,
             want,
             Some(&method),
             save_path.then_some(&mut receiver_path),
+            false,
         );
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
@@ -1129,7 +1312,9 @@ impl Evaluator<'_> {
                 &method,
                 Some(call),
                 want,
-                receiver_path.as_ref(),
+                receiver_path
+                    .as_ref()
+                    .filter(|_| matches!(found, Method::Array(_))),
             ),
             None => match deferred_array_method(&receiver.ty, text) {
                 Some(construct) => self.unsupported(method.text_range(), construct),
@@ -1217,7 +1402,7 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
         | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
         | "unique_index" => false,
-        "size" | "first" | "last" | "next" | "prev"
+        "size"
             if matches!(
                 dimension,
                 ArrayDimension::Any | ArrayDimension::Associative(_)
@@ -1231,6 +1416,69 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
     Some(format!(
         "the `{name}` method of {receiver}{action} in a constant function"
     ))
+}
+
+/// The order of the keys of an associative array (IEEE 1800-2017 §7.8):
+/// whether `earlier` comes before `later`, as `first`, `next`, `last` and
+/// `prev` find keys and a `foreach` over the array takes them, two strings
+/// by their characters as `compare` orders them (§6.16.6) and two integral
+/// values by their size, read with the signedness of their index type. A
+/// key that is not known orders after every other.
+pub(crate) fn key_before(earlier: &Value, later: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match (earlier, later) {
+        (Value::Str(x), Value::Str(y)) => return x.cmp(y),
+        // Stored keys and iterator arguments both have the declared index width and sign.
+        (Value::Int(x, sign), Value::Int(y, _)) => match x.lt(y, *sign) {
+            Bit::One => return Ordering::Less,
+            Bit::Zero if x == y => return Ordering::Equal,
+            Bit::Zero => return Ordering::Greater,
+            Bit::X | Bit::Z => {}
+        },
+        _ => {}
+    }
+    let known_integer = |key: &Value| key.bits().is_some_and(Vec4::is_two_state);
+    known_integer(later).cmp(&known_integer(earlier))
+}
+
+/// The keys of the entries of an associative array in the order of its
+/// index type, the smallest first (IEEE 1800-2017 §7.8).
+pub(crate) fn sorted_keys(entries: &[(Value, Value)]) -> Vec<Value> {
+    let mut keys: Vec<Value> = entries.iter().map(|(key, _)| key.clone()).collect();
+    keys.sort_by(key_before);
+    keys
+}
+
+/// The key `method` finds among the keys of an associative array, which
+/// are in the order of its index type (IEEE 1800-2017 §7.8): `first` the
+/// smallest and `last` the largest, and `next` and `prev` the smallest key
+/// greater than, or the largest key smaller than, the one their argument
+/// read. A key that is not known, and an argument that is not known, name
+/// none: the method gives 0 and its argument keeps its value.
+pub(crate) fn iterated_key(
+    method: ArrayMethod,
+    keys: &[Value],
+    from: Option<&Value>,
+) -> Option<Value> {
+    match method {
+        ArrayMethod::First => keys.first().cloned(),
+        ArrayMethod::Last => keys.last().cloned(),
+        ArrayMethod::Next => {
+            let from = from.filter(|from| !from.is_unknown())?;
+            keys.iter()
+                .find(|key| key_before(key, from) == std::cmp::Ordering::Greater)
+                .cloned()
+        }
+        ArrayMethod::Prev => {
+            let from = from.filter(|from| !from.is_unknown())?;
+            keys.iter()
+                .rev()
+                .find(|key| key_before(key, from) == std::cmp::Ordering::Less)
+                .cloned()
+        }
+        _ => None,
+    }
 }
 
 /// The diagnostic for a method that writes an array where a value is read:
@@ -1323,7 +1571,13 @@ pub(crate) fn array_written(
             added -= bits(&removed) as i128;
             removed
         }),
-        ArrayMethod::Size | ArrayMethod::Num | ArrayMethod::Exists => None,
+        ArrayMethod::Size
+        | ArrayMethod::Num
+        | ArrayMethod::Exists
+        | ArrayMethod::First
+        | ArrayMethod::Last
+        | ArrayMethod::Next
+        | ArrayMethod::Prev => None,
     };
     // The capacity bounds the number of elements, whatever the bits they
     // store: an element of no bits still takes a place in the queue.
