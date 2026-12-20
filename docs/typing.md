@@ -214,11 +214,25 @@ width of the constant, as an appended element is charged. `push_back`,
 calls them as statements. A pop gives the element it removes, and is read
 where the pop is the whole of what the function reads for a value: an
 assignment's right-hand side, plain or compound, an initializer, the value
-of a `return` and a condition. `Frame::refit` checks the evaluated index
-of an assignment against the length of the queue after the pop: a write
+of a `return` and a condition, and where the pop is an operand of a
+larger expression. There `Frame::pop_operand` is asked for before the
+value the method is called on is read (`Evaluator::pops`, which the frame
+sets while it reads its body), so the receiver is resolved once, against
+the queue without the element, and the operands after it read the queue
+without it too: `q.pop_back() + q.size()` gives the element and a size
+one less. When an index or slice bound pops from its own receiver, the
+select uses the updated queue. This also applies to a queue in a struct
+member or an array element. Earlier indices are evaluated once. With
+`q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
+A string-width query such as `$bits(a[1].pop_front())` reads the selected
+string and preserves the queue when `a` is a const local.
+A branch of a conditional that is not taken pops nothing.
+`Frame::refit` checks the evaluated index
+of an assignment against the length of the queue after the pop, also
+after a pop written inside the right-hand side of a compound assignment:
+a write
 at the index equal to the new length appends if there is room, and a write
-at a larger index is dropped. A pop as an operand of a larger expression
-is reported as unsupported at the method. A bounded queue keeps its first elements after an
+at a larger index is dropped. A bounded queue keeps its first elements after an
 insertion (§7.10.3). An index that is negative or past the end changes
 nothing. A pop of a queue that holds no element gives the default value of
 the element type: the standard says nothing of it, and Verilator 5.054
@@ -326,9 +340,8 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue), the values of associative arrays, a pop of a
-queue as an operand of a larger expression, `new` as an operand of an
-expression or as an argument of a call, a slice of a queue on the
+dynamic array or a queue), the values of associative arrays, `new` as an
+operand of an expression or as an argument of a call, a slice of a queue on the
 left-hand side of an assignment, a `foreach`
 over an associative array or over a dynamic array or a queue nested in
 another dimension, a `case ... matches` statement in a constant function,
