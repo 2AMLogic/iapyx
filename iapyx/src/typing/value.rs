@@ -236,23 +236,16 @@ impl Value {
         }
     }
 
-    /// Whether `key` names the entry `stored` of an associative array gives
-    /// a value (IEEE 1800-2017 §7.8): a key read in a declared index type
-    /// compares equal to the stored key, and two integral keys of a
-    /// wildcard array compare as `==` compares them (§11.4.4), each extended
-    /// to the width of the wider one, by its sign when both are signed and
-    /// with zeros otherwise, as Verilator 5.050 reads `a[8'd3]` and `a[3]`
-    /// as one entry. A string key compares its bytes.
+    /// Integral keys compare by their unsigned bits, ignoring leading zeros
+    /// (IEEE 1800-2017 §7.8.1). A declared index type has already converted
+    /// both keys to the same width. A string key compares its bytes.
     pub(crate) fn key_names(key: &Value, stored: &Value) -> bool {
         match (key, stored) {
-            (Value::Int(left, left_sign), Value::Int(right, right_sign)) => {
-                let width = left.width().max(right.width());
-                let fill = if left_sign.is_signed() && right_sign.is_signed() {
-                    Sign::Signed
-                } else {
-                    Sign::Unsigned
-                };
-                left.resized(width, fill) == right.resized(width, fill)
+            (Value::Int(left, _), Value::Int(right, _)) if left.width() == right.width() => {
+                left == right
+            }
+            (Value::Int(left, _), Value::Int(right, _)) => {
+                left.case_eq(right, Sign::Unsigned) == Bit::One
             }
             _ => key == stored,
         }
@@ -1251,8 +1244,7 @@ mod tests {
             Some(Value::Assoc(Vec::new()))
         );
         // The entries of an associative array fit its index type and its
-        // element type, and only it; a key names an entry of a declared
-        // index type by equality and one of a wildcard array as `==` does.
+        // element type. Integral keys compare by their unsigned bits.
         let assoc = dynamic(vec![ArrayDimension::Associative(Box::new(DataType::int()))]);
         let any = dynamic(vec![ArrayDimension::Any]);
         let key = |number: i128| Value::int(number, 32, Sign::Signed);
@@ -1277,7 +1269,14 @@ mod tests {
         assert_eq!(Value::entry(&list, &key(4)), None);
         assert_eq!(Value::entry_position(&list, &key(-1)), Some(1));
         assert!(Value::key_names(&key(3), &Value::int(3, 8, Sign::Unsigned)));
-        assert!(Value::key_names(&key(-1), &Value::int(-1, 8, Sign::Signed)));
+        assert!(Value::key_names(
+            &key(255),
+            &Value::int(-1, 8, Sign::Signed)
+        ));
+        assert!(!Value::key_names(
+            &key(-1),
+            &Value::int(-1, 8, Sign::Signed)
+        ));
         assert!(!Value::key_names(
             &key(-1),
             &Value::int(255, 8, Sign::Unsigned)

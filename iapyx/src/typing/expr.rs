@@ -159,20 +159,20 @@ pub(crate) enum Selected {
     Key(Option<Value>),
 }
 
-fn contains_call(node: &SyntaxNode) -> bool {
+pub(super) fn contains_call(node: &SyntaxNode) -> bool {
     node.descendants()
         .any(|child| child.kind() == SyntaxKind::CALL)
 }
 
 /// The binding and already evaluated selections of a path into a function frame.
-struct ReadPath<'a> {
-    names: &'a [&'a str],
+pub(super) struct ReadPath<'a> {
+    names: Vec<&'a str>,
     steps: Vec<Selected>,
 }
 
 impl ReadPath<'_> {
-    fn read(&self, scope: &dyn Resolver) -> Option<Value> {
-        let Binding::Value { ty, value } = scope.lookup(self.names)? else {
+    pub(super) fn read(&self, scope: &dyn Resolver) -> Option<Value> {
+        let Binding::Value { ty, value } = scope.lookup(&self.names)? else {
             return None;
         };
         let mut receiver = Evaluated::new(ty, value);
@@ -1062,7 +1062,7 @@ impl Evaluator<'_> {
         if !matches!(receiver.ty, DataType::Enum(_)) || receiver.is_type {
             return None;
         }
-        let result = self.method_call(receiver, Method::Enum(method), &name, None, true);
+        let result = self.method_call(receiver, Method::Enum(method), &name, None, true, None);
         Some(self.leaf(result.ty, result.value, ctx))
     }
 
@@ -1093,6 +1093,18 @@ impl Evaluator<'_> {
         ctx: Context,
         want: bool,
         before: Option<&SyntaxNode>,
+    ) -> Evaluated {
+        self.resolve_path(path, ctx, want, before, None)
+    }
+
+    /// Save the resolved path when a method argument can mutate its receiver.
+    pub(super) fn resolve_path<'p>(
+        &mut self,
+        path: &'p ast::PathExpr,
+        ctx: Context,
+        want: bool,
+        before: Option<&SyntaxNode>,
+        saved: Option<&mut Option<ReadPath<'p>>>,
     ) -> Evaluated {
         let node = path.syntax();
         // Only uninterrupted names can identify a binding. An index and
@@ -1239,14 +1251,14 @@ impl Evaluator<'_> {
         // select follows an element of an unpacked array, and a part select
         // leaves a vector.
         let mut bit = false;
-        // Only a call in an index or bound can change the frame while this
-        // path is being read. Keep its resolved selects for that read.
+        // A call in a selector or a subsequent method argument can change
+        // the frame. Keep the resolved selectors to read its current value.
         let mut holder = (want
             && self.pops.is_some()
             && !is_type_binding
-            && path.selects().any(|select| contains_call(&select)))
+            && (saved.is_some() || path.selects().any(|select| contains_call(&select))))
         .then(|| ReadPath {
-            names: &names[..len],
+            names: names.into_iter().take(len).collect(),
             steps: Vec::new(),
         });
         for step in value_selections(node, rest) {
@@ -1274,6 +1286,9 @@ impl Evaluator<'_> {
                 && selected.ty.packed_dims().is_empty();
             ty = selected.ty;
             value = selected.value;
+        }
+        if let Some(saved) = saved {
+            *saved = holder;
         }
         self.leaf(ty, value, ctx)
     }

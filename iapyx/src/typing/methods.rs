@@ -20,6 +20,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
 use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
+use crate::typing::expr::{contains_call, ReadPath};
 use crate::typing::scope::identifier_key;
 use crate::typing::value::Value;
 
@@ -469,13 +470,14 @@ impl Evaluator<'_> {
     /// the value the method is called on and `name` where the method is
     /// written. `call` is the call, with its arguments, when the method is
     /// written with parentheses. Omitting the list supplies no arguments.
-    pub(crate) fn method_call(
+    pub(super) fn method_call(
         &mut self,
-        receiver: Evaluated,
+        mut receiver: Evaluated,
         method: Method,
         name: &SyntaxNode,
         call: Option<&ast::Call>,
         want: bool,
+        receiver_path: Option<&ReadPath<'_>>,
     ) -> Evaluated {
         let ty = method.result_type(&receiver.ty);
         // The `with` clause is the syntax of an array method call (IEEE
@@ -568,6 +570,9 @@ impl Evaluator<'_> {
                     gives_no_value(array_method, &receiver.ty),
                 )
             };
+        }
+        if let Some(path) = receiver_path {
+            receiver.value = path.read(self.scope);
         }
         let result = match method {
             Method::String(string) => receiver
@@ -1077,7 +1082,18 @@ impl Evaluator<'_> {
             }
         }
         let needs_value = EnumMethod::type_query(text).is_none();
-        let receiver = self.path_before(callee, SELF, want && needs_value, Some(&method));
+        // A queue pop in the key can create an entry in this same array.
+        // Capture the receiver selectors before evaluating the key.
+        let mut receiver_path = None;
+        let save_path =
+            text == "exists" && call.args().is_some_and(|args| contains_call(args.syntax()));
+        let receiver = self.resolve_path(
+            callee,
+            SELF,
+            want && needs_value,
+            Some(&method),
+            save_path.then_some(&mut receiver_path),
+        );
         if receiver.ty == DataType::Error {
             return Some(Self::poison());
         }
@@ -1088,7 +1104,14 @@ impl Evaluator<'_> {
             return None;
         }
         Some(match method_of(&receiver.ty, text) {
-            Some(found) => self.method_call(receiver, found, &method, Some(call), want),
+            Some(found) => self.method_call(
+                receiver,
+                found,
+                &method,
+                Some(call),
+                want,
+                receiver_path.as_ref(),
+            ),
             None => match deferred_array_method(&receiver.ty, text) {
                 Some(construct) => self.unsupported(method.text_range(), construct),
                 None => self.error(
@@ -1134,7 +1157,14 @@ impl Evaluator<'_> {
                 format!("a value of type `{ty}` has no method `{text}`"),
             );
         };
-        self.method_call(Evaluated::new(ty.clone(), value), found, name, None, want)
+        self.method_call(
+            Evaluated::new(ty.clone(), value),
+            found,
+            name,
+            None,
+            want,
+            None,
+        )
     }
 }
 

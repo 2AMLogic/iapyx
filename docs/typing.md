@@ -208,9 +208,10 @@ own for the wildcard `*`, where it shall be integral. A key that is not
 known after the conversion names no entry: a read takes the default value of
 the element type and a write gives none a value. `Value::key_names` in
 [`value.rs`](../iapyx/src/typing/value.rs) decides which entry a key names:
-equality in a declared index type, and for the wildcard `*` the comparison
-`==` makes (§11.4.4), each extended to the width of the wider one and by its
-sign when both are signed. A read adds no entry, so `num` counts the keys
+equality in a declared index type, and for the wildcard `*` equality of
+the unsigned bit patterns after zero extension (§7.8.1). For example,
+`8'shff` and `8'hff` name the same entry, while `32'shffffffff` names
+a separate entry. A read adds no entry, so `num` counts the keys
 written. On the left-hand side of an assignment a key is a `Part::Key` of
 the target: `Frame::store` gives the key an entry if it has none, with the
 default value of the element type, charging the key and the element as an
@@ -219,7 +220,9 @@ a select of its bits as it writes any part of a variable; a compound
 assignment and `++` read the element first through `Frame::selected_value`.
 An array an entry holds has its entry made first (`Frame::ensure_entry`)
 before a method that writes the array is applied to it. `num` and `exists`
-give an `int`; `delete` writes, so a constant function calls it as a
+give an `int`. If evaluating the key of `exists` changes the array, the
+lookup reads its current entries using the receiver selectors already
+evaluated. A constant function calls `delete` as a
 statement or as `void'( ... )`, and `Frame::delete_entries` removes the
 entry its key names or every entry and gives their bits back. `first`,
 `last`, `next` and `prev`, which write their argument, a `foreach` and an

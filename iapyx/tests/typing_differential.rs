@@ -5827,7 +5827,9 @@ fn associative_arrays_match_verilator_at_runtime() {
         declarations: "typedef struct { int x; int y; } rec_t; \
                        typedef struct { int a[string]; int z; } holder_t; \
                        typedef enum int { E0, E1 } e_t;",
-        functions: r#"function automatic int strings();
+        functions: concat!(
+            include_str!("typing_common/associative_keys.sv"),
+            r#"function automatic int strings();
                         int a[string];
                         a["x"] = 1; a["y"] = 2; a["x"] = 5;
                         return a.num() * 1000 + a["x"] * 10 + a["y"];
@@ -5976,11 +5978,16 @@ fn associative_arrays_match_verilator_at_runtime() {
                         a["k"].y = 7; a.delete("k"); a["k"].x = 2;
                         return a.num() * 100 + a["k"].x * 10 + a["k"].y;
                       endfunction"#,
+        ),
     };
     let cases = cases_of(&[
         "strings()",
         "by_int()",
         "any_key()",
+        "wildcard_key(0)",
+        "wildcard_key(1)",
+        "inline_key()",
+        "temporary_key()",
         "byte_key()",
         "enum_key()",
         "exists_key()",

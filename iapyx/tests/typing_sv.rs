@@ -18686,9 +18686,9 @@ const ASSOCIATIVE: &str = r#"typedef struct { int x; int y; } rec_t;
 /// none (IEEE 1800-2017 §7.8): a local, an argument, a member of a struct
 /// and an element of an array, indexed by a string, by an integral type
 /// and by the wildcard `*`; a key is read in the index type, and two
-/// integral keys of a wildcard array name one entry when `==` compares
-/// them equal. A key no write has given an element reads the default value
-/// of the element type and adds none. A write replaces the element of its
+/// integral keys of a wildcard array name one entry when their unsigned
+/// bit patterns agree after zero extension. A missing key reads the default
+/// value of the element type and adds no entry. A write replaces the element of its
 /// key; a compound assignment and `++` read the element first, the default
 /// where the array holds none for the key; a select inside the element and
 /// a member of a struct element give the entry its element, the rest of it
@@ -18709,7 +18709,7 @@ fn associative_arrays_hold_the_entries_written_by_key() {
         ("strings()", 252),
         ("by_int()", 2557),
         ("any_key()", 50733),
-        ("any_key_widths()", 1022),
+        ("any_key_widths()", 1002),
         ("byte_key()", 51),
         ("wide_keys()", 44647912),
         ("enum_key()", 150),
@@ -19385,4 +19385,31 @@ fn associative_array_delete_refunds_the_declared_element_width() {
     );
     assert_eq!(eval_sv(&scope, "delete_one()").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "delete_all()").to_i128(), Some(0));
+}
+
+#[test]
+fn associative_array_wildcard_keys_have_one_identity_in_either_write_order() {
+    let scope = scope_of_sv(include_str!("typing_common/associative_keys.sv"));
+    for call in ["wildcard_key(0)", "wildcard_key(1)"] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(1), "{call}");
+    }
+}
+
+#[test]
+fn associative_array_exists_observes_its_argument_side_effects() {
+    let scope = scope_of_sv(concat!(
+        include_str!("typing_common/associative_keys.sv"),
+        "function automatic int selected_receiver();
+           int a[2][int][$]; int receivers[$] = '{1, 0}; int keys[$] = '{0, 7}; int found;
+           found = a[receivers.pop_front()].exists(a[1][keys.pop_front()].pop_back());
+           return 1000*found + 100*a[1].num() + 10*receivers.size() + keys.size();
+         endfunction",
+    ));
+    for (call, expected) in [
+        ("temporary_key()", 11),
+        ("inline_key()", 11),
+        ("selected_receiver()", 1111),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
 }
