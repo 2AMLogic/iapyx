@@ -480,9 +480,15 @@ impl PathUse {
         self.is_actual() || self == Self::ConfigValue
     }
 
-    /// A path whose value supplies the receiver of a later expression.
+    /// A path read in each instance of the element it is written in: one
+    /// whose value supplies the receiver of a later expression, or a value
+    /// a member is read through, as a type parameter of the element can
+    /// give the type of that value in each instance (§6.20.3).
     fn retains_receiver(self) -> bool {
-        matches!(self, Self::Receiver | Self::Call | Self::ArrayMethod)
+        matches!(
+            self,
+            Self::Value | Self::TypeQuery | Self::Receiver | Self::Call | Self::ArrayMethod
+        )
     }
 }
 
@@ -9993,9 +9999,10 @@ impl Builder {
         };
         let text = parsed.text();
         // An instance select is read where the name is written, in each
-        // instance of its element that reads it (§23.6). A receiver's type
-        // arguments can also differ in those instances, including the
-        // instances enclosing a class body.
+        // instance of its element that reads it (§23.6). The type arguments
+        // of a receiver, or of a value a member is read through, can also
+        // differ in those instances, including the instances enclosing a
+        // class body.
         let specialized = usage.retains_receiver()
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
@@ -10046,13 +10053,13 @@ impl Builder {
             _ => self.head(scope, file, &text, first, site),
         };
         // Even readers that reach the same declaration can supply different
-        // indices. Keep their results separate until the diagnostics are
-        // combined.
-        let indexed = specialized
-            || parsed
-                .segments
-                .iter()
-                .any(|segment| !segment.selects.is_empty());
+        // indices, or different type arguments. Keep their results separate
+        // until the diagnostics are combined.
+        let indexed = parsed
+            .segments
+            .iter()
+            .any(|segment| !segment.selects.is_empty())
+            || (specialized && self.read_in_each_instance(&head, usage));
         if indexed && sites.len() > 1 {
             if let Head::Lexical(Some(cursor)) = &head {
                 head = Head::Downward(
@@ -10080,6 +10087,31 @@ impl Builder {
             Head::Downward(found) => self
                 .follow_each(found, &text, indexed, read)
                 .compact_sites(),
+        }
+    }
+
+    /// Whether a path is read once for all the instances that read it or
+    /// once in each. A call, a receiver and an array method are read in
+    /// each instance whatever they start from. A value is read in each
+    /// instance when its first name denotes a value declared in an element
+    /// that has a type parameter, which every instance gives its own type
+    /// (§6.20.3); any other path denotes the same thing in every instance,
+    /// and is read once.
+    fn read_in_each_instance(&self, head: &Head, usage: PathUse) -> bool {
+        if !matches!(usage, PathUse::Value | PathUse::TypeQuery) {
+            return true;
+        }
+        let declared_in = |cursor: &Option<Cursor>| {
+            matches!(cursor, Some(Cursor::Symbol(id) | Cursor::Member(id))
+                if self
+                    .element_of(self.scope_outside_classes(self.symbols[*id].scope))
+                    .is_some_and(|element| self.modules_with_type_parameters.contains(&element)))
+        };
+        match head {
+            Head::Lexical(cursor) => declared_in(cursor),
+            Head::Each(found) | Head::Downward(found) => {
+                found.iter().any(|(_, cursor)| declared_in(cursor))
+            }
         }
     }
 
@@ -10646,6 +10678,9 @@ impl Builder {
         let mut call_receivers = Vec::new();
         let mut through = None;
         let mut array = None;
+        // The arguments written before the last `::` are the same in each
+        // instance; keep those of the first reading for a type reference.
+        let mut scope_arguments = Vec::new();
         let mut failures: Vec<Failure> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
@@ -10660,6 +10695,7 @@ impl Builder {
                 calls,
                 through: found,
                 array: found_array,
+                scope_arguments: found_arguments,
                 ..
             } = resolve(self, cursor.clone(), text, &sites);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
@@ -10674,6 +10710,9 @@ impl Builder {
             }
             through = through.or(found);
             array = array.or(found_array);
+            if scope_arguments.is_empty() {
+                scope_arguments = found_arguments;
+            }
             if reported.is_empty() {
                 continue;
             }
@@ -10729,7 +10768,7 @@ impl Builder {
             sites,
             through,
             array,
-            scope_arguments: Vec::new(),
+            scope_arguments,
         }
     }
 
