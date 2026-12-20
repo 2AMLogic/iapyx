@@ -122,7 +122,9 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "nets",
-            UNREAD(concat!(
+            // The part of the section the row reads is read whole; what is
+            // left is a rule no diagnostic of this section reports.
+            VERILOG(concat!(
                 "module top; wire clk;\n",
                 "  wire w; tri t; tri0 z0; tri1 z1; wand d; wor o; triand ta; trior to;\n",
                 "  supply0 gnd; supply1 vdd; trireg (small) c; uwire u;\n",
