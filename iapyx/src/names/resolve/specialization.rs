@@ -64,6 +64,40 @@ impl From<ArrayDimension> for UnpackedDimension {
     }
 }
 
+/// Whether two elaborated sites agree on a parameter. Class value arguments
+/// distinguish specializations (§8.25). An inline aggregate can capture the
+/// surrounding genvar without changing the declaration it names (§27.4).
+fn same_given(left: &ClassArgument, right: &ClassArgument) -> bool {
+    match (left, right) {
+        (ClassArgument::Type(left), ClassArgument::Type(right)) => {
+            type_named(left) == type_named(right)
+        }
+        _ => left == right,
+    }
+}
+
+/// Drop ambient constants captured by inline types, including nested type actuals.
+fn type_named(reference: &TypeRef) -> TypeRef {
+    fn without(named: &TypeRef, depth: usize) -> TypeRef {
+        if depth > 32 {
+            return named.clone();
+        }
+        let mut named = named.clone();
+        if matches!(named.name, TypeName::Inline { .. }) {
+            named
+                .arguments
+                .retain(|(_, argument)| !matches!(argument, ClassArgument::Constant(_)));
+        }
+        for (_, argument) in &mut named.arguments {
+            if let ClassArgument::Type(inner) = argument {
+                *inner = without(inner, depth + 1);
+            }
+        }
+        named
+    }
+    without(reference, 0)
+}
+
 /// Declarations whose types select a member, starting at the first handle's qualifier.
 #[derive(Clone, Default)]
 pub(super) struct HandlePath {
@@ -114,15 +148,21 @@ pub(in crate::names) struct DependentMember {
     pub(super) parameters: Vec<SymbolId>,
 }
 
-/// A `new` constructing the class a type parameter of a generic class
-/// enclosing it gives (IEEE 1800 §8.7, §8.25).
+pub(super) struct ConstructorTarget {
+    pub(super) declared: SymbolId,
+    pub(super) bindings: ClassBindings,
+    /// Scope whose used specializations supply the implicit class parameters.
+    pub(super) reader: ScopeId,
+}
+
+/// A `new` whose constructed class or access to its constructor depends
+/// on a class specialization (IEEE 1800 §8.7, §8.18, §8.25).
 pub(in crate::names) struct DependentNew {
     pub(super) range: TextRange,
     pub(super) scope: ScopeId,
     pub(super) file: FileId,
     pub(super) allocated: SyntaxNode,
-    /// The declaration, or the assigned value, whose type names the class.
-    pub(super) declared: SymbolId,
+    pub(super) targets: Vec<ConstructorTarget>,
     pub(super) text: String,
 }
 
@@ -353,9 +393,11 @@ impl Builder {
         }
         for new in std::mem::take(&mut self.dependent_news).into_values() {
             let mut reported = BTreeSet::new();
-            for enclosing in self.used_specializations(new.scope, found).iter() {
-                if let Some(problem) = self.dependent_new_problem(&new, enclosing) {
-                    reported.insert(problem);
+            for target in &new.targets {
+                for enclosing in self.used_specializations(target.reader, found).iter() {
+                    if let Some(problem) = self.dependent_new_problem(&new, target, enclosing) {
+                        reported.insert(problem);
+                    }
                 }
             }
             for problem in reported {
@@ -536,9 +578,12 @@ impl Builder {
     fn dependent_new_problem(
         &self,
         new: &DependentNew,
+        target: &ConstructorTarget,
         enclosing: &ClassBindings,
     ) -> Option<String> {
-        let (class, _, qualifier, given) = self.hidden_constructor_of(new.declared, enclosing)?;
+        let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
+        bindings.extend_from_slice(enclosing);
+        let (class, qualifier, given) = self.hidden_constructor_of(target.declared, &bindings)?;
         let scope = self.elements[class].scope;
         let read_in = self.enclosing_classes(new.scope, new.file, &new.allocated);
         if self.may_read(&read_in, class, qualifier) {
@@ -805,6 +850,178 @@ impl Builder {
             }
         }
         contexts
+    }
+
+    /// What the parameters of the element of `instance` denote at `scope`,
+    /// which the instance or a scope within it is, that every elaborated
+    /// site of the instance agrees on. A static instance can stand for
+    /// several array elements or loop iterations, and a parameter a loop
+    /// index gives another value in each of them names no one thing there.
+    /// A path that selected an iteration of a loop generate block reads the
+    /// sites of that iteration alone (§23.6, §27.4).
+    fn common_parameter_bindings(
+        &self,
+        instance: InstanceId,
+        scope: ScopeId,
+        read_in: super::ReadIn<'_>,
+    ) -> ClassBindings {
+        let Some(plan) = &self.plan else {
+            return Vec::new();
+        };
+        let all = self.plan_scopes_in(plan, instance, scope);
+        if read_in.iterations.is_empty() {
+            return self.common_among(plan, scope, &all);
+        }
+        let mut common: Option<ClassBindings> = None;
+        let (written, sites) = self.select_sites(read_in);
+        for &site in sites {
+            for reference in self.plan_scopes_in(plan, site, written) {
+                let narrowed = self.in_iterations(plan, &all, site, reference, read_in);
+                let bindings = self.common_among(plan, scope, &narrowed);
+                common = Some(match common {
+                    None => bindings,
+                    Some(previous) => Self::agreed(previous, &bindings),
+                });
+            }
+        }
+        common.unwrap_or_else(|| self.common_among(plan, scope, &all))
+    }
+
+    /// A class has no elaborated scope of its own. Its enclosing module or
+    /// generate block provides the instance context for a hierarchical select.
+    pub(super) fn select_sites<'a>(
+        &'a self,
+        read_in: super::ReadIn<'a>,
+    ) -> (ScopeId, &'a [InstanceId]) {
+        let written = self.scope_outside_classes(read_in.scope);
+        let sites = if written != read_in.scope {
+            self.sites(written)
+        } else {
+            read_in.sites
+        };
+        (written, sites)
+    }
+
+    /// Read an index in its lexical scope (§23.6), with the parameter values
+    /// of this elaborated instance. The plan can evaluate the expression itself
+    /// when intervening class or procedural scopes do not change its names.
+    pub(super) fn select_index(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        reference: crate::elab::plan::ScopeId,
+        scope: ScopeId,
+        index: &SyntaxNode,
+    ) -> Option<i128> {
+        let plan_scope =
+            std::iter::successors(Some(scope), |&id| self.scopes[id].parent).find(|&id| {
+                !matches!(
+                    self.scopes[id].kind,
+                    ScopeKind::Class | ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
+                )
+            })?;
+        let tables = self.tables();
+        let local = scope != plan_scope
+            && index
+                .descendant_tokens()
+                .filter(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+                .any(|token| {
+                    let name = path::identifier_text(token.text());
+                    let symbol = |scope| lookup(&tables, scope, name, None).ok().map(|(id, _)| id);
+                    symbol(scope) != symbol(plan_scope)
+                });
+        if !local {
+            return plan.constant(reference, index);
+        }
+        let bindings =
+            self.plan_parameter_bindings(plan, plan_scope, reference, &mut HashMap::new());
+        let reader = ArgumentScope {
+            builder: self,
+            scope,
+            enclosing: &bindings,
+            depth: 0,
+            constants: &RefCell::new(BTreeMap::new()),
+        };
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&reader, &mut diagnostics).evaluate(index, None)?;
+        diagnostics.is_empty().then(|| value.to_i128()).flatten()
+    }
+
+    /// The bindings of `previous` that `bindings` gives the same thing.
+    fn agreed(previous: ClassBindings, bindings: &ClassBindings) -> ClassBindings {
+        previous
+            .into_iter()
+            .filter(|(parameter, argument)| {
+                bindings
+                    .iter()
+                    .any(|(other, given)| other == parameter && same_given(argument, given))
+            })
+            .collect()
+    }
+
+    /// What the parameters at `scope` denote in each of the plan scopes `ids`
+    /// that every one of them agrees on.
+    fn common_among(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        scope: ScopeId,
+        ids: &[crate::elab::plan::ScopeId],
+    ) -> ClassBindings {
+        let mut cache = HashMap::new();
+        let mut common: Option<ClassBindings> = None;
+        for &id in ids {
+            let bindings = self.plan_parameter_bindings(plan, scope, id, &mut cache);
+            common = Some(match common {
+                None => bindings,
+                Some(previous) => Self::agreed(previous, &bindings),
+            });
+        }
+        common.unwrap_or_default()
+    }
+
+    /// What the type parameters of a value of an instance are given where a
+    /// hierarchical name enters it (IEEE 1800 §6.20.3, §23.6): a value of a
+    /// module, an interface or a program is declared against the parameters
+    /// of its element, and each instance reads the declaration with the
+    /// arguments its own instantiation gives them. Nothing for a cursor that
+    /// entered no instance, or an element without an overridable type
+    /// parameter.
+    pub(super) fn entered_bindings(
+        &self,
+        cursor: &Cursor,
+        read_in: super::ReadIn<'_>,
+    ) -> ClassBindings {
+        let (instance, scope) = match cursor {
+            Cursor::Instance(instance) | Cursor::Modport(_, Some(instance)) => {
+                let Some(element) = self.instances[*instance].element else {
+                    return Vec::new();
+                };
+                (*instance, self.elements[element].scope)
+            }
+            Cursor::Scope(scope, Some(instance)) => (*instance, *scope),
+            Cursor::Interface {
+                port,
+                site,
+                binding,
+            } => {
+                // The view is read as the name steps into the interface.
+                let view = binding
+                    .as_ref()
+                    .and_then(|binding| binding.instance.map(|id| (id, binding.interface)))
+                    .or_else(|| self.port_instances.get(&(*port, *site)).copied());
+                let Some((instance, interface)) = view else {
+                    return Vec::new();
+                };
+                (instance, self.elements[interface].scope)
+            }
+            _ => return Vec::new(),
+        };
+        if !self
+            .element_of(scope)
+            .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
+        {
+            return Vec::new();
+        }
+        self.common_parameter_bindings(instance, scope, read_in)
     }
 
     /// Read the parameters at a particular elaborated site. Class type
@@ -1398,5 +1615,29 @@ impl Resolver for ArgumentScope<'_> {
             .borrow_mut()
             .insert(symbol, Some(value.clone()));
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typing::Value;
+    use iapyx_value::Sign;
+
+    #[test]
+    fn common_bindings_distinguish_constant_class_arguments() {
+        let specialized = |value| {
+            let argument =
+                Binding::constant(DataType::integer(), Value::int(value, 32, Sign::Signed));
+            ClassArgument::Type(TypeRef {
+                name: TypeName::Symbol(1),
+                shape: ArrayShape::default(),
+                arguments: vec![(2, ClassArgument::Constant(argument))],
+            })
+        };
+        let zero = vec![(0, specialized(0))];
+        let one = vec![(0, specialized(1))];
+        assert_eq!(Builder::agreed(zero.clone(), &zero), zero);
+        assert!(Builder::agreed(zero, &one).is_empty());
     }
 }

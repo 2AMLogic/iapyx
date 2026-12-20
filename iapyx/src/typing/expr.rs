@@ -1634,7 +1634,9 @@ impl Evaluator<'_> {
                 array.dims.first(),
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_))
             ) {
-                return self.assoc_key(&exprs[0], array, want).map(Selected::Key);
+                return self
+                    .assoc_key(&exprs[0], array, want, false)
+                    .map(Selected::Key);
             }
             // The position is in the declared range, from its left bound; a
             // dynamic array or a queue is indexed from 0, and whether it
@@ -1783,21 +1785,24 @@ impl Evaluator<'_> {
     /// The key an index of the associative array `array` names, read where
     /// the select is (IEEE 1800-2017 §7.8): in the index type of a declared
     /// one, as an assignment converts it, and on its own for the wildcard
-    /// `*`, where it shall be an integral value. `None` for a key that is
+    /// `*`, where it shall be an integral value. A key of an assignment
+    /// pattern is a constant, read in the declaration-time scope with its
+    /// value whatever is asked of the pattern. `None` for a key that is
     /// not known, which names no entry. `Err` carries the diagnostic a
     /// select reports.
-    fn assoc_key(
+    pub(super) fn assoc_key(
         &mut self,
         expr: &SyntaxNode,
         array: &ArrayType,
         want: bool,
+        constant: bool,
     ) -> Result<Option<Value>, Evaluated> {
         let range = expr.text_range();
         let errors = self.diags.error_count();
         let value = match array.dims.first() {
             Some(ArrayDimension::Associative(index)) => {
                 let index = (**index).clone();
-                let evaluated = self.value_of_node(expr, Context::of_target(&index), want);
+                let evaluated = self.key_value(expr, Context::of_target(&index), want, constant);
                 if evaluated.ty == DataType::Error {
                     return Err(Self::poison());
                 }
@@ -1808,7 +1813,7 @@ impl Evaluator<'_> {
                 evaluated.value.map(|value| value.convert_to(&index))
             }
             Some(ArrayDimension::Any) => {
-                let evaluated = self.value_of_node(expr, SELF, want);
+                let evaluated = self.key_value(expr, SELF, want, constant);
                 if evaluated.ty == DataType::Error {
                     return Err(Self::poison());
                 }
@@ -1832,6 +1837,25 @@ impl Evaluator<'_> {
             return Err(self.missing_assoc_key(range, errors));
         }
         Ok(value.filter(|value| !value.is_unknown()))
+    }
+
+    /// The value of a key of an associative array: a constant of the scope,
+    /// read for its value, when `constant` is set, as the key of an entry
+    /// of an assignment pattern is (§10.9); else in the scope and with the
+    /// value `want` asks for, as an index is.
+    fn key_value(
+        &mut self,
+        expr: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        constant: bool,
+    ) -> Evaluated {
+        if constant {
+            self.in_scope(self.constant_scope)
+                .value_of_node(expr, ctx, true)
+        } else {
+            self.value_of_node(expr, ctx, want)
+        }
     }
 
     /// Preserve a key expression's diagnostic, or report the missing constant
