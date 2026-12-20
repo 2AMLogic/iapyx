@@ -21375,6 +21375,11 @@ fn short_circuited_logical_operators_check_constant_reads() {
             ("logic signal;", "signal"),
             ("logic signal;", "(1 ? signal : 0)"),
             ("logic signal;", "(signal ? 1 : 0)"),
+            ("logic [7:0] signal;", "($bits(signal) ? signal : 0)"),
+            ("logic signal;", "($clog2(8) ? signal : 0)"),
+            ("logic signal;", "($clog2(1) ? 0 : signal)"),
+            ("logic signal;", "($clog2(signal) ? 1 : 0)"),
+            ("string signal;", "($bits(signal) ? 1 : 0)"),
             ("logic signal;", r#"("A":signal:1)"#),
             ("string signal;", "$bits(signal)"),
             ("string signal;", "$bits(signal.substr(0, 1))"),
@@ -21420,11 +21425,21 @@ fn short_circuited_logical_operators_check_constant_reads() {
              localparam QUERY = {left} {operator} (1 ? $bits(signal ? 1 : 0) : 0); \
              localparam CALL = {left} {operator} (1 ? endless() : 0); \
              localparam CONDITIONAL = {left} {operator} (1 + 1 ? 1 : signal); \
+             localparam BITS_PREDICATE = {left} {operator} ($bits(signal) ? 1 : signal); \
+             localparam SIZE_PREDICATE = {left} {operator} ($size(signal) ? 1 : signal); \
+             localparam CLOG2_PREDICATE = {left} {operator} ($clog2(8) ? 1 : signal); \
+             localparam ZERO_PREDICATE = {left} {operator} ($clog2(1) ? signal : 1); \
+             localparam NESTED_CALL_PREDICATE = {left} {operator} ($clog2(endless()) ? 0 : 1); \
+             localparam RETURN_TYPE_PREDICATE = {left} {operator} ($bits(endless()) ? 1 : signal); \
              localparam PREDICATE = {left} {operator} (endless() ? 0 : 1); \
              localparam MIN_TYP_MAX = {left} {operator} (signal:1:signal); \
              localparam FIXED_BODY = {left} {operator} width_of_signal(); \
              localparam LOCAL_STRING = {left} {operator} local_string_width(); \
-             if (QUERY == {expected} && CALL == {expected}) begin : valid leaf u(); end endmodule"
+             if (QUERY == {expected} && CALL == {expected} && \
+                 BITS_PREDICATE == {expected} && SIZE_PREDICATE == {expected} && \
+                 CLOG2_PREDICATE == {expected} && ZERO_PREDICATE == {expected} && \
+                 NESTED_CALL_PREDICATE == {expected} && RETURN_TYPE_PREDICATE == {expected}) \
+                 begin : valid leaf u(); end endmodule"
         ));
         assert!(
             found.diagnostics.is_empty(),
@@ -21438,6 +21453,12 @@ fn short_circuited_logical_operators_check_constant_reads() {
             "NESTED",
             "STRING_CALL",
             "CONDITIONAL",
+            "BITS_PREDICATE",
+            "SIZE_PREDICATE",
+            "CLOG2_PREDICATE",
+            "ZERO_PREDICATE",
+            "NESTED_CALL_PREDICATE",
+            "RETURN_TYPE_PREDICATE",
             "PREDICATE",
             "MIN_TYP_MAX",
             "FIXED_BODY",
@@ -21576,6 +21597,131 @@ fn standalone_evaluator_keeps_the_callers_typed_operands_inside_operators() {
             eval(&mut scope, &typing::expr_sv(expression)),
             expected,
             "{expression}"
+        );
+    }
+}
+
+/// Standalone callers can resolve a conditional in a different scope. Its
+/// branches must still take the enclosing operator's width and signedness
+/// (IEEE 1800-2017 §11.8.2), even when the outer scope cannot resolve a name.
+#[test]
+fn standalone_evaluator_keeps_the_callers_conditional_inside_operators() {
+    use iapyx::elab::eval::{eval, Conditional, ConditionalRead, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Inner;
+
+    impl Constants for Inner {
+        fn has_value_name(&self, name: &str) -> bool {
+            matches!(name, "P" | "Q")
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            let bits = match name {
+                "P" => 7,
+                "Q" => 15,
+                _ => return None,
+            };
+            Some(Constant {
+                value: Value::Int(Vec4::from_u128(4, bits), Sign::Signed),
+                two_state: false,
+                ty: None,
+            })
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    // The delegated scope can have the same address as its wrapper.
+    #[repr(C)]
+    struct Outer {
+        inner: Inner,
+        reads: Vec<ConditionalRead>,
+    }
+
+    impl Constants for Outer {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
+            self.reads.push(read);
+            self.inner.conditional(node, read)
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    for (expression, width, sign, expected) in [
+        ("1 ? P : 4'sd0", 4, Sign::Signed, 7),
+        ("-(1 ? P : 4'sd0)", 4, Sign::Signed, 9),
+        ("16'sd1 + (1 ? P : 4'sd0)", 16, Sign::Signed, 8),
+        ("16'sd1 + (1 ? P + 4'sd1 : 4'sd0)", 16, Sign::Signed, 9),
+        ("16'd1 + (1 ? Q + 4'sd1 : 4'sd0)", 16, Sign::Unsigned, 17),
+        ("16'sd1 + (1 ? Q + 4'sd1 : 4'sd0)", 16, Sign::Signed, 1),
+        ("16'd1 + -(1 ? Q : 4'sd0)", 16, Sign::Unsigned, 65522),
+        ("1 && (1 ? P : 4'sd0)", 1, Sign::Unsigned, 1),
+        ("0 || (1 ? P : 4'sd0)", 1, Sign::Unsigned, 1),
+    ] {
+        let mut scope = Outer {
+            inner: Inner,
+            reads: Vec::new(),
+        };
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Int(Vec4::from_u128(width, expected), sign),
+            "{expression}"
+        );
+        assert!(
+            scope
+                .reads
+                .iter()
+                .any(|read| matches!(read, ConditionalRead::Value { .. })),
+            "{expression}: {:?}",
+            scope.reads
+        );
+        if width == 16 {
+            assert!(
+                scope
+                    .reads
+                    .iter()
+                    .any(|read| matches!(read, ConditionalRead::Value {
+                    width: Some(16), sign: Some(actual)
+                } if *actual == sign)),
+                "{expression}: {:?}",
+                scope.reads
+            );
+        }
+    }
+
+    for (expression, expected) in [
+        ("0 && (1 ? P : 4'sd0)", 0),
+        ("1 || (1 ? P : 4'sd0)", 1),
+        ("0 -> (1 ? P : 4'sd0)", 1),
+    ] {
+        let mut scope = Outer {
+            inner: Inner,
+            reads: Vec::new(),
+        };
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Int(Vec4::from_u128(1, expected), Sign::Unsigned),
+            "{expression}"
+        );
+        assert!(!scope.reads.is_empty(), "{expression}");
+        assert!(
+            scope
+                .reads
+                .iter()
+                .all(|read| matches!(read, ConditionalRead::Type { check_calls: true })),
+            "{expression}: {:?}",
+            scope.reads
         );
     }
 }

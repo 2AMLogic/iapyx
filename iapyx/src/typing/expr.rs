@@ -517,10 +517,9 @@ impl Evaluator<'_> {
         {
             return value;
         }
-        if let Some(operand) = self
-            .constant_operands
-            .and_then(|operands| operands.typed_expression(node, want))
-        {
+        if let Some(operand) = self.constant_operands.and_then(|operands| {
+            operands.typed_expression(node, ctx, want, self.call_value_for_type)
+        }) {
             return operand;
         }
         match ast::expr_kind(node.clone()) {

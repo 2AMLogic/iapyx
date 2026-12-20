@@ -302,8 +302,16 @@ pub(crate) trait ConstantOperands {
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
     /// Read an operand handled by the caller's typing hook in its own scope.
+    /// A context-determined operand takes its width and sign from `ctx`.
+    /// `selected` permits a reached operand's value to supply its type.
     /// `None` leaves the expression to the evaluator.
-    fn typed_expression(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
+    fn typed_expression(
+        &self,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+        selected: bool,
+    ) -> Option<Evaluated>;
     /// The caller checked this operand and its children in their original scope.
     fn checked_operand(&self, range: TextRange) -> bool;
     /// Validate a callback at the expression site without executing its body.

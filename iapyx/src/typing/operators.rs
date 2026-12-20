@@ -871,24 +871,19 @@ impl Evaluator<'_> {
         flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
     }
 
-    /// Fold a call-free predicate without running a function or reporting
-    /// errors from this speculative value read.
+    /// Fold a skipped predicate without running user functions or reporting
+    /// speculative value-read errors. A type query can still read a declared
+    /// function return type, which does not spend any call depth.
     fn skipped_predicate_truth(&self, condition: &SyntaxElement) -> Option<bool> {
         let SyntaxElement::Node(condition) = condition else {
             return None;
         };
-        if std::iter::once(condition.clone())
-            .chain(condition.descendants())
-            .any(|node| match node.kind() {
-                SyntaxKind::CALL => true,
-                SyntaxKind::PATH_EXPR => ast::PathExpr::from_syntax(node).is_system(),
-                _ => false,
-            })
-        {
-            return None;
-        }
         let mut diagnostics = Diagnostics::new();
-        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        let options = super::evaluator::Options {
+            max_call_depth: 0,
+            ..self.options
+        };
+        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, options);
         probe.probing_constant = true;
         let value = probe.eval(condition, SELF, true).value;
         diagnostics

@@ -209,7 +209,7 @@ pub struct Conditional {
 }
 
 /// What a scope reads of a conditional expression for the evaluator.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConditionalRead {
     /// Its type and its state as an operand. Check referenced function
     /// bodies here if no value pass will follow.
@@ -371,6 +371,15 @@ pub trait Constants {
     /// selects is evaluated and the other is typed, not run. The default
     /// adapts a caller-provided constant scope to the typing resolver.
     fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
+        if defer_nested_conditional(self, node) {
+            // The evaluator already has this scope and can read this node
+            // in place. The adapter discards this placeholder.
+            return Conditional {
+                ty: DataType::Error,
+                value: None,
+                operand_two_state: false,
+            };
+        }
         let resolver = ConstantResolver::new(self, node);
         let (evaluated, reported) = read_typed(&resolver, TypedRead::Conditional(read), None);
         let operand_two_state = evaluated.operand_two_state();
@@ -1334,8 +1343,61 @@ enum CallRead {
     Type,
 }
 
+/// A nested conditional uses the caller's override of the conditional hook.
+/// If the caller uses the default, the enclosing evaluator can read it directly
+/// and keep its shared call/literal cache, reachability and depth limit.
+struct ConditionalProbe {
+    scope: *const (),
+    scope_type: &'static str,
+    node: SyntaxNode,
+    deferred: bool,
+}
+
 thread_local! {
     static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
+    static CONDITIONAL_PROBE: RefCell<Option<ConditionalProbe>> = const { RefCell::new(None) };
+}
+
+fn defer_nested_conditional<C: Constants + ?Sized>(scope: &C, node: &SyntaxNode) -> bool {
+    CONDITIONAL_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(probe) = slot.as_mut() else {
+            return false;
+        };
+        if probe.scope != std::ptr::from_ref(scope).cast()
+            || probe.scope_type != std::any::type_name::<C>()
+            || &probe.node != node
+        {
+            return false;
+        }
+        probe.deferred = true;
+        true
+    })
+}
+
+/// Probe the hook without changing a direct call or a reentrant evaluation.
+/// A caller can delegate to another scope's default conditional reader.
+fn probe_conditional<C: Constants + ?Sized>(
+    scope: &mut C,
+    node: &SyntaxNode,
+    read: ConditionalRead,
+) -> Option<Conditional> {
+    struct Restore(Option<ConditionalProbe>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CONDITIONAL_PROBE.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let probe = ConditionalProbe {
+        scope: std::ptr::from_ref(scope).cast(),
+        scope_type: std::any::type_name::<C>(),
+        node: node.clone(),
+        deferred: false,
+    };
+    let _restore = Restore(CONDITIONAL_PROBE.with(|slot| slot.replace(Some(probe))));
+    let conditional = scope.conditional(node, read);
+    (!CONDITIONAL_PROBE.with(|slot| slot.borrow().as_ref().is_some_and(|probe| probe.deferred)))
+        .then_some(conditional)
 }
 
 /// Probe the return type without reporting a missing type hook. Preserve the
@@ -1382,6 +1444,8 @@ struct ConstantResolver<'a, C: ?Sized> {
     calls: RefCell<HashMap<(TextRange, CallRead), Called>>,
     /// The type and value passes share a literal's read for each width.
     literals: RefCell<LiteralReads>,
+    /// A caller-provided conditional may be read more than once during typing.
+    conditionals: RefCell<HashMap<(TextRange, ConditionalRead), Option<Evaluated>>>,
     /// Self-determined callbacks shared by the type and contextual value
     /// passes of a reached operator in a standalone cast or query.
     prepared_leaves: RefCell<HashMap<TextRange, Option<Evaluated>>>,
@@ -1524,7 +1588,49 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         self.checked_operands.borrow().contains(&range)
     }
 
-    fn typed_expression(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated> {
+    fn typed_expression(
+        &self,
+        node: &SyntaxNode,
+        ctx: EvaluationContext,
+        want: bool,
+        selected: bool,
+    ) -> Option<Evaluated> {
+        if node.kind() == CONDITIONAL_EXPR
+            && matches!(self.expression.kind(), UNARY_EXPR | BINARY_EXPR)
+        {
+            let read = if want {
+                ConditionalRead::Value {
+                    width: ctx.width,
+                    sign: ctx.sign,
+                }
+            } else {
+                ConditionalRead::Type {
+                    check_calls: !selected,
+                }
+            };
+            let key = (node.text_range(), read);
+            if let Some(cached) = self.conditionals.borrow().get(&key) {
+                return cached.clone();
+            }
+            let value = probe_conditional(&mut **self.scope.borrow_mut(), node, read).map(
+                |Conditional {
+                     ty,
+                     value,
+                     operand_two_state,
+                 }| {
+                    self.checked_operands.borrow_mut().insert(node.text_range());
+                    let value = value
+                        .as_ref()
+                        .and_then(super::hierarchy::const_fn::typed_value);
+                    if want && value.is_none() {
+                        return Evaluated::error();
+                    }
+                    Evaluated::new(ty, if want { value } else { None }).computed(operand_two_state)
+                },
+            );
+            self.conditionals.borrow_mut().insert(key, value.clone());
+            return value;
+        }
         match node.kind() {
             CONCAT | REPLICATION => (),
             CALL => {
@@ -1783,6 +1889,7 @@ impl<'a, C: Constants + ?Sized> ConstantResolver<'a, C> {
             expression,
             checked_operands: RefCell::default(),
             literals: RefCell::default(),
+            conditionals: RefCell::default(),
             prepared_leaves: RefCell::default(),
             checked_calls: RefCell::default(),
             calls: RefCell::default(),
