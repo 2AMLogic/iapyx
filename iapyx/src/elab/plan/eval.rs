@@ -371,7 +371,8 @@ pub trait Constants {
     /// selects is evaluated and the other is typed, not run. The default
     /// adapts a caller-provided constant scope to the typing resolver.
     fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
-        let (evaluated, reported) = read_typed(self, node, TypedRead::Conditional(read));
+        let resolver = ConstantResolver::new(self, node);
+        let (evaluated, reported) = read_typed(&resolver, TypedRead::Conditional(read), None);
         let operand_two_state = evaluated.operand_two_state();
         let ty = evaluated.ty;
         let value = (!reported)
@@ -396,8 +397,16 @@ pub trait Constants {
     /// width, the signedness, the value and the state type of its result.
     /// The default adapts a caller-provided constant scope to the typing
     /// resolver.
-    fn operated(&mut self, node: &SyntaxNode, read: OperatorRead) -> TypedExpression {
-        let (evaluated, reported) = read_typed(self, node, TypedRead::Operator(read));
+    fn operated(&mut self, node: &SyntaxNode, read: OperatorRead) -> TypedExpression
+    where
+        Self: Sized,
+    {
+        let resolver = ConstantResolver::new(self, node);
+        if matches!(read, OperatorRead::Value { .. }) {
+            resolver.mark_reached_operands(node.clone());
+        }
+        let (evaluated, reported) =
+            read_typed(&resolver, TypedRead::Operator(read), Some(&resolver));
         let ty = evaluated.ty;
         let read_value = match read {
             OperatorRead::Type => Typed::initial(&ty),
@@ -709,10 +718,11 @@ pub trait Constants {
 /// and may be repeated with values. Gives the read and whether it reported
 /// an error.
 fn read_typed<C: Constants + ?Sized>(
-    scope: &mut C,
-    node: &SyntaxNode,
+    resolver: &ConstantResolver<'_, C>,
     read: TypedRead,
+    standalone_operands: Option<&dyn StandaloneOperands>,
 ) -> (Evaluated, bool) {
+    let node = resolver.expression;
     let mut diagnostics = Diagnostics::new();
     // Both arms are typed before the value pass. Report each written
     // escape there once, including when a call requires a second read.
@@ -724,10 +734,10 @@ fn read_typed<C: Constants + ?Sized>(
     let on_escape = read.reports_escapes().then_some(&report as &dyn Fn(_, _));
     let pending;
     let evaluated = {
-        let resolver = ConstantResolver::new(&mut *scope, node);
-        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        let mut evaluator = Evaluator::new(resolver, &mut diagnostics);
         evaluator.on_undefined_escape = on_escape;
-        evaluator.constant_operands = Some(&resolver);
+        evaluator.constant_operands = Some(resolver);
+        evaluator.standalone_operands = standalone_operands;
         let mut evaluated = read.evaluate(&mut evaluator, node);
         if !resolver.pending.borrow().is_empty() {
             if read.repeats_with_values() {
@@ -737,9 +747,10 @@ fn read_typed<C: Constants + ?Sized>(
                 // result) and a skipped call is typed, not run.
                 resolver.pending.borrow_mut().clear();
                 let mut again = Diagnostics::new();
-                let mut second = Evaluator::new(&resolver, &mut again);
+                let mut second = Evaluator::new(resolver, &mut again);
                 second.on_undefined_escape = on_escape;
-                second.constant_operands = Some(&resolver);
+                second.constant_operands = Some(resolver);
+                second.standalone_operands = standalone_operands;
                 evaluated =
                     second.with_elaboration_constant(|second| second.eval(node, SELF, true));
                 drop(second);
@@ -751,8 +762,9 @@ fn read_typed<C: Constants + ?Sized>(
         pending = resolver.pending.take();
         evaluated
     };
-    report_escapes(scope, node, escapes.into_inner());
-    report_pending(scope, pending);
+    let mut scope = resolver.scope.borrow_mut();
+    report_escapes(&mut **scope, node, escapes.into_inner());
+    report_pending(&mut **scope, pending);
     for diagnostic in diagnostics
         .errors()
         .iter()
@@ -1638,6 +1650,30 @@ fn callback_name(call: &ast::Call) -> Option<String> {
 }
 
 impl<C: Constants> ConstantResolver<'_, C> {
+    fn mark_reached_operands(&self, operand: SyntaxNode) {
+        // Strict operators reach both operands. Read their callback leaves
+        // once and let typing apply the enclosing width to the operator tree.
+        // A conditional or a short-circuiting operator decides its own reads.
+        let mut pending = vec![operand];
+        while let Some(node) = pending.pop() {
+            let node = unwrapped(&node);
+            if has_operand_callback(&node, true) {
+                self.prepared_leaves
+                    .borrow_mut()
+                    .entry(node.text_range())
+                    .or_default();
+            } else if node.kind() == UNARY_EXPR
+                || (node.kind() == BINARY_EXPR
+                    && !matches!(
+                        ast::BinaryExpr::from_syntax(node.clone()).op(),
+                        Some("&&" | "||" | "->")
+                    ))
+            {
+                pending.extend(ast::exprs(&node));
+            }
+        }
+    }
+
     fn prepare_operand(&self, node: &SyntaxNode, want_value: bool) -> Evaluated {
         if let Some(call) = ast::Call::cast(unwrapped(node)) {
             if let Some(name) = callback_name(&call) {
@@ -1646,17 +1682,29 @@ impl<C: Constants> ConstantResolver<'_, C> {
         }
 
         let mut scope = self.scope.borrow_mut();
-        let mut cx = Preparation {
-            scope: &mut **scope,
-            want_value,
+        let expression = unwrapped(node);
+        let signing_call = ast::Call::cast(expression.clone()).is_some_and(|call| {
+            call.callee().is_some_and(|callee| {
+                callee.is_system() && matches!(callee.name(), Some("$signed" | "$unsigned"))
+            })
+        });
+        let (value, two_state, operand_state) = if expression.kind() == CAST_EXPR || signing_call {
+            let (read, operand_state) = scope.cast_expression(&expression, want_value);
+            (read.value, read.two_state, operand_state)
+        } else {
+            let mut cx = Preparation {
+                scope: &mut **scope,
+                want_value,
+            };
+            let (value, two_state) = prepare(&mut cx, node);
+            (value, two_state, two_state)
         };
-        let (value, two_state) = prepare(&mut cx, node);
         let ty = type_of_value(&value, two_state).unwrap_or(DataType::Error);
         let value = want_value
             .then(|| super::hierarchy::const_fn::typed_value(&value))
             .flatten();
         self.checked_operands.borrow_mut().insert(node.text_range());
-        Evaluated::new(ty, value)
+        Evaluated::new(ty, value).computed(operand_state)
     }
 }
 
@@ -1688,27 +1736,7 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
         if has_operand_callback(&operand, true) {
             return Some(self.prepare_operand(node, want));
         }
-        // Strict operators reach both operands. Read their callback leaves
-        // once and let typing apply the cast width to the operator tree.
-        // A conditional or a short-circuiting operator decides its own reads.
-        let mut pending = vec![operand];
-        while let Some(node) = pending.pop() {
-            let node = unwrapped(&node);
-            if has_operand_callback(&node, true) {
-                self.prepared_leaves
-                    .borrow_mut()
-                    .entry(node.text_range())
-                    .or_default();
-            } else if node.kind() == UNARY_EXPR
-                || (node.kind() == BINARY_EXPR
-                    && !matches!(
-                        ast::BinaryExpr::from_syntax(node.clone()).op(),
-                        Some("&&" | "||" | "->")
-                    ))
-            {
-                pending.extend(ast::exprs(&node));
-            }
-        }
+        self.mark_reached_operands(operand);
         None
     }
 
@@ -1724,12 +1752,14 @@ impl<C: Constants> StandaloneOperands for ConstantResolver<'_, C> {
                 value
             }));
         }
-        // A nested expression with a user call stays in this resolver so
-        // its type and value passes share call results and reachability.
+        // An operator reads the same callback leaves as the standalone
+        // entry point. A subtree with a user call stays in this resolver
+        // so its type and value passes share call results and reachability.
+        let operator = matches!(self.expression.kind(), UNARY_EXPR | BINARY_EXPR);
         (node != self.expression
-            && has_operand_callback(node, false)
-            && !node
-                .descendants()
+            && has_operand_callback(node, operator)
+            && !std::iter::once(node.clone())
+                .chain(node.descendants())
                 .filter_map(ast::Call::cast)
                 .any(|call| callback_name(&call).is_some()))
         .then(|| self.prepare_operand(node, want))

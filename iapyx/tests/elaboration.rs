@@ -14657,6 +14657,7 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
             (format!("$unsigned({operand})"), 4, true),
             (format!("({operand})'(8'hAB)"), 11, true),
             (format!("int'(1 + {operand})"), 5, true),
+            (format!("1 + {operand}"), 5, true),
             (format!("1 ? 7 : int'({operand})"), 7, false),
         ] {
             let mut scope = Scope::default();
@@ -14670,6 +14671,14 @@ fn standalone_casts_use_the_callers_operand_callbacks() {
             assert_eq!(scope.0, callbacks, "{expression}");
         }
     }
+    for (expression, expected) in [("0 && P[0]", 0), ("1 || P[0]", 1), ("0 -> P[0]", 1)] {
+        let mut scope = Scope::default();
+        let result = eval(&mut scope, &typing::expr_sv(expression));
+        assert_eq!(result.to_i128(), Some(expected), "{expression}");
+        assert!(!scope.0.is_empty(), "{expression}");
+        assert!(scope.0.iter().all(|(node, want)| node == "P[0]" && !want));
+    }
+
     let mut scope = Scope::default();
     let expr = typing::expr_sv("$bits(signal)'(8'hAB)");
     assert_eq!(eval(&mut scope, &expr).to_i128(), Some(11));
@@ -21366,10 +21375,15 @@ fn short_circuited_logical_operators_check_constant_reads() {
             ("logic signal;", "signal"),
             ("logic signal;", "(1 ? signal : 0)"),
             ("logic signal;", "(signal ? 1 : 0)"),
+            ("logic signal;", r#"("A":signal:1)"#),
             ("string signal;", "$bits(signal)"),
             ("string signal;", "$bits(signal.substr(0, 1))"),
             (
                 "string signal; function int f(int x = $bits(signal)); return x; endfunction",
+                "f()",
+            ),
+            (
+                "string signal; function int f(); return $bits(signal.substr(0, 1)); endfunction",
                 "f()",
             ),
         ] {
@@ -21396,12 +21410,20 @@ fn short_circuited_logical_operators_check_constant_reads() {
         let found = systemverilog(&format!(
             "module leaf; endmodule module top; logic [7:0] signal; string s; \
              function automatic int endless(); return endless(); endfunction \
+             function automatic int width_of_signal(); return $bits(signal); endfunction \
+             function automatic int local_string_width(); \
+                 string s = \"local\"; return $bits(s); endfunction \
              localparam string S = \"abc\"; \
              localparam NESTED = {left} {operator} $bits($bits(s)); \
              localparam STRING_CALL = {left} {operator} $bits(S.substr(0, endless())); \
              localparam DIRECT = {left} {operator} $bits(signal); \
              localparam QUERY = {left} {operator} (1 ? $bits(signal ? 1 : 0) : 0); \
              localparam CALL = {left} {operator} (1 ? endless() : 0); \
+             localparam CONDITIONAL = {left} {operator} (1 + 1 ? 1 : signal); \
+             localparam PREDICATE = {left} {operator} (endless() ? 0 : 1); \
+             localparam MIN_TYP_MAX = {left} {operator} (signal:1:signal); \
+             localparam FIXED_BODY = {left} {operator} width_of_signal(); \
+             localparam LOCAL_STRING = {left} {operator} local_string_width(); \
              if (QUERY == {expected} && CALL == {expected}) begin : valid leaf u(); end endmodule"
         ));
         assert!(
@@ -21409,7 +21431,18 @@ fn short_circuited_logical_operators_check_constant_reads() {
             "{operator}: {}",
             found.render()
         );
-        for name in ["DIRECT", "QUERY", "CALL", "NESTED", "STRING_CALL"] {
+        for name in [
+            "DIRECT",
+            "QUERY",
+            "CALL",
+            "NESTED",
+            "STRING_CALL",
+            "CONDITIONAL",
+            "PREDICATE",
+            "MIN_TYP_MAX",
+            "FIXED_BODY",
+            "LOCAL_STRING",
+        ] {
             assert_eq!(
                 top_parameter(&found, name),
                 Some(Const::int(expected, 1, false))
@@ -21523,6 +21556,13 @@ fn standalone_evaluator_keeps_the_callers_typed_operands_inside_operators() {
         ("1 + $bits(signal)", Value::int32(9)),
         ("$bits(signal) * 2", Value::int32(16)),
         ("0 ? 1 : $bits(signal)", Value::int32(8)),
+        ("int'(B)", Value::int32(8)),
+        ("-int'(B)", Value::int32(-8)),
+        (
+            "$signed(B)",
+            Value::Int(Vec4::from_u128(8, 8), Sign::Signed),
+        ),
+        ("1 + $unsigned(B)", unsigned(32, 9)),
         ("$rtoi(R)", Value::int32(4)),
         ("-$rtoi(R)", Value::int32(-4)),
         ("1 + $rtoi(R)", Value::int32(5)),

@@ -249,17 +249,38 @@ impl Evaluator<'_> {
         let SyntaxElement::Node(node) = operand else {
             return self.eval_element(operand, SELF, false);
         };
-        let args = std::rc::Rc::default();
-        let outer_args = self.value_sized_args.replace(std::rc::Rc::clone(&args));
+        let reads = std::rc::Rc::default();
+        let outer_reads = self.skipped_reads.replace(std::rc::Rc::clone(&reads));
         let typed = self.eval(node, SELF, false);
-        self.value_sized_args = outer_args;
-        if typed.ty != DataType::Error {
-            let bodies = validate::skipped_operand(node, self.scope, &args.borrow());
-            if !self.check_call_bodies(bodies) {
-                return Self::poison();
+        let valid = typed.ty != DataType::Error && self.check_skipped_reads(node, &reads);
+        self.skipped_reads = outer_reads;
+        if valid {
+            typed
+        } else {
+            Self::poison()
+        }
+    }
+
+    fn check_skipped_reads(
+        &mut self,
+        node: &SyntaxNode,
+        reads: &RefCell<super::evaluator::SkippedReads>,
+    ) -> bool {
+        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow());
+        let queries = reads.borrow().string_query_args.len();
+        if !self.check_call_bodies(bodies) {
+            return false;
+        }
+        // Typing a referenced body can identify more value-dependent
+        // queries, including queries in a call's omitted defaults.
+        let reads = reads.borrow();
+        if reads.string_query_args.len() != queries {
+            if let Err(error) = validate::skipped_operand(node, self.scope, &reads) {
+                self.invalid_function_body(error);
+                return false;
             }
         }
-        typed
+        true
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {

@@ -871,6 +871,34 @@ impl Evaluator<'_> {
         flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
     }
 
+    /// Fold a call-free predicate without running a function or reporting
+    /// errors from this speculative value read.
+    fn skipped_predicate_truth(&self, condition: &SyntaxElement) -> Option<bool> {
+        let SyntaxElement::Node(condition) = condition else {
+            return None;
+        };
+        if std::iter::once(condition.clone())
+            .chain(condition.descendants())
+            .any(|node| match node.kind() {
+                SyntaxKind::CALL => true,
+                SyntaxKind::PATH_EXPR => ast::PathExpr::from_syntax(node).is_system(),
+                _ => false,
+            })
+        {
+            return None;
+        }
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        probe.probing_constant = true;
+        let value = probe.eval(condition, SELF, true).value;
+        diagnostics
+            .is_empty()
+            .then_some(value)
+            .flatten()
+            .as_ref()
+            .and_then(truth_of)
+    }
+
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
     /// `i ? j : k`: the condition is self-determined; the branches take the
@@ -950,6 +978,16 @@ impl Evaluator<'_> {
             );
         }
         if !want {
+            if let Some(reads) = &self.skipped_reads {
+                // A known predicate makes only its selected arm a value
+                // read.
+                let truth = early_truth.or_else(|| self.skipped_predicate_truth(condition));
+                if let Some(take_true) = truth {
+                    if let SyntaxElement::Node(node) = if take_true { if_false } else { if_true } {
+                        reads.borrow_mut().untaken_arms.push(node.clone());
+                    }
+                }
+            }
             let ty = if aggregate {
                 true_type
             } else {

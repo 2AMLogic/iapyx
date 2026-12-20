@@ -996,8 +996,11 @@ impl Evaluator<'_> {
             && Self::written_type(arg).is_none()
             && !type_reference
         {
-            if let Some(args) = &self.value_sized_args {
-                args.borrow_mut().push(arg.syntax().clone());
+            if let Some(reads) = &self.skipped_reads {
+                reads
+                    .borrow_mut()
+                    .string_query_args
+                    .push(arg.syntax().clone());
             }
             let characters = want
                 .then(|| self.argument(arg, SELF, true).value)

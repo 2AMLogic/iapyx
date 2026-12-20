@@ -313,6 +313,13 @@ pub(crate) trait ConstantOperands {
     fn discard_pending_calls(&self, from: usize);
 }
 
+/// Value-dependent operands discovered while typing a skipped expression.
+#[derive(Default)]
+pub(super) struct SkippedReads {
+    pub string_query_args: Vec<SyntaxNode>,
+    pub untaken_arms: Vec<SyntaxNode>,
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) constant_operands: Option<&'a dyn ConstantOperands>,
@@ -325,10 +332,9 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
-    /// While typing a skipped operand, record query arguments whose size
-    /// depends on their value. The constant-read walk uses their syntax in
-    /// the expression and in any default arguments it visits.
-    pub(super) value_sized_args: Option<Rc<RefCell<Vec<SyntaxNode>>>>,
+    /// Share the type pass's findings with the constant-read walk, including
+    /// in the declaration scopes of default arguments and function bodies.
+    pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
     /// A reached operand may use a value-only callback to obtain its return type.
     pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -380,7 +386,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
-            value_sized_args: None,
+            skipped_reads: None,
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: None,
@@ -584,7 +590,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
-            value_sized_args: self.value_sized_args.clone(),
+            skipped_reads: self.skipped_reads.clone(),
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: self.initializer_calls,

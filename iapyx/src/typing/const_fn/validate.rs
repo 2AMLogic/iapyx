@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
+use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 use crate::typing::ConstantOperands;
@@ -83,7 +84,7 @@ pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
 ) -> Result<DisableTargets, BodyError> {
-    function_body(function, scope, None)
+    function_body(function, scope, None, None)
 }
 
 /// Omitted directions default to input or inherit the preceding port.
@@ -104,16 +105,14 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
 /// Only the standalone expression site can resolve calls through callbacks.
 #[derive(Clone, Copy)]
 enum WalkSite<'a> {
-    Expression(Option<&'a dyn ConstantOperands>, &'a [SyntaxNode]),
-    FunctionBody(&'a [SyntaxNode]),
+    Expression(Option<&'a dyn ConstantOperands>, Option<&'a SkippedReads>),
+    FunctionBody(Option<&'a SkippedReads>),
 }
 
-impl WalkSite<'_> {
-    /// Arguments whose query needs a value, as determined when the skipped
-    /// operand was typed in its own scope (including default arguments).
-    fn query_reads_value(self, arg: &ast::Arg) -> bool {
-        let (Self::Expression(_, args) | Self::FunctionBody(args)) = self;
-        args.contains(arg.syntax())
+impl<'a> WalkSite<'a> {
+    fn skipped_reads(self) -> Option<&'a SkippedReads> {
+        let (Self::Expression(_, reads) | Self::FunctionBody(reads)) = self;
+        reads
     }
 }
 
@@ -134,7 +133,7 @@ pub(super) fn constant_expression(
         vec![Visit::Node(node.clone(), access)],
         Vec::new(),
         site,
-        WalkSite::Expression(operands, &[]),
+        WalkSite::Expression(operands, None),
         Some(&mut calls),
     )?;
     Ok(())
@@ -148,17 +147,17 @@ pub(super) fn constant_expression(
 pub(super) fn skipped_operand(
     node: &SyntaxNode,
     site: &dyn Resolver,
-    value_args: &[SyntaxNode],
+    reads: &SkippedReads,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        WalkSite::Expression(None, value_args),
+        WalkSite::Expression(None, Some(reads)),
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, site, value_args)
+    referenced_bodies(calls, site, Some(reads))
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -188,13 +187,13 @@ pub(super) fn typed_call_tree(
             )?;
         }
     }
-    referenced_bodies(calls, site, &[])
+    referenced_bodies(calls, site, None)
 }
 
 fn referenced_bodies(
     calls: Vec<ReferencedCall>,
     site: &dyn Resolver,
-    value_args: &[SyntaxNode],
+    reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
     let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
@@ -210,7 +209,7 @@ fn referenced_bodies(
             checked.push(call.function.syntax().clone());
             functions.push(call.function.clone());
             ports(&call.function)?;
-            function_body(&call.function, declaring_scope, Some(&mut callees))?;
+            function_body(&call.function, declaring_scope, Some(&mut callees), reads)?;
         }
         for default in call.defaults {
             let key = (default.clone(), call.access);
@@ -220,7 +219,7 @@ fn referenced_bodies(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
-                    WalkSite::FunctionBody(value_args),
+                    WalkSite::FunctionBody(reads),
                     Some(&mut callees),
                 )?;
             }
@@ -234,6 +233,7 @@ fn function_body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
     calls: Option<&mut Vec<ReferencedCall>>,
+    reads: Option<&SkippedReads>,
 ) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<_> = function
         .ports()
@@ -251,7 +251,7 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, WalkSite::FunctionBody(&[]), calls)
+    walk(pending, locals, scope, WalkSite::FunctionBody(reads), calls)
 }
 
 fn walk(
@@ -278,6 +278,13 @@ fn walk(
         if matches!(site, WalkSite::Expression(Some(reader), _) if reader.checked_operand(node.text_range()))
         {
             continue;
+        }
+        if access == Access::Constant
+            && site
+                .skipped_reads()
+                .is_some_and(|reads| reads.untaken_arms.contains(&node))
+        {
+            access = Access::Names;
         }
         let message = match node.kind() {
             DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
@@ -348,6 +355,18 @@ fn walk(
         }
         let start = pending.len();
         match node.kind() {
+            MIN_TYP_MAX => {
+                let values = crate::typing::expr::operands(&node);
+                let typical = values.get(1).or_else(|| values.first());
+                pending.extend(node.children().map(|child| {
+                    let access = if matches!(typical, Some(SyntaxElement::Node(value)) if value == &child) {
+                        access
+                    } else {
+                        Access::Names
+                    };
+                    Visit::Node(child, access)
+                }));
+            }
             TYPE_EXPR => pending.extend(
                 node.children()
                     .map(|child| Visit::Node(child, Access::Names)),
@@ -596,7 +615,10 @@ fn call_children(
             .strip_prefix('$')
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
-        let operand = if type_query && index == 0 && !site.query_reads_value(&arg) {
+        let needs_value = site
+            .skipped_reads()
+            .is_some_and(|reads| reads.string_query_args.contains(arg.syntax()));
+        let operand = if type_query && index == 0 && !needs_value {
             Access::Names
         } else {
             access
