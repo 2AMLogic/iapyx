@@ -14,8 +14,9 @@ use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
-use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{Evaluated, Evaluator, OperandState, SELF};
 use crate::typing::expr::{integral_bits, real_of};
+use crate::typing::scope::Binding;
 use crate::typing::value::{convert_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -299,6 +300,90 @@ pub(crate) fn is_array_query(name: &str) -> bool {
             | "dimensions"
             | "unpacked_dimensions"
     )
+}
+
+/// `$bits`, `$clog2` and the array query functions (IEEE 1800-2017 §20.6,
+/// §20.7, §20.8): the system functions that read the type of an expression
+/// or of a data type and give an `int`. `name` is the function's without
+/// its `$`.
+pub(crate) fn is_size_query(name: &str) -> bool {
+    matches!(name, "bits" | "clog2") || is_array_query(name)
+}
+
+/// The bits a string stands as where a dimension is read of it: one byte a
+/// character, and one NUL byte for a string of none (IEEE 1364-2005 §2.6.1;
+/// IEEE 1800-2017 §5.9), as Icarus Verilog 13.0 reads a string in the array
+/// query functions, where §20.7 gives the `string` type no dimension.
+fn string_bits(characters: usize) -> i128 {
+    8 * i128::from(u32::try_from(characters.max(1)).unwrap_or(u32::MAX))
+}
+
+/// Whether `$bits`, `$clog2` and the array query functions are called with
+/// the arguments they take (IEEE 1800-2017 Annex A.8.2): positional, none
+/// named and none omitted; `$size` and the like take one or two, the others
+/// one. Icarus Verilog 13.0 and Verilator 5.054 refuse another form, at the
+/// call or at the named argument. `name` is the function's without its `$`.
+fn size_query_arguments(
+    name: &str,
+    call: Option<&ast::Call>,
+    args: &[ast::Arg],
+    range: TextRange,
+) -> Result<(), Diagnostic> {
+    // The comma of `(v,)` is an omitted argument the parser holds as a
+    // token alone, without an `ARG` node.
+    let omitted = call
+        .and_then(ast::Call::args)
+        .is_some_and(|list| list.has_trailing_comma())
+        || args.iter().any(ast::Arg::is_empty);
+    let two = matches!(
+        name,
+        "size" | "left" | "right" | "high" | "low" | "increment"
+    );
+    let count = if two {
+        args.is_empty() || args.len() > 2
+    } else {
+        args.len() != 1
+    };
+    if omitted || count {
+        return Err(Diagnostic::error(
+            range,
+            format!(
+                "`${name}` takes {}",
+                if two {
+                    "one or two arguments"
+                } else {
+                    "one argument"
+                }
+            ),
+        ));
+    }
+    if let Some(named) = args.iter().find(|arg| arg.name().is_some()) {
+        return Err(Diagnostic::error(
+            named.syntax().text_range(),
+            format!("`${name}` takes no named argument"),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `ty` is the `string` type or an unpacked array whose element is
+/// one: its packed dimension is the one a value of it reads.
+fn has_string_element(ty: &DataType) -> bool {
+    let mut ty = ty;
+    while let Some(array) = ty.array() {
+        ty = &array.element;
+    }
+    *ty == DataType::String
+}
+
+/// The characters of the string a value holds, through the first elements
+/// of its arrays; `None` for a value that holds none.
+fn string_characters(value: &Value) -> Option<usize> {
+    match value {
+        Value::Str(bytes) => Some(bytes.len()),
+        Value::Array(elements) => elements.first().and_then(string_characters),
+        _ => None,
+    }
 }
 
 /// The bits a value of `ty` holds: an integral type's width, an array's
@@ -622,21 +707,6 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     (dimensions, unpacked)
 }
 
-/// The fixed dimensions an array query reads of `ty`, as `(left, right)`
-/// bounds with the unpacked ones first, and how many are unpacked; `None`
-/// when a dimension has no fixed bounds.
-pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
-    let (dimensions, unpacked) = query_dimensions(ty);
-    let ranges = dimensions
-        .iter()
-        .map(|dimension| match dimension {
-            Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Dynamic(_) | Dimension::Unbounded => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some((ranges, unpacked))
-}
-
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -674,7 +744,7 @@ impl Evaluator<'_> {
             })
             .unwrap_or_else(|diagnostic| self.error(diagnostic.range, diagnostic.message))
         } else {
-            self.dispatch(name, &args, range, want)
+            self.dispatch(callee, call, name, &args, range, want)
         };
         if want {
             result
@@ -730,11 +800,29 @@ impl Evaluator<'_> {
 
     fn dispatch(
         &mut self,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if is_size_query(name) {
+            // A bare identifier and no `with` clause, and the array query
+            // functions of IEEE 1800 alone (Annex A.2.2.1, A.8.2): checked
+            // before any argument is read.
+            let written_name = callee.name().unwrap_or_default();
+            let form = if is_array_query(name) {
+                BitQuery::validate_call(callee, call, written_name)
+            } else {
+                BitQuery::validate_bare(callee, call, written_name)
+            };
+            if let Err(diagnostic) =
+                form.and_then(|()| size_query_arguments(name, call, args, range))
+            {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+        }
         match name {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range, want),
@@ -826,6 +914,26 @@ impl Evaluator<'_> {
             None => match arg.expr() {
                 Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
                     Evaluated::new(self.type_reference(reference.syntax()), None)
+                }
+                // A type named with packed dimensions after its name,
+                // `T [1:0]` for a type parameter `T` (IEEE 1800-2017
+                // A.2.2.1, §7.4.1): the type of a packed array of it, as
+                // Verilator 5.054 reads `$bits(T [1:0])`.
+                Some(ast::Expr::Node(ast::ExprKind::Path(path)))
+                    if path.selects().next().is_some() =>
+                {
+                    let mut segments = path.segments();
+                    if let (Some(name), None) = (segments.next(), segments.next()) {
+                        if let Some(Binding::Type(ty)) = self.scope.lookup_type(&[&name]) {
+                            return Evaluated {
+                                ty: self.referenced_named_type(ty, &path),
+                                value: None,
+                                is_type: true,
+                                state: OperandState::Typed,
+                            };
+                        }
+                    }
+                    self.type_query_operand(path.syntax())
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, SELF, false),
@@ -952,7 +1060,9 @@ impl Evaluator<'_> {
     /// dynamically sized outermost dimension can be typed without a value,
     /// as `size` is. A type operand must have fixed dimensions (§20.7).
     /// An expression may select a variable-sized dimension only if it is
-    /// the outermost (§20.7.1).
+    /// the outermost (§20.7.1). A string value stands as the packed constant
+    /// of its characters ([`string_bits`]), which gives the packed
+    /// dimension its value reads.
     fn array_query(
         &mut self,
         name: &str,
@@ -1026,6 +1136,28 @@ impl Evaluator<'_> {
 
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
+        // The `string` type has no dimension of its own (§20.7). A string
+        // value stands as the packed constant of its characters, one byte
+        // each and one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE
+        // 1800-2017 §5.9), as Icarus Verilog 13.0 reads it, so its value
+        // gives the packed dimension, of an array of strings its first
+        // element's. The value is read only where one is asked for; where
+        // the string has none, the call is of type `int` without a value, as
+        // `$bits` of it is.
+        if !is_type && has_string_element(&evaluated.ty) {
+            if !want {
+                return Evaluated::new(DataType::int(), None);
+            }
+            let Some(characters) = self
+                .argument(arg, SELF, true)
+                .value
+                .as_ref()
+                .and_then(string_characters)
+            else {
+                return Evaluated::new(DataType::int(), None);
+            };
+            dimensions.push(Dimension::Fixed(Range::new(string_bits(characters) - 1, 0)));
+        }
         // A query on an expression may select a dynamic array or queue
         // dimension only at dimension 1 (§20.7.1).
         let selected = number.unwrap_or(1) - 1;

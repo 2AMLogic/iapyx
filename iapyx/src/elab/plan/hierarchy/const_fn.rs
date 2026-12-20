@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
-use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
+use iapyx_syntax::SyntaxKind::{self, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
@@ -970,105 +970,6 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     )
 }
 
-/// The width of the type of the operand of `$bits` in the scopes being
-/// built, when the operand names a specparam, a net or a variable.
-pub(super) fn operand_bits(
-    cx: &mut Context<'_>,
-    node: &SyntaxNode,
-) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-    let builder = RefCell::new(&mut *cx.builder);
-    bits(
-        Scopes {
-            plan: cx.design,
-            building: Some(&builder),
-            site_declaration: &|_| None,
-            reference: None,
-            allow_specparam_values: cx.in_specparam,
-            read_at: None,
-        },
-        cx.scope,
-        node,
-        |diagnostic| builder.borrow_mut().diagnostics.push(diagnostic),
-    )
-}
-
-/// [`operand_bits`] in a finished plan.
-pub(in crate::elab) fn operand_bits_resolved(
-    plan: &Plan,
-    scope: ScopeId,
-    node: &SyntaxNode,
-    reference: Option<Loc>,
-    site_declaration: &dyn Fn(&str) -> Option<Declaration>,
-    allow_specparam_values: bool,
-    report: impl FnMut(Diagnostic),
-) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-    bits(
-        Scopes {
-            plan,
-            building: None,
-            site_declaration,
-            reference,
-            allow_specparam_values,
-            read_at: None,
-        },
-        scope,
-        node,
-        report,
-    )
-}
-
-/// The width of the type of a `$bits` operand that names a declaration
-/// whose value a constant expression does not read and whose type the
-/// typing layer resolves: a specparam, a net or a variable (IEEE 1800-2017
-/// §11.2.1, §20.6.2). `None` for an operand that names none of them, which
-/// the constant evaluator reads by value.
-fn bits(
-    scopes: Scopes<'_, '_>,
-    id: ScopeId,
-    node: &SyntaxNode,
-    report: impl FnMut(Diagnostic),
-) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-    let mut names = std::iter::once(node.clone())
-        .chain(node.descendants())
-        .filter(|path| path.kind() == PATH_EXPR)
-        .filter_map(|path| {
-            let mut names = path.child_nodes(PATH_NAME);
-            let name = names.next()?;
-            names
-                .next()
-                .is_none()
-                .then(|| name.first_token_text().map(simple_name))
-                .flatten()
-        });
-    if !names.any(|name| {
-        scopes.declaration(id, &name).is_some_and(|(_, declared)| {
-            matches!(
-                declared,
-                Declaration::Specparam { .. }
-                    | Declaration::Object { .. }
-                    | Declaration::LoweredVariable(_)
-            )
-        })
-    }) {
-        return None;
-    }
-    let mut diagnostics = Diagnostics::new();
-    let evaluation = Evaluation::default();
-    let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        evaluator.type_of(node)
-    });
-    evaluation.take_literal_diagnostics().for_each(report);
-    if let Some(error) = diagnostics.errors().first() {
-        return Some(Err(error.clone()));
-    }
-    Some(crate::typing::bits_of(&ty).ok_or_else(|| {
-        iapyx_syntax::Diagnostic::error(
-            node.text_range(),
-            "`$bits` requires a fixed-size bit-stream type at elaboration",
-        )
-    }))
-}
-
 impl<'a, 'b> Scopes<'a, 'b> {
     /// The scope `id` on its own, for a reader that asks what a name
     /// denotes without evaluating an expression: no function is called from
@@ -1319,8 +1220,6 @@ pub(in crate::elab) fn lookup_resolved(
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of the declared return type of a call.
-    pub dimensions: Option<super::super::eval::Dimensions>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
@@ -1351,7 +1250,6 @@ pub(super) fn call(
     super::Called {
         value: result.value,
         two_state: result.two_state,
-        dimensions: result.dimensions,
     }
 }
 
@@ -1805,7 +1703,6 @@ fn run(
     let error = |message| CallResult {
         value: Value::Error,
         two_state: None,
-        dimensions: None,
         diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
         ran: HashSet::new(),
     };
@@ -1907,11 +1804,7 @@ fn read_call(
             Value::Error
         }
     };
-    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
-        .filter(|_| !matches!(value, Value::Error))
-        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
     CallResult {
-        dimensions,
         two_state: two_state.filter(|_| !matches!(value, Value::Error)),
         value,
         diagnostics: reported,
@@ -1947,7 +1840,6 @@ pub(super) fn string_index(
     super::Called {
         value: result.value,
         two_state: result.two_state,
-        dimensions: None,
     }
 }
 
@@ -2034,7 +1926,6 @@ pub(super) fn string_method(
     super::Called {
         value: result.value,
         two_state: result.two_state,
-        dimensions: result.dimensions,
     }
 }
 

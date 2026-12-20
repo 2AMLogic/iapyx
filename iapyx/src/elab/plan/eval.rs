@@ -32,13 +32,15 @@
 //! type of an expression is read for the type a parameter with no written
 //! type takes from its value (§6.20.2).
 //!
-//! A constant system function is read with the definition the typing layer
-//! gives it (`crate::typing::system`): the array query functions, `$bits`
-//! and `$clog2`. The mathematical functions, integer/real conversions,
-//! bit-vector queries and `$countbits` are read by the typing layer's
-//! evaluator itself through [`Constants::typed_expression`], in the scope
-//! of the call. An integral value becomes a real by its known bits, with
-//! an `x` or a `z` bit reading 0.
+//! A constant system function is read by the typing layer's `Evaluator`
+//! through [`Constants::typed_expression`], in the scope of the call:
+//! `$bits`, `$clog2`, the array query functions (IEEE 1800-2017 §20.6, §20.7,
+//! §20.8), the bit-vector queries and `$countbits` (§20.9), and the
+//! mathematical functions and the integer/real conversions (§20.8, §20.4).
+//! A scope that supplies no typing evaluator has the call read by the
+//! `Evaluator` over a resolver of the scope's own constants
+//! ([`ConstantResolver`]). An integral value becomes a real by its known
+//! bits, with an `x` or a `z` bit reading 0.
 //!
 //! A number, string or unbased literal is read by the typing layer's
 //! `Evaluator` over the scope the expression is written in (IEEE 1364-2005
@@ -73,13 +75,8 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
-use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
-};
-use crate::typing::system::{
-    array_query as query_dimensions, clog2_of, is_array_query, is_integer_real_conversion,
-    math_arguments, ArrayQuery, BitQuery, Dimension,
-};
+use crate::typing::data_type::{ArrayDimension, ArrayType, DataType, Range};
+use crate::typing::system::{is_integer_real_conversion, is_size_query, math_arguments, BitQuery};
 use crate::typing::{Binding, Diagnostics, Evaluated, Evaluator, Resolver, Value as Typed};
 
 /// The constant a name denotes in a scope, with what is read of its
@@ -91,96 +88,58 @@ pub struct Constant {
     /// a select of it reads `0` where a four-state type reads `x` (IEEE
     /// 1800-2017 §11.5.1).
     pub two_state: bool,
-    /// The dimensions the array query functions read of its declared type
-    /// (IEEE 1800-2017 §20.7).
-    pub dimensions: Dimensions,
-}
-
-/// The dimensions the array query functions read of a type (IEEE 1800-2017
-/// §20.7): the unpacked ones first and the packed ones after, each as
-/// declared, `[left:right]`, with the implicit bit range of an integer
-/// type that declares none, `[31:0]` for `int`; and how many of them are
-/// unpacked.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Dimensions {
-    pub ranges: Vec<(i128, i128)>,
-    pub unpacked: usize,
-}
-
-impl Dimensions {
-    /// The dimensions of a data type an elaborated design holds.
-    pub(crate) fn of_type(ty: &crate::design::Type) -> Self {
-        let mut ranges: Vec<_> = ty
-            .unpacked
-            .iter()
-            .chain(&ty.packed)
-            .map(|dim| (i128::from(dim.left), i128::from(dim.right)))
-            .collect();
-        let unpacked = ty.unpacked.len();
-        if ty.packed.is_empty() {
-            ranges.extend(implicit_range(ty.element.bits()));
-        }
-        Self { ranges, unpacked }
-    }
-
-    /// The dimensions of a value whose declared type is not read here: an
-    /// integral value has the implicit bit range of its width, an array its
-    /// bounds and its element's dimensions after them, a data type its own,
-    /// and a string the bytes of it as an unsigned constant, with one zero
-    /// byte for an empty string (IEEE 1364-2005 §2.6.1).
-    pub(crate) fn of_value(value: &Value) -> Self {
-        match value {
-            Value::Int(bits, _) => Self {
-                ranges: implicit_range(Some(bits.width())),
-                unpacked: 0,
-            },
-            Value::Str(bytes) => Self {
-                ranges: implicit_range(Some(8 * bytes.len().max(1) as u32)),
-                unpacked: 0,
-            },
-            Value::Array {
-                left,
-                right,
-                elements,
-            } => {
-                let mut dimensions = Self {
-                    ranges: vec![(*left, *right)],
-                    unpacked: 1,
-                };
-                if let [first, ..] = elements.as_slice() {
-                    let element = Self::of_value(first);
-                    dimensions.ranges.extend(element.ranges);
-                    dimensions.unpacked += element.unpacked;
-                }
-                dimensions
-            }
-            Value::Type(ty) => Self::of_type(ty),
-            Value::Real(_) | Value::Error => Self::default(),
-        }
-    }
-}
-
-/// The bit range a value of `bits` bits takes when its type declares none:
-/// `[bits-1:0]` for more than one bit, and none for a scalar.
-pub(super) fn implicit_range(bits: Option<u32>) -> Vec<(i128, i128)> {
-    bits.filter(|bits| *bits > 1)
-        .map(|bits| (i128::from(bits) - 1, 0))
-        .into_iter()
-        .collect()
+    /// The declared type of the constant as the typing layer reads it, with
+    /// the bounds and the shape it declares. The standalone evaluator hands
+    /// it to the typing layer as the type of the name's binding, so a
+    /// select of the constant and a query of its type read the declaration
+    /// (IEEE 1364-2005 §5.2; IEEE 1800-2017 §11.5.1, §20.6, §20.7). `None`
+    /// for a scope that reads no declared type: the type is then read from
+    /// the value.
+    pub ty: Option<DataType>,
 }
 
 impl Constant {
     /// A constant of the type the typing layer gives it: a select reads the
     /// packed range the type declares and whether its element is two-state
-    /// (IEEE 1800-2017 §11.5.1), and the array query functions its
-    /// dimensions (§20.7).
+    /// (IEEE 1800-2017 §11.5.1), and a query of its type its dimensions
+    /// (§20.6, §20.7).
     pub(super) fn of_type(ty: &DataType, value: Value) -> Self {
         Self {
-            dimensions: dimensions_of(ty, &value),
             value,
             two_state: two_state(ty),
+            ty: Some(ty.clone()),
         }
     }
+
+    /// The type of the constant as the typing layer reads it: the declared
+    /// one, and one read from the value where the scope reads none. `None`
+    /// for an error or a type parameter, which is no value.
+    fn typed(&self) -> Option<DataType> {
+        self.ty
+            .clone()
+            .or_else(|| type_of_value(&self.value, self.two_state))
+    }
+}
+
+/// The type a value reads as where no declared type is read with it: an
+/// integral value a vector of its width and state, an array its bounds
+/// around the type of its first element. `None` for an error or a data
+/// type, which is no value.
+fn type_of_value(value: &Value, two_state: bool) -> Option<DataType> {
+    Some(match value {
+        Value::Int(bits, sign) => DataType::vector_of(bits.width(), *sign, two_state),
+        Value::Real(_) => DataType::real(),
+        Value::Str(_) => DataType::String,
+        Value::Array {
+            left,
+            right,
+            elements,
+        } => DataType::Array(ArrayType {
+            element: Box::new(type_of_value(elements.first()?, two_state)?),
+            dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
+        }),
+        Value::Error | Value::Type(_) => return None,
+    })
 }
 
 /// Whether the element of a type is two-state, through the unpacked
@@ -193,43 +152,6 @@ fn two_state(ty: &DataType) -> bool {
     }
 }
 
-/// The dimensions the array query functions read of a constant's type (IEEE
-/// 1800-2017 §20.7): the unpacked ones first and the packed ones after, as
-/// declared, with the implicit bit range of a vector that declares none; a
-/// type parameter's type and a string are read by the value.
-fn dimensions_of(ty: &DataType, value: &Value) -> Dimensions {
-    if let Value::Type(ty) = value {
-        return Dimensions::of_type(ty);
-    }
-    match ty {
-        DataType::Array(array) => {
-            let [ArrayDimension::Fixed(range)] = array.dims.as_slice() else {
-                return Dimensions::default();
-            };
-            let mut dimensions = Dimensions {
-                ranges: vec![(range.left, range.right)],
-                unpacked: 1,
-            };
-            let first = match value {
-                Value::Array { elements, .. } => elements.first(),
-                _ => None,
-            };
-            let inner = dimensions_of(&array.element, first.unwrap_or(value));
-            dimensions.ranges.extend(inner.ranges);
-            dimensions.unpacked += inner.unpacked;
-            dimensions
-        }
-        DataType::Vector(vector) => Dimensions {
-            ranges: match vector.dims.as_slice() {
-                [range] => vec![(range.left, range.right)],
-                _ => implicit_range(Some(vector.width())),
-            },
-            unpacked: 0,
-        },
-        _ => Dimensions::of_value(value),
-    }
-}
-
 /// A construct the scope has the typing layer's evaluator read: a call of a
 /// constant function, a string method or a string index. It holds the value
 /// and whether the type of the result is two-state when the read gave it.
@@ -239,9 +161,6 @@ fn dimensions_of(ty: &DataType, value: &Value) -> Dimensions {
 pub struct Called {
     pub value: Value,
     pub two_state: Option<bool>,
-    /// The fixed dimensions of a result for the array query functions
-    /// (IEEE 1800-2017 §20.7); `None` when they are unnecessary or unavailable.
-    pub dimensions: Option<Dimensions>,
 }
 
 impl Called {
@@ -249,7 +168,6 @@ impl Called {
         Self {
             value: Value::Error,
             two_state: None,
-            dimensions: None,
         }
     }
 }
@@ -336,21 +254,12 @@ pub trait Constants {
         value
     }
 
-    /// The width of the type of the operand of `$bits`, read without its
-    /// value, when the operand names a specparam, a net or a variable (IEEE
-    /// 1800 §20.6.2). `None` for any other operand.
-    fn operand_bits(
-        &mut self,
-        _node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        None
-    }
-
     /// Read a constant expression through the typing evaluator in this scope.
-    /// Concatenations, replications, their selects, bit-vector queries, math
-    /// functions and numeric conversions share this entry point. An untaken
-    /// operand is checked without running it. A scope without a typing
-    /// evaluator returns `None`.
+    /// Concatenations, replications, their selects, `$bits`, `$clog2`, the
+    /// array query functions, the bit-vector queries, math functions and
+    /// numeric conversions share this entry point. An untaken operand is
+    /// checked without running it. A scope without a typing evaluator
+    /// returns `None`.
     fn typed_expression(
         &mut self,
         _node: &SyntaxNode,
@@ -439,7 +348,6 @@ pub trait Constants {
         };
         Called {
             two_state: Some(evaluated.ty.is_integral() && evaluated.ty.is_two_state()),
-            dimensions: Some(dimensions_of(&evaluated.ty, &value)),
             value,
         }
     }
@@ -454,11 +362,7 @@ pub trait Constants {
     /// no read type.
     fn string_index(&mut self, node: &SyntaxNode, _want_value: bool) -> Called {
         self.unsupported(node, "an index of a string");
-        Called {
-            value: Value::Error,
-            two_state: None,
-            dimensions: None,
-        }
+        Called::error()
     }
 
     /// A method of a string value of the scope in a constant expression
@@ -2140,7 +2044,7 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
             State::of_type(two_state.unwrap_or(false), &value),
         );
     }
-    let value = system_call(cx, node, &call, &callee, name);
+    let value = system_call(cx, node, name);
     let two_state = name
         .strip_prefix('$')
         .and_then(crate::typing::system::constant_result_type)
@@ -2149,7 +2053,10 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 }
 
 /// Adapt the public constant evaluator's standalone scopes to the typing
-/// evaluator. Full elaboration scopes supply `typed_expression` directly.
+/// evaluator: a name resolves to the constant the scope reads, with the
+/// declared type it reads of it, its bounds, its shape and its state, so
+/// that a select of it and a query of its type read the declaration. Full
+/// elaboration scopes supply `typed_expression` directly.
 struct ConstantResolver<'a, C> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
@@ -2180,71 +2087,20 @@ impl<C: Constants> Resolver for ConstantResolver<'_, C> {
         if let Value::Type(ty) = &constant.value {
             return Some(Binding::Type(super::data_type(ty)));
         }
-        let ty = constant_type(
-            &constant.value,
-            &constant.dimensions.ranges,
-            constant.dimensions.unpacked,
-            constant.two_state,
-        )?;
         Some(Binding::constant(
-            ty,
+            constant.typed()?,
             super::hierarchy::const_fn::typed_value(&constant.value)?,
         ))
     }
 }
 
-fn constant_type(
-    value: &Value,
-    dimensions: &[(i128, i128)],
-    unpacked: usize,
-    two_state: bool,
-) -> Option<DataType> {
-    Some(match value {
-        Value::Int(bits, sign) => {
-            if dimensions.is_empty() {
-                DataType::vector_of(bits.width(), *sign, two_state)
-            } else {
-                DataType::Vector(VectorType {
-                    element: if two_state {
-                        ElementType::Bit
-                    } else {
-                        ElementType::Logic
-                    },
-                    sign: *sign,
-                    dims: dimensions
-                        .iter()
-                        .map(|&(left, right)| Range::new(left, right))
-                        .collect(),
-                })
-            }
-        }
-        Value::Real(_) => DataType::real(),
-        Value::Str(_) => DataType::String,
-        Value::Array {
-            left,
-            right,
-            elements,
-        } => {
-            let nested = if unpacked > 0 {
-                dimensions.get(1..)?
-            } else {
-                dimensions
-            };
-            DataType::Array(ArrayType {
-                element: Box::new(constant_type(
-                    elements.first()?,
-                    nested,
-                    unpacked.saturating_sub(1),
-                    two_state,
-                )?),
-                dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
-            })
-        }
-        Value::Error | Value::Type(_) => return None,
-    })
-}
-
-fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
+/// A system function a constant expression reads, read by the typing
+/// layer's `Evaluator` over a standalone scope's own constants: the scope
+/// supplies no typing evaluator of its own ([`Constants::typed_expression`]).
+/// With `want` clear, as in an arm a known condition leaves, the call is
+/// typed and gives the initial value of its type (IEEE 1800-2017 §11.4.11).
+/// What the read reports is reported by the scope where it stands.
+fn read_typed(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
     let mut diagnostics = Diagnostics::new();
     let value = {
         let resolver = ConstantResolver {
@@ -2272,199 +2128,21 @@ fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> 
     }
 }
 
-/// A call of a system function in a constant expression: `$bits`, `$clog2`
-/// (IEEE 1800-2017 §20.6, §20.8), the bit-vector queries (§20.9) and the
-/// array query functions (§20.7). Any other is reported where it stands.
-fn system_call(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-    call: &iapyx_syntax::ast::Call,
-    callee: &iapyx_syntax::ast::PathExpr,
-    name: &str,
-) -> Value {
-    // The bit-vector queries and `$countbits` are read by the typing
-    // layer's evaluator, which checks the call too (IEEE 1800-2017 §20.9,
-    // Annex A.8.2).
-    if name
-        .strip_prefix('$')
-        .and_then(BitQuery::from_name)
-        .is_some()
-        || name == "$countbits"
-    {
+/// A system function in a constant expression that no other reader has
+/// read: `$bits`, `$clog2`, the array query functions, a bit-vector query
+/// or `$countbits` (IEEE 1800-2017 §20.6 to §20.9), read by the typing
+/// layer's evaluator, which checks the call too (Annex A.8.2). Any other is
+/// reported where it stands.
+fn system_call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode, name: &str) -> Value {
+    let bare = &name[1..];
+    if is_size_query(bare) || BitQuery::from_name(bare).is_some() || name == "$countbits" {
         return cx
             .scope
-            .typed_expression(call.syntax(), None, cx.want_value)
+            .typed_expression(node, None, cx.want_value)
             .map(|read| read.value)
-            .unwrap_or_else(|| read_bit_query(cx.scope, node, cx.want_value));
+            .unwrap_or_else(|| read_typed(cx.scope, node, cx.want_value));
     }
-    let bare = &name[1..];
-    if is_array_query(bare) {
-        return array_query(cx, node, call, callee, name);
-    }
-    let arguments = match arguments_of(cx.scope, call, name, 1) {
-        Ok(arguments) => arguments,
-        Err(value) => return value,
-    };
-    let [argument] = arguments.as_slice() else {
-        unreachable!("one argument")
-    };
-    // A data type written as the one argument gives `$bits` the bits of
-    // the type (IEEE 1800 §20.6.2).
-    if let Some(written) = argument.syntax().child_node(DATA_TYPE) {
-        if let Err(diagnostic) = BitQuery::validate_bare(callee, Some(call), name) {
-            cx.scope.report_range(diagnostic.range, diagnostic.message);
-            return Value::Error;
-        }
-        return match param::data_type(cx.scope, &written) {
-            Value::Type(ty) if name == "$bits" => bits_of_type(cx.scope, &written, &ty),
-            Value::Error => Value::Error,
-            _ => unsupported(cx.scope, node, &format!("`{name}` of a data type")),
-        };
-    }
-    let Some(argument) = argument.expr() else {
-        return unsupported(cx.scope, node, &format!("`{name}` needs an expression"));
-    };
-    // The argument's node, where an error in its value is reported, and its
-    // value. A node is evaluated as before. A string literal is a lone
-    // token, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1),
-    // which `$bits` and `$clog2` read; any other lone token is reported. A
-    // parameter of the string type is not a literal and is reported below.
-    let (argument, value) = match argument.node() {
-        Some(argument) => {
-            if name == "$bits" {
-                if let Some(bits) = cx.scope.operand_bits(argument) {
-                    return match bits {
-                        Ok(width) => Value::integer(i128::from(width)),
-                        Err(diagnostic) => {
-                            cx.scope.report_range(diagnostic.range, diagnostic.message);
-                            Value::Error
-                        }
-                    };
-                }
-            }
-            (argument, cx.operand(argument))
-        }
-        None => match string_literal(&argument) {
-            Some(token) => (node, read_literal(cx.scope, node, Some(&token))),
-            None => return unsupported(cx.scope, node, "a lone token in a constant expression"),
-        },
-    };
-    match value {
-        Value::Error => Value::Error,
-        _ if name == "$clog2" => match value {
-            Value::Int(bits, _) => match clog2_of(&bits) {
-                Some(logarithm) => Value::integer(logarithm),
-                None => Value::Int(Vec4::unknown(32), Sign::Signed),
-            },
-            // A real is rounded to an integer first, and the bits of that
-            // integer are counted at any magnitude, not through a 128-bit
-            // integer: a finite real rounds to less than 2^1024. A real
-            // above -0.5 rounds to a nonnegative integer.
-            Value::Real(real) if real.is_finite() && real > -0.5 => {
-                match clog2_of(&Vec4::from_real(1024, real, false)) {
-                    Some(logarithm) => Value::integer(logarithm),
-                    None => Value::Int(Vec4::unknown(32), Sign::Signed),
-                }
-            }
-            // The standard sets no value for a negative argument (IEEE
-            // 1364-2005 §17.11): 0. A NaN or an infinity names no integer
-            // to count: `x`, as Icarus Verilog 13.0 prints it; Verilator
-            // 5.054 prints 0.
-            Value::Real(real) if real.is_finite() => Value::integer(0),
-            Value::Real(_) => Value::Int(Vec4::unknown(32), Sign::Signed),
-            _ => unsupported(cx.scope, argument, "`$clog2` of a nonnumeric value"),
-        },
-        _ if name == "$bits" => match value {
-            Value::Int(bits, _) => Value::integer(i128::from(bits.width())),
-            // Of a data type, the bits that represent it; the argument
-            // shall be of a bit-stream type (IEEE 1800 §20.6.2).
-            Value::Type(ty) => bits_of_type(cx.scope, argument, &ty),
-            _ => unsupported(
-                cx.scope,
-                argument,
-                "`$bits` of an expression whose type is not known yet",
-            ),
-        },
-        _ => unsupported(cx.scope, node, &format!("the system function `{name}`")),
-    }
-}
-
-/// `$bits` of a data type: the bits that represent it. The type shall be
-/// of a bit-stream type (IEEE 1800 §20.6.2).
-fn bits_of_type(cx: &mut impl Constants, at: &SyntaxNode, ty: &crate::design::Type) -> Value {
-    match ty.width() {
-        Some(bits) => Value::integer(i128::from(bits)),
-        None => {
-            cx.report(
-                at,
-                "`$bits` of a type that is not a bit-stream type".to_owned(),
-            );
-            Value::Error
-        }
-    }
-}
-
-/// The arguments of a call that takes exactly `count` of them, none named
-/// and none omitted; an error of the design at the call, or at the named
-/// argument, otherwise.
-fn arguments_of(
-    cx: &mut impl Constants,
-    call: &iapyx_syntax::ast::Call,
-    name: &str,
-    count: usize,
-) -> Result<Vec<Arg>, Value> {
-    let takes = || {
-        let count = match count {
-            1 => "one argument".to_owned(),
-            2 => "two arguments".to_owned(),
-            count => format!("{count} arguments"),
-        };
-        format!("`{name}` takes {count}")
-    };
-    let Some(list) = call.args() else {
-        return Err(invalid(cx, call.syntax(), &takes()));
-    };
-    let arguments: Vec<Arg> = list.args().collect();
-    if list.has_trailing_comma() || arguments.len() != count || arguments.iter().any(Arg::is_empty)
-    {
-        return Err(invalid(cx, call.syntax(), &takes()));
-    }
-    if let Some(named) = arguments.iter().find(|argument| argument.name().is_some()) {
-        return Err(invalid(
-            cx,
-            named.syntax(),
-            &format!("`{name}` takes no named argument"),
-        ));
-    }
-    Ok(arguments)
-}
-
-/// The node an argument's expression stands for and its value: a string
-/// literal stands alone, as the unsigned constant it stands for (IEEE
-/// 1364-2005 §2.6.1). `None` for an argument that is no expression, a data
-/// type among them.
-fn argument_value(
-    cx: &mut Preparation<'_, impl Constants>,
-    argument: &Arg,
-) -> Option<(SyntaxNode, Value)> {
-    let expression = argument.expr()?;
-    match expression.node() {
-        Some(node) => Some((node.clone(), cx.operand(node))),
-        None => match expression.string() {
-            Some(token) => Some((
-                argument.syntax().clone(),
-                read_literal(cx.scope, argument.syntax(), Some(token)),
-            )),
-            None => Some((
-                argument.syntax().clone(),
-                unsupported(
-                    cx.scope,
-                    argument.syntax(),
-                    "a lone token in a constant expression",
-                ),
-            )),
-        },
-    }
+    unsupported(cx.scope, node, &format!("the system function `{name}`"))
 }
 
 /// The real an integral value reads as where a constant expression makes
@@ -2492,250 +2170,4 @@ pub(super) fn real_of(value: &Value) -> Option<f64> {
         Value::Str(bytes) => Some(real_of_bits(&string_bits(bytes), Sign::Unsigned)),
         Value::Type(_) | Value::Array { .. } | Value::Error => None,
     }
-}
-
-/// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
-/// and `$unpacked_dimensions`: a dimension of the declared type of the
-/// first argument, an `int` (IEEE 1800-2017 §20.7). The argument is read by
-/// its declared type when it is a parameter's name, by the type itself
-/// when it is a data type or a type parameter, and by its value otherwise.
-/// Dimension 1
-/// is the outermost, and a second argument names another dimension; it
-/// shall be a positive constant within the type's dimensions, which
-/// Verilator 5.054 answers as it does dimension 1.
-fn array_query(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-    call: &iapyx_syntax::ast::Call,
-    callee: &iapyx_syntax::ast::PathExpr,
-    name: &str,
-) -> Value {
-    let bare = &name[1..];
-    if let Err(diagnostic) = BitQuery::validate_call(callee, Some(call), name) {
-        cx.scope.report_range(diagnostic.range, diagnostic.message);
-        return Value::Error;
-    }
-    let takes = || format!("`{name}` takes one or two arguments");
-    let Some(list) = call.args() else {
-        return invalid(cx.scope, node, &takes());
-    };
-    let arguments: Vec<Arg> = list.args().collect();
-    let [value, rest @ ..] = arguments.as_slice() else {
-        return invalid(cx.scope, node, &takes());
-    };
-    if rest.len() > 1 || list.has_trailing_comma() || arguments.iter().any(Arg::is_empty) {
-        return invalid(cx.scope, node, &takes());
-    }
-    if let Some(named) = arguments.iter().find(|argument| argument.name().is_some()) {
-        return invalid(
-            cx.scope,
-            named.syntax(),
-            &format!("`{name}` takes no named argument"),
-        );
-    }
-    if !rest.is_empty() && matches!(bare, "dimensions" | "unpacked_dimensions") {
-        return invalid(
-            cx.scope,
-            node,
-            &format!("`{name}` takes one argument, no dimension number"),
-        );
-    }
-    let Some(found) = queried_dimensions(cx, value) else {
-        return Value::Error;
-    };
-    let dimensions: Vec<Dimension> = found
-        .ranges
-        .iter()
-        .map(|&(left, right)| Dimension::Fixed(Range::new(left, right)))
-        .collect();
-    let number = match rest {
-        [] => None,
-        [argument] => {
-            let Some((at, number)) = argument_value(cx, argument) else {
-                return invalid(
-                    cx.scope,
-                    argument.syntax(),
-                    "the dimension shall be a positive constant",
-                );
-            };
-            // In an untaken arm, an integral argument that reads a
-            // function's result may be only the shape of that value. The
-            // query's type does not depend on which dimension it reads, and
-            // any other dimension is checked as in a taken arm.
-            if !cx.want_value
-                && matches!(number, Value::Int(..))
-                && std::iter::once(at.clone())
-                    .chain(at.descendants())
-                    .any(|inner| {
-                        inner.kind() == CALL
-                            && iapyx_syntax::ast::Call::from_syntax(inner)
-                                .callee()
-                                .is_some_and(|callee| !callee.is_system())
-                    })
-            {
-                return Value::int32(0);
-            }
-            match number.to_i128() {
-                Some(number) if number >= 1 => match usize::try_from(number) {
-                    Ok(number) => Some(number),
-                    Err(_) => {
-                        return invalid(cx.scope, &at, "the dimension shall be a positive constant")
-                    }
-                },
-                _ => return invalid(cx.scope, &at, "the dimension shall be a positive constant"),
-            }
-        }
-        _ => unreachable!("at most two arguments"),
-    };
-    match query_dimensions(bare, &dimensions, found.unpacked, number) {
-        ArrayQuery::Value(value) => Value::int32(value),
-        ArrayQuery::NotConstant => invalid(
-            cx.scope,
-            value.syntax(),
-            &format!("the size of a dimension asked of `{name}` is not constant"),
-        ),
-        ArrayQuery::Fewer { count } => invalid(
-            cx.scope,
-            value.syntax(),
-            &format!(
-                "`{name}` asks for dimension {} of {}",
-                number.unwrap_or(1),
-                match count {
-                    0 => "a value with no dimension".to_owned(),
-                    1 => "a value with 1 dimension".to_owned(),
-                    count => format!("a value with {count} dimensions"),
-                }
-            ),
-        ),
-    }
-}
-
-/// The dimensions an array query reads of its first argument (IEEE
-/// 1800-2017 §20.7): a data type's own, a name's declared type, and the
-/// shape of another expression. A string's dimensions depend on its
-/// value; fixed-size function results need only their return type.
-fn queried_dimensions(
-    cx: &mut Preparation<'_, impl Constants>,
-    argument: &Arg,
-) -> Option<Dimensions> {
-    if let Some(written) = argument.syntax().child_node(DATA_TYPE) {
-        return match param::data_type(cx.scope, &written) {
-            Value::Type(ty) => Some(Dimensions::of_type(&ty)),
-            _ => None,
-        };
-    }
-    // A string literal is a packed constant: its bits are a dimension.
-    if let Some(literal) = argument.expr().as_ref().and_then(string_literal) {
-        let read = read_literal(cx.scope, argument.syntax(), Some(&literal));
-        return matches!(read, Value::Int(..)).then(|| Dimensions::of_value(&read));
-    }
-    let (node, mut value) = argument_value(&mut cx.arm(false), argument)?;
-    if cx.want_value && string_leaf(&value).is_some() {
-        value = cx.operand(&node);
-    }
-    if matches!(value, Value::Error) {
-        return None;
-    }
-    let declared = declared_dimensions(cx.scope, &node)
-        .or_else(|| call_dimensions(cx, &node))
-        .or_else(|| cast_dimensions(cx, &node));
-    let dimensions = match declared {
-        Some(mut dimensions) => {
-            // A select of an array of strings reads the width of the
-            // string it selects, not that of the first one the array
-            // holds; the declared bounds of a fixed-size element stay.
-            if let Some(string) = string_leaf(&value) {
-                dimensions.ranges.truncate(dimensions.unpacked);
-                dimensions
-                    .ranges
-                    .extend(Dimensions::of_value(string).ranges);
-            }
-            dimensions
-        }
-        None => Dimensions::of_value(&value),
-    };
-    Some(dimensions)
-}
-
-/// The declared dimensions of the return type of a call of a function, read
-/// without running its body; `None` for any other expression.
-fn call_dimensions(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-) -> Option<Dimensions> {
-    let node = unwrapped(node);
-    if node.kind() != CALL {
-        return None;
-    }
-    let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
-    let callee = call.callee()?;
-    if callee.is_system() || callee.segments().count() != 1 {
-        return None;
-    }
-    let name = callee.name()?;
-    // A call that reported an error gave `Value::Error` and never reaches
-    // here, so reading its type again reports nothing a second time.
-    cx.scope
-        .constant_function_type(&node, &call, name)
-        .dimensions
-}
-
-/// The dimensions of the type a cast to a named type gives its operand.
-fn cast_dimensions(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-) -> Option<Dimensions> {
-    let node = unwrapped(node);
-    if node.kind() != CAST_EXPR {
-        return None;
-    }
-    let type_text: String = node
-        .children_with_tokens()
-        .filter(|element| !element.is_trivia())
-        .take_while(|element| element.kind() != APOSTROPHE)
-        .map(|element| match element {
-            SyntaxElement::Token(token) => token.text().to_owned(),
-            SyntaxElement::Node(inner) => inner.text().to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    match cx.scope.lookup(type_text.trim()) {
-        Some(Value::Type(ty)) => Some(Dimensions::of_type(&ty)),
-        _ => None,
-    }
-}
-
-/// The string a value holds, through the first elements of its arrays.
-fn string_leaf(value: &Value) -> Option<&Value> {
-    match value {
-        Value::Str(_) => Some(value),
-        Value::Array { elements, .. } => elements.first().and_then(string_leaf),
-        _ => None,
-    }
-}
-
-/// The declared dimensions of a name the expression stands for through its
-/// parentheses, less the unpacked dimensions its selects consume; `None`
-/// when it is not such a name or a select reaches into a packed part.
-fn declared_dimensions(cx: &mut impl Constants, node: &SyntaxNode) -> Option<Dimensions> {
-    let node = unwrapped(node);
-    if node.kind() != PATH_EXPR {
-        return None;
-    }
-    let mut names = node.child_nodes(PATH_NAME);
-    if names.next().is_none() || names.next().is_some() {
-        return None;
-    }
-    let selects = node.child_nodes(SELECT).count();
-    let constant = cx.name(&node, node.child_node(SELECT).as_ref())?;
-    if selects == 0 {
-        return Some(constant.dimensions);
-    }
-    let mut dimensions = constant.dimensions;
-    if !matches!(constant.value, Value::Array { .. }) || selects > dimensions.unpacked {
-        return None;
-    }
-    dimensions.ranges.drain(..selects);
-    dimensions.unpacked -= selects;
-    Some(dimensions)
 }
