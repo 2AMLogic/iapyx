@@ -139,13 +139,11 @@ impl<'s> Parser<'s> {
     }
 
     /// The scoped name of a class type, including parameter values on
-    /// qualifying segments: `pkg::C`, `outer#(T)::inner`.
+    /// qualifying segments: `pkg::C`, `outer#(T)::inner`, `$unit::C`.
     pub(super) fn class_type_name(&mut self) {
         let path = self.start(PATH_EXPR);
+        self.scope_name();
         loop {
-            let part = self.start(PATH_NAME);
-            self.name();
-            self.complete(part);
             if self.at(HASH)
                 && self.nth(1) == LPAREN
                 && self.nth(self.after_balanced_parens(1)) == COLON2
@@ -155,6 +153,9 @@ impl<'s> Parser<'s> {
             if !self.eat(COLON2) {
                 break;
             }
+            let part = self.start(PATH_NAME);
+            self.name();
+            self.complete(part);
         }
         self.complete(path);
     }
@@ -221,8 +222,13 @@ impl<'s> Parser<'s> {
     /// `virtual interface bus vif;` or `virtual bus.rd vif;` (§25.9), and is
     /// not the qualifier of a method or a class.
     fn at_virtual_interface_type(&self) -> bool {
+        // Let the interface-name parser diagnose a system identifier here.
+        // Consuming `virtual` as a qualifier would accept `$unit::bus vif`.
         self.at(KW_virtual)
-            && (self.nth(1) == KW_interface || matches!(self.nth(1), IDENT | ESCAPED_IDENT))
+            && matches!(
+                self.nth(1),
+                KW_interface | IDENT | ESCAPED_IDENT | SYSTEM_IDENT
+            )
     }
 
     /// A method (§A.1.2 `class_method`, §8.24): a function or a task with
@@ -263,7 +269,8 @@ impl<'s> Parser<'s> {
             self.bump();
         }
         self.expect(KW_constraint);
-        let scoped = self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2;
+        let scoped =
+            (self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope()) && self.nth(1) == COLON2;
         if scoped {
             if prototype {
                 self.error("expected an unqualified constraint prototype name");
@@ -1023,7 +1030,7 @@ impl<'s> Parser<'s> {
         // `int'(x)` or a scoped value without a declarator opens the body.
         while match self.kind() {
             KW_var => true,
-            IDENT | ESCAPED_IDENT => self.sv_at_declaration(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_declaration(),
             _ => self.sv_at_data_type() && self.nth(1) != APOSTROPHE,
         } {
             let item = self.start(BLOCK_ITEM);
@@ -2102,7 +2109,9 @@ impl<'s> Parser<'s> {
             KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
             KW_virtual => self.sv_data_declaration(VAR_DECL),
             kind if kind.is_data_type_keyword() => self.var_decl(),
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
+                self.sv_typed_decl()
+            }
             IDENT | ESCAPED_IDENT if self.at_checker_instantiation() => {
                 self.checker_instantiation()
             }

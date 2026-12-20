@@ -470,6 +470,8 @@ impl<'s> Parser<'s> {
             {
                 true
             }
+            // A declaration whose type is named in `$unit`, `$unit::T x;`.
+            SYSTEM_IDENT if self.sv_at_declaration() => true,
             kind => {
                 kind.is_port_direction()
                     || kind.is_net_type()
@@ -2135,12 +2137,16 @@ impl<'s> Parser<'s> {
 
     /// The name of a function or a task: a name, in IEEE 1800 the `new` of
     /// a constructor or a name in the scope of its class, `C::m` (§8.7,
-    /// §8.24).
+    /// §8.24), the class named through `$unit` or its package.
     fn method_name(&mut self) {
-        if self.is_sv() && self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2 {
+        if self.is_sv()
+            && (self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope())
+            && self.nth(1) == COLON2
+        {
             let name = self.start(NAME);
             let path = self.start(PATH_EXPR);
-            loop {
+            self.scope_name();
+            while self.eat(COLON2) {
                 let part = self.start(PATH_NAME);
                 if self.at(KW_new) {
                     // `C::new`, the constructor declared outside its class.
@@ -2149,9 +2155,6 @@ impl<'s> Parser<'s> {
                     self.name();
                 }
                 self.complete(part);
-                if !self.eat(COLON2) {
-                    break;
-                }
             }
             self.complete(path);
             self.complete(name);
