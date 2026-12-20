@@ -185,6 +185,9 @@ pub(crate) struct Elaborator<'a> {
     /// What a net or variable declaration of a body says about a port, by
     /// instance and name.
     port_data: HashMap<(InstanceId, String), decl::View>,
+    /// ANSI `direction .name(expr)` slots participate in connections only.
+    /// Their declaration locations identify them across instances.
+    explicit_ansi_ports: std::collections::HashSet<Loc>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
@@ -234,6 +237,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         units: Vec::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
+        explicit_ansi_ports: Default::default(),
         blocks: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
@@ -759,6 +763,7 @@ impl Elaborator<'_> {
                         // instance connects it without another report.
                         let loc = self.loc(&node);
                         let name = decl.syntax().child_text(NAME).unwrap_or_default();
+                        self.explicit_ansi_ports.insert(loc);
                         self.unsupported(
                             Section::Ports,
                             loc,
@@ -868,12 +873,19 @@ impl Elaborator<'_> {
                 let Some(name) = item.name() else {
                     continue;
                 };
-                if let Some(port) = ports.iter_mut().find(|port| port.name == name) {
+                if let Some(port) = ports
+                    .iter_mut()
+                    .find(|port| port.name == name && self.port_names_local_object(port))
+                {
                     port.direction = Some(found);
                 }
             }
         }
         ports
+    }
+
+    fn port_names_local_object(&self, port: &Port) -> bool {
+        !port.name.is_empty() && !self.explicit_ansi_ports.contains(&port.loc)
     }
 
     /// The parameters a module header's `#( ... )` lists, in order.
@@ -1997,7 +2009,7 @@ fn interface_port(decl: &ast::PortDecl) -> bool {
 /// A port of an ANSI-style header written `direction . name ( [expr] )`,
 /// which names the port apart from the object it binds (IEEE 1800
 /// §23.2.2.1/2). The dot follows the direction keyword directly.
-pub(crate) fn explicit_port(decl: &ast::PortDecl) -> bool {
+fn explicit_port(decl: &ast::PortDecl) -> bool {
     decl.direction().is_some()
         && decl
             .syntax()

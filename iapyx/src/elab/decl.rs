@@ -16,8 +16,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::{eval, param, Value};
 use super::{
-    direction_of, element_of, explicit_port, interface_port, net_type, Ctx, DefId, Elaborator,
-    LexicalDeclaration,
+    direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator, LexicalDeclaration,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
@@ -139,13 +138,8 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
-            // `direction .name(expr)` declares no object here: it names the
-            // port apart from the object it binds, and `header_ports` reports
-            // it (IEEE 1800 §23.2.2.1/2). A port after it inherits the
-            // direction all the same.
-            if explicit_port(&decl) {
-                continue;
-            }
+            // An explicit .name(expr) has no declarator here, but starts a
+            // fresh declaration for any bare port that follows it.
             let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
@@ -371,7 +365,7 @@ impl Elaborator<'_> {
             };
             let loc = self.name_loc(item.syntax());
             let key = (ctx.instance, name.to_owned());
-            if !self.is_port(def, name) {
+            if !self.has_local_port(def, name) {
                 self.error(
                     Code::Port,
                     loc,
@@ -399,7 +393,7 @@ impl Elaborator<'_> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
             let name = port.name.as_str();
-            if name.is_empty() {
+            if !self.port_names_local_object(port) {
                 continue;
             }
             if let Some(id) = self.lookup(ctx, name) {
@@ -454,7 +448,8 @@ impl Elaborator<'_> {
         kind: ObjKind,
         view: View,
     ) {
-        if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
+        if def.is_some_and(|def| self.has_local_port(def, name)) && self.lookup(ctx, name).is_none()
+        {
             self.port_data.insert((ctx.instance, name.to_owned()), view);
         } else {
             self.declare(Object {
@@ -764,12 +759,12 @@ impl Elaborator<'_> {
         View { ty, ..view.clone() }
     }
 
-    fn is_port(&self, def: DefId, name: &str) -> bool {
+    fn has_local_port(&self, def: DefId, name: &str) -> bool {
         self.design()
             .def(def)
             .ports
             .iter()
-            .any(|port| port.name == name)
+            .any(|port| port.name == name && self.port_names_local_object(port))
     }
 
     /// Reads the tokens of a declaration before its names.

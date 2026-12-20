@@ -429,7 +429,7 @@ impl Elaborator<'_> {
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ref_ports(&mut self, ctx: Ctx, ports: &[Port]) {
         for (index, port) in ports.iter().enumerate() {
-            if port.direction != Some(Direction::Ref) {
+            if port.direction != Some(Direction::Ref) || !self.port_names_local_object(port) {
                 continue;
             }
             let instance = self.design().instance(ctx.instance);
