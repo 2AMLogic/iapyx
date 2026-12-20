@@ -3892,14 +3892,16 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical identifier with selects, or a call of it, whose first
-    /// segment is a system identifier when `system` is set. An attribute
+    /// segment is a system identifier when `system_ident` is set. An attribute
     /// instance before the argument list is read when `attribute` is set.
     /// In IEEE 1800 a member, a method call or a select may follow the
     /// argument list of the call; `call_suffixes` reads them.
-    fn path_from(&mut self, system: bool, attribute: bool) {
+    fn path_from(&mut self, system_ident: bool, attribute: bool) {
+        // `$unit::` qualifies an ordinary name, so its call takes ordinary arguments.
+        let system_call = system_ident && !self.at_unit_scope();
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
-        self.path_segments(system);
+        self.path_segments(system_ident);
         self.complete(mark);
         if attribute {
             self.attributes_before_args();
@@ -3907,7 +3909,7 @@ impl<'s> Parser<'s> {
         let mut called = false;
         let mut closed = true;
         if self.at_paren_expr() {
-            closed = self.call_args(system);
+            closed = self.call_args(system_call);
             called = true;
         }
         if self.is_sv() && self.call_with_clause() {

@@ -1511,7 +1511,7 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
         "    $unit::x <= 2;\n",
         "    $unit::x[3] = 1;\n",
         "    $unit::x = $unit::x + 1;\n",
-        "    $unit::t();\n",
+        "    $unit::t(3);\n",
         "    $display(\"x\", $unit::x);\n",
         "    $finish;\n",
         "    $stop;\n",
@@ -1627,7 +1627,7 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
     assert_eq!(
         calls,
         [
-            ("$unit::t".to_string(), vec![]),
+            ("$unit::t".to_string(), vec!["3".to_string()]),
             (
                 "$display".to_string(),
                 vec!["\"x\"".to_string(), "$unit::x".to_string()],
@@ -1674,6 +1674,17 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
         let parsed = round_trip(&source);
         assert!(parsed.render("test.sv").contains(found), "{statement}");
     }
+}
+
+#[test]
+fn a_unit_scoped_task_rejects_a_parameterized_type_as_an_argument() {
+    let parsed = round_trip(concat!(
+        "class C #(type T = int); endclass\n",
+        "task automatic t(input int value); endtask\n",
+        "module top; initial $unit::t(C#(int)); endmodule\n",
+    ));
+    let diagnostic = parsed.render("test.sv");
+    assert!(diagnostic.contains("found `#`"), "{diagnostic}");
 }
 
 #[test]
