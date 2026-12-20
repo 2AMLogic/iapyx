@@ -13313,6 +13313,215 @@ fn clog2_reads_a_real_operand() {
     }
 }
 
+/// An `x` or a `z` bit of an integral argument reads 0 where a mathematical
+/// function or a conversion makes the value a real (IEEE 1364-2005 §4.8.2,
+/// §17.11, §17.4; IEEE 1800-2017 §20.8, §20.4): the standard rounds the
+/// integral value to a real and names no value for an unknown bit. Icarus
+/// Verilog 13.0 and Verilator 5.054 print `$ln(8'hx1)` as 0, `$ln(X)` for
+/// `localparam X = 4'bx010` as 0.693147, `$itor(8'hx1)` as 1 and `$itor(X)`
+/// as 2; Verilator 5.054 prints the bits of 2.0 for `$realtobits(X)`, where
+/// Icarus Verilog 13.0 refuses to evaluate it. The same conversion is read
+/// by a real operator and by a cast to `real` (IEEE 1800-2017 §6.24.1),
+/// which print 1.5 for `8'hx1 + 0.5` and 2 for `real'(X)`. Measured with
+/// `tools/oracle` on 2026-12-19; `docs/elaboration-coverage.md` records the
+/// one disagreement.
+#[test]
+fn mathematical_functions_and_conversions_read_an_unknown_bit_as_zero() {
+    let scope = scope_of_sv("localparam X = 4'bx010;");
+    for (call, expected) in [
+        ("$ln(8'hx1)", 0.0),
+        ("$ln(X)", 2f64.ln()),
+        ("$itor(8'hx1)", 1.0),
+        ("$itor(X)", 2.0),
+        ("$pow(X, 3)", 8.0),
+        ("8'hx1 + 0.5", 1.5),
+        ("real'(X)", 2.0),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value, Some(Value::Real(expected)), "{call}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    let value = eval_sv_diags(&scope, "$realtobits(X)", &mut diagnostics);
+    assert!(
+        diagnostics.messages().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        value,
+        Some(Value::int(2.0f64.to_bits() as i128, 64, Sign::Unsigned))
+    );
+}
+
+/// A string parameter is no number (IEEE 1800-2017 §20.4, §20.8 take a
+/// numeric argument, and §6.16 a string is not an integral value): each
+/// mathematical function and each conversion reports the argument and gives
+/// no value. Verilator 5.054 refuses each with an internal error; Icarus
+/// Verilog 13.0 reads the bytes of the string for `$ln`, `$itor` and
+/// `$rtoi` and refuses the two conversions of the bits, which
+/// `docs/elaboration-coverage.md` records. A string literal stands for the
+/// unsigned constant of its bytes (IEEE 1364-2005 §2.6.1), which both
+/// references read.
+#[test]
+fn a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("localparam string S = \"abc\";");
+    for (call, need) in [
+        ("$ln(S)", "needs an integral or a real argument"),
+        ("$itor(S)", "needs an integral argument"),
+        ("$rtoi(S)", "needs an integral or a real argument"),
+        ("$realtobits(S)", "needs an integral or a real argument"),
+        ("$bitstoreal(S)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a string")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "$ln(\"abc\")"),
+        Value::Real(6382179f64.ln())
+    );
+    assert_eq!(eval_sv(&scope, "$itor(\"abc\")"), Value::Real(6382179.0));
+}
+
+/// `$itor` takes an integer (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4): a
+/// real argument is an error at the argument, and the call gives no value
+/// in a value read and in a type read alike. Icarus Verilog 13.0 rounds the
+/// argument to the nearest integer, 3 for `$itor(R)` with `localparam real
+/// R = 2.5`, and Verilator 5.054 stops with an internal error; the standard
+/// is followed, and `docs/elaboration-coverage.md` records the
+/// disagreement. `$rtoi` and `$realtobits` take the real.
+#[test]
+fn itor_takes_an_integer_and_reports_a_real_argument() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for call in ["$itor(R)", "$itor(2.5)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["`$itor` needs an integral argument, and this is a real"],
+            "{call}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$rtoi(R)").to_i128(), Some(2));
+    assert_eq!(
+        eval_sv(&scope, "$realtobits(R)").to_u128(),
+        Some(2.5f64.to_bits() as u128)
+    );
+    assert_eq!(eval_sv(&scope, "$itor(3)"), Value::Real(3.0));
+}
+
+/// A type parameter is a type, not a value (IEEE 1800-2017 §6.20.3), and a
+/// data type written as an argument is one too: each mathematical function
+/// and each conversion reports the argument and gives no value, where a
+/// value is asked for and where only the type is. Both references refuse
+/// it, Icarus Verilog 13.0 with `Type names are not valid expressions here`
+/// and Verilator 5.054 with `Data type used where a non-data type is
+/// expected`.
+#[test]
+fn a_type_is_no_argument_of_a_mathematical_function_or_a_conversion() {
+    let scope = scope_of_sv("parameter type T = logic [3:0];");
+    for (call, need) in [
+        ("$ln(T)", "needs an integral or a real argument"),
+        ("$itor(T)", "needs an integral argument"),
+        ("$rtoi(T)", "needs an integral or a real argument"),
+        ("$realtobits(T)", "needs an integral or a real argument"),
+        ("$bitstoreal(T)", "needs an integral argument"),
+        ("$ln(int)", "needs an integral or a real argument"),
+        ("$itor(int)", "needs an integral argument"),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let expected = [format!("`{function}` {need}, and this is a type")];
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), expected, "{call}");
+    }
+}
+
+/// A mathematical function and a conversion take positional arguments and
+/// a bare identifier (IEEE 1800-2017 Annex A.8.2): a named argument is an
+/// error at the argument, an omitted argument, a trailing comma and another
+/// count at the call, and the call gives no value. Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse each, the first with `The system function $ln has
+/// no argument called x`.
+#[test]
+fn a_mathematical_function_and_a_conversion_refuse_a_malformed_call() {
+    let scope = scope_of_sv("localparam real R = 2.5;");
+    for (call, message) in [
+        ("$ln(.x(1.0))", "`$ln` takes no named argument"),
+        ("$itor(.x(1))", "`$itor` takes no named argument"),
+        ("$rtoi(.r(R))", "`$rtoi` takes no named argument"),
+        ("$ln(1,)", "`$ln` takes one argument"),
+        ("$ln(,)", "`$ln` takes one argument"),
+        ("$ln()", "`$ln` takes one argument"),
+        ("$ln(1, 2)", "`$ln` takes one argument"),
+        ("$pow(2)", "`$pow` takes two arguments"),
+        ("$pow(2, 3, 4)", "`$pow` takes two arguments"),
+        ("$pow(2,)", "`$pow` takes two arguments"),
+        ("$itor(1, 2)", "`$itor` takes one argument"),
+        ("$ln(1.0) with (1)", "`$ln` does not accept a `with` clause"),
+        (
+            "$ln.extra(1.0)",
+            "`$ln` requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert_eq!(diagnostics.messages(), [message], "{call}");
+    }
+    // The parser rejects the reserved method name after a dot (#547).
+    let parsed = Language::SystemVerilog.parse("module m; localparam X = $ln.with(1.0); endmodule");
+    assert!(!parsed.is_ok(), "{}", parsed.render("expr.sv"));
+}
+
 /// A constant function returns from inside a loop, runs the `else` of an
 /// `if` whose condition is unknown, reads only the branch of `?:` that the
 /// condition selects, and reads its free names where it was declared.
@@ -15649,10 +15858,8 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
 /// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
 /// write at the index just past a queue's last element appends, and one past
-/// a dynamic array's is dropped (§7.10.2, §7.5.1). A `foreach` over an empty
-/// array still checks its header, a pop that is an operand of a larger
-/// expression is unsupported, and an aggregate of a dynamic size counts
-/// what it stores against the width limit.
+/// a dynamic array's is dropped (§7.10.2, §7.5.1). An aggregate of a dynamic
+/// size counts what it stores against the width limit.
 #[test]
 fn queues_append_and_keep_their_bound_in_constant_functions() {
     let scope = scope_of_sv(
@@ -15683,39 +15890,31 @@ fn queues_append_and_keep_their_bound_in_constant_functions() {
 }
 
 #[test]
-fn empty_foreach_checks_its_header_and_queue_methods_are_unsupported_in_expressions() {
-    for (body, needle, unsupported) in [
-        (
-            "int d[]; foreach (d[i, j, k]) return 1; return 0;",
-            "loop variables",
-            false,
-        ),
-        ("int q[$]; return q.pop_front() + 1;", "pop_front", true),
-    ] {
-        let source = format!(
-            "module m; function automatic int f(); {body} endfunction \
-             localparam int R = f(); endmodule"
-        );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        let reported = if unsupported {
-            diagnostics.unsupported_constructs().len() == 1 && diagnostics.errors().is_empty()
-        } else {
-            diagnostics.errors().len() == 1
-        };
-        assert!(reported, "{body}: {:?}", diagnostics.messages());
-        assert!(
-            diagnostics.messages().iter().any(|m| m.contains(needle)),
-            "{body}: {:?}",
-            diagnostics.messages()
-        );
-        assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
+fn an_empty_foreach_checks_its_header() {
+    let body = "int d[]; foreach (d[i, j, k]) return 1; return 0;";
+    let needle = "loop variables";
+    let source = format!(
+        "module m; function automatic int f(); {body} endfunction \
+         localparam int R = f(); endmodule"
+    );
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
     }
+    assert!(
+        diagnostics.errors().len() == 1,
+        "{body}: {:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.messages().iter().any(|m| m.contains(needle)),
+        "{body}: {:?}",
+        diagnostics.messages()
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
 }
 
 /// An aggregate of a dynamic size counts the bits it stores against the
@@ -16370,9 +16569,17 @@ fn type_query_operand_and_unevaluable_argument_of_array_methods() {
         ),
         (Some(32), 0)
     );
+    // A pop as an operand of a larger expression gives an argument its value.
+    assert_eq!(
+        value(
+            "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
+             endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+             return q.size(); endfunction localparam int R = f(); endmodule",
+        ),
+        (Some(1), 0)
+    );
     let (r, errors) = value(
-        "module m; function automatic int idx(); int t[$] = '{0}; return t.pop_back() + 0; \
-         endfunction function automatic int f(); int q[$] = '{4, 7}; q.delete(idx()); \
+        "module m; int w; function automatic int f(); int q[$] = '{4, 7}; q.delete(w); \
          return q.size(); endfunction localparam int R = f(); endmodule",
     );
     assert_eq!(r, None);
@@ -16459,20 +16666,16 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
     assert!(scope.get("R").and_then(Binding::value).is_some());
 }
 
+/// What is not read of a method that writes an array is reported where it
+/// is written: a method that gives no value where a value is read, a wrong
+/// number of arguments and an argument of another type, a method of the
+/// other kind of array, a call without parentheses, and the methods of an
+/// associative array and the other methods of a queue, which stay
+/// unsupported. A pop as an operand of a larger expression is read
+/// (`a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`).
 #[test]
 fn methods_that_write_an_array_report_what_is_not_read() {
     for (body, message, unsupported) in [
-        (
-            "int x; x = q.pop_front() + 1;",
-            "the `pop_front` method of a queue as an operand of a larger expression in a \
-             constant function is not supported yet",
-            true,
-        ),
-        (
-            "int x; x = 2 * q.pop_back();",
-            "the `pop_back` method of a queue as an operand of a larger expression",
-            true,
-        ),
         (
             "int x; x = q.push_back(1);",
             "the `push_back` method of a queue gives no value: it writes the array it is \
@@ -16557,8 +16760,9 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             true,
         ),
         (
-            "int x; x = d[q.pop_front()];",
-            "the `pop_front` method of a queue as an operand of a larger expression",
+            "int x; x = qq[qq.size()].pop_back() + 1;",
+            "a method that writes an array through a select that appends an element to a \
+             queue in a constant function is not supported yet",
             true,
         ),
         (
@@ -16609,8 +16813,10 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         .find(|method| body.contains(&format!(".{method}")))
         .copied()
         .unwrap_or("");
-        if body.starts_with("qq[") {
-            assert_eq!(construct, "qq[qq.size()].push_back", "{body}");
+        // A method through a select that appends is reported at its callee.
+        if let Some(at) = source.find("qq[qq.size()].") {
+            let construct = &source[at..at + "qq[qq.size()].".len() + method.len()];
+            assert_eq!(&parse.source()[start..end], construct, "{body}");
         } else if !method.is_empty() && !at_call {
             assert_eq!(construct, method, "{body}: the range is `{construct}`");
         }
@@ -16649,6 +16855,165 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     let (start, end) = unsupported.range.as_usize();
     assert_eq!(&parse.source()[start..end], "pop_front");
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// `pop_front` and `pop_back` written as an operand of a larger expression
+/// in a constant function give the element they remove, in its type, and
+/// the queue loses it where the call is written: before the operands after
+/// it are read and before the element of the same queue they select is
+/// (IEEE 1800-2017 §7.10.2). The queue is a local, an argument, a member of
+/// a struct, an element of an array and a queue inside a queue; the pop is
+/// an operand of an arithmetic operator, of a comparison and of a
+/// concatenation, an argument of a call, an index, the value of a taken
+/// branch of a conditional and of a condition, and it is read in the
+/// initializer of a local, in an assignment and in a `return`. A queue
+/// that holds none gives the default value of the element type, `x` for a
+/// four-state one, where Verilator 5.054 reads 0.
+#[test]
+fn a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written() {
+    let scope = scope_of_sv(common::POP_OPERANDS);
+    for (text, expected) in [
+        ("sum()", 410007),
+        ("product()", 1410003),
+        ("return_sum()", 10),
+        ("both_ends()", 1610003),
+        ("with_size()", 922037),
+        ("then_element()", 3720079),
+        ("compared()", 11),
+        ("empty()", 0),
+        ("empty_four_state()", 1),
+        ("narrowed()", 43),
+        ("condition()", 2),
+        ("taken_branch()", 920037),
+        ("untaken_branch()", 30379),
+        ("as_argument()", 1820037),
+        ("through_argument()", 3102),
+        ("as_index()", 65),
+        ("in_loop()", 1234),
+        ("member()", 810003),
+        ("element()", 39170),
+        ("queue_of_queues()", 7213),
+        ("string_element()", 30),
+        ("bits_operand()", 1795),
+        ("into_stale_slot()", 30124),
+        ("into_stale_compound()", 30127),
+        ("compound_destination()", 1620012),
+        ("or_skips_the_pop()", 12),
+        ("and_skips_the_pop()", 2),
+        ("or_reads_the_pop()", 11),
+        ("and_reads_the_pop()", 11),
+        ("index_of_the_same_queue()", 72),
+        ("index_of_member_queue()", 72),
+        ("index_of_inner_queue()", 72),
+        ("pop_in_both_indices()", 172),
+        ("last_inner_queue()", 11),
+        ("slice_after_pop()", 172),
+        ("const_queue_in_a_query()", 241),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+}
+
+/// A string width query reads the selected queue element, preserving the
+/// const aggregate that contains it.
+#[test]
+fn bits_of_a_pop_from_a_const_aggregate() {
+    let scope = scope_of_sv(
+        r#"function automatic int const_inner_queue_in_a_query();
+          const string a[2][$] = '{'{"a"}, '{"xyz", "longer"}};
+          int n = $bits(a[1].pop_front());
+          return n * 10 + a[1].size();
+        endfunction
+        function automatic int const_member_queue_in_a_query();
+          typedef struct { string q[$]; } strings_t;
+          const strings_t s = '{q: '{"a", "xyz"}};
+          int n = $bits(s.q.pop_back());
+          return n * 10 + s.q.size();
+        endfunction"#,
+    );
+    for text in [
+        "const_inner_queue_in_a_query()",
+        "const_member_queue_in_a_query()",
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(242), "{text}");
+    }
+}
+
+/// A pop as an operand of a larger expression is typed where no value is
+/// read: in an untaken call and in the initializer of a variable, without
+/// the diagnostic it had where it was not read. A `const` queue is not
+/// popped, and a pop through a select that appends an element to a queue
+/// is reported at the callee, as the other methods that write are.
+#[test]
+fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        ("int R = f();", "R", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int q[$] = '{{3, 7}}; \
+             return q.pop_back() + 1; endfunction {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    for (locals, statement, target) in [
+        (
+            "const int q[$] = '{1}; int x;",
+            "x = q.pop_front() + 1;",
+            "q.pop_front",
+        ),
+        (
+            "const int q[$] = '{1};",
+            "int x = 2 * q.pop_back();",
+            "q.pop_back",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {statement} return x; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error
+                .message
+                .contains("cannot assign to const variable `q`"),
+            "{source}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target, "{source}: {error:?}");
+    }
 }
 
 /// An element a method adds to a dynamic array or a queue counts against

@@ -42,9 +42,8 @@
 //! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
 //! refuses and Verilator reads as 0, and which elaboration refuses at the
 //! argument. A twelfth pins `$rtoi` of a real beyond 32 bits, which Icarus
-//! Verilog reads as the low 32 bits and Verilator as -2147483648, and
-//! `$itor` of a real argument, which Icarus Verilog rounds to an integer and
-//! Verilator cannot read. A thirteenth pins a byte at or above 0x80 read
+//! Verilog reads as the low 32 bits and Verilator as -2147483648. A
+//! thirteenth pins a byte at or above 0x80 read
 //! from a string through an index in a parameter initializer, which Verilator
 //! reads unsigned and elaboration reads as the signed `byte` the standard
 //! gives; Icarus Verilog refuses the string parameter. A fourteenth pins a
@@ -57,7 +56,12 @@
 //! refuses it at the name. A sixteenth pins where they disagree on one: a
 //! range bound and a generate condition, which Icarus Verilog 13.0 refuses
 //! and Verilator 5.054 reads, and a call through a hierarchy, the other way
-//! round; elaboration refuses each. A seventeenth pins the methods of a
+//! round; elaboration refuses each. A seventeenth pins a `string` parameter
+//! and a real given to the mathematical functions and the conversions: Icarus
+//! Verilog reads the bytes of the string and rounds the real, Verilator
+//! stops with an internal error, and elaboration reports each at the
+//! argument, as the standard reads it.
+//! An eighteenth pins the methods of a
 //! string that `len` leaves in a parameter initializer: Verilator reads
 //! each as the standard gives it, Icarus Verilog 13.0 refuses the program,
 //! and elaboration reads them as Verilator does.
@@ -1499,6 +1503,10 @@ const REJECTED: &[&str] = &[
     "module top; localparam real R = 1.5; localparam X = $unsigned(R); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(A, A); endmodule\n",
     "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(.x(A)); endmodule\n",
+    "module top; localparam real A = $ln(.x(1.0)), B = $itor(.x(1)); endmodule\n",
+    "module top; parameter type T = logic [3:0]; localparam real A = $itor(T); endmodule\n",
+    "module top; localparam string S = \"abc\"; localparam [63:0] B = $realtobits(S); endmodule\n",
+    "module top; localparam string S = \"abc\"; localparam real D = $bitstoreal(S); endmodule\n",
     "module top; localparam type T = int; localparam X = 4'(T); endmodule\n",
     "module top; localparam int A[3] = '{1, 2}; endmodule\n",
     "module top; localparam int A[2] = '{0: 1}; endmodule\n",
@@ -3459,26 +3467,86 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
 /// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`
 /// (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4). Of a real beyond them
 /// Icarus Verilog 13.0 keeps the low 32 bits, as elaboration does, and
-/// Verilator 5.054 gives -2147483648. `$itor` of a real argument rounds it
-/// to the nearest integer first (IEEE 1364-2005 §4.8.2) in Icarus Verilog
-/// 13.0, and elaboration reads it so; Verilator 5.054 stops with an
-/// internal error. These are the disagreements `elaboration-coverage.md`
-/// records.
+/// Verilator 5.054 gives -2147483648. This is the disagreement
+/// `elaboration-coverage.md` records.
 #[test]
 fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "rtoi-wide");
-    let cases: [(&str, &str, &str, &str); 2] = [
+    let cases: [(&str, &str, &str, &str); 1] = [(
+        concat!(
+            "module top;\n",
+            "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
+            "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+            "endmodule\n",
+        ),
+        "top T=1410065408 U=2065039360 V=0",
+        "top T=1410065408 U=2065039360 V=0",
+        "top T=-2147483648 U=-2147483648 V=-2147483648",
+    )];
+    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
+        assert_eq!(
+            ours(program, Language::SystemVerilog, false).unwrap(),
+            [*ours_expected],
+            "case {index}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference prints, so that a moved pin which changes
+            // either reading makes the record be written again.
+            let ran = match *simulator {
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
+            };
+            let printed = match ran {
+                Ok(output) => lines(&output).join("\n"),
+                Err(error) => error,
+            };
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            assert!(
+                printed.contains(expected),
+                "{simulator} {version} reads case {index} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+}
+
+/// A string parameter is no number, so it is no argument of a mathematical
+/// function or of a conversion (IEEE 1800-2017 §20.4, §20.8; §6.16), and
+/// `$itor` takes an integer (IEEE 1364-2005 §17.4): elaboration reports
+/// each at the argument and the parameter takes no value. Verilator 5.054
+/// stops with an internal error for each, which says nothing of the
+/// language. Icarus Verilog 13.0 reads the bytes of the string for `$ln`,
+/// `$itor` and `$rtoi`, and rounds the real `$itor` takes, where the
+/// standard is followed; `docs/elaboration-coverage.md` records each
+/// disagreement. Measured on 2026-12-19.
+#[test]
+fn a_string_parameter_and_a_real_are_refused_as_the_number_functions_take_a_number() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "number-functions");
+    let cases: [(&str, &[&str], &str, &str); 2] = [
         (
             concat!(
                 "module top;\n",
-                "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
-                "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+                "  localparam string S = \"abc\";\n",
+                "  localparam real A = $ln(S), B = $itor(S);\n",
+                "  localparam integer C = $rtoi(S);\n",
+                "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
                 "endmodule\n",
             ),
-            "top T=1410065408 U=2065039360 V=0",
-            "top T=1410065408 U=2065039360 V=0",
-            "top T=-2147483648 U=-2147483648 V=-2147483648",
+            &[
+                "`$ln` needs an integral or a real argument, and this is a string",
+                "`$itor` needs an integral argument, and this is a string",
+                "`$rtoi` needs an integral or a real argument, and this is a string",
+            ],
+            "top A=16 B=6382179 C=6382179",
+            "Number operation called with non-logic (double or string) argument",
         ),
         (
             concat!(
@@ -3488,16 +3556,36 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
                 "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
                 "endmodule\n",
             ),
-            "top A=3 B=2 C=-3",
+            &[
+                "`$itor` needs an integral argument, and this is a real",
+                "`$itor` needs an integral argument, and this is a real",
+                "`$itor` needs an integral argument, and this is a real",
+            ],
             "top A=3 B=2 C=-3",
             "Number operation called with non-logic (double or string) argument",
         ),
     ];
-    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
-        assert_eq!(
-            ours(program, Language::SystemVerilog, false).unwrap(),
-            [*ours_expected],
-            "case {index}"
+    for (index, (program, reports, icarus, verilator)) in cases.iter().enumerate() {
+        // Each parameter reports its own argument, once.
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "case {index}: {}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let errors: Vec<_> = elaborated
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        let messages: Vec<&str> = errors
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(messages, *reports, "case {index}: {}", elaborated.render());
+        assert!(
+            errors
+                .iter()
+                .all(|diagnostic| diagnostic.code == Code::Parameter),
+            "case {index}: {}",
+            elaborated.render()
         );
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
