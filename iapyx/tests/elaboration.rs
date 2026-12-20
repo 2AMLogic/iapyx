@@ -9608,6 +9608,20 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
     );
 }
 
+#[test]
+fn constant_primaries_set_the_width_of_a_parameter_cast() {
+    use iapyx::typing::{Sign, Value};
+
+    for (expression, width) in [
+        ("{2'b01, 2'b00}'(8'hAB)", 4),
+        ("{2{2'b01}}'(8'hAB)", 5),
+        (r#""\004"'(8'hAB)"#, 4),
+    ] {
+        let (value, _) = one_parameter("cast width", "", "localparam", expression);
+        assert_eq!(value, Value::int(11, width, Sign::Unsigned), "{expression}");
+    }
+}
+
 /// A size cast `N'(x)` gives the low `N` bits of `x` with the signedness
 /// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter, in
 /// a declaration range, in a generate condition, as an override and in a

@@ -224,29 +224,30 @@ impl Evaluator<'_> {
 
     /// The size of a size cast written as a constant expression (IEEE
     /// 1800-2017 §6.24.1, Annex A.8.5): the one expression before the
-    /// apostrophe, such as a literal, a function call, an expression in
-    /// parentheses or the name of a value. A name of a type
-    /// casts to the type, and a keyword or a range writes a type.
-    pub(super) fn cast_size_written(&self, cast: &ast::CastExpr) -> Option<SyntaxNode> {
+    /// apostrophe. A named type and a `type(...)` reference can also be
+    /// parsed as expressions but designate the target type directly.
+    pub(super) fn cast_size_written(&self, cast: &ast::CastExpr) -> Option<SyntaxElement> {
         let mut before = cast
             .syntax()
             .children_with_tokens()
             .filter(|element| !element.is_trivia())
             .take_while(|element| element.kind() != SyntaxKind::APOSTROPHE);
-        let SyntaxElement::Node(size) = before.next()? else {
-            return None;
-        };
+        let size = before.next()?;
         if before.next().is_some() {
             return None;
         }
-        let is_size = match size.kind() {
-            SyntaxKind::NUMBER | SyntaxKind::PAREN_EXPR | SyntaxKind::CALL => true,
-            SyntaxKind::PATH_EXPR => {
-                let path = path_of(&size);
+        let is_size = match &size {
+            SyntaxElement::Node(node) if node.kind() == SyntaxKind::TYPE_EXPR => false,
+            SyntaxElement::Node(node) if node.kind() == SyntaxKind::PATH_EXPR => {
+                let path = path_of(node);
                 let path: Vec<&str> = path.iter().map(String::as_str).collect();
-                matches!(self.scope.lookup(&path), Some(Binding::Value { .. }))
+                !matches!(self.scope.lookup_type(&path), Some(Binding::Type(_)))
             }
-            _ => false,
+            SyntaxElement::Node(node) => ast::is_expr(node),
+            SyntaxElement::Token(token) => matches!(
+                token.kind(),
+                SyntaxKind::STRING | SyntaxKind::KW_null | SyntaxKind::DOLLAR
+            ),
         };
         is_size.then_some(size)
     }
@@ -254,9 +255,9 @@ impl Evaluator<'_> {
     /// The bits a size cast casts to: its size read as a constant (IEEE
     /// 1800-2017 §6.24.1), a positive integer no wider than a value may be.
     /// `Err` is what was reported, at the size.
-    pub(super) fn cast_width(&mut self, size: &SyntaxNode) -> Result<u32, Evaluated> {
+    pub(super) fn cast_width(&mut self, size: &SyntaxElement) -> Result<u32, Evaluated> {
         const RULE: &str = "the size of a cast shall be a positive constant integer";
-        let evaluated = self.value_of_node(size, SELF, true);
+        let evaluated = self.value_of_element(size, SELF, true);
         if evaluated.ty == DataType::Error {
             return Err(Self::poison());
         }
