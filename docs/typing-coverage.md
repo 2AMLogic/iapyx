@@ -2135,14 +2135,15 @@ a compound assignment and `++` read the element first. `num`, `exists` and
 `prev`, which write their argument, `foreach`, `size` and an assignment
 pattern are reported as unsupported where they are written.
 
-The rows were measured on 2026-12-20 with Verilator 5.050, which is not the
-pinned build (the pinned 5.054 run is CI's), with `verilator --binary
+The rows were measured on 2026-12-20 with Verilator at 5.050, the build
+this host has and not the pinned one (the pinned 5.054 run is CI's), with
+`verilator --binary
 -Wno-fatal -Wno-lint -Wno-style`, each function run from an `initial` block
 there and evaluated as a constant here. Icarus Verilog 13.0 reads none of
 it: `int a[*];` is a syntax error, and `int a[string];` reports `Type names
 are not valid expressions here` and `Dimensions must be constant`.
 
-| Construct | Verilator 5.050 | This crate |
+| Construct | Verilator at 5.050 | This crate |
 |---|---|---|
 | An element written and read by key, of a local, a member of a struct and an element of an array, for integral, real, string and struct elements, with a select inside the element, by a compound assignment and `++`, in a loop and in a branch, of a string, an `int`, a `byte` and an enum index type and of the wildcard `*` | reads them at run time | the same values, in a constant function, as the 29 calls of `associative_arrays_match_verilator_at_runtime` compare |
 | `a[8'd200]`, `a[200]`, `a[3]` and `a[8'd3]` of `int a[*]`; `a[-1]` and `a[32'd4294967295]`; `a[64'd1]` and `a[1]` | one entry for each pair | one entry for each pair |
@@ -2167,7 +2168,7 @@ are not valid expressions here` and `Dimensions must be constant`.
 `tests/typing_differential.rs::associative_arrays_match_verilator_at_runtime`
 compares 29 calls with Verilator alone. The calls read no key before a
 later one asks how many entries the array holds, and write no key that is
-not known, since Verilator 5.050 parts ways with this crate on both. The
+not known, since Verilator at 5.050 parts ways with this crate on both. The
 four-state default, a key that is not known, the two signed keys of one
 wildcard array, the width limit and the errors are checked against the
 standard by the rule tests in `tests/typing_sv.rs`.
