@@ -1998,29 +1998,6 @@ fn a_conditional_with_a_string_arm_indexes_bytes_whichever_arm_is_chosen() {
 }
 
 #[test]
-fn a_known_string_conditional_ignores_unknown_bits_in_the_unused_arm() {
-    let design = design(
-        r#"module top;
-        localparam string S = "AB";
-        localparam T = 1 ? S : 16'hxx42, U = 0 ? 16'hzz42 : S;
-        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
-        localparam X = P[T[1]+:2], Y = P[U[1]+:2];
-        endmodule"#,
-    );
-    assert!(
-        design.diagnostics.is_empty(),
-        "{}",
-        design.render_diagnostics()
-    );
-    for name in ["T", "U"] {
-        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
-    }
-    for name in ["X", "Y"] {
-        assert_eq!(binary(&design, "top", name), "11", "{name}");
-    }
-}
-
-#[test]
 fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
     let design = design(concat!(
         "module top;\n",

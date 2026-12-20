@@ -492,6 +492,8 @@ pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Dimension {
     Fixed(Range),
+    /// A string value's descending packed bit range, before reading its bytes.
+    PackedString,
     /// A dynamic array or queue dimension, with its length when known.
     Dynamic(Option<usize>),
     /// An associative array's index, which has no fixed bounds.
@@ -570,6 +572,13 @@ pub(crate) fn array_query(
                 _ => ArrayQuery::Value(1),
             }
         }
+        Dimension::PackedString => {
+            return match name {
+                "right" | "low" => ArrayQuery::Value(0),
+                "increment" => ArrayQuery::Value(1),
+                _ => ArrayQuery::NotConstant,
+            };
+        }
         Dimension::Fixed(range) => range,
     };
     match name {
@@ -586,7 +595,8 @@ pub(crate) fn array_query(
 
 /// Unpacked dimensions come first, followed by the packed dimensions of the
 /// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
-fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
+/// For a string expression, its value supplies the packed range (§2.6.1 of IEEE 1364-2005).
+fn query_dimensions(mut ty: &DataType, is_expression: bool) -> (Vec<Dimension>, usize) {
     let mut dimensions = Vec::new();
     while let Some(array) = ty.array() {
         dimensions.extend(array.dims.iter().map(|dim| match dim {
@@ -597,6 +607,9 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
         ty = &array.element;
     }
     let unpacked = dimensions.len();
+    if is_expression && *ty == DataType::String {
+        dimensions.push(Dimension::PackedString);
+    }
 
     // Walk each packed dimension down to the element's own: an enum's base
     // type, or the implicit bit range of a packed struct or union.
@@ -626,12 +639,12 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
 /// bounds with the unpacked ones first, and how many are unpacked; `None`
 /// when a dimension has no fixed bounds.
 pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
-    let (dimensions, unpacked) = query_dimensions(ty);
+    let (dimensions, unpacked) = query_dimensions(ty, false);
     let ranges = dimensions
         .iter()
         .map(|dimension| match dimension {
             Dimension::Fixed(range) => Some((range.left, range.right)),
-            Dimension::Dynamic(_) | Dimension::Unbounded => None,
+            Dimension::Dynamic(_) | Dimension::Unbounded | Dimension::PackedString => None,
         })
         .collect::<Option<Vec<_>>>()?;
     Some((ranges, unpacked))
@@ -833,6 +846,19 @@ impl Evaluator<'_> {
         }
     }
 
+    /// Whether an argument holds a call of a function the scope declares, at
+    /// any depth below a system function.
+    pub(crate) fn calls_a_function(arg: &ast::Arg) -> bool {
+        std::iter::once(arg.syntax().clone())
+            .chain(arg.syntax().descendants())
+            .any(|inner| {
+                inner.kind() == SyntaxKind::CALL
+                    && ast::Call::from_syntax(inner)
+                        .callee()
+                        .is_some_and(|callee| !callee.is_system())
+            })
+    }
+
     /// The data type an argument writes, when it is a built-in type keyword:
     /// a `DATA_TYPE` node.
     fn written_type(arg: &ast::Arg) -> Option<SyntaxNode> {
@@ -849,6 +875,15 @@ impl Evaluator<'_> {
         let [arg] = args else {
             return self.error(range, "`$bits` takes one argument");
         };
+        if let Some(bits) = arg
+            .expr()
+            .and_then(|expr| self.constant_operands?.operand_bits(expr.node()?))
+        {
+            return match bits {
+                Ok(width) => int(i128::from(width)),
+                Err(diagnostic) => self.error(diagnostic.range, diagnostic.message),
+            };
+        }
         let evaluated = self.type_or_expression(arg);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
@@ -967,14 +1002,19 @@ impl Evaluator<'_> {
             // The two counts take no dimension number (IEEE 1800-2017 §20.7).
             return self.error(range, format!("`${name}` takes one argument"));
         }
+        // The queried operand supplies a declared shape even when the
+        // query is in a reached conditional arm. A standalone scope with
+        // only a value hook cannot obtain that shape by running the call.
+        let saved = std::mem::replace(&mut self.call_value_for_type, false);
         let evaluated = self.type_or_expression(arg);
+        self.call_value_for_type = saved;
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty);
         let is_type = evaluated.is_type
             || Self::written_type(arg).is_some()
             || matches!(arg.expr(), Some(ast::Expr::Node(ast::ExprKind::Type(_))));
+        let (mut dimensions, unpacked) = query_dimensions(&evaluated.ty, !is_type);
         // The restriction is on the type operand itself, even for dimension
         // counts or a query of its fixed-size element (§20.7).
         if is_type
@@ -993,7 +1033,8 @@ impl Evaluator<'_> {
         let number = match rest {
             [] => None,
             [arg] => {
-                let evaluated = self.argument(arg, SELF, want);
+                let runs = want || !Self::calls_a_function(arg);
+                let evaluated = self.argument(arg, SELF, runs);
                 if evaluated.ty == DataType::Error {
                     return Self::poison();
                 }
@@ -1003,7 +1044,7 @@ impl Evaluator<'_> {
                         "the dimension shall be a positive constant",
                     );
                 }
-                if !want && evaluated.value.is_none() {
+                if !runs && evaluated.value.is_none() {
                     // The result is int independently of which dimension
                     // is selected. In a skipped arm, do not execute a
                     // function to obtain the dimension number.
@@ -1023,7 +1064,6 @@ impl Evaluator<'_> {
                     }
                 }
             }
-
             _ => return self.error(range, format!("`${name}` takes one or two arguments")),
         };
         // A query on an expression may select a dynamic array or queue
@@ -1046,16 +1086,18 @@ impl Evaluator<'_> {
         }
         // Resolve the dimension before reading the argument. Type-determined
         // queries must not evaluate an expression that happens to be an array.
-        let runtime_length =
-            selected == 0 && matches!(dimensions.first(), Some(Dimension::Dynamic(_)));
-        if want && runtime_length && matches!(name, "size" | "right" | "high") {
-            match self.held_size(arg) {
-                Err(reported) => return reported,
-                Ok(Some(size)) => dimensions[0] = Dimension::Dynamic(Some(size)),
-                Ok(None) => {}
+        let runtime_length = matches!(
+            dimensions.get(selected),
+            Some(Dimension::Dynamic(_) | Dimension::PackedString)
+        );
+        let mut answer = array_query(name, &dimensions, unpacked, number);
+        if want && runtime_length && answer == ArrayQuery::NotConstant {
+            if let Err(reported) = self.read_dimension(arg, &mut dimensions[selected]) {
+                return reported;
             }
+            answer = array_query(name, &dimensions, unpacked, number);
         }
-        match array_query(name, &dimensions, unpacked, number) {
+        match answer {
             ArrayQuery::Value(value) => int(value),
             // A legal runtime size query has type int even without a value.
             ArrayQuery::NotConstant if !want && runtime_length => {
@@ -1091,14 +1133,14 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The number of elements the expression `arg` holds, `None` where it
-    /// has no value to read. The read is a trial: what it reports of a
-    /// variable, or of another value no constant expression may read, is
-    /// dropped with the read, and the dimension is answered as one without
-    /// bounds. Any other diagnostic, and a budget the read exhausts, is
-    /// kept, being a fault of the argument itself or a limit of the whole
-    /// evaluation.
-    fn held_size(&mut self, arg: &ast::Arg) -> Result<Option<usize>, Evaluated> {
+    /// Read the value only for a bound that depends on it. A runtime
+    /// operand leaves the length unknown. Other errors belong to the
+    /// expression itself and propagate to the query.
+    fn read_dimension(
+        &mut self,
+        arg: &ast::Arg,
+        dimension: &mut Dimension,
+    ) -> Result<(), Evaluated> {
         let saved = std::mem::take(self.diags);
         let read = self.argument(arg, SELF, true);
         let trial = std::mem::replace(self.diags, saved);
@@ -1106,10 +1148,28 @@ impl Evaluator<'_> {
             self.diags.extend(trial);
             return Err(Self::poison());
         }
-        Ok(match read.value {
-            Some(Value::Array(elements)) => Some(elements.len()),
-            _ => None,
-        })
+        let mut value = read.value.as_ref();
+        match dimension {
+            Dimension::Dynamic(size) => {
+                if let Some(Value::Array(elements)) = value {
+                    *size = Some(elements.len());
+                }
+            }
+            Dimension::PackedString => {
+                // An array of strings takes its packed range from its first
+                // element. A select already supplied the selected element.
+                while let Some(Value::Array(elements)) = value {
+                    value = elements.first();
+                }
+                if let Some(Value::Str(bytes)) = value {
+                    // The empty packed string holds one zero byte (§2.6.1).
+                    *dimension =
+                        Dimension::Fixed(Range::new(bytes.len().max(1) as i128 * 8 - 1, 0));
+                }
+            }
+            Dimension::Fixed(_) | Dimension::Unbounded => {}
+        }
+        Ok(())
     }
 
     /// Evaluate a mathematical function or numeric conversion with arguments
