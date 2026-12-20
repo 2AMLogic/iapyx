@@ -13808,9 +13808,9 @@ fn disable_of_an_escaped_block_name_round_trips() {
     );
 }
 
-/// A `vectored` or `scalared` net is declared as the net it is, its type,
-/// range and kind kept, and nothing of it is reported (IEEE 1364-2005
-/// §3.3; IEEE 1800 clause 6). A one-bit range such as `[0:0]` is a range.
+/// A `vectored` or `scalared` declaration preserves the net's type, range
+/// and access modifier (IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2).
+/// A one-bit range such as `[0:0]` satisfies the packed dimension requirement.
 #[test]
 fn vectored_and_scalared_nets_are_declared_with_their_vector_kind() {
     let found = plain(concat!(
@@ -13882,6 +13882,30 @@ fn a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword() {
     assert_eq!(names(&found, "m"), ["v", "s", "ok"]);
 }
 
+#[test]
+fn a_typed_vectored_or_scalared_net_requires_a_packed_dimension() {
+    let found = systemverilog(concat!(
+        "module top #(parameter type T = logic, parameter type Word = logic [3:0]);\n",
+        "  wire vectored logic v;\n",
+        "  wire scalared bit s;\n",
+        "  wire vectored T t;\n",
+        "  wire vectored logic [0:0] one;\n",
+        "  wire vectored Word word_net;\n",
+        "endmodule\n",
+    ));
+    let expected = [(2, "vectored"), (3, "scalared"), (4, "vectored")].map(|(line, keyword)| {
+        format!(
+            "top.sv:{line}:8: `{keyword}` needs a range: a net declared `{keyword}` has at least one \
+             packed dimension (IEEE 1364-2005 §4.2.1; IEEE 1800-2023 §6.7)"
+        )
+    });
+    assert_eq!(problems(&found, Severity::Error), expected);
+    for (name, range) in [("one", Dim::new(0, 0)), ("word_net", Dim::new(3, 0))] {
+        let net = found.design.object(object(&found, &format!("top.{name}")));
+        assert_eq!(found.design.r#type(net.ty).packed, [range]);
+    }
+}
+
 /// A select of an unpacked array of `vectored` nets reads a whole word
 /// before the packed dimension; only a select of the word is refused, once,
 /// at the first packed select.
@@ -13931,8 +13955,9 @@ fn a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused() {
     assert_eq!(selects(&found, "leaf"), [None, None, None]);
 }
 
-/// A `vectored` net has no bit or part select, and a `scalared` net and a
-/// net with no keyword have them (IEEE 1364-2005 §3.3; IEEE 1800 clause 6).
+/// iapyx chooses to reject packed selects of a `vectored` net, as permitted
+/// by IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2. Packed selects of
+/// `scalared` nets and nets with no modifier are accepted.
 /// The select is reported once at each place it is written, in a continuous
 /// assignment, a gate terminal, a port connection and a process statement,
 /// and the expression keeps it.

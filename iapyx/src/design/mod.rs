@@ -385,8 +385,8 @@ pub struct Scope {
     pub loc: Loc,
 }
 
-/// Whether a net's declaration marks it `vectored` or `scalared`
-/// (IEEE 1364-2005 §3.3; IEEE 1800 clause 6).
+/// The advisory access modifier on a net declaration
+/// (IEEE 1364-2005 §4.3.2 and IEEE 1800-2023 §6.9.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorKind {
     Scalared,
