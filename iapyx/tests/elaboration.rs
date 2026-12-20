@@ -18630,49 +18630,6 @@ fn array_queries_of_empty_strings_use_the_packed_string_width() {
     }
 }
 
-/// A relational comparison of two strings is a form both references read,
-/// and read differently: Icarus Verilog 13.0 compares the characters as
-/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives, Table
-/// 6-9 permitting two strings or a string and a string literal. The
-/// standard decides, and the operator is the typing evaluator's reading
-/// wherever elaboration reads a constant (#517): a parameter initializer
-/// and a constant function give one value, and a prefix is less.
-#[test]
-fn a_relation_of_two_strings_is_read_in_an_initializer_and_in_a_constant_function() {
-    let found = systemverilog(
-        "module top;\n  localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
-    );
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    // The comparison gives one bit; a function of `int` widens it.
-    for name in ["T", "V"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(1, 1, false)),
-            "{name}"
-        );
-    }
-    for name in ["N", "K"] {
-        assert_eq!(
-            top_parameter(&found, name),
-            Some(Const::int(1, 32, true)),
-            "{name}"
-        );
-    }
-    assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
-    // The typing layer reads each the same way.
-    let scope = typing::scope_of_sv(
-        "localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\n",
-    );
-    for name in ["T", "V", "N", "K"] {
-        assert_eq!(
-            typing::eval_sv(&scope, name).to_i128(),
-            Some(1),
-            "{name} in the typing layer"
-        );
-    }
-    assert_eq!(typing::eval_sv(&scope, "M").to_i128(), Some(0));
-}
-
 #[test]
 fn an_instance_array_written_as_a_size_elaborates_from_zero() {
     // "[size] becomes the same as [0:size-1]" (IEEE 1800-2017 §7.4.2).
@@ -21355,44 +21312,35 @@ fn a_display_probe_reads_a_concatenation_in_the_scope_of_the_call() {
     }
 }
 
-/// `inside` with a string and a `case` with a string selector are forms the
-/// references read (Icarus Verilog 13.0 reads no `inside` and aborts on the
-/// `case`). The elaborator's own evaluator has yet to read them: a
-/// parameter initializer that writes one is reported as not elaborated yet,
-/// and not as an error of the design. In a constant function, which the
-/// typing evaluator runs, each is read, as `$bits` of a string value is
-/// everywhere (IEEE 1800-2017 §20.6, §6.16): 8 for each character.
+/// `inside` with a string and a `case` with a string selector are forms
+/// Verilator 5.054 reads and Icarus Verilog 13.0 does not (it reads no
+/// `inside` and aborts on the `case`). Both are read by the typing layer's
+/// evaluator, which runs a constant function and, since #526, the
+/// initializer of a parameter too: `inside` compares its left operand with
+/// each candidate by `==` (IEEE 1800-2017 §11.4.13), a string among them,
+/// and the `case` takes the first arm that matches (§12.5).
 #[test]
-fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_constant_function() {
-    for (source, text, message) in [
+fn a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function() {
+    for (declarations, expression) in [
         (
-            "module top;\n  localparam string S = \"ab\";\n  localparam B = S inside {\"ab\", \"c\"};\nendmodule",
+            "localparam string S = \"ab\";\n  ",
             "S inside {\"ab\", \"c\"}",
-            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
         ),
-        (
-            "module top;\n  localparam B = 8'h61 inside {\"a\", 8'h62};\nendmodule",
-            "8'h61 inside {\"a\", 8'h62}",
-            "an `inside` expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
+        ("", "8'h61 inside {\"a\", 8'h62}"),
     ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render())
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-        assert_eq!(
-            diagnostic.section,
-            Some(Section::Typing),
-            "{}",
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}localparam B = {expression};\nendmodule\n"
+        ));
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "`{expression}`: {}",
             found.render()
         );
-        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert!(found.design.is_complete(), "`{expression}`");
         assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(text),
-            "{}",
-            found.render()
+            top_parameter(&found, "B"),
+            Some(Const::int(1, 1, false)),
+            "`{expression}` as a parameter"
         );
     }
 
@@ -21405,6 +21353,156 @@ fn a_string_in_bits_inside_and_case_is_unread_in_an_initializer_and_read_in_a_co
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
     assert_eq!(top_parameter(&found, "B"), Some(Const::int(1, 32, true)));
     assert_eq!(top_parameter(&found, "C"), Some(Const::int(1, 32, true)));
+}
+
+/// An `inside` expression (IEEE 1800-2017 §11.4.13) and a streaming
+/// concatenation (§11.4.14) are the typing evaluator's reading wherever
+/// elaboration reads a constant (#526): a parameter initializer, a range
+/// bound, a generate condition, a case selector, a loop limit and a defparam
+/// value. Until #526 the elaborator reported each as not elaborated yet
+/// where it stood alone, and read it only inside an operator or a constant
+/// function. Verilator 5.054 prints 0 for `parameter PROBE = P inside {1,
+/// 2}` with `P = 8`, 1 for `8 inside {1, [7:9]}`, 165 for `{>>{V}}` and 90
+/// for `{<<4{V}}` with `V = 8'hA5`; Icarus Verilog 13.0 reads no `inside`.
+#[test]
+fn inside_and_streaming_concatenation_are_read_where_a_constant_is_read() {
+    let found = systemverilog(concat!(
+        "module child; parameter Q = 0; parameter [7:0] R = 0; endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] V = 8'hA5;\n",
+        "  localparam A = 8 inside {1, [7:9]};\n",
+        "  localparam B = {<<4{V}};\n",
+        "  wire [0:(1'b1 inside {1'b1})] w;\n",
+        "  wire [{<<2{2'b11}}:0] s;\n",
+        "  generate if (V inside {8'hA5}) begin : g wire g1; end endgenerate\n",
+        "  generate case (8'hA5 inside {8'hA5}) 1: begin : t wire t1; end endcase endgenerate\n",
+        "  genvar i;\n",
+        "  generate for (i = 0; i < (8 inside {1, 8}); i += 1) begin : f wire f1; end endgenerate\n",
+        "  child u ();\n",
+        "  defparam u.R = {<<4{8'hA5}};\n",
+        "endmodule\n",
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "A"), Some(Const::int(1, 1, false)));
+    assert_eq!(top_parameter(&found, "B"), Some(Const::int(0x5A, 8, false)));
+    // The bounds as they are declared: `[0:1]` and `[3:0]`.
+    for (name, bound) in [("top.w", Dim::new(0, 1)), ("top.s", Dim::new(3, 0))] {
+        let ty = found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty);
+        assert_eq!(ty.packed, [bound], "{name}");
+    }
+    for path in ["top.g", "top.t", "top.f[0]"] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+    assert!(found.design.find("top.f[1]").is_none());
+    assert_eq!(
+        top_parameter(&found, "u.R"),
+        Some(Const::int(0x5A, 8, false)),
+        "a defparam value"
+    );
+}
+
+/// A `matches` expression (IEEE 1800-2017 §11.4.13), an assignment pattern
+/// (§10.9) and `type(...)` as a value (§6.23) are refused by the typing
+/// layer's evaluator, in its words, wherever elaboration reads a constant
+/// (#526). Icarus Verilog 13.0 and Verilator 5.054 reject each too. The two
+/// layers gave them different words; a parameter initializer, a range bound
+/// and a generate condition now take the typing layer's.
+#[test]
+fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words() {
+    use iapyx::typing::{Diagnostics, Evaluator};
+
+    let declarations = "localparam P = 8; ";
+    for (expression, message, initializer) in [
+        (
+            "P matches 8",
+            "a `matches` expression is not supported yet",
+            None,
+        ),
+        (
+            // A parameter initializer is read by the parameter's own reader
+            // of patterns, which says the parameter takes none.
+            "'{1, 2}",
+            "an assignment pattern is not supported yet",
+            Some(
+                "the parameter `B` of `top` takes no assignment pattern: a pattern gives values to \
+                 the elements of an unpacked array, a packed array, a vector or an integer atom \
+                 type",
+            ),
+        ),
+        (
+            "type(P)",
+            "`type ( expression )` is a type, not a value: it is compared with another `type ( \
+             expression )` by `==` or `!=`",
+            None,
+        ),
+    ] {
+        // The typing layer's own words for the expression.
+        let scope = typing::scope_of_sv(declarations);
+        let mut diagnostics = Diagnostics::new();
+        let own =
+            Evaluator::new(&scope, &mut diagnostics).evaluate(&typing::expr_sv(expression), None);
+        assert_eq!(own, None, "`{expression}` in the typing layer");
+        assert_eq!(
+            diagnostics.messages(),
+            [message.to_owned()],
+            "`{expression}` in the typing layer"
+        );
+        // An unsupported construct is reported under the section of the
+        // expression that writes it.
+        let elaborated = match message.strip_suffix(" is not supported yet") {
+            Some(what) => format!(
+                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+            ),
+            None => message.to_owned(),
+        };
+
+        // The words elaboration gives, where a constant stands alone.
+        let mut places = vec![
+            (format!("wire [{expression}:0] w;"), "a range bound", elaborated.clone()),
+            (
+                format!("generate if ({expression}) begin : g wire w1; end endgenerate"),
+                "a generate condition",
+                elaborated.clone(),
+            ),
+        ];
+        places.push((
+            format!("localparam B = {expression};"),
+            "a parameter initializer",
+            initializer.unwrap_or(&elaborated).to_owned(),
+        ));
+        for (item, statement, expected) in places {
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}{item}\nendmodule\n"
+            ));
+            let reported = problems(&found, Severity::Error);
+            let [diagnostic] = reported.as_slice() else {
+                panic!("{statement} `{expression}`: {}", found.render())
+            };
+            assert!(
+                diagnostic.ends_with(&expected),
+                "{statement} `{expression}`: {diagnostic}"
+            );
+            let [at] = found.diagnostics.as_slice() else {
+                panic!("{}", found.render())
+            };
+            assert_eq!(
+                found
+                    .design
+                    .sources()
+                    .text(at.loc.unwrap())
+                    .map(str::to_owned),
+                Some(expression.to_owned()),
+                "{statement} `{expression}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -22399,9 +22497,12 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// the same way, as are selects of a named constant (#515), casts and signedness functions (#520), bit-vector
 /// queries (#522), string methods (#525), and `$bits`, `$clog2` and the
 /// array query functions (#523), which read a net, a variable, an array, a
-/// string and a type parameter with a packed dimension by their types. Each
-/// migrated family is held to one value in a parameter and a constant
-/// function.
+/// string and a type parameter with a packed dimension by their types. An
+/// `inside` expression and a streaming concatenation (#526) are read by the
+/// typing evaluator alone, by `==` against each candidate and by the bits
+/// the slice size names (IEEE 1800-2017 §11.4.13, §11.4.14), and `$bits` of
+/// `type(...)` counts the type (§6.23, §20.6). Each migrated family is held
+/// to one value in a parameter and a constant function.
 ///
 /// The same holds for number, string and unbased literals (#513):
 /// `number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
@@ -22504,6 +22605,15 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "V || P",
                 "P -> V",
                 "P <-> V",
+                // Two strings or a string and a string literal compare in
+                // lexicographic order (IEEE 1800-2017 §6.16, Table 6-9), and
+                // a prefix is less. Icarus Verilog 13.0 compares the
+                // characters as vectors; the standard decides.
+                "S < \"b\"",
+                "S < \"abd\"",
+                "S < \"ab\"",
+                "\"ab\" < S",
+                "\"b\" < S",
                 "S.len() + P",
                 "f(P) + N",
                 "rfun(1.0) + R",
@@ -22652,6 +22762,19 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             "parentheses, min:typ:max and attributes",
             &["(1:2:3)", "1 + (* attr *) 2", "((V))", "(P ? 1 : 2) + 0"],
         ),
+        (
+            "`inside` and streaming concatenation",
+            &[
+                "P inside {1, 2}",
+                "8 inside {1, [7:9]}",
+                "1'b1 inside {1'b1}",
+                "V inside {8'hA5, 8'h5A}",
+                "{>>{V}}",
+                "{<<4{V}}",
+                "{<<{V}}",
+                "$bits(type(T))",
+            ],
+        ),
     ];
     for (family, expressions) in probes {
         for expression in *expressions {
@@ -22685,7 +22808,10 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 || (!nested_call
                     && matches!(
                         *family,
-                        "selects" | "$bits and $clog2" | "array query functions"
+                        "selects"
+                            | "$bits and $clog2"
+                            | "array query functions"
+                            | "`inside` and streaming concatenation"
                     ))
             {
                 a_constant_function_gives_the_parameter_s_value(
