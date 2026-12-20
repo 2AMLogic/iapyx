@@ -8681,7 +8681,7 @@ fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
     let errors = problems(&found, Severity::Error);
     for message in [
         "top.sv:9:23: `P` is a variable",
-        "top.sv:10:20: `hidden` names a declaration that is not a function",
+        "top.sv:10:20: `hidden` is a value of type",
         "top.sv:11:23: `hidden` is a value of type",
     ] {
         assert!(has(&errors, message), "{}", found.render());
@@ -8723,7 +8723,7 @@ endmodule"
         ));
         assert_eq!(
             problems(&found, Severity::Error),
-            ["top.sv:5:20: `width` names a declaration that is not a function"],
+            ["top.sv:5:20: `width` is not a function this scope knows"],
             "{block}: {}",
             found.render()
         );
@@ -8798,7 +8798,7 @@ endmodule"
         assert_eq!(
             has(
                 &errors,
-                "top.sv:6:20: `width` names a declaration that is not a function"
+                "top.sv:6:20: `width` is not a function this scope knows"
             ),
             hides,
             "{process}: {}",
@@ -9287,7 +9287,7 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:3:18: `missing` does not name a function declared in this scope"
+            "top.sv:3:18: `missing` is not a function this scope knows"
         ),
         "{}",
         found.render()
@@ -17760,6 +17760,240 @@ fn a_for_header_that_declares_opens_a_scope_for_the_loop() {
     assert_eq!(after, [module_s, module_s, module_j]);
 }
 
+/// A `for` header lists two or more assignments in its initialization and
+/// in its step (IEEE 1800 Annex A.6.8). Each is lowered in order, and two
+/// or more of a clause are the statements of a block without a name, as
+/// the initializers of a header that declares are. A step is an operator
+/// assignment or an increment among the assignments, each as the blocking
+/// assignment it stands for. A header with one assignment in a clause is
+/// as it was.
+#[test]
+fn a_for_header_with_two_assignments_in_a_clause_lowers_each() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j, k, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (int a = 0, b = 3; a < b; a++, b--) c = c + 1;\n",
+        "    for (i = 0, j = 10, k = 5; i < j; i++, j -= 1, k = k + 2) c = c + 1;\n",
+        "    for (i = 0; i < 3; i = i + 1) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        statements_of(&found, body),
+        [
+            "for (begin i = 0; j = 10; end; i < j; begin i = i + 1; j = j - 1; end) c = c + 1;",
+            "for (begin a = 0; b = 3; end; a < b; begin a = a + 1; b = b - 1; end) c = c + 1;",
+            "for (begin i = 0; j = 10; k = 5; end; i < j; \
+             begin i = i + 1; j = j - 1; k = k + 2; end) c = c + 1;",
+            "for (i = 0; i < 3; i = i + 1) c = c + 1;",
+        ]
+    );
+    // The block of a clause opens no scope: its assignments name the
+    // objects of the instance, and the block stands where its first
+    // statement does.
+    assert_eq!(names(&found, "top"), ["i", "j", "k", "c"]);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let StmtKind::For { init, step, .. } = &stmt(&found, stmts[0]).kind else {
+        panic!("a for statement");
+    };
+    let (init, step) = (init.unwrap(), step.unwrap());
+    for (block, left, right) in [(init, "i", "j"), (step, "i", "j")] {
+        let StmtKind::Block {
+            name: None,
+            stmts: parts,
+        } = &stmt(&found, block).kind
+        else {
+            panic!("a block without a name: {}", found.design.stmt_text(block));
+        };
+        assert_eq!(parts.len(), 2);
+        assert_eq!(stmt(&found, block).loc, stmt(&found, parts[0]).loc);
+        for (part, name) in parts.iter().zip([left, right]) {
+            let StmtKind::Assign { lhs, .. } = &stmt(&found, *part).kind else {
+                panic!("an assignment: {}", found.design.stmt_text(*part));
+            };
+            assert_eq!(refers(&found, *lhs), name);
+        }
+    }
+    // The assignments are those the header writes: the constants of the
+    // initialization and the operations of the step.
+    let StmtKind::Block { stmts: inits, .. } = &stmt(&found, init).kind else {
+        unreachable!();
+    };
+    for (part, value) in inits.iter().zip([0u32, 10]) {
+        let StmtKind::Assign { rhs, .. } = &stmt(&found, *part).kind else {
+            unreachable!();
+        };
+        assert_eq!(integer(&found, *rhs), (32, format!("{value:032b}"), true));
+    }
+    let StmtKind::Block { stmts: steps, .. } = &stmt(&found, step).kind else {
+        unreachable!();
+    };
+    for (part, op) in steps.iter().zip([BinaryOp::Add, BinaryOp::Sub]) {
+        let StmtKind::Assign { rhs, .. } = &stmt(&found, *part).kind else {
+            unreachable!();
+        };
+        let Binary {
+            op: written, lhs, ..
+        } = &expr(&found, *rhs).kind
+        else {
+            panic!("an operator: {}", found.design.expr_text(*rhs));
+        };
+        assert_eq!(*written, op);
+        assert!(matches!(expr(&found, *lhs).kind, Ref(_)));
+    }
+
+    // The steps of a header that declares advance the variables of the loop.
+    let StmtKind::For { step, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("a for statement");
+    };
+    let mut stepped = Vec::new();
+    references(&found, step.unwrap(), &mut stepped);
+    // Each step reads and writes its own variable: `a`, `a`, `b`, `b`.
+    assert_eq!(stepped.len(), 4);
+    assert_eq!(stepped[0], stepped[1]);
+    assert_eq!(stepped[2], stepped[3]);
+    assert_ne!(stepped[0], stepped[2]);
+    let loop_scope = found.design.object(stepped[0]).scope;
+    assert!(found.design.scope(loop_scope).name.is_empty());
+
+    // Three assignments of a clause keep their order: each initializer
+    // names its variable, and each step reads and writes its own.
+    let StmtKind::For { init, step, .. } = &stmt(&found, stmts[2]).kind else {
+        panic!("a for statement");
+    };
+    let mut order = Vec::new();
+    references(&found, init.unwrap(), &mut order);
+    references(&found, step.unwrap(), &mut order);
+    let written: Vec<String> = order
+        .iter()
+        .map(|object| found.design.object(*object).name.clone())
+        .collect();
+    assert_eq!(written, ["i", "j", "k", "i", "i", "j", "j", "k", "k"]);
+}
+
+/// Every variable assignment in a comma-separated initializer list uses
+/// `=` (IEEE 1800 Annex A.6.8). Step lists still allow the other operators.
+#[test]
+fn a_for_initialization_assigns_with_equals_only() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j;\n",
+        "  initial begin\n",
+        "    for (i = 0, j++; i < 1; i++) ;\n",
+        "    for (i = 0, j += 1; i < 1; i++) ;\n",
+        "    for (i++, j = 0; i < 1; i++) ;\n",
+        "    for (i += 1, j = 0; i < 1; i++) ;\n",
+        "    for (--i, j--; i < 1; i++) ;\n",
+        "    for (i = 0, j = 0; i < 1; i++, j += 1) ;\n",
+        "    for (++i; i > 0; --i, j++) ;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    let expected = [
+        ("top.sv:4:18", "++"),
+        ("top.sv:5:19", "+="),
+        ("top.sv:6:11", "++"),
+        ("top.sv:7:12", "+="),
+        ("top.sv:8:10", "--"),
+        ("top.sv:8:16", "--"),
+    ];
+    assert_eq!(errors.len(), expected.len(), "{}", found.render());
+    for (error, (position, operator)) in errors.iter().zip(expected) {
+        assert_eq!(error.code, Code::Syntax);
+        let loc = error.loc.unwrap();
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+        assert_eq!(found.design.sources().text(loc), Some(operator));
+        let message = format!("uses `=`, not `{operator}`");
+        assert!(error.message.contains(&message), "{}", found.render());
+    }
+}
+
+#[test]
+fn a_for_step_list_with_a_trailing_comma_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j;\n",
+        "  initial for (i = 0; i < 1; i++, j++,) ;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        !problems(&found, Severity::Error).is_empty(),
+        "{}",
+        found.render()
+    );
+}
+
+/// IEEE 1364-2005 gives each clause of a `for` header one assignment
+/// (Annex A.6.8). Read as Verilog-2005, a second assignment in the
+/// initialization or in the step is an error at the comma before it, as
+/// Icarus Verilog 13.0 refuses the header under `-g2005`. The assignments
+/// are lowered as they are read as IEEE 1800, and a header with one
+/// assignment in each clause is as it was.
+#[test]
+fn a_second_assignment_in_a_for_header_requires_systemverilog() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer i, j, c;\n",
+        "  initial begin\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1) c = c + 1;\n",
+        "    for (i = 0; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "    for (i = 0; i < 3; i = i + 1) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:15: a second assignment in the initialization of a `for` header requires SystemVerilog",
+            "top.v:5:33: a second assignment in the step of a `for` header requires SystemVerilog",
+            "top.v:6:15: a second assignment in the initialization of a `for` header requires SystemVerilog",
+            "top.v:6:41: a second assignment in the step of a `for` header requires SystemVerilog",
+        ],
+        "{}",
+        found.render()
+    );
+    for diagnostic in found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        assert_eq!(diagnostic.code, Code::Syntax);
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(",")
+        );
+    }
+    assert!(found
+        .design
+        .stmt_text(procedural(&found, "top", 0).1)
+        .contains(
+            "for (begin i = 0; j = 10; end; i < j; begin i = i + 1; j = j - 1; end) c = c + 1;"
+        ));
+
+    // Read as IEEE 1800, the same header is read.
+    let read = systemverilog(concat!(
+        "module top;\n",
+        "  int i, j, c;\n",
+        "  initial for (i = 0, j = 10; i < j; i = i + 1, j = j - 1) c = c + 1;\n",
+        "endmodule\n",
+    ));
+    assert!(read.diagnostics.is_empty(), "{}", read.render());
+    assert!(read.design.is_complete());
+}
+
 /// A variable a `for` header declares, or a block without a name
 /// declares, is not a name after the loop or the block, as both references
 /// refuse each; a name a block declares twice is an error, as each refuses.
@@ -21079,7 +21313,10 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// `inside` expression and a streaming concatenation (#526) are read by the
 /// typing evaluator alone, by `==` against each candidate and by the bits
 /// the slice size names (IEEE 1800-2017 §11.4.13, §11.4.14), and `$bits` of
-/// `type(...)` counts the type (§6.23, §20.6). Each migrated family is held
+/// `type(...)` counts the type (§6.23, §20.6). A call of a constant
+/// function goes to that evaluator whole as well (#521, IEEE 1800-2017
+/// §13.4): a bare call gives one value as a parameter initializer and
+/// inside a constant function. Each migrated family is held
 /// to one value in a parameter and a constant function.
 ///
 /// The same holds for number, string and unbased literals (#513):
@@ -21314,6 +21551,9 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "rfun(1.0)",
                 "f(X)",
                 "{f(1), f(2)}",
+                "(f(3))",
+                "byteat(\"abc\", 1)",
+                "f(.n(3))",
             ],
         ),
         (
@@ -21389,6 +21629,7 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                         "selects"
                             | "$bits and $clog2"
                             | "array query functions"
+                            | "constant functions"
                             | "`inside` and streaming concatenation"
                     ))
             {
@@ -22186,6 +22427,72 @@ fn a_type_query_in_a_string_index_reports_an_error_in_a_referenced_function() {
         "{}",
         found.render()
     );
+}
+
+/// A concatenation or a replication at the top of a typed parameter's
+/// initializer is read in the type of the parameter (IEEE 1800-2017 §6.20.2),
+/// where a `$bits` of a call needs only the return type (§20.6): elaboration
+/// records the function the query names and checks its body without running
+/// it (§13.4.3). Icarus Verilog 13.0 prints 32 and 2097184 for the two
+/// initializers, and Verilator 5.050 accepts both with `--lint-only`.
+#[test]
+fn a_type_query_in_a_typed_concatenation_or_replication_records_its_function() {
+    // Elaborate each initializer alone so one use cannot mask a missed function.
+    for (initializer, expected) in [
+        ("localparam logic [31:0] R = {32'($bits(g()))};", 32),
+        ("localparam logic [31:0] R = {2{16'($bits(g()))}};", 2097184),
+        ("localparam logic [31:0] R = 32'($bits(g()));", 32),
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int spin(); while (1) ; return 0; endfunction
+                function automatic int g(); return spin(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{initializer}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "R"),
+            Some(Const::int(expected, 32, false)),
+            "{initializer}"
+        );
+    }
+    // A parameter with no written type takes the type of the expression.
+    let found = systemverilog(
+        r#"module top;
+            function automatic int g(); return 4; endfunction
+            localparam R = {$bits(g())};
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(32, 32, false)));
+}
+
+#[test]
+fn a_type_query_in_a_typed_concatenation_reports_an_error_in_its_function() {
+    for initializer in [
+        "localparam logic [31:0] R = {32'($bits(g()))};",
+        "localparam logic [31:0] R = {2{16'($bits(g()))}};",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int bad(); bit [MISSING:0] v; return 0; endfunction
+                function automatic int g(); return bad(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{initializer}\n{}", found.render());
+        assert!(
+            errors[0].contains("`MISSING` is not a name this scope knows"),
+            "{initializer}\n{}",
+            found.render()
+        );
+    }
 }
 
 #[test]

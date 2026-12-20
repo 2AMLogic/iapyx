@@ -660,10 +660,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Keep elaboration's constant-read and function checks active while reading an operand.
-    pub(crate) fn with_elaboration_constant(
-        &mut self,
-        read: impl FnOnce(&mut Self) -> Evaluated,
-    ) -> Evaluated {
+    pub(crate) fn with_elaboration_constant<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let saved = std::mem::replace(&mut self.in_elaboration_constant, true);
         let evaluated = read(self);
         self.in_elaboration_constant = saved;
