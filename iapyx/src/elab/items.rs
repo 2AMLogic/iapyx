@@ -7,11 +7,12 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
+use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
-    GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
-    Section, StmtId, Strength,
+    Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
+    ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
+    Process, ProcessKind, Section, Select, StmtId, Strength,
 };
 use crate::typing::scope::identifier_key;
 
@@ -198,34 +199,82 @@ impl Elaborator<'_> {
         });
     }
 
-    /// Lowers an instance's connections in the scope that instantiates it.
+    /// Lowers an instance's connections in the scope that instantiates it:
+    /// each as written, whole. An element of an instance array takes its
+    /// share of each once its own ports are declared
+    /// ([`Self::split_array_ports`]).
     pub(super) fn instance_inputs(
         &mut self,
         ctx: Ctx,
         def: DefId,
         node: &SyntaxNode,
         instantiation: &ast::Instantiation,
+        array_actual: bool,
     ) -> (Vec<Connection>, Vec<Override>) {
         let instance = ast::Instance::from_syntax(node.clone());
-        if let Some(array) = instance.array() {
-            if instance
-                .connections()
-                .is_some_and(|list| list.connections().any(|c| !c.is_empty()))
-            {
+        let connections = if self.design().def(def).kind == DefKind::Udp {
+            let array_with_actuals = instance.array().filter(|_| {
+                instance
+                    .connections()
+                    .is_some_and(|list| list.connections().any(|connection| !connection.is_empty()))
+            });
+            if let Some(array) = array_with_actuals {
                 self.unsupported(
                     Section::InstanceArrays,
                     self.loc(&array),
-                    "port binding for an instance array",
+                    "terminal binding for a user-defined primitive array",
                 );
-                return (Vec::new(), self.overrides(ctx, instantiation));
+                Vec::new()
+            } else {
+                self.terminals(ctx, &instance)
             }
-        }
-        let connections = if self.design().def(def).kind == DefKind::Udp {
-            self.terminals(ctx, &instance)
         } else {
-            self.connections(ctx, &instance, def)
+            self.connections(
+                Ctx {
+                    array_actual,
+                    ..ctx
+                },
+                &instance,
+                def,
+            )
         };
         (connections, self.overrides(ctx, instantiation))
+    }
+
+    /// A bare name in a connection can declare an implicit net. Literal
+    /// tokens have no syntax node and lower directly to their expression.
+    fn connection_expr(&mut self, ctx: Ctx, written: &ast::Expr, driven: bool) -> Option<ExprId> {
+        let expr = match written.node() {
+            Some(node) => {
+                let expr = self.lvalue(ctx, node, true);
+                if ctx.array_actual && !self.validate_array_actual(ctx, node, expr) {
+                    return None;
+                }
+                expr
+            }
+            None => self.written(ctx, written),
+        };
+        if driven && ctx.array_actual {
+            if let Some(select) = self.unresolved_destination_select(expr) {
+                let destination = self.design().expr(select);
+                let loc = destination.loc;
+                let (kind, selector) = match destination.kind {
+                    ExprKind::Select {
+                        select: Select::Bit(_),
+                        ..
+                    } => ("bit select", "index"),
+                    _ => ("indexed part-select", "base"),
+                };
+                let text = self.design().expr_text(select);
+                self.error(
+                    Code::Connection,
+                    loc,
+                    format!("{kind} `{text}` driven by an instance array requires a known constant {selector}"),
+                );
+                return None;
+            }
+        }
+        Some(expr)
     }
 
     /// The terminals of an instance of a user-defined primitive, in
@@ -238,16 +287,13 @@ impl Elaborator<'_> {
             .enumerate()
             .map(|(index, connection)| {
                 let node = connection.syntax();
-                let expr = connection
-                    .expr()
-                    .and_then(|written| written.node().cloned())
-                    .map(|target| {
-                        let expr = self.lvalue(ctx, &target, true);
-                        if index == 0 {
-                            self.check_writable_target(expr);
-                        }
-                        expr
-                    });
+                let expr = connection.expr().and_then(|written| {
+                    let expr = self.connection_expr(ctx, &written, index == 0)?;
+                    if index == 0 {
+                        self.check_writable_target(expr);
+                    }
+                    Some(expr)
+                });
                 Connection {
                     port: Some(index as u32),
                     expr,
@@ -363,15 +409,7 @@ impl Elaborator<'_> {
                 .direction
                 .is_some_and(|direction| direction.is_driven());
             let expr = match connection.expr() {
-                // A name nothing declares in a port expression is an
-                // implicit net, whatever the port's direction.
-                Some(written) => match written.node() {
-                    Some(target) => Some(self.lvalue(ctx, target, true)),
-                    None => {
-                        self.unsupported(Section::Expressions, loc, "a port connection");
-                        Some(self.unread_expr(loc))
-                    }
-                },
+                Some(written) => self.connection_expr(ctx, &written, driven),
                 None if connection.is_named() && node.child_node(ARG_LIST).is_none() => {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
@@ -434,10 +472,6 @@ impl Elaborator<'_> {
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
-        // Several slots can bind one formal. Publish their bindings only
-        // after comparing the ultimate storage owners of all valid actuals.
-        let mut owners = HashMap::new();
-        let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
             if let Some(written) = self.port_selects.get(&(def, index)).cloned() {
                 match written {
@@ -451,14 +485,23 @@ impl Elaborator<'_> {
                         self.bind_concatenated_port(ctx, index, port, &references, bindable);
                     }
                 }
+            }
+        }
+        self.split_array_ports(ctx, def, ports);
+        // Several slots can bind one formal. Publish their bindings only
+        // after comparing the ultimate storage owners of all valid actuals.
+        let mut owners = HashMap::new();
+        let mut slots = Vec::new();
+        for (index, port) in ports.iter().enumerate() {
+            if self.port_selects.contains_key(&(def, index)) {
                 continue;
             }
             if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
                 continue;
             }
             let instance = self.design().instance(ctx.instance);
-            // Roots have no parent connections. Instance arrays whose
-            // connections were reported as unsupported have no slots either.
+            // Roots have no parent connections, and a port whose actual was
+            // reported has none.
             let Some(connection) = instance.connections.get(index) else {
                 continue;
             };
@@ -569,6 +612,8 @@ impl Elaborator<'_> {
 
     /// A gate or switch instantiation: an instance of the gate type and a
     /// process that evaluates it, per instance (IEEE 1364-2005 clause 7).
+    /// An element of a gate array takes its share of each terminal, a bit
+    /// of an actual as wide as the array (IEEE 1800 §28.3.6).
     pub(super) fn lower_gate(
         &mut self,
         ctx: Ctx,
@@ -576,6 +621,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         name: &str,
         kind: GateKind,
+        element: Option<super::plan::ArrayElement>,
     ) {
         let instance = ast::Instance::from_syntax(node.clone());
         let drive = self.drive_strength(inst.syntax());
@@ -587,27 +633,6 @@ impl Elaborator<'_> {
             return;
         };
         let loc = self.name_loc(node);
-        if let Some(array) = instance.array() {
-            self.unsupported(
-                Section::InstanceArrays,
-                self.loc(&array),
-                "terminal binding for a gate array",
-            );
-            self.builder.add_instance(Instance {
-                def,
-                name: name.to_owned(),
-                parent: Some(ctx.instance),
-                parent_scope: Some(ctx.scope),
-                children: Vec::new(),
-                scope: None,
-                processes: Vec::new(),
-                connections: Vec::new(),
-                params: Vec::new(),
-                time_scale: None,
-                loc,
-            });
-            return;
-        }
         let (fewest, most) = kind.terminals();
         let outputs = kind.outputs().0;
         let Some(list) = instance.connections() else {
@@ -627,17 +652,13 @@ impl Elaborator<'_> {
                 format!("the gate `{}` {takes}, and has {count}", kind.name()),
             );
         }
+        let ctx = Ctx {
+            array_actual: element.is_some(),
+            ..ctx
+        };
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());
-            let Some(target) = connection
-                .expr()
-                .and_then(|written| written.node().cloned())
-            else {
-                continue;
-            };
-            let output = index < outputs;
-            let expr = self.lvalue(ctx, &target, true);
             let driven = match kind {
                 GateKind::Buf | GateKind::Not => index + 1 < count,
                 GateKind::Pullup | GateKind::Pulldown => true,
@@ -647,23 +668,15 @@ impl Elaborator<'_> {
                 | GateKind::Rtran
                 | GateKind::Rtranif0
                 | GateKind::Rtranif1 => index < 2,
-                _ => output,
+                _ => index < outputs,
             };
-            let writable = !driven || self.check_writable_target(expr);
-            if output && writable && !self.is_lvalue(expr) {
-                let text = self.design().expr_text(expr);
-                self.error(
-                    Code::Connection,
-                    self.design().expr(expr).loc,
-                    format!("`{text}` cannot take the output of the gate"),
-                );
-            }
             terminals.push(Connection {
                 port: Some(index as u32),
-                expr: Some(expr),
+                expr: self.gate_terminal_expr(ctx, kind, connection, loc, driven),
                 loc,
             });
         }
+        let terminals = self.gate_terminals(terminals, element);
         let gate = self.builder.add_instance(Instance {
             def,
             name: name.to_owned(),
@@ -687,6 +700,87 @@ impl Elaborator<'_> {
             scope: ctx.scope,
             loc,
         });
+    }
+
+    fn gate_terminal_expr(
+        &mut self,
+        ctx: Ctx,
+        kind: GateKind,
+        connection: &ast::PortConnection,
+        loc: Loc,
+        driven: bool,
+    ) -> Option<ExprId> {
+        let problem = if connection.is_named() {
+            "requires positional terminals"
+        } else if let Some(written) = connection.expr() {
+            let expr = self.connection_expr(ctx, &written, driven)?;
+            if driven && self.check_writable_target(expr) && !self.is_lvalue(expr) {
+                let text = self.design().expr_text(expr);
+                self.error(
+                    Code::Connection,
+                    self.design().expr(expr).loc,
+                    format!("`{text}` cannot take the output of the gate"),
+                );
+            }
+            return Some(expr);
+        } else {
+            "requires an expression for each terminal"
+        };
+        let message = format!("the gate `{}` {problem}", kind.name());
+        if self.report(Diagnostic::error(Code::Gate, loc, message)) {
+            self.builder.add_unread(loc);
+        }
+        None
+    }
+
+    /// The terminals of one gate of a gate array: each takes its share of
+    /// the terminal as written. A terminal of another width is an error of
+    /// the design, and the gate takes none of it.
+    fn gate_terminals(
+        &mut self,
+        terminals: Vec<Connection>,
+        element: Option<super::plan::ArrayElement>,
+    ) -> Vec<Connection> {
+        let Some(element) = element else {
+            return terminals;
+        };
+        terminals
+            .into_iter()
+            .map(|terminal| {
+                let Some(actual) = terminal.expr else {
+                    return terminal;
+                };
+                let loc = terminal.loc;
+                let share = self.array_share(actual, 1, element, loc);
+                match share {
+                    array::Share::Whole => terminal,
+                    array::Share::Part(part) => Connection {
+                        expr: Some(part),
+                        ..terminal
+                    },
+                    array::Share::Unconnected => Connection {
+                        expr: None,
+                        ..terminal
+                    },
+                    array::Share::Mismatch(found) => {
+                        let text = self.design().expr_text(actual);
+                        self.error(
+                            Code::Connection,
+                            loc,
+                            format!(
+                                "a terminal of a gate array of {} gates takes `1` bit, to each gate, or `{}` bits, split between them, and `{text}` has {found}",
+                                element.count,
+                                whole(1, element),
+                            ),
+                        );
+                        Connection {
+                            expr: None,
+                            ..terminal
+                        }
+                    }
+                }
+            })
+            .collect()
     }
 
     // ---- strengths and delays -------------------------------------------
