@@ -18557,6 +18557,19 @@ const ASSOCIATIVE: &str = r#"typedef struct { int x; int y; } rec_t;
     int a[string];
     a["x"] = 7;
     return (a["x"] + 1) * 10 + a["x"] % 3;
+  endfunction
+  function automatic int string_element_method();
+    string a[string];
+    a["k"] = "ab";
+    a["k"].putc(0, "X");
+    void'(a["k"].itoa(5));
+    return a["k"].len() * 10 + a["k"][0];
+  endfunction
+  function automatic int queue_element_from_a_pattern();
+    int a[string][$];
+    a["k"] = '{7, 8};
+    a["k"].push_back(9);
+    return a.num() * 100 + a["k"].size() * 10 + a["k"][2];
   endfunction"#;
 
 /// An associative array of a constant function holds the entries a write
@@ -18570,8 +18583,9 @@ const ASSOCIATIVE: &str = r#"typedef struct { int x; int y; } rec_t;
 /// key; a compound assignment and `++` read the element first, the default
 /// where the array holds none for the key; a select inside the element and
 /// a member of a struct element give the entry its element, the rest of it
-/// the default, and an array an entry holds takes the methods that write it
-/// and a `new`. A whole array assigned to another is a copy that shares
+/// the default, and an array an entry holds takes a pattern, the methods
+/// that write it and a `new`; a string element takes the methods that
+/// write it. A whole array assigned to another is a copy that shares
 /// nothing, and so is an argument a function receives. A key that is not
 /// known names no element: a read takes the default and a write gives none
 /// a value; a key converted to a two-state index type takes its `x` as 0,
@@ -18616,6 +18630,8 @@ fn associative_arrays_hold_the_entries_written_by_key() {
         ("new_of_assoc()", 203),
         ("unknown_four_state()", 11),
         ("in_expression()", 81),
+        ("string_element_method()", 63),
+        ("queue_element_from_a_pattern()", 139),
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
