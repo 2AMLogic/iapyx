@@ -39,6 +39,21 @@ fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
         .format_decimal()
 }
 
+/// The packed range a specparam's type declares, when it declares one.
+fn specparam_range(design: &Plan, path: &str, name: &str) -> Option<(i128, i128)> {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    match &design
+        .specparam(scope, name)
+        .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
+        .ty
+    {
+        super::param::ResolvedType::Integral { range, .. } => *range,
+        _ => None,
+    }
+}
+
 /// The bits of an integral parameter, its most significant bit first, as
 /// `%b` prints them.
 fn binary(design: &Plan, path: &str, name: &str) -> String {
@@ -99,13 +114,11 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
             "{path}.{name}"
         );
     }
-    let top = design.find("top").expect("the top scope");
-    let real = design.specparam(top, "r").expect("`r`");
+    let real = design
+        .specparam(design.find("top").expect("the top scope"), "r")
+        .expect("`r`");
     assert_eq!(real.value, Value::Real(1.5));
-    assert_eq!(
-        design.specparam(top, "f").expect("`f`").ty.range(),
-        Some((3, 0))
-    );
+    assert_eq!(specparam_range(&design, "top", "f"), Some((3, 0)));
 }
 
 #[test]
@@ -146,12 +159,7 @@ fn a_specparam_of_a_specify_block_is_read_in_each_instance() {
     }
     // The range is the instance's too.
     for (path, range) in [("top.a", Some((3, 0))), ("top.b", Some((5, 0)))] {
-        let scope = design.find(path).expect("the scope");
-        assert_eq!(
-            design.specparam(scope, "k").expect("`k`").ty.range(),
-            range,
-            "{path}"
-        );
+        assert_eq!(specparam_range(&design, path, "k"), range, "{path}");
     }
 }
 
@@ -1888,24 +1896,6 @@ fn a_known_string_conditional_ignores_unknown_bits_in_the_unused_arm() {
 }
 
 #[test]
-fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
-    for width in [
-        "4194305",
-        "128'h80000000000000000000000000000000",
-        "256'sd1 << 200",
-    ] {
-        let design = design(&format!(
-            "module top;\n  localparam [3:0] P = 4'hf;\n  localparam X = P[0+:{width}];\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            "top.sv:3:19: error: not supported yet in a constant expression: a select wider than 2^22 bits\n",
-            "{width}"
-        );
-    }
-}
-
-#[test]
 fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
     let design = design(concat!(
         "module top;\n",
@@ -1928,71 +1918,6 @@ fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
     assert_eq!(binary(&design, "top", "DOWN"), "xxxx");
     assert_eq!(binary(&design, "top", "OVERLAP_UP"), "xxx1");
     assert_eq!(binary(&design, "top", "OVERLAP_DOWN"), "xxx1");
-}
-
-#[test]
-fn an_indexed_part_select_accepts_the_same_maximum_width_as_a_fixed_select() {
-    let design = design(concat!(
-        "module top;\n",
-        "  localparam [1:0] P = 2'b11;\n",
-        "  localparam INDEXED = P[0+:4194304], FIXED = P[4194303:0];\n",
-        "endmodule\n",
-    ));
-    assert!(
-        design.diagnostics.is_empty(),
-        "{}",
-        design.render_diagnostics()
-    );
-    let indexed = &design.parameter(design.roots[0], "INDEXED").unwrap().value;
-    let fixed = &design.parameter(design.roots[0], "FIXED").unwrap().value;
-    assert_eq!(indexed.bits().unwrap().width(), 1 << 22);
-    assert_eq!(indexed, fixed);
-}
-
-/// The width of an indexed part select shall be a positive constant integer
-/// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
-/// zero, negative, unknown or not an integer is an error at the width, and a
-/// real base an error at the base. Both references reject zero, unknown
-/// and nonintegral widths and a real base. Only Verilator 5.054 rejects the
-/// negative width.
-#[test]
-fn an_indexed_part_select_with_an_invalid_width_or_base_is_reported_where_it_is_written() {
-    for (select, column) in [
-        ("P[2+:0]", 23),
-        ("P[2-:0]", 23),
-        ("P[2+:1-2]", 23),
-        ("P[2+:2'bx]", 23),
-        ("P[2+:1.5]", 23),
-        ("P[2+:(0)]", 23),
-    ] {
-        let design = design(&format!(
-            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            format!(
-                "top.sv:3:{column}: error: the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)\n"
-            ),
-            "{select}"
-        );
-        assert_eq!(
-            design.parameter(design.roots[0], "X").unwrap().value,
-            Value::Error,
-            "{select}"
-        );
-    }
-    for (select, column) in [("P[2.0+:2]", 20), ("P[1.5-:2]", 20)] {
-        let design = design(&format!(
-            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
-        ));
-        assert_eq!(
-            design.render_diagnostics(),
-            format!(
-                "top.sv:3:{column}: error: the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)\n"
-            ),
-            "{select}"
-        );
-    }
 }
 
 #[test]

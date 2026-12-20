@@ -45,6 +45,12 @@
 //! as it has a constant function run, so both layers give one value (IEEE
 //! 1800-2017 §6.16, Table 6-9).
 //!
+//! Every other select of a named constant, a bit, a part, an indexed part
+//! select and an element of an unpacked array, is read by the typing
+//! layer's evaluator over the elaboration scope ([`Constants::selection`]):
+//! the evaluator resolves the name and applies each select of it (IEEE
+//! 1364-2005 §5.2; IEEE 1800-2017 §11.5.1).
+//!
 //! A method of a string value, `len`, `getc`, `tolower`, `toupper`,
 //! `compare`, `icompare` and `substr` (IEEE 1800-2017 §6.16.1, §6.16.3 to
 //! §6.16.8), written with or without its argument list, is read by the
@@ -72,13 +78,11 @@ use crate::typing::system::{
 };
 use crate::typing::{Binding, Diagnostics, Evaluated, Evaluator, Resolver, Value as Typed};
 
-/// The constant a name denotes in a scope, with what a select of it reads
-/// of its declared type.
+/// The constant a name denotes in a scope, with what is read of its
+/// declared type.
 #[derive(Clone, Debug)]
 pub struct Constant {
     pub value: Value,
-    /// The declared packed bounds `[msb:lsb]`, when the type declares them.
-    pub range: Option<(i128, i128)>,
     /// Whether the type is two-state, which an array says of its element:
     /// a select of it reads `0` where a four-state type reads `x` (IEEE
     /// 1800-2017 §11.5.1).
@@ -170,22 +174,8 @@ impl Constant {
         Self {
             dimensions: dimensions_of(ty, &value),
             value,
-            range: packed_range(ty),
             two_state: two_state(ty),
         }
-    }
-}
-
-/// The packed range a type declares, `[msb:lsb]`, when it declares one: a
-/// vector of a single dimension. An integer type keyword and a scalar
-/// declare none.
-fn packed_range(ty: &DataType) -> Option<(i128, i128)> {
-    match ty {
-        DataType::Vector(vector) => match vector.dims.as_slice() {
-            [range] => Some((range.left, range.right)),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -473,6 +463,22 @@ pub trait Constants {
                     two_state: false,
                 }
             })
+    }
+
+    /// A select of a named constant (IEEE 1364-2005 §5.2; IEEE 1800-2017
+    /// §11.5.1), `node`, of the name `path` with each select of it, read by
+    /// the typing layer's evaluator over this scope: the value, and whether
+    /// a two-state type gives it (§6.11.2). An untaken select needs only
+    /// the shape of its value. A scope that reads no typing
+    /// layer reports the select and gives an error value.
+    fn selection(
+        &mut self,
+        node: &SyntaxNode,
+        _path: &SyntaxNode,
+        _want_value: bool,
+    ) -> (Value, bool) {
+        self.unsupported(node, "a select of a constant");
+        (Value::Error, false)
     }
 
     /// Reports an error at `node`.
@@ -1210,13 +1216,12 @@ fn joined_name(
     (value, State::FOUR_STATE)
 }
 
-/// A name, with the selects after it: a simple identifier with an optional
-/// constant part select (IEEE 1364-2005 §5.2), or an element of an unpacked
-/// array parameter (IEEE 1800 §6.7). The constant the name denotes is the
-/// typing layer's reading of it in the scope the expression stands in
-/// ([`Constants::name`]), and a select reads in the declared type of that
-/// constant. A system name is the typing layer's to reject; a path of
-/// several names elaboration rejects by its own rules ([`joined_name`]).
+/// A name, with the selects after it: a simple identifier in the scope the
+/// expression stands in ([`Constants::name`]). A string index reads one
+/// character (IEEE 1800 §6.16); every other select is read by the typing
+/// layer's evaluator ([`Constants::selection`]). A system name is the
+/// typing layer's to reject; a path of several names follows
+/// [`joined_name`].
 fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
     if node
         .first_token()
@@ -1232,268 +1237,44 @@ fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     }
     let before = node.child_node(SELECT);
     let Some(Constant {
-        value,
-        range,
-        two_state,
-        ..
+        value, two_state, ..
     }) = cx.scope.name(node, before.as_ref())
     else {
         return (Value::Error, State::FOUR_STATE);
     };
-    let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
-    let selected = if let Value::Array { .. } = value {
-        element_select(cx, &value, two_state, &selects)
-    } else {
-        match selects.as_slice() {
-            [] => value,
-            [select] => match &value {
-                Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
-                // A character of a string is a two-state byte, which the
-                // typing layer reads (IEEE 1800-2017 §6.16, Table 6-9).
-                Value::Str(_) => {
-                    let Called {
-                        value, two_state, ..
-                    } = cx.scope.string_index(node, cx.want_value);
-                    let state = State::of_type(two_state.unwrap_or(false), &value);
-                    return (value, state);
-                }
-                _ => unsupported(
-                    cx.scope,
-                    select,
-                    "a select of a value that is not an integer",
-                ),
-            },
-            _ => unsupported(cx.scope, node, "a multi-dimensional select of a constant"),
-        }
+    let mut selects = node.child_nodes(SELECT);
+    let Some(select) = selects.next() else {
+        let state = State::of_type(two_state, &value);
+        return (value, state);
     };
-    let state = State::of_type(two_state, &selected);
-    (selected, state)
+    match &value {
+        Value::Error => (Value::Error, State::FOUR_STATE),
+        // A character of a string is a two-state byte.
+        Value::Str(_) if selects.next().is_none() => {
+            let Called {
+                value, two_state, ..
+            } = cx.scope.string_index(node, cx.want_value);
+            let state = State::of_type(two_state.unwrap_or(false), &value);
+            (value, state)
+        }
+        _ => read_select(cx, &select, node),
+    }
 }
 
-/// `[index]` after an array parameter, one select per dimension. An index
-/// that is not a known integer inside the dimension gives the element's
-/// default value, as a read out of range does.
-fn element_select(
+/// A select of a named constant, read by the typing layer's evaluator
+/// over the elaboration scope: the value, with the state of the type it
+/// reads. `at` is the select and `path` the name with each select of it.
+fn read_select(
     cx: &mut Preparation<'_, impl Constants>,
-    array: &Value,
-    two_state: bool,
-    selects: &[SyntaxNode],
-) -> Value {
-    let mut current = array;
-    for select in selects {
-        let Value::Array {
-            left,
-            right,
-            elements,
-        } = current
-        else {
-            return unsupported(cx.scope, select, "a select of a value that is not an array");
-        };
-        let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
-        let [index] = bounds.as_slice() else {
-            return unsupported(cx.scope, select, "a part select of an array parameter");
-        };
-        let index = cx.operand(index);
-        if matches!(index, Value::Error) {
-            return Value::Error;
-        }
-        let inside = index.to_i128().and_then(|index| {
-            let offset = if left >= right {
-                left.checked_sub(index)
-            } else {
-                index.checked_sub(*left)
-            }?;
-            usize::try_from(offset)
-                .ok()
-                .filter(|&offset| offset < elements.len())
-        });
-        // A type-only read needs an element of the declared shape even
-        // when the index's value is not available yet.
-        let Some(offset) = inside.or_else(|| (!cx.want_value && !elements.is_empty()).then_some(0))
-        else {
-            return default_element(cx.scope, select, elements.first(), two_state);
-        };
-        current = &elements[offset];
+    at: &SyntaxNode,
+    path: &SyntaxNode,
+) -> (Value, State) {
+    let (value, two_state) = cx.scope.selection(at, path, cx.want_value);
+    if matches!(value, Value::Error) {
+        return (Value::Error, State::FOUR_STATE);
     }
-    current.clone()
-}
-
-/// The value an index that is out of range or not known gives for an
-/// element: the default of its type, which is `0` for a two-state element
-/// and unknown for a four-state one, as a bit select out of range reads
-/// (IEEE 1800-2017 §11.5.1, Table 6-7).
-fn default_element(
-    cx: &mut impl Constants,
-    select: &SyntaxNode,
-    element: Option<&Value>,
-    two_state: bool,
-) -> Value {
-    match element {
-        Some(Value::Int(bits, sign)) => {
-            Value::Int(Vec4::filled(bits.width(), fill(two_state)), *sign)
-        }
-        Some(Value::Real(_)) => Value::Real(f64::NAN),
-        Some(Value::Str(_)) => Value::Str(Vec::new()),
-        _ => unsupported(
-            cx,
-            select,
-            "an element of an array parameter read out of range",
-        ),
-    }
-}
-
-/// The bit a select of a two-state constant reads where one of a four-state
-/// constant reads `x`: outside the declared range and at an index with an
-/// `x` or a `z` (IEEE 1800-2017 §11.5.1).
-fn fill(two_state: bool) -> Bit {
-    if two_state {
-        Bit::Zero
-    } else {
-        Bit::X
-    }
-}
-
-const MAX_SELECT_WIDTH: u32 = 1 << 22;
-
-/// `[msb:lsb]`, `[index]`, `[base+:width]` or `[base-:width]` of an integral
-/// constant (IEEE 1364-2005 §5.2.1).
-fn part_select(
-    cx: &mut Preparation<'_, impl Constants>,
-    bits: &Vec4,
-    range: Option<(i128, i128)>,
-    two_state: bool,
-    select: &SyntaxNode,
-) -> Value {
-    let indexed = select
-        .children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .find_map(|token| match token.kind() {
-            PLUS_COLON => Some(true),
-            DASH_COLON => Some(false),
-            _ => None,
-        });
-    let Some(ascending) = indexed else {
-        return fixed_select(cx, bits, range, two_state, select);
-    };
-    let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
-    let [base, width] = bounds.as_slice() else {
-        return unsupported(cx.scope, select, "an indexed part select of a constant");
-    };
-    indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
-}
-
-/// `[msb:lsb]` or `[index]` of an integral constant.
-fn fixed_select(
-    cx: &mut Preparation<'_, impl Constants>,
-    bits: &Vec4,
-    range: Option<(i128, i128)>,
-    two_state: bool,
-    select: &SyntaxNode,
-) -> Value {
-    let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
-    let first = bounds.first().map(|bound| {
-        if bounds.len() == 1 {
-            cx.operand(bound)
-        } else {
-            eval(cx.scope, bound)
-        }
-    });
-    let second = bounds.get(1).map(|bound| eval(cx.scope, bound));
-    if [&first, &second]
-        .into_iter()
-        .flatten()
-        .any(|value| matches!(value, Value::Error))
-    {
-        return Value::Error;
-    }
-    // A bit select whose index has an `x` or `z` bit reads the default of
-    // the base's bits (IEEE 1800-2017 §11.5.1); only a range needs known
-    // bounds.
-    if let (Some(Value::Int(index, _)), None) = (first.as_ref(), second.as_ref()) {
-        if !index.is_two_state() {
-            return Value::Int(Vec4::filled(1, fill(two_state)), Sign::Unsigned);
-        }
-    }
-    let as_bound = |value: Option<&Value>| match value {
-        Some(value @ Value::Int(_, _)) => value.to_i128(),
-        _ => None,
-    };
-    let (Some(left), Some(right)) = (
-        as_bound(first.as_ref()),
-        as_bound(second.as_ref().or(first.as_ref())),
-    ) else {
-        return unsupported(
-            cx.scope,
-            select,
-            "a select whose bound is not a known constant integer",
-        );
-    };
-    select_range(cx.scope, bits, range, two_state, select, left, right)
-}
-
-/// `[base+:width]` and `[base-:width]`: the `width` indices from `base`
-/// upward or downward, which are the bits of the part select that names
-/// them in the declared direction (IEEE 1364-2005 §5.2.1). The width shall
-/// be a positive constant integer. A base with an `x` or a `z` names no
-/// bit, so every position reads the default of the base's bits, as a bit
-/// select reads for such an index (IEEE 1800-2017 §11.5.1).
-fn indexed_select(
-    cx: &mut Preparation<'_, impl Constants>,
-    bits: &Vec4,
-    range: Option<(i128, i128)>,
-    two_state: bool,
-    select: &SyntaxNode,
-    operands: (&SyntaxNode, &SyntaxNode),
-    ascending: bool,
-) -> Value {
-    let (base, width_expr) = operands;
-    let width = eval(cx.scope, width_expr);
-    let width = match &width {
-        Value::Int(bits, sign) if bits.gt(&Vec4::zero(1), *sign) == Bit::One => {
-            integer_operand(&width)
-        }
-        Value::Error => return Value::Error,
-        _ => return invalid(
-            cx.scope,
-            width_expr,
-            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
-        ),
-    };
-    let Some(width) = width.filter(|&width| width <= i128::from(MAX_SELECT_WIDTH)) else {
-        return unsupported(cx.scope, select, "a select wider than 2^22 bits");
-    };
-    let width = width as u32;
-    let index = cx.operand(base);
-    let Value::Int(_, _) = index else {
-        return if matches!(index, Value::Error) {
-            Value::Error
-        } else {
-            invalid(
-                cx.scope,
-                base,
-                "the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)",
-            )
-        };
-    };
-    // A base that is unknown, or too large to name a bit of the constant,
-    // gives the default of the base's bits at every position.
-    let Some(start) = integer_operand(&index) else {
-        return Value::Int(Vec4::filled(width, fill(two_state)), Sign::Unsigned);
-    };
-    // Work in bit offsets and carry the explicit width. A saturated offset is
-    // too far outside the vector for any position of a supported select to reach it.
-    let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
-    let (offset, increasing) = if decl_left >= decl_right {
-        (start.saturating_sub(decl_right), ascending)
-    } else {
-        (decl_right.saturating_sub(start), !ascending)
-    };
-    let low = if increasing {
-        offset
-    } else {
-        offset.saturating_sub(i128::from(width) - 1)
-    };
-    select_bits(bits, low, width, fill(two_state))
+    let state = State::of_type(two_state, &value);
+    (value, state)
 }
 
 /// The unsigned bytes of a string literal, with one zero byte for an empty
@@ -1506,71 +1287,10 @@ fn packed_string(bytes: &[u8]) -> Vec4 {
     }
 }
 
-/// A wide operand fits when its upper bits are all zero or sign extension.
-fn integer_operand(value: &Value) -> Option<i128> {
-    match value {
-        Value::Int(bits, sign) if bits.width() > 128 => {
-            let narrow = bits.resized(128, *sign);
-            if narrow.resized(bits.width(), *sign) != *bits {
-                return None;
-            }
-            Value::Int(narrow, *sign).to_i128()
-        }
-        _ => value.to_i128(),
-    }
-}
-
 /// Reports an error of the design at `node`.
 fn invalid(cx: &mut impl Constants, node: &SyntaxNode, message: &str) -> Value {
     cx.report(node, message.to_owned());
     Value::Error
-}
-
-/// The bits of the indices from `right` to `left`, bounds written in the
-/// declared direction of the constant's range.
-fn select_range(
-    cx: &mut impl Constants,
-    bits: &Vec4,
-    range: Option<(i128, i128)>,
-    two_state: bool,
-    select: &SyntaxNode,
-    left: i128,
-    right: i128,
-) -> Value {
-    let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
-    if (decl_left >= decl_right && left < right) || (decl_left < decl_right && left > right) {
-        return unsupported(cx, select, "a reversed select of a constant");
-    }
-    let span = left.abs_diff(right);
-    if span >= u128::from(MAX_SELECT_WIDTH) {
-        return unsupported(cx, select, "a select wider than 2^22 bits");
-    }
-    let low = if decl_left >= decl_right {
-        right.saturating_sub(decl_right)
-    } else {
-        decl_right.saturating_sub(right)
-    };
-    select_bits(bits, low, span as u32 + 1, fill(two_state))
-}
-
-/// Read a fixed number of bits starting at the lowest offset, with padding
-/// outside the vector (IEEE 1800-2017 §11.5.1).
-fn select_bits(bits: &Vec4, low: i128, width: u32, padding: Bit) -> Value {
-    let high = low.saturating_add(i128::from(width) - 1);
-    let top = i128::from(bits.width()) - 1;
-    let (in_low, in_high) = (low.max(0), high.min(top));
-    let selected = if in_low > in_high {
-        Vec4::filled(width, padding)
-    } else {
-        let parts = [
-            Vec4::filled((high - in_high) as u32, padding),
-            bits.part_select(in_high as u32, in_low as u32)
-                .expect("ordered, bounded offsets"),
-            Vec4::filled((in_low - low) as u32, padding),
-        ];
-        Vec4::concat(&parts.iter().collect::<Vec<_>>())
-    };
-    Value::Int(selected, Sign::Unsigned)
 }
 
 /// A unary operator gives its operand's type to the result, so the result is
@@ -2163,8 +1883,8 @@ const CAST_SIZE: &str =
     "the size of a size cast shall be a positive constant integer (IEEE 1800 §6.24.1)";
 
 /// The bits a size cast gives: a positive constant integer, as wide as the
-/// widest select or concatenation the evaluator reads. `None` once an error
-/// is reported at the size.
+/// widest concatenation the evaluator reads. `None` once an error is
+/// reported at the size.
 fn cast_width(cx: &mut impl Constants, size: &SyntaxNode) -> Option<u32> {
     let value = eval(cx, size);
     match &value {
@@ -2175,9 +1895,19 @@ fn cast_width(cx: &mut impl Constants, size: &SyntaxNode) -> Option<u32> {
             return None;
         }
     }
-    match integer_operand(&value) {
-        Some(width) if width <= i128::from(MAX_SELECT_WIDTH) => Some(width as u32),
-        _ => {
+    // A wide size fits when its upper bits are all zero or sign extension.
+    let width = match &value {
+        Value::Int(bits, sign) if bits.width() > 128 => {
+            let narrow = bits.resized(128, *sign);
+            (narrow.resized(bits.width(), *sign) == *bits)
+                .then(|| Value::Int(narrow, *sign).to_i128())
+                .flatten()
+        }
+        _ => value.to_i128(),
+    };
+    match width.filter(|&width| width <= 1 << 22) {
+        Some(width) => Some(width as u32),
+        None => {
             unsupported(cx, size, "a size cast wider than 2^22 bits");
             None
         }
@@ -2497,14 +2227,9 @@ impl<C: Constants> Resolver for ConstantResolver<'_, C> {
         if let Value::Type(ty) = &constant.value {
             return Some(Binding::Type(super::data_type(ty)));
         }
-        let dimensions = if constant.dimensions.ranges.is_empty() {
-            constant.range.as_slice()
-        } else {
-            constant.dimensions.ranges.as_slice()
-        };
         let ty = constant_type(
             &constant.value,
-            dimensions,
+            &constant.dimensions.ranges,
             constant.dimensions.unpacked,
             constant.two_state,
         )?;
