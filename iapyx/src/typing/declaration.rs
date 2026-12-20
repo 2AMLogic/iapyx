@@ -254,7 +254,8 @@ impl Evaluator<'_> {
 
     /// The bits a size cast casts to: its size read as a constant (IEEE
     /// 1800-2017 §6.24.1), a positive integer no wider than a value may be.
-    /// `Err` is what was reported, at the size.
+    /// Read it in the declaration-time constant scope, where a function input
+    /// is a variable whatever the call supplied. `Err` is reported at the size.
     pub(super) fn cast_width(&mut self, size: &SyntaxElement) -> Result<u32, Evaluated> {
         const RULE: &str = "the size of a cast shall be a positive constant integer";
         let prepared = match size {
@@ -263,7 +264,7 @@ impl Evaluator<'_> {
         };
         let evaluated = match prepared {
             Some(operand) => (operand.read)(None),
-            None => self.value_of_element(size, SELF, true),
+            None => self.in_constant_scope().value_of_element(size, SELF, true),
         };
         if evaluated.ty == DataType::Error {
             return Err(Self::poison());
