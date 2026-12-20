@@ -12963,6 +12963,26 @@ impl Builder {
         None
     }
 
+    /// An unpacked array may have the member scope of its element type.
+    /// Follow the declaration and any typedefs it names to recognize the
+    /// dimensions written there, without computing the receiver's type.
+    fn declared_unpacked_array(&self, mut symbol: SymbolId) -> bool {
+        // Bound alias traversal as for denoted_at, including a typedef cycle.
+        for _ in 0..=32 {
+            if !self.dimensions_of(symbol).is_empty() {
+                return true;
+            }
+            let Some(named) = self.named_types.get(&symbol).and_then(TypeRef::symbol) else {
+                return false;
+            };
+            if !matches!(self.symbols[named].kind, SymbolKind::Typedef { .. }) {
+                return false;
+            }
+            symbol = named;
+        }
+        false
+    }
+
     /// Resolve a value member in the selected type. Enum methods are built-ins
     /// even without parentheses and take precedence over a same-named literal.
     fn value_member(
@@ -12988,12 +13008,14 @@ impl Builder {
             return Some(cursor);
         }
         // As for explicit built-in calls, checking which concrete type a
-        // method applies to is left to type analysis. A member of a known
-        // aggregate with no argument list still needs a declaration.
+        // method applies to is left to type analysis. An unpacked array's
+        // element type can have members of its own (§7). Recognize the
+        // array methods with no argument list on those arrays too (A.8.2).
         let string_method = PARAMETERLESS_STRING_METHODS.contains(&name);
-        let parameterless = string_method || PARAMETERLESS_ARRAY_METHODS.contains(&name);
+        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
         ((call && (enum_method || string_method || BUILTIN_METHODS.contains(&name)))
-            || (members.is_none() && parameterless))
+            || (members.is_none() && string_method)
+            || (array_method && (members.is_none() || self.declared_unpacked_array(handle))))
             .then_some(Cursor::Builtin)
     }
 

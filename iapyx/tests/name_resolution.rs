@@ -18007,6 +18007,63 @@ fn call_result_parameterless_builtin_methods_may_omit_parentheses() {
 }
 
 #[test]
+fn call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements() {
+    let class_queue = concat!(
+        "class C; int x; endclass\n",
+        "typedef C CQ[$];\n",
+        "function CQ make(); endfunction\n",
+    );
+    let struct_array = concat!(
+        "typedef struct packed { int x; } S;\n",
+        "typedef S SA[4];\n",
+        "typedef SA Alias;\n",
+        "function Alias make(); endfunction\n",
+    );
+    let member_queue = concat!(
+        "class D; int x; endclass\n",
+        "class C; D d[$]; endclass\n",
+        "function C make(); endfunction\n",
+    );
+    for (head, receiver, method, misspelled) in [
+        (class_queue, "make()", "size", "sizee"),
+        (struct_array, "make()", "sum", "summ"),
+        (member_queue, "make().d", "size", "sizee"),
+    ] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{method}{suffix}); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(target(&design, method), Target::Builtin, "{program}");
+
+            let program = format!(
+                "{head}module top; initial $display({receiver}.{misspelled}{suffix}); endmodule\n"
+            );
+            one_error_at(
+                &program,
+                head.lines().count() + 1,
+                misspelled,
+                &[format!("has no member `{misspelled}`")],
+            );
+        }
+    }
+
+    // A scalar class still needs a declaration for a name that merely
+    // resembles an array method.
+    one_error_at(
+        concat!(
+            "class C; int x; endclass\n",
+            "function C make(); endfunction\n",
+            "module top; initial $display(make().size); endmodule\n",
+        ),
+        3,
+        "size",
+        &["has no member `size`".into()],
+    );
+}
+
+#[test]
 fn inline_enum_return_literals_belong_to_the_enclosing_scope() {
     let head = concat!(
         "module top;\n",

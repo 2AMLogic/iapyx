@@ -7914,6 +7914,24 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
             &[],
         ),
+        (
+            "parameterless_array_methods_on_aggregate_elements",
+            concat!(
+                "class D; int x; endclass\n",
+                "typedef D DQ[$];\n",
+                "typedef struct packed { int x; } S;\n",
+                "typedef S SA[4];\n",
+                "typedef SA Alias;\n",
+                "class C; D d[$]; endclass\n",
+                "function DQ makeq(); endfunction\n",
+                "function Alias makea(); endfunction\n",
+                "function C makec(); endfunction\n",
+                "module top; initial $display(makeq().size, makeq().size(), makea().sum, makea().sum(),",
+                " makec().d.size, makec().d.size()); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "member-after-call");
     let mut failures = Vec::new();
