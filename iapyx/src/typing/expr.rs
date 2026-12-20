@@ -884,17 +884,19 @@ impl Evaluator<'_> {
         })
     }
 
-    /// Elaboration checks the whole value or callee path before resolving its
-    /// first segment. A type reference has its own rule (§6.23).
+    /// Check a dotted value or callee before looking up a binding for the
+    /// whole path. A type reference has its own diagnostic (§6.23).
     pub(super) fn hierarchical_constant_reference(
         &mut self,
         path: &SyntaxNode,
     ) -> Option<Evaluated> {
-        if self.in_type_reference {
-            return None;
-        }
-        let message = crate::typing::scope::hierarchical_name_error(path, self.has_value_name?)?;
-        Some(self.error(path.text_range(), message))
+        let message = super::scope::hierarchical_name_error(path, |name| {
+            self.scope.is_hierarchical_receiver(name)
+        })?;
+        Some(
+            self.hierarchical_type_reference(path)
+                .unwrap_or_else(|| self.error(path.text_range(), message)),
+        )
     }
 
     /// A path: a name with its scope, its member selects and its bit, part
@@ -958,9 +960,6 @@ impl Evaluator<'_> {
         before: Option<&SyntaxNode>,
     ) -> Evaluated {
         let node = path.syntax();
-        if let Some(error) = self.hierarchical_constant_reference(node) {
-            return error;
-        }
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
         let names: Vec<_> = node
@@ -978,6 +977,9 @@ impl Evaluator<'_> {
             .and_then(|name| self.scope.reference_error(name, node.text_range()))
         {
             return self.error(node.text_range(), message);
+        }
+        if let Some(error) = self.hierarchical_constant_reference(node) {
+            return error;
         }
         let mut found = None;
         for len in (1..=names.len()).rev() {
@@ -1108,7 +1110,9 @@ impl Evaluator<'_> {
     /// offset, or a member of an unpacked struct, at its index. `Err`
     /// carries the error a select reports: the methods of a real are not
     /// read yet, a name after a string, an enum value or an array is a
-    /// method of it, and a value of another type has no members.
+    /// method of it, and a value of another type has no members. A type
+    /// that is none stands for a read that reported already: the member
+    /// is not reported again, and the placeholder is never named.
     pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
@@ -1117,6 +1121,7 @@ impl Evaluator<'_> {
         let segment = node.first_token_text().unwrap_or_default();
         let DataType::Struct(record) = ty else {
             return Err(match ty {
+                DataType::Error => Self::poison(),
                 DataType::String
                 | DataType::Enum(_)
                 | DataType::Real(_)
@@ -1345,13 +1350,17 @@ impl Evaluator<'_> {
     }
 
     /// What a select of a value of type `ty` takes. `Err` carries the error
-    /// a select reports.
+    /// a select reports; a type that is none stands for a read that
+    /// reported already.
     pub(crate) fn selection(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
         want: bool,
     ) -> Result<Selected, Evaluated> {
+        if *ty == DataType::Error {
+            return Err(Self::poison());
+        }
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
         let operator = select
             .children_with_tokens()
