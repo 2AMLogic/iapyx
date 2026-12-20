@@ -699,12 +699,6 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let written_name = callee.name().unwrap_or_default();
-        if let (Some(operands), Some(call)) = (self.constant_operands, call) {
-            // A caller's scope reads a type query of its own declarations.
-            if let Some(read) = operands.system_call(call, want) {
-                return read;
-            }
-        }
         let range = call.map_or_else(
             || callee.syntax().text_range(),
             |call| call.syntax().text_range(),
@@ -980,6 +974,9 @@ impl Evaluator<'_> {
             && Self::written_type(arg).is_none()
             && !type_reference
         {
+            if let Some(args) = &self.value_sized_args {
+                args.borrow_mut().push(arg.syntax().clone());
+            }
             let characters = want
                 .then(|| self.argument(arg, SELF, true).value)
                 .flatten()

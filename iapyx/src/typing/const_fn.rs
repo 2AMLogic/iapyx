@@ -221,14 +221,30 @@ impl Evaluator<'_> {
         self.check_constant_reads(node, true)
     }
 
-    /// A skipped logical operand was only typed. Check all its constant
-    /// reads and referenced function bodies without running any calls.
-    pub(super) fn check_skipped_constant_operand(&mut self, operand: &SyntaxElement) -> bool {
+    /// Type a skipped logical operand, then check the reads its value would
+    /// require. A string expression under `$bits` needs a value even though
+    /// the query and any referenced functions are never run.
+    pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
+        if self.constant_operands.is_some()
+            || self.probing_constant
+            || self.scope.is_constant_function()
+        {
+            return self.eval_element(operand, SELF, false);
+        }
         let SyntaxElement::Node(node) = operand else {
-            return true;
+            return self.eval_element(operand, SELF, false);
         };
-        let bodies = validate::skipped_operand(node, self.scope, self.constant_operands);
-        self.check_call_bodies(bodies)
+        let args = std::rc::Rc::default();
+        let outer_args = self.value_sized_args.replace(std::rc::Rc::clone(&args));
+        let typed = self.eval(node, SELF, false);
+        self.value_sized_args = outer_args;
+        if typed.ty != DataType::Error {
+            let bodies = validate::skipped_operand(node, self.scope, &args.borrow());
+            if !self.check_call_bodies(bodies) {
+                return Self::poison();
+            }
+        }
+        typed
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {

@@ -1597,7 +1597,7 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     // The mathematical functions and the conversions between an integer
     // and a real are read by the typing layer, in the scope of the call.
     let bare = &name[1..];
-    if math_arguments(bare).is_some() || is_integer_real_conversion(bare) {
+    if is_numeric_call(bare) {
         if let Some(read) = cx.scope.typed_expression(node, None, cx.want_value) {
             return (read.value, read.two_state);
         }
@@ -1612,6 +1612,14 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         .and_then(crate::typing::system::constant_result_type)
         .is_some_and(|ty| ty.is_two_state());
     (value.clone(), two_state)
+}
+
+fn is_numeric_call(name: &str) -> bool {
+    math_arguments(name).is_some() || is_integer_real_conversion(name)
+}
+
+fn is_query_call(name: &str) -> bool {
+    is_size_query(name) || BitQuery::from_name(name).is_some() || name == "countbits"
 }
 
 /// The values a standalone scope supplied for one expression, shared by its
@@ -1808,17 +1816,22 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         Evaluated::new(ty, value)
     }
 
-    fn system_call(&self, call: &iapyx_syntax::ast::Call, want: bool) -> Option<Evaluated> {
-        let name = call.callee()?.name()?.to_owned();
-        let bare = name.strip_prefix('$')?;
-        if !(is_size_query(bare) || BitQuery::from_name(bare).is_some() || name == "$countbits") {
-            return None;
+    fn typed_expression(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated> {
+        match node.kind() {
+            CONCAT | REPLICATION => (),
+            CALL => {
+                let callee = iapyx_syntax::ast::Call::from_syntax(node.clone()).callee()?;
+                let bare = callee.name()?.strip_prefix('$')?;
+                if !callee.is_system() || !(is_numeric_call(bare) || is_query_call(bare)) {
+                    return None;
+                }
+            }
+            _ => return None,
         }
-        let read = self
-            .scope
-            .borrow_mut()
-            .typed_expression(call.syntax(), None, want)?;
-        let ty = type_of_value(&read.value, read.two_state)?;
+        let read = self.scope.borrow_mut().typed_expression(node, None, want)?;
+        let Some(ty) = type_of_value(&read.value, read.two_state) else {
+            return Some(Evaluated::error());
+        };
         let value = if want {
             super::hierarchy::const_fn::typed_value(&read.value)
         } else {
@@ -1936,7 +1949,7 @@ fn read_system_call(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -
 /// reported where it stands.
 fn system_call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode, name: &str) -> Value {
     let bare = &name[1..];
-    if is_size_query(bare) || BitQuery::from_name(bare).is_some() || name == "$countbits" {
+    if is_query_call(bare) {
         return cx
             .scope
             .typed_expression(node, None, cx.want_value)

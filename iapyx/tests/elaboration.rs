@@ -20208,9 +20208,19 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
 #[test]
 fn short_circuited_logical_operators_check_constant_reads() {
     for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
-        for rhs in ["signal", "(1 ? signal : 0)", "(signal ? 1 : 0)"] {
+        for (declaration, rhs) in [
+            ("logic signal;", "signal"),
+            ("logic signal;", "(1 ? signal : 0)"),
+            ("logic signal;", "(signal ? 1 : 0)"),
+            ("string signal;", "$bits(signal)"),
+            ("string signal;", "$bits(signal.substr(0, 1))"),
+            (
+                "string signal; function int f(int x = $bits(signal)); return x; endfunction",
+                "f()",
+            ),
+        ] {
             let found = systemverilog(&format!(
-                "module leaf; endmodule module top; logic signal; \
+                "module leaf; endmodule module top; {declaration} \
                  localparam P = {left} {operator} {rhs}; \
                  if (P == {expected}) begin : invalid leaf u(); end endmodule"
             ));
@@ -20230,8 +20240,11 @@ fn short_circuited_logical_operators_check_constant_reads() {
         }
 
         let found = systemverilog(&format!(
-            "module leaf; endmodule module top; logic signal; \
+            "module leaf; endmodule module top; logic [7:0] signal; string s; \
              function automatic int endless(); return endless(); endfunction \
+             localparam string S = \"abc\"; \
+             localparam NESTED = {left} {operator} $bits($bits(s)); \
+             localparam STRING_CALL = {left} {operator} $bits(S.substr(0, endless())); \
              localparam DIRECT = {left} {operator} $bits(signal); \
              localparam QUERY = {left} {operator} (1 ? $bits(signal ? 1 : 0) : 0); \
              localparam CALL = {left} {operator} (1 ? endless() : 0); \
@@ -20242,7 +20255,7 @@ fn short_circuited_logical_operators_check_constant_reads() {
             "{operator}: {}",
             found.render()
         );
-        for name in ["DIRECT", "QUERY", "CALL"] {
+        for name in ["DIRECT", "QUERY", "CALL", "NESTED", "STRING_CALL"] {
             assert_eq!(
                 top_parameter(&found, name),
                 Some(Const::int(expected, 1, false))
@@ -20296,18 +20309,17 @@ fn skipped_calls_check_their_default_arguments() {
     }
 }
 
-/// A caller whose scope reads a type query itself keeps that hook inside
-/// an operator: `$bits(signal)` of a variable only the caller declares
-/// reads the same bare, negated and added (IEEE 1800-2017 §20.6.2).
+/// An operand read by a standalone caller's typing hook sees that caller's
+/// declarations both on its own and under a unary or binary operator.
 #[test]
-fn standalone_evaluator_keeps_the_callers_type_query_inside_operators() {
+fn standalone_evaluator_keeps_the_callers_typed_operands_inside_operators() {
     use iapyx::elab::eval::{eval, Constants, TypedExpression};
     use iapyx::elab::Value;
-    use iapyx::typing::{DataType, Diagnostics, Evaluator};
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value as Typed};
     use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
 
-    #[derive(Default)]
-    struct Scope(Vec<String>);
+    struct Scope(MapScope);
 
     impl Constants for Scope {
         fn has_value_name(&self, _: &str) -> bool {
@@ -20318,41 +20330,59 @@ fn standalone_evaluator_keeps_the_callers_type_query_inside_operators() {
             &mut self,
             node: &SyntaxNode,
             target: Option<&DataType>,
-            _want_value: bool,
+            want_value: bool,
         ) -> Option<TypedExpression> {
-            let variables = typing::scope_of_sv("logic [7:0] signal;");
             let mut diagnostics = Diagnostics::new();
-            let value = Evaluator::new(&variables, &mut diagnostics).evaluate(node, target);
+            let mut evaluator = Evaluator::new(&self.0, &mut diagnostics);
+            let ty = evaluator.type_of(node);
+            let value = if want_value {
+                evaluator.evaluate(node, target)
+            } else if ty.is_real() {
+                Some(Typed::Real(0.0))
+            } else {
+                Some(Typed::Int(Vec4::zero(ty.bit_width()?), ty.sign()?))
+            };
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
-            match value? {
-                iapyx::typing::Value::Int(bits, sign) => Some(TypedExpression {
-                    value: Value::Int(bits, sign),
-                    two_state: true,
-                }),
-                other => panic!("unexpected query: {other:?}"),
-            }
+            let value = match value? {
+                Typed::Int(bits, sign) => Value::Int(bits, sign),
+                Typed::Real(real) => Value::Real(real),
+                other => panic!("unexpected operand: {other:?}"),
+            };
+            Some(TypedExpression {
+                value,
+                two_state: ty.is_two_state(),
+            })
         }
 
-        fn report_range(&mut self, _: TextRange, message: String) {
-            self.0.push(message);
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
         }
     }
 
+    let mut scope = Scope(typing::scope_of_sv(
+        "logic [7:0] signal; localparam real R = 4.0; localparam bit [7:0] B = 8;",
+    ));
+    let unsigned = |width, n| Value::Int(Vec4::from_u128(width, n), Sign::Unsigned);
     for (expression, expected) in [
-        ("$bits(signal)", 8),
-        ("-$bits(signal)", -8),
-        ("1 + $bits(signal)", 9),
-        ("$bits(signal) * 2", 16),
-        ("0 ? 1 : $bits(signal)", 8),
+        ("$bits(signal)", Value::int32(8)),
+        ("-$bits(signal)", Value::int32(-8)),
+        ("1 + $bits(signal)", Value::int32(9)),
+        ("$bits(signal) * 2", Value::int32(16)),
+        ("0 ? 1 : $bits(signal)", Value::int32(8)),
+        ("$rtoi(R)", Value::int32(4)),
+        ("-$rtoi(R)", Value::int32(-4)),
+        ("1 + $rtoi(R)", Value::int32(5)),
+        ("$sqrt(R)", Value::Real(2.0)),
+        ("-$sqrt(R)", Value::Real(-2.0)),
+        ("{B,8'h01}", unsigned(16, 2049)),
+        ("1 + {B,8'h01}", unsigned(32, 2050)),
+        ("1 + {2{B}}[7:0]", unsigned(32, 9)),
     ] {
-        let mut scope = Scope::default();
         assert_eq!(
             eval(&mut scope, &typing::expr_sv(expression)),
-            Value::int32(expected),
-            "{expression}: {:?}",
-            scope.0
+            expected,
+            "{expression}"
         );
-        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
     }
 }
 

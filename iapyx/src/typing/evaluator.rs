@@ -276,9 +276,9 @@ pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
-    /// A type query the caller's scope can read itself, such as `$bits` of
-    /// a variable it declares. `None` leaves the call to the evaluator.
-    fn system_call(&self, call: &ast::Call, want: bool) -> Option<Evaluated>;
+    /// Read an operand handled by the caller's typing hook in its own scope.
+    /// `None` leaves the expression to the evaluator.
+    fn typed_expression(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
     /// Validate a callback at the expression site without executing its body.
     fn check_call(&self, call: &ast::Call, name: &str) -> bool;
     /// Missing return types collected during a speculative type read.
@@ -298,6 +298,10 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
+    /// While typing a skipped operand, record query arguments whose size
+    /// depends on their value. The constant-read walk uses their syntax in
+    /// the expression and in any default arguments it visits.
+    pub(super) value_sized_args: Option<Rc<RefCell<Vec<SyntaxNode>>>>,
     /// A reached operand may use a value-only callback to obtain its return type.
     pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -342,6 +346,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            value_sized_args: None,
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: None,
@@ -543,6 +548,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            value_sized_args: self.value_sized_args.clone(),
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: self.initializer_calls,

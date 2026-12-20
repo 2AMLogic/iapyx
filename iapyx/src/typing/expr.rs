@@ -511,6 +511,12 @@ impl Evaluator<'_> {
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(operand) = self
+            .constant_operands
+            .and_then(|operands| operands.typed_expression(node, want))
+        {
+            return operand;
+        }
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx, want),
             Some(ExprKind::Path(path)) if path.is_system() => {

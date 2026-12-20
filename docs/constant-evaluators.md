@@ -332,11 +332,10 @@ too, out of this order: #524 had settled the integral-to-real conversion,
 #553 the typing evaluator's NaN comparison and truth value, and #518 had
 moved the conditional expression. Elaboration reads a unary and a binary
 operator whole through the typing evaluator, so a real operand of `!` and
-a string literal operand read as the standard gives them. A cast, a
-`$bits`, an array query or a construct the typing evaluator reads, written
-inside an operator, is read by that evaluator with it; at the top of a
-constant expression it is still the elaborator's reading until its own
-family moves.
+a string literal operand read as the standard gives them. The typing evaluator
+also reads casts and later-stage constructs inside an operator. Their
+top-level entry points are tracked by #520 and #526. Size queries use the
+typing evaluator at both positions (#523).
 
 Moved since the measurement: the string methods ([#525](https://github.com/2AMLogic/iapyx/issues/525)).
 Elaboration reads `len`, `getc`, `tolower`, `toupper`, `compare`,

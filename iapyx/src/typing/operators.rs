@@ -826,20 +826,9 @@ impl Evaluator<'_> {
         // (IEEE 1800-2017 §11.4.7); it is still typed.
         let right = if let Some(result) = short_circuit(kind, &left) {
             self.call_value_for_type = false;
-            let right = self.eval_element(rhs, SELF, false);
+            let right = self.skipped_logical_operand(rhs);
             self.call_value_for_type = saved;
             if left.ty == DataType::Error || right.ty == DataType::Error {
-                return Self::poison();
-            }
-            // A required constant expression still has to obey the constant
-            // read rules in the skipped operand. Check names and function
-            // bodies without evaluating it. The function body validator
-            // already checks free reads during constant function calls.
-            if self.constant_operands.is_none()
-                && !self.probing_constant
-                && !self.scope.is_constant_function()
-                && !self.check_skipped_constant_operand(rhs)
-            {
                 return Self::poison();
             }
             let two_state = left.operand_two_state() && right.operand_two_state();
