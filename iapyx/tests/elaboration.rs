@@ -526,12 +526,11 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
     // and `8589934592` and printed with `$display("%0d %0d %0d %0d", r, s,
     // $bits(2147483648), $bits(8589934592))` as `lits.v`: Icarus Verilog
     // 13.0 prints `2147483648 8589934592 33 35` (`iverilog -g2005 -o
-    // lits.out lits.v && vvp -n lits.out`), and Verilator 5.050, the
-    // unpinned local release in place of the pinned 5.054, prints
+    // lits.out lits.v && vvp -n lits.out`), and Verilator 5.054 prints
     // `18446744071562067968 18446744065119617024 32 34`, which is
     // `-2147483648` and `-8589934592` in 64 signed bits (`verilator
-    // --binary -Wno-fatal --top-module top lits.v --Mdir obj_dir &&
-    // obj_dir/Vtop`). Neither reference reads `8589934592` as 0.
+    // --binary -Wno-fatal --top-module top lits.v --Mdir obj_lits &&
+    // obj_lits/Vtop`). Neither reference reads `8589934592` as 0.
     let found = plain(concat!(
         "module top;\n",
         "  reg [63:0] r;\n",
@@ -598,11 +597,10 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
 /// program below, with `$display("%0d %0d %0d %0d", P, Q, w, v);` in an
 /// `initial` process as `dec.v`: Icarus Verilog 13.0 prints `2147483648
 /// 4294967296 2147483648 4294967296` with `iverilog -g2005 -o dec.out dec.v
-/// && vvp -n dec.out`, and Verilator 5.050 2026-07-01, the unpinned local
-/// release in place of the pinned 5.054, prints `18446744071562067968
+/// && vvp -n dec.out`, and Verilator 5.054 prints `18446744071562067968
 /// 18446744069414584320 18446744071562067968 18446744069414584320`, which
 /// is `-2147483648` and `-4294967296` in 64 signed bits, with `verilator
-/// --binary -Wno-fatal --top-module top dec.v --Mdir obj_dir && obj_dir/Vtop`.
+/// --binary -Wno-fatal --top-module top dec.v --Mdir obj_dec && obj_dec/Vtop`.
 /// Each reads the literal the same way in a parameter and in a net;
 /// `docs/elaboration-coverage.md` records the disagreement.
 #[test]
