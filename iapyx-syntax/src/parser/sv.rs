@@ -1937,7 +1937,13 @@ impl<'s> Parser<'s> {
     /// The argument of a call: `.name(expression)`, named (§A.8.1
     /// `list_of_arguments`), or the data type a system function asks for,
     /// `$typename(logic)` (§20.6); `false` when the current token opens none.
-    pub(super) fn call_argument(&mut self) -> bool {
+    pub(super) fn call_argument(&mut self, system_operand: bool) -> bool {
+        if system_operand && self.sv_at_parameterized_type_argument() {
+            let mark = self.start(DATA_TYPE);
+            self.named_type();
+            self.complete(mark);
+            return true;
+        }
         if self.at(DOT) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) && self.nth(2) == LPAREN {
             self.bump();
             self.name();

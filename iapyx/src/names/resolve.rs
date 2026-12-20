@@ -15,7 +15,7 @@ use std::fmt;
 
 mod specialization;
 use specialization::MemberPrefix;
-pub(super) use specialization::ScopedMember;
+pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -66,6 +66,12 @@ impl Use {
     fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
         Self::at(file, declaration) < self
     }
+}
+
+/// The full span distinguishes a queried type from a qualifier starting at the same name.
+fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc {
+    let range = node.text_range();
+    crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }
 
 /// Operations whose lexical bindings depend on earlier source locations.
@@ -143,8 +149,8 @@ const BUILTIN_METHODS: &[&str] = &[
     "icompare",
 ];
 
-/// Parentheses preserve the path supplied by an interface connection (§25.3).
-fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
+/// A path supplied as an operand or connection, possibly in parentheses.
+fn expression_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     let mut value = expr.clone();
     while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
         value = paren.inner().and_then(ast::expr_of)?;
@@ -198,6 +204,8 @@ enum Cursor {
 pub(super) enum PathUse {
     Value,
     Call,
+    /// A system call operand that may name either a type or a value.
+    TypeQuery,
     /// An interface actual that may supply an array (to an array port or
     /// to an array of instances).
     ArrayActual,
@@ -2462,10 +2470,8 @@ impl Builder {
     /// declares: an instance when the type is an interface, a value with
     /// members when the type is a typedef or a class.
     fn resolve_types(&mut self, scope: ScopeId) {
-        if self.scopes[scope].kind == ScopeKind::Class {
-            let file = self.scopes[scope].file;
-            self.type_defaults(scope, file);
-        }
+        let file = self.scopes[scope].file;
+        self.type_defaults(scope, file);
         for pending in std::mem::take(&mut self.types[scope]) {
             self.resolve_declared_type(scope, pending);
         }
@@ -6040,7 +6046,24 @@ impl Builder {
                                 .unwrap_or_default();
                         } else {
                             if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                                self.named_arguments(scope, file, &inner, &callees);
+                                let callee = child.child_node(PATH_EXPR);
+                                let system = callee
+                                    .as_ref()
+                                    .and_then(only_child)
+                                    .and_then(|name| name.first_token())
+                                    .is_some_and(|token| token.kind() == SYSTEM_IDENT);
+                                if system {
+                                    self.system_type_operand(scope, file, &inner);
+                                }
+                                let held = callee.and_then(|path| {
+                                    let last = path.child_nodes(PATH_NAME).last()?;
+                                    self.dependent_members.get_mut(&Use::at(file, &last))
+                                });
+                                if let Some(member) = held {
+                                    member.arguments = Some(inner.clone());
+                                } else {
+                                    self.named_arguments(scope, file, &inner, &callees);
+                                }
                             }
                             self.walk(scope, file, &inner);
                         }
@@ -6178,25 +6201,34 @@ impl Builder {
                 }
             }
         };
-        let Some(reference) = declared.and_then(|symbol| self.named_types.get(&symbol)) else {
+        let Some(reference) = declared
+            .and_then(|symbol| self.named_types.get(&symbol))
+            .cloned()
+        else {
             return;
         };
-        let Some((members, given)) = self.denoted(reference, &arguments) else {
-            return;
-        };
-        if self.scopes[members].kind != ScopeKind::Class {
+        // The class constructed depends on what a type parameter of the
+        // generic class is given (§8.25): the check waits for the
+        // specializations the design uses.
+        if !self
+            .type_parameters_read(&reference, &arguments, scope, 0)
+            .is_empty()
+        {
+            self.dependent_news.insert(
+                Use::at(file, &allocated),
+                DependentNew {
+                    range: new.text_range(),
+                    scope,
+                    file,
+                    allocated: allocated.clone(),
+                    declared: declared.expect("a declaration names the type"),
+                    text: Self::context_text(context),
+                },
+            );
             return;
         }
-        let Some(class) = self.scopes[members].element else {
-            return;
-        };
-        let Some(&constructor) = self.scopes[self.elements[class].scope].symbols.get("new") else {
-            return;
-        };
-        let Some(qualifier) = self
-            .member_qualifiers
-            .get(&constructor)
-            .and_then(|qualifiers| qualifiers.visibility)
+        let Some((class, constructor, qualifier, given)) =
+            declared.and_then(|symbol| self.hidden_constructor_of(symbol, &arguments))
         else {
             return;
         };
@@ -6223,27 +6255,102 @@ impl Builder {
             }
             return;
         }
-        let owner = &self.elements[class].name;
-        let allowed = if qualifier == "local" {
-            "in that class alone"
-        } else {
-            "in that class and in a class derived from it"
-        };
-        let written = self.where_written(scope);
-        let text: String = context
+        self.error(
+            file,
+            new.text_range(),
+            self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
+        );
+    }
+
+    /// The declaration or the assignment a `new` is written in, on one line.
+    fn context_text(context: &SyntaxNode) -> String {
+        context
             .text()
             .trim()
             .trim_end_matches(';')
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ");
-        self.error(
-            file,
-            new.text_range(),
-            format!(
-                "`new` is `{qualifier}` in the class `{owner}`, so it is called {allowed}, and this `new` is written in {written} ({text})"
-            ),
-        );
+            .join(" ")
+    }
+
+    /// The class whose object a `new` in the context of the declared type
+    /// of `symbol` constructs, its constructor, the access qualifier of
+    /// that constructor and what the type parameters of the class denote
+    /// there, read against `arguments` (§8.7, §8.25). `None` when no class
+    /// is named, or its constructor is not declared `local` or `protected`.
+    fn hidden_constructor_of(
+        &self,
+        symbol: SymbolId,
+        arguments: &ClassBindings,
+    ) -> Option<(ElementId, SymbolId, &'static str, ClassBindings)> {
+        let reference = self.named_types.get(&symbol)?;
+        let (members, given) = self.denoted(reference, arguments)?;
+        if self.scopes[members].kind != ScopeKind::Class {
+            return None;
+        }
+        let class = self.scopes[members].element?;
+        let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
+        let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
+        Some((class, constructor, qualifier, given))
+    }
+
+    /// The diagnostic of a `new` written outside the classes that may call
+    /// the constructor of `class`, which is declared `qualifier` (§8.18).
+    fn hidden_constructor(
+        &self,
+        scope: ScopeId,
+        text: &str,
+        class: ElementId,
+        qualifier: &str,
+    ) -> String {
+        let owner = &self.elements[class].name;
+        let written = self.where_written(scope);
+        format!(
+            "`new` is `{qualifier}` in the class `{owner}`, so it is called {}, and this `new` is written in {written} ({text})",
+            Self::readers(qualifier)
+        )
+    }
+
+    /// Where a member declared `local`, or one declared `protected`, may be
+    /// read (§8.18).
+    fn readers(qualifier: &str) -> &'static str {
+        if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        }
+    }
+
+    /// Whether one of the classes `read_in` is `owner` or, for a member
+    /// declared `protected`, is derived from it (§8.18).
+    fn may_read(&self, read_in: &[ElementId], owner: ElementId, qualifier: &str) -> bool {
+        read_in.iter().any(|&class| {
+            class == owner || (qualifier == "protected" && self.derives_from(class, owner))
+        })
+    }
+
+    /// The diagnostic of the member `symbol`, which the class `owner`
+    /// declares `qualifier`, read by a name written in `scope` outside the
+    /// classes that may read it (§8.18).
+    fn hidden_member(
+        &self,
+        symbol: SymbolId,
+        owner: ElementId,
+        scope: ScopeId,
+        text: &str,
+    ) -> String {
+        let member = &self.symbols[symbol].name;
+        let owner_name = &self.elements[owner].name;
+        let qualifier = self
+            .member_qualifiers
+            .get(&symbol)
+            .and_then(|qualifiers| qualifiers.visibility)
+            .unwrap_or_default();
+        let written = self.where_written(scope);
+        format!(
+            "`{member}` is `{qualifier}` in the class `{owner_name}`, so it is read {}, and this name is written in {written} ({text})",
+            Self::readers(qualifier)
+        )
     }
 
     /// A coverpoint of a covergroup (IEEE 1800 §19.5): its expression, its
@@ -6903,8 +7010,38 @@ impl Builder {
             .child_node(PARAM_VALUE_ASSIGNMENT)
             .and_then(|params| params.child_node(PARAM_VALUE_LIST))
         {
+            // For positional overrides use the same declaration order as
+            // elaboration (header parameters, or body parameters without a header).
+            let positional: Vec<_> = self
+                .plan
+                .as_ref()
+                .and_then(|plan| {
+                    plan.definitions.iter().find(|definition| {
+                        definition.name == type_name
+                            && definition.file == self.elements[element].file
+                    })
+                })
+                .map(|definition| {
+                    let header = definition.params.iter().any(|parameter| parameter.header);
+                    definition
+                        .params
+                        .iter()
+                        .filter(|parameter| !parameter.local && (!header || parameter.header))
+                        .filter_map(|parameter| {
+                            self.scopes[body].symbols.get(&parameter.name).copied()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut position = 0;
             for value in params.child_nodes(PARAM_VALUE) {
                 let Some(name) = value.child_node(NAME) else {
+                    if let Some(&symbol) = positional.get(position) {
+                        if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
+                            self.module_type_actual(scope, file, &value);
+                        }
+                    }
+                    position += 1;
                     continue;
                 };
                 let Some(text) = path::identifier(&name) else {
@@ -6931,7 +7068,12 @@ impl Builder {
                     symbol.map(|id| &self.symbols[id].kind),
                     Some(SymbolKind::TypeParam { .. })
                 ) {
-                    self.check_type_actual(scope, file, &value);
+                    if let Some(argument) = value
+                        .child_node(ARG_LIST)
+                        .and_then(|list| list.child_node(ARG))
+                    {
+                        self.module_type_actual(scope, file, &argument);
+                    }
                 }
                 self.connection_reference(scope, file, name, symbol);
             }
@@ -7200,18 +7342,34 @@ impl Builder {
         }
     }
 
+    /// The first system call argument can be a data type (§20.6, A.8.2).
+    /// A terminal class parameter assignment makes it unambiguously a type.
+    /// For a plain name, let ordinary lookup decide between a type and a value.
+    fn system_type_operand(&mut self, scope: ScopeId, file: FileId, list: &SyntaxNode) {
+        let Some(arg) = list.child_node(ARG) else {
+            return;
+        };
+        if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
+            if let Some(ty) = self.check_type_value(scope, file, &arg) {
+                self.class_type_uses
+                    .insert(source_loc(file, &arg), (scope, ty));
+            }
+        } else if let Some(path) = ast::Arg::from_syntax(arg)
+            .expr()
+            .and_then(|expr| expression_path(&expr))
+        {
+            self.actual_uses
+                .insert((file, path.text_range()), PathUse::TypeQuery);
+        }
+    }
+
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
-    fn check_type_actual(
-        &mut self,
-        scope: ScopeId,
-        file: FileId,
-        value: &SyntaxNode,
-    ) -> Option<TypeRef> {
-        let argument = value
-            .child_node(ARG_LIST)
-            .and_then(|list| list.child_node(ARG))?;
-        self.check_type_value(scope, file, &argument)
+    fn module_type_actual(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
+        if let Some(reference) = self.check_type_value(scope, file, argument) {
+            self.module_type_actuals
+                .insert(source_loc(file, argument), (scope, reference));
+        }
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -7361,10 +7519,10 @@ impl Builder {
         (arguments, given)
     }
 
-    /// The default type of each type parameter the class scope declares,
-    /// read in the class (IEEE 1800 §8.25): the unadorned name of a class
-    /// denotes its default specialization, and a type parameter no
-    /// assignment gives a type to names its default.
+    /// The type parameter defaults in the declaring scope. The unadorned
+    /// name of a class denotes its default specialization (§8.25); a
+    /// module instance also takes its declared type default when nothing
+    /// overrides that parameter (§6.20.3).
     fn type_defaults(&mut self, scope: ScopeId, file: FileId) {
         let parameters: Vec<SymbolId> = self.scopes[scope]
             .symbols
@@ -7499,19 +7657,38 @@ impl Builder {
         let target = reference.target;
         self.typed.push(actual.clone());
         self.references.push(reference);
-        let symbol = match target? {
-            Target::Symbol(symbol) | Target::Member(symbol) => symbol,
-            Target::Scope(scope) if self.scopes[scope].kind == ScopeKind::Class => {
-                self.class_symbol(scope)?
-            }
-            _ => return None,
-        };
         let parsed = path::parse(&actual);
         let assignment = class_type
             .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
             .or_else(|| parsed.segments.last()?.assignment.clone());
-        let mut reference =
-            self.class_type_reference(scope, file, &actual, assignment.as_ref(), symbol)?;
+        self.argument_type(
+            scope,
+            file,
+            &actual,
+            assignment.as_ref(),
+            target?,
+            scope_arguments,
+        )
+    }
+
+    /// The type supplied by a named argument that resolved to a type,
+    /// including any specialization supplied by its qualifying scope.
+    fn argument_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        assignment: Option<&SyntaxNode>,
+        target: Target,
+        scope_arguments: ClassBindings,
+    ) -> Option<TypeRef> {
+        self.require_type(target).ok()?;
+        let symbol = match target {
+            Target::Symbol(symbol) | Target::Member(symbol) => symbol,
+            Target::Scope(scope) => self.class_symbol(scope)?,
+            _ => return None,
+        };
+        let mut reference = self.class_type_reference(scope, file, path, assignment, symbol)?;
         // `C#(D)::t` names `t` read in the specialization `C#(D)` (§8.25.1).
         if matches!(
             self.symbols[symbol].kind,
@@ -7862,8 +8039,17 @@ impl Builder {
             target,
             instance,
             sites,
+            scope_arguments,
             ..
         } = self.resolve_path(scope, file, &node, &parsed, usage, None);
+        if usage == PathUse::TypeQuery {
+            if let Some(ty) = target.and_then(|target| {
+                self.argument_type(scope, file, &node, None, target, scope_arguments)
+            }) {
+                self.class_type_uses
+                    .insert(source_loc(file, &node), (scope, ty));
+            }
+        }
         self.references.push(Reference {
             node,
             scope,
@@ -8340,8 +8526,8 @@ impl Builder {
                     if let Some(class) = class {
                         if self.wildcard_uses.is_none() && !current_specialization {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
-                                self.class_qualifiers.insert(
-                                    Use::at(file, &previous.node),
+                                self.class_type_uses.insert(
+                                    source_loc(file, &previous.node),
                                     (
                                         read_in.scope,
                                         TypeRef {
@@ -8399,14 +8585,21 @@ impl Builder {
                             handle_arguments.clone(),
                         ))
                     };
-                    self.check_member_access(
-                        *member,
-                        read_in.scope,
-                        file,
-                        &segment.node,
-                        text,
-                        prefix,
-                    );
+                    // A held read is checked in each specialization the
+                    // design uses, not in the one written.
+                    if !self
+                        .dependent_members
+                        .contains_key(&Use::at(file, &segment.node))
+                    {
+                        self.check_member_access(
+                            *member,
+                            read_in.scope,
+                            file,
+                            &segment.node,
+                            text,
+                            prefix,
+                        );
+                    }
                 }
                 _ => handles.clear(),
             }
@@ -9549,7 +9742,7 @@ impl Builder {
         file: FileId,
         expr: &ast::Expr,
     ) -> Connection {
-        if let Some(path) = connection_path(expr) {
+        if let Some(path) = expression_path(expr) {
             return self.actual(port, site, scope, file, &path);
         }
         self.other(
@@ -10130,7 +10323,7 @@ impl Builder {
         if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
             .expr()
             .as_ref()
-            .and_then(connection_path)
+            .and_then(expression_path)
         {
             // The reference walk reads the expression as the actual of the
             // port: an array actual may name a modport of a subarray (§25.3,
@@ -10638,7 +10831,7 @@ impl Builder {
             _ => return false,
         };
         let guidance = match members.map(|id| (id, self.scopes[id].kind)) {
-            Some((id, ScopeKind::Enum)) => self.enum_literal_guidance(id, segment, file, written_in),
+            Some((id, ScopeKind::Enum)) => self.enum_literal_guidance(id, &segment.text, &segment.node, file, written_in),
             Some((_, ScopeKind::Class)) => "a member is read through an object of the class, or after `::` for a member that is static".into(),
             Some((_, ScopeKind::Covergroup)) => "a member is read through an instance of the covergroup".into(),
             Some((_, ScopeKind::Struct)) => "a member is read through a value of the type".into(),
@@ -10892,21 +11085,8 @@ impl Builder {
             }
             return false;
         }
-        let member = &self.symbols[symbol].name;
-        let owner_name = &self.elements[owner].name;
-        let allowed = if qualifier == "local" {
-            "in that class alone"
-        } else {
-            "in that class and in a class derived from it"
-        };
-        let written = self.where_written(written_in);
-        self.error(
-            file,
-            node.text_range(),
-            format!(
-                "`{member}` is `{qualifier}` in the class `{owner_name}`, so it is read {allowed}, and this name is written in {written} ({text})"
-            ),
-        );
+        let message = self.hidden_member(symbol, owner, written_in, text);
+        self.error(file, node.text_range(), message);
         true
     }
 
@@ -11845,17 +12025,16 @@ impl Builder {
     fn enum_literal_guidance(
         &self,
         members: ScopeId,
-        segment: &Segment,
+        name: &str,
+        node: &SyntaxNode,
         file: FileId,
         written_in: ScopeId,
     ) -> String {
-        let name = &segment.text;
         let Some(&literal) = self.scopes[members].symbols.get(name) else {
             return format!("the enum declares no literal `{name}`");
         };
-        let used = self.used(file, &segment.node);
-        if segment
-            .node
+        let used = self.used(file, node);
+        if node
             .first_token()
             .is_some_and(|token| token.kind() == IDENT)
             && lookup(&self.tables(), written_in, name, used).is_ok_and(|(id, _)| id == literal)
@@ -11870,8 +12049,9 @@ impl Builder {
 
     /// A member of a value, through the type its declaration names, read
     /// in the specialization of its class that `bindings` denotes (IEEE
-    /// 1800 §8.25). An enum value provides its built-in methods. Its literals
-    /// belong to the scope that declares the enum (§6.19).
+    /// 1800 §8.25). What members the value has can depend on what a type
+    /// parameter of the generic class `written_in` is given: such a read
+    /// is held until the specializations the design uses are known.
     #[allow(clippy::too_many_arguments)]
     fn member_of_value(
         &mut self,
@@ -11885,16 +12065,130 @@ impl Builder {
     ) -> Option<Cursor> {
         let owner = self.symbols[symbol].name.clone();
         let what = self.symbols[symbol].kind.as_str();
+        let denoted = self
+            .named_types
+            .get(&symbol)
+            .and_then(|reference| self.denoted(reference, bindings));
+        let members = denoted
+            .map(|(members, _)| members)
+            .or(self.symbols[symbol].members);
+        // What members the value has depends on what a type parameter of
+        // the generic class is given (§8.25): the read is held until the
+        // specializations the design uses are known.
+        let mut held = false;
+        if let Some(reference) = self
+            .named_types
+            .get(&symbol)
+            .filter(|_| self.wildcard_uses.is_none())
+        {
+            let parameters = self.type_parameters_read(reference, bindings, written_in, 0);
+            held = !parameters.is_empty();
+            if held {
+                self.dependent_members.insert(
+                    Use::at(file, &segment.node),
+                    DependentMember {
+                        range: segment.node.text_range(),
+                        scope: written_in,
+                        file,
+                        node: segment.node.clone(),
+                        handle: symbol,
+                        name: segment.text.clone(),
+                        owner: owner.clone(),
+                        what: what.to_owned(),
+                        call: is_call,
+                        arguments: None,
+                        text: text.to_owned(),
+                        parameters,
+                    },
+                );
+            }
+        }
+        let selected = self.value_member(symbol, members, &segment.text, is_call);
+        if held || selected.is_some() {
+            return selected;
+        }
+        let name = &segment.text;
+        let message = if let Some(enumeration) =
+            members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
+        {
+            let declared = self.scopes[enumeration]
+                .owner
+                .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
+                .map_or_else(
+                    || "an enum type".to_owned(),
+                    |id| format!("the enum type `{}`", self.symbols[id].name),
+                );
+            let guidance =
+                self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
+            format!("`{owner}` is a value of {declared} and has no member `{name}`: {guidance} ({text})")
+        } else {
+            format!("`{owner}` is {what} and has no member `{name}` ({text})")
+        };
+        self.error(file, segment.node.text_range(), message);
+        None
+    }
+
+    /// Resolve a value member in the selected type. Enum methods are built-ins
+    /// even without parentheses and take precedence over a same-named literal.
+    fn value_member(
+        &self,
+        handle: SymbolId,
+        members: Option<ScopeId>,
+        name: &str,
+        call: bool,
+    ) -> Option<Cursor> {
+        let enum_method = ENUM_METHODS.contains(&name);
+        if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
+            return Some(Cursor::Builtin);
+        }
+        if let Some(member) = members.and_then(|scope| self.member_in(handle, scope, name)) {
+            return Some(Cursor::Member(member));
+        }
+        let coverage = self.coverage_level(handle);
+        if self.built_in_member(coverage, call, name) {
+            return Some(match (name, coverage) {
+                ("option" | "type_option", Some(level)) => {
+                    Cursor::CoverageOption(name == "type_option", level)
+                }
+                _ => Cursor::Builtin,
+            });
+        }
+        (call && (enum_method || BUILTIN_METHODS.contains(&name))).then_some(Cursor::Builtin)
+    }
+
+    /// The member named `name` of what the scope `members` holds: a class
+    /// looks through its base classes (§8.25), a covergroup in its coverage
+    /// items, which its formal arguments are not reached through (§19.3),
+    /// and any other scope in its names.
+    fn member_in(&self, handle: SymbolId, members: ScopeId, name: &str) -> Option<SymbolId> {
+        match self.scopes[members].kind {
+            ScopeKind::Enum => {
+                // Preserve lookup through a declaration of a class-local enum type.
+                let class_enum = self.symbols[handle].members == Some(members)
+                    && self.scopes[members]
+                        .parent
+                        .is_some_and(|p| self.scopes[p].kind == ScopeKind::Class);
+                self.scopes[members]
+                    .symbols
+                    .get(name)
+                    .copied()
+                    .filter(|_| class_enum)
+            }
+            ScopeKind::Class => self.scopes[members]
+                .element
+                .and_then(|element| self.tables().class_member(element, name)),
+            ScopeKind::Covergroup => self.scopes[members].coverage.get(name).copied(),
+            _ => self.scopes[members].symbols.get(name).copied(),
+        }
+    }
+
+    /// The coverage level of the members of the value `symbol`, when it is
+    /// a covergroup, a coverpoint or a cross (§19.7).
+    fn coverage_level(&self, symbol: SymbolId) -> Option<ScopeKind> {
         let kind = self.symbols[symbol]
             .members
             .map(|members| self.scopes[members].kind);
-        let members = self
-            .named_types
-            .get(&symbol)
-            .and_then(|reference| self.denoted(reference, bindings))
-            .map(|(members, _)| members)
-            .or(self.symbols[symbol].members);
-        let coverage = match (kind, &self.symbols[symbol].kind) {
+        match (kind, &self.symbols[symbol].kind) {
             (Some(ScopeKind::Covergroup), _) | (_, SymbolKind::Covergroup) => {
                 Some(ScopeKind::Covergroup)
             }
@@ -11903,93 +12197,22 @@ impl Builder {
                 Some(ScopeKind::Coverpoint)
             }
             _ => None,
-        };
-        let builtin = |name: &str| {
-            // `option` and `type_option` are built-in members of every
-            // covergroup, coverpoint and cross (§19.7), with the methods of
-            // Table 19-5.
-            (coverage.is_some() && matches!(name, "option" | "type_option"))
-                || (is_call
-                    && coverage.is_some_and(|level| {
-                        matches!(
-                            name,
-                            "get_coverage" | "get_inst_coverage" | "start" | "stop"
-                        ) || (level == ScopeKind::Covergroup
-                            && matches!(name, "sample" | "set_inst_name"))
-                    }))
-        };
-        let enumeration = members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum);
-        let enum_method = ENUM_METHODS.contains(&segment.text.as_str());
-        if enumeration.is_some() && enum_method {
-            return Some(Cursor::Builtin);
         }
-        let member = members.and_then(|members| {
-            match self.scopes[members].kind {
-                ScopeKind::Enum => {
-                    // Keep the existing lookup for declarations of a class-local enum type.
-                    let class_enum = self.symbols[symbol].members == Some(members)
-                        && self.scopes[members]
-                            .parent
-                            .is_some_and(|p| self.scopes[p].kind == ScopeKind::Class);
-                    self.scopes[members]
-                        .symbols
-                        .get(&segment.text)
-                        .copied()
-                        .filter(|_| class_enum)
-                }
-                ScopeKind::Class => self.scopes[members]
-                    .element
-                    .and_then(|element| self.tables().class_member(element, &segment.text)),
-                // A covergroup value reaches its coverage items; its formal
-                // arguments are not reached through it (§19.3).
-                ScopeKind::Covergroup => self.scopes[members].coverage.get(&segment.text).copied(),
-                _ => self.scopes[members].symbols.get(&segment.text).copied(),
-            }
-        });
-        match (member, enumeration) {
-            (Some(member), _) => Some(Cursor::Member(member)),
-            (None, _) if builtin(&segment.text) => match (segment.text.as_str(), coverage) {
-                ("option" | "type_option", Some(level)) => {
-                    Some(Cursor::CoverageOption(segment.text == "type_option", level))
-                }
-                _ => Some(Cursor::Builtin),
-            },
-            (None, _)
-                if is_call && (enum_method || BUILTIN_METHODS.contains(&segment.text.as_str())) =>
-            {
-                Some(Cursor::Builtin)
-            }
-            (None, Some(members)) => {
-                let declared = self.scopes[members]
-                    .owner
-                    .filter(|&id| matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }))
-                    .map_or_else(
-                        || "an enum type".to_owned(),
-                        |id| format!("the enum type `{}`", self.symbols[id].name),
-                    );
-                let guidance = self.enum_literal_guidance(members, segment, file, written_in);
-                self.error(
-                    file,
-                    segment.node.text_range(),
-                    format!(
-                        "`{owner}` is a value of {declared} and has no member `{member}`: {guidance} ({text})",
-                        member = segment.text
-                    ),
-                );
-                None
-            }
-            (None, None) => {
-                self.error(
-                    file,
-                    segment.node.text_range(),
-                    format!(
-                        "`{owner}` is {what} and has no member `{}` ({text})",
-                        segment.text
-                    ),
-                );
-                None
-            }
-        }
+    }
+
+    /// Whether `name` is a member every value at a coverage `level` has:
+    /// the built-in structures of §19.7 and, for a call, the methods of
+    /// Table 19-5.
+    fn built_in_member(&self, coverage: Option<ScopeKind>, is_call: bool, name: &str) -> bool {
+        (coverage.is_some() && matches!(name, "option" | "type_option"))
+            || (is_call
+                && coverage.is_some_and(|level| {
+                    matches!(
+                        name,
+                        "get_coverage" | "get_inst_coverage" | "start" | "stop"
+                    ) || (level == ScopeKind::Covergroup
+                        && matches!(name, "sample" | "set_inst_name"))
+                }))
     }
 
     fn automatic_subprogram(&self, scope: ScopeId) -> bool {
