@@ -11836,6 +11836,96 @@ fn conditionals_use_the_callers_constant_functions_and_operand_widths() {
     }
 }
 
+/// A caller whose scope runs a constant function but supplies no return-type
+/// hook still reads a selected call: the call runs once, a skipped call runs
+/// not at all (IEEE 1800-2017 §11.4.11).
+#[test]
+fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope {
+        runs: usize,
+        reports: Vec<(TextRange, String)>,
+    }
+
+    impl Constants for Scope {
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.runs += 1;
+            Called {
+                value: Value::int32(7),
+                two_state: Some(true),
+                dimensions: None,
+            }
+        }
+
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.reports.push((range, message));
+        }
+    }
+
+    for (expr, expected, runs) in [
+        ("f()", 7, 1),
+        ("1 ? f() : 0", 7, 1),
+        ("0 ? 0 : f()", 7, 1),
+        ("(1 ? f() : 0) + 1", 8, 1),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expr)),
+            Value::int32(expected),
+            "{expr}: {:?}",
+            scope.reports
+        );
+        assert_eq!(scope.runs, runs, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    // A skipped call is never run. With no hook for its return type it
+    // cannot be typed either, and the caller is told so.
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv("0 ? f() : 5")),
+        Value::Error
+    );
+    assert_eq!(scope.runs, 0);
+    let [(_, message)] = scope.reports.as_slice() else {
+        panic!("{:?}", scope.reports);
+    };
+    assert!(
+        message.contains("the return type of the function `f`"),
+        "{message}"
+    );
+}
+
+/// A decimal literal wider than 32 bits keeps its value where an elaboration
+/// constant reads it, so a parameter that holds it and the literal itself
+/// select the same arm of a conditional, as Icarus Verilog 13.0 and
+/// Verilator 5.054 select it. #513 settles the width of the literal alone.
+#[test]
+fn a_wide_decimal_predicate_selects_the_same_arm_named_or_inline() {
+    let found = systemverilog(
+        "module top;\n  localparam W = 4294967296;\n  \
+         localparam DIRECT = 4294967296 ? 1 : 2;\n  localparam NAMED = W ? 1 : 2;\n  \
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["DIRECT", "NAMED"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
+}
+
 /// The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8)
 /// and `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005
 /// §17.4; IEEE 1800-2017 §20.4) are read where a constant expression

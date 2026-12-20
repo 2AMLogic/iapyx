@@ -114,6 +114,25 @@ pub fn decimal(text: &str) -> Result<Literal, LiteralError> {
     })
 }
 
+/// A decimal integer as elaboration reads it: signed, 32 bits at least, and
+/// as wide as its value needs plus a clear sign bit, so a larger one keeps its
+/// value. Icarus Verilog 13.0 and Verilator 5.054 both select the first arm of
+/// `4294967296 ? 1 : 2` (IEEE 1364-2005 §5.4.1 leaves the width of an
+/// unsized constant larger than 32 bits to the tool; #513 settles the
+/// literal's own width).
+pub fn decimal_keeping_value(text: &str) -> Result<Literal, LiteralError> {
+    let bits = digits::decimal(text, u128::BITS).map_err(|_| LiteralError::TooLarge)?;
+    if bits.len() > u128::BITS as usize || text.trim_matches('_').is_empty() {
+        return Err(LiteralError::TooLarge);
+    }
+    let width = (u32::try_from(bits.len()).unwrap_or(u32::MAX) + 1).max(32);
+    Ok(Literal {
+        value: digits::fit(&bits, width),
+        width,
+        sign: Sign::Signed,
+    })
+}
+
 /// A real such as `1.5`, `2e10` or `3.5E-3`.
 pub fn real(text: &str) -> Option<f64> {
     let digits: String = text.chars().filter(|c| *c != '_').collect();

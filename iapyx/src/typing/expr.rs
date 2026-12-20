@@ -897,7 +897,14 @@ impl Evaluator<'_> {
             };
             literal::based(size, radix, signed, number.digits().unwrap_or_default())
         } else {
-            literal::decimal(node.first_token_text().unwrap_or_default())
+            let text = node.first_token_text().unwrap_or_default();
+            if self.in_elaboration_constant {
+                // An elaboration constant keeps the value of a wide decimal,
+                // as the parameter that names it does.
+                literal::decimal_keeping_value(text)
+            } else {
+                literal::decimal(text)
+            }
         };
         match read {
             Ok(read) => Evaluated {

@@ -55,7 +55,7 @@ impl Evaluator<'_> {
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         if let (Some(operands), [name]) = (self.constant_operands, names.as_slice()) {
-            return operands.call(call, name, want);
+            return operands.call(call, name, want, self.in_selected_arm);
         }
         if let Some(function) = self.scope.function(&names) {
             if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {

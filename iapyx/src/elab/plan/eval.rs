@@ -287,8 +287,12 @@ pub enum ConditionalRead {
 impl ConditionalRead {
     pub(super) fn evaluate(self, evaluator: &mut Evaluator<'_>, node: &SyntaxNode) -> Evaluated {
         match self {
-            Self::Type { check_calls: true } => evaluator.type_of_untaken(node),
-            Self::Type { check_calls: false } => evaluator.eval(node, SELF, false),
+            Self::Type { check_calls: true } => {
+                evaluator.with_elaboration_constant(|evaluator| evaluator.type_of_untaken(node))
+            }
+            Self::Type { check_calls: false } => {
+                evaluator.with_elaboration_constant(|evaluator| evaluator.eval(node, SELF, false))
+            }
             Self::Value { width, sign } => evaluator.with_elaboration_constant(|evaluator| {
                 evaluator.eval(
                     node,
@@ -350,15 +354,34 @@ pub trait Constants {
     /// adapts a caller-provided constant scope to the typing resolver.
     fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
         let mut diagnostics = Diagnostics::new();
+        let pending;
         let evaluated = {
-            let resolver = ConstantResolver {
-                scope: RefCell::new(&mut *self),
-                expression: node,
-            };
+            let resolver = ConstantResolver::new(&mut *self, node);
             let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
             evaluator.constant_operands = Some(&resolver);
-            read.evaluate(&mut evaluator, node)
+            let mut evaluated = read.evaluate(&mut evaluator, node);
+            if !resolver.pending.borrow().is_empty() {
+                if matches!(read, ConditionalRead::Type { check_calls: false }) {
+                    // A scope with no type hook gives a call's type only by
+                    // running it: read again with values, so the call the
+                    // selected arm reads runs once (the value pass finds its
+                    // result) and a skipped call is typed, not run.
+                    resolver.pending.borrow_mut().clear();
+                    let mut again = Diagnostics::new();
+                    let mut second = Evaluator::new(&resolver, &mut again);
+                    second.constant_operands = Some(&resolver);
+                    evaluated =
+                        second.with_elaboration_constant(|second| second.eval(node, SELF, true));
+                    drop(second);
+                    diagnostics = again;
+                } else {
+                    evaluated = Evaluated::error();
+                }
+            }
+            pending = resolver.pending.take();
+            evaluated
         };
+        report_pending(self, pending);
         for diagnostic in diagnostics
             .errors()
             .iter()
@@ -446,7 +469,10 @@ pub trait Constants {
         _call: &iapyx_syntax::ast::Call,
         name: &str,
     ) -> Called {
-        self.unsupported(node, &format!("the return type of the function `{name}`"));
+        // No report here: `ConstantResolver` sees the flag and either reads the
+        // selected call through `constant_function`, once, or reports.
+        let _ = (node, name);
+        TYPE_HOOK_MISSING.with(|missing| missing.set(true));
         Called::error()
     }
 
@@ -666,7 +692,10 @@ impl<'a, C: Constants> Preparation<'a, C> {
 
 /// Evaluates `node` as a constant expression.
 pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    eval_with_width(cx, node, None)
+    CALL_MEMO.with(|memo| memo.borrow_mut().clear());
+    let value = eval_with_width(cx, node, None);
+    CALL_MEMO.with(|memo| memo.borrow_mut().clear());
+    value
 }
 
 /// A condition may have unknown bits. An invalid operand is an error at
@@ -2241,15 +2270,76 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
+    /// Calls whose return type the scope has no hook to read, in a read
+    /// that runs nothing.
+    pending: RefCell<Vec<(SyntaxNode, String)>>,
+}
+
+thread_local! {
+    /// Set by the default `constant_function_type`: the scope reads the
+    /// value of a call, not its type alone.
+    static TYPE_HOOK_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The calls the public evaluator has run for a scope that supplies only
+    /// `constant_function`, by call range and name, so the type pass and the
+    /// value pass of a selected call run it once.
+    static CALL_MEMO: RefCell<std::collections::HashMap<(TextRange, String), Called>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+impl<'a, C: ?Sized> ConstantResolver<'a, C> {
+    fn new(scope: &'a mut C, expression: &'a SyntaxNode) -> Self {
+        Self {
+            scope: RefCell::new(scope),
+            expression,
+            pending: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// Report each call whose return type no hook reads.
+fn report_pending(scope: &mut (impl Constants + ?Sized), pending: Vec<(SyntaxNode, String)>) {
+    for (node, name) in pending {
+        scope.unsupported(&node, &format!("the return type of the function `{name}`"));
+    }
 }
 
 impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
-    fn call(&self, call: &iapyx_syntax::ast::Call, name: &str, want: bool) -> Evaluated {
+    fn call(
+        &self,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+        want: bool,
+        selected: bool,
+    ) -> Evaluated {
         let mut scope = self.scope.borrow_mut();
+        let mut run = |scope: &mut C| {
+            let key = (call.syntax().text_range(), name.to_string());
+            match CALL_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
+                Some(called) => called,
+                None => {
+                    let called = scope.constant_function(call.syntax(), call, name);
+                    CALL_MEMO.with(|memo| memo.borrow_mut().insert(key, called.clone()));
+                    called
+                }
+            }
+        };
         let called = if want {
-            scope.constant_function(call.syntax(), call, name)
+            run(&mut **scope)
         } else {
-            scope.constant_function_type(call.syntax(), call, name)
+            TYPE_HOOK_MISSING.with(|missing| missing.set(false));
+            let called = scope.constant_function_type(call.syntax(), call, name);
+            if !TYPE_HOOK_MISSING.with(|missing| missing.replace(false)) {
+                called
+            } else if selected {
+                // No hook gives the return type: the call the selected arm
+                // reads runs once, and its value pass finds the result.
+                run(&mut **scope)
+            } else {
+                self.pending
+                    .borrow_mut()
+                    .push((call.syntax().clone(), name.to_string()));
+                return Evaluated::error();
+            }
         };
         let dimensions = called.dimensions.unwrap_or_default();
         let Some(ty) = constant_type(
@@ -2369,17 +2459,18 @@ fn constant_type(
 fn read_bit_query(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
     let mut diagnostics = Diagnostics::new();
     let value = {
-        let resolver = ConstantResolver {
-            scope: RefCell::new(scope),
-            expression: node,
-        };
+        let resolver = ConstantResolver::new(scope, node);
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-        if want {
+        let value = if want {
             let value = evaluator.evaluate(node, None);
             value.filter(|_| evaluator.check_constant_expression(node))
         } else {
             crate::typing::Value::initial(&evaluator.type_of_untaken(node).ty)
-        }
+        };
+        let pending = resolver.pending.take();
+        drop(evaluator);
+        report_pending(&mut **resolver.scope.borrow_mut(), pending);
+        value
     };
     for diagnostic in diagnostics
         .errors()

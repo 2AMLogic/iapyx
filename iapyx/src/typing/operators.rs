@@ -866,8 +866,21 @@ impl Evaluator<'_> {
             );
         };
         let condition_operand = self.value_of_element(condition, SELF, false);
+        // A scope that runs a call but gives no return type reads the type of
+        // a call by running it, which only the arm a known condition selects
+        // may do (§11.4.11): read the condition first to know it.
+        let early = (want && self.constant_operands.is_some())
+            .then(|| self.eval_element(condition, SELF, want));
+        let early_truth = early
+            .as_ref()
+            .and_then(|read| read.value.as_ref())
+            .and_then(truth_of);
+        let saved = self.in_selected_arm;
+        self.in_selected_arm = early_truth == Some(true);
         let true_operand = self.value_of_element(if_true, SELF, false);
+        self.in_selected_arm = early_truth == Some(false);
         let false_operand = self.value_of_element(if_false, SELF, false);
+        self.in_selected_arm = saved;
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
@@ -901,7 +914,7 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
-        let condition = self.eval_element(condition, SELF, want);
+        let condition = early.unwrap_or_else(|| self.eval_element(condition, SELF, want));
         if condition.ty == DataType::Error {
             return Self::poison();
         }
