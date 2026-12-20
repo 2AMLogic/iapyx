@@ -1708,7 +1708,13 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
             .map(|site| site.path.clone());
         if let Some(node) = at {
             let binding = self.binding_at(name, &node);
-            if binding.is_none() && self.scope.borrow().has_value_name(name) {
+            // A standalone operator reads its names through the caller, as
+            // a bare name is read. The caller owns diagnostics for that read,
+            // even if the name has no declaration in the caller's scope.
+            if binding.is_none()
+                && (matches!(self.expression.kind(), UNARY_EXPR | BINARY_EXPR)
+                    || self.scope.borrow().has_value_name(name))
+            {
                 if let Some(site) = self.lookup_site.borrow_mut().as_mut() {
                     site.diagnosed = true;
                 }

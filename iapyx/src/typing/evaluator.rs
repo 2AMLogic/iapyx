@@ -346,6 +346,8 @@ pub(super) struct SkippedSite {
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
     pub untaken_arms: Vec<SyntaxNode>,
+    /// The call completed in a private frame without an invalid value read.
+    pub checked_body_reads: bool,
 }
 
 impl SkippedReads {
@@ -372,6 +374,14 @@ impl SkippedReads {
         self.at(path).is_some()
     }
 
+    pub fn has_body_queries(&self) -> bool {
+        self.sites.iter().any(|(path, site)| {
+            path.starts_with(&self.path)
+                && !site.checked_body_reads
+                && (!site.value_query_args.is_empty() || !site.deferred_query_args.is_empty())
+        })
+    }
+
     pub fn is_untaken(&self, path: &[SyntaxNode], arm: &SyntaxNode) -> bool {
         self.at(path)
             .is_some_and(|site| site.untaken_arms.contains(arm))
@@ -390,6 +400,13 @@ impl SkippedReads {
         reads_value: bool,
     ) -> bool {
         if let Some(path) = path {
+            if self
+                .sites
+                .iter()
+                .any(|(caller, site)| site.checked_body_reads && path.starts_with(caller))
+            {
+                return false;
+            }
             let Some(site) = self.at(path) else {
                 return false;
             };
@@ -445,6 +462,8 @@ pub struct Evaluator<'a> {
     /// Share the type pass's findings with the constant-read walk, including
     /// in the declaration scopes of default arguments and function bodies.
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
+    /// Private control-flow probe for a skipped call that may need a query's value.
+    pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
     /// A reached operand may use a value-only callback to obtain its return type.
     pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
@@ -499,6 +518,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_elaboration_constant: false,
             skipped_reads: None,
+            skipped_call_probe: None,
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: None,
@@ -705,6 +725,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_elaboration_constant: false,
             skipped_reads: self.skipped_reads.clone(),
+            skipped_call_probe: self.skipped_call_probe,
             call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: self.initializer_calls,

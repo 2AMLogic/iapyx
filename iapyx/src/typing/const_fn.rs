@@ -10,7 +10,7 @@
 
 mod validate;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -207,6 +207,15 @@ impl Resolver for Locals<'_> {
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
 /// was reported.
 type Ran = Result<Flow, ()>;
+
+/// Reachability in the outermost frame of a speculative call. Nested calls
+/// may supply values, within the usual limits and without following recursion.
+#[derive(Default)]
+pub(super) struct SkippedCallProbe {
+    functions: RefCell<Vec<ast::FunctionDecl>>,
+    statements: RefCell<HashSet<TextRange>>,
+    returned: Cell<bool>,
+}
 
 /// Reports and fails.
 fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
@@ -575,10 +584,24 @@ impl Evaluator<'_> {
             }
             return Evaluated::new(return_type, None);
         }
+        self.call_constant_body(node.text_range(), function, variables, return_type)
+    }
+
+    fn call_constant_body(
+        &mut self,
+        range: TextRange,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: DataType,
+    ) -> Evaluated {
+        let probe = self.skipped_call_probe;
+        if probe.is_some_and(|probe| probe.functions.borrow().contains(function)) {
+            return self.error(range, "the skipped call's value depends on recursion");
+        }
         if self.spendings.calls.get() >= self.options.max_call_depth {
             self.diags.evaluation_limited = true;
             return self.error(
-                node.text_range(),
+                range,
                 format!(
                     "constant functions call one another deeper than {} levels",
                     self.options.max_call_depth
@@ -586,11 +609,12 @@ impl Evaluator<'_> {
             );
         }
         if let Err(message) = self.scope.enter_constant_function(function) {
-            return self.error(node.text_range(), message);
+            return self.error(range, message);
         }
         if let Err(error) = validate::ports(function) {
             return self.invalid_function_body(error);
         }
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
             Err(error) => return self.invalid_function_body(error),
@@ -598,6 +622,9 @@ impl Evaluator<'_> {
         // Declarations can call another constant function too, including
         // while typing the foreach headers.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
+        if let Some(probe) = probe {
+            probe.functions.borrow_mut().push(function.clone());
+        }
         let result = match self.check_foreach_headers(function) {
             Ok(parameters) => {
                 let value = self
@@ -614,6 +641,9 @@ impl Evaluator<'_> {
             }
             Err(()) => Self::poison(),
         };
+        if let Some(probe) = probe {
+            probe.functions.borrow_mut().pop();
+        }
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         result
     }
@@ -642,17 +672,62 @@ impl Evaluator<'_> {
         let valid = self
             .frame(
                 function,
-                variables,
+                variables.clone(),
                 return_type,
                 validate::DisableTargets::new(),
                 mode,
                 ResolvedParameters::default(),
             )
             .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
+        let valid = valid && self.diags.error_count() == errors;
+        if valid && reads.borrow().has_body_queries() {
+            self.check_body_reachability(call, function, variables, return_type, &reads);
+        }
         let mut reads = reads.borrow_mut();
         reads.path.pop();
         reads.functions.pop();
-        valid && self.diags.error_count() == errors
+        valid
+    }
+
+    /// Use the ordinary statement interpreter in a private frame when typing
+    /// found a value-dependent query. Keep the static checks for every arm.
+    fn check_body_reachability(
+        &self,
+        call: &ast::Call,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+        reads: &RefCell<super::evaluator::SkippedReads>,
+    ) {
+        if variables
+            .values()
+            .any(|binding| matches!(binding, Binding::Value { value: None, .. }))
+        {
+            return;
+        }
+        let probe = SkippedCallProbe::default();
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
+        evaluator.skipped_call_probe = Some(&probe);
+        let result = evaluator.call_constant_body(
+            call.syntax().text_range(),
+            function,
+            variables,
+            return_type.clone(),
+        );
+        let mut reads = reads.borrow_mut();
+        let site = reads.site();
+        if result.value.is_some() && diagnostics.is_empty() {
+            site.checked_body_reads = true;
+        } else if probe.returned.get() {
+            // Even when a reached return's value cannot be read, control
+            // reaches no subsequent statement in this invocation.
+            let statements = probe.statements.borrow();
+            site.untaken_arms
+                .extend(function.syntax().descendants().filter(|node| {
+                    node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
+                }));
+        }
     }
 
     /// Header validity and local parameters depend on declarations in the
@@ -1381,6 +1456,21 @@ impl Frame {
                 self.leave_scope();
                 continue;
             };
+            if matches!(
+                node.kind(),
+                CASE_STMT
+                    | FOR_STMT
+                    | FOREACH_STMT
+                    | WHILE_STMT
+                    | DO_WHILE_STMT
+                    | REPEAT_STMT
+                    | FOREVER_STMT
+                    | RETURN_STMT
+            ) {
+                if let Some(reads) = &evaluator.skipped_reads {
+                    reads.borrow_mut().has_deferred_predicate = true;
+                }
+            }
             match node.kind() {
                 SEQ_BLOCK | FOR_STMT | FOREACH_STMT => {
                     self.shadowed.push(Vec::new());
@@ -1561,6 +1651,14 @@ impl Frame {
     fn execute(&mut self, evaluator: &mut Evaluator<'_>, statement: &ast::Stmt) -> Ran {
         let range = statement.syntax().text_range();
         self.step(evaluator, range)?;
+        if let Some(probe) = evaluator.skipped_call_probe {
+            if probe.functions.borrow().len() == 1 {
+                probe.statements.borrow_mut().insert(range);
+                if matches!(statement.kind(), ast::StmtKind::Return(_)) {
+                    probe.returned.set(true);
+                }
+            }
+        }
         match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
             ast::StmtKind::Unclassified => {

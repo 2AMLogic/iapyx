@@ -4006,6 +4006,91 @@ fn skipped_function_bodies_check_the_selected_conditional_query() {
     }
 }
 
+/// A skipped call needs runtime query operands only on its reachable paths.
+#[test]
+fn skipped_function_bodies_follow_procedural_control_flow() {
+    for body in [
+        "if (flag) return 1; return $bits(s);",
+        "begin if (flag) return 1; end return $bits(s);",
+        "case (flag) 1'b1: return 1; default: return $bits(s); endcase",
+        "while (!flag) return $bits(s); return 1;",
+        "for (int i = 0; i < int'(flag); i++) begin
+           if (i == 0) return 1;
+         end
+         return $bits(s);",
+        "bit local_flag; local_flag = flag;
+         if (local_flag) return 1; return $bits(s);",
+        "flag ^= 1'b1; if (!flag) return 1; return $bits(s);",
+        "flag++; return !flag ? 1 : $bits(s);",
+        "flag++; return g(!flag);",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule
+             module top;
+               string s;
+               function automatic int g(input bit flag);
+                 if (flag) return 1;
+                 return $bits(s);
+               endfunction
+               function automatic int f(input bit flag); {body} endfunction
+               localparam HELPER = g(1);
+               localparam DIRECT = f(1), A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+               localparam BAD = 0 && f(0);
+               if (DIRECT == 1) begin : direct_result leaf u(); end
+               if (A == 0) begin : and_result leaf u(); end
+               if (B == 1) begin : or_result leaf u(); end
+               if (C == 1) begin : implication_result leaf u(); end
+               if (BAD == 0) begin : bad_result leaf u(); end
+             endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{body}: {}", found.render());
+        assert!(
+            errors[0].contains("`s` is a variable"),
+            "{body}: {errors:?}"
+        );
+        for block in [
+            "direct_result",
+            "and_result",
+            "or_result",
+            "implication_result",
+        ] {
+            assert!(
+                found.design.find(&format!("top.{block}.u")).is_some(),
+                "{body} in {block}: {}",
+                found.render()
+            );
+        }
+        assert_eq!(top_parameter(&found, "BAD"), None, "{body}");
+        assert!(found.design.find("top.bad_result.u").is_none(), "{body}");
+    }
+}
+
+/// Short-circuiting does not require a skipped call to finish a recursive
+/// return, including when another arm contains a value-dependent query.
+#[test]
+fn a_skipped_recursive_return_does_not_run_or_read_the_other_arm() {
+    let found = systemverilog(
+        "module top; string s;
+           function automatic int recurse(input int n);
+             return recurse(n);
+           endfunction
+           function automatic int f(input bit flag);
+             if (flag) return recurse(0);
+             return $bits(s);
+           endfunction
+           localparam A = 0 && f(1), B = 1 || f(1), C = 0 -> f(1);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [("A", 0), ("B", 1), ("C", 1)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 1, false))
+        );
+    }
+}
+
 /// Two calls of the same function can require different reads, including
 /// when an enclosing call supplies the argument.
 #[test]
@@ -14474,8 +14559,10 @@ fn standalone_operator_reports_each_name_at_its_own_use() {
     use iapyx::elab::Value;
     use iapyx_syntax::{SyntaxNode, TextRange};
 
-    #[derive(Default)]
-    struct Scope(Vec<(TextRange, String)>);
+    struct Scope {
+        declared: bool,
+        reports: Vec<(TextRange, String)>,
+    }
 
     impl Constants for Scope {
         fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
@@ -14484,25 +14571,36 @@ fn standalone_operator_reports_each_name_at_its_own_use() {
         }
 
         fn has_value_name(&self, name: &str) -> bool {
-            name == "P"
+            self.declared && name == "P"
         }
 
         fn report_range(&mut self, range: TextRange, message: String) {
-            self.0.push((range, message));
+            self.reports.push((range, message));
         }
     }
 
-    for operator in ["+", "-", "=="] {
-        let expr = typing::expr_sv(&format!("P {operator} P"));
-        let expected: Vec<_> = expr
-            .descendants()
-            .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR)
-            .map(|node| (node.text_range(), "P unavailable".to_owned()))
-            .collect();
-        assert_eq!(expected.len(), 2);
-        let mut scope = Scope::default();
-        assert_eq!(eval(&mut scope, &expr), Value::Error);
-        assert_eq!(scope.0, expected, "{operator}");
+    for declared in [false, true] {
+        for (source, uses) in [
+            ("P", 1),
+            ("-P", 1),
+            ("P + P", 2),
+            ("P - P", 2),
+            ("P == P", 2),
+        ] {
+            let expr = typing::expr_sv(source);
+            let expected: Vec<_> = std::iter::once(expr.clone())
+                .chain(expr.descendants())
+                .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR)
+                .map(|node| (node.text_range(), "P unavailable".to_owned()))
+                .collect();
+            assert_eq!(expected.len(), uses, "{source}");
+            let mut scope = Scope {
+                declared,
+                reports: Vec::new(),
+            };
+            assert_eq!(eval(&mut scope, &expr), Value::Error);
+            assert_eq!(scope.reports, expected, "{source} (declared={declared})");
+        }
     }
 }
 
