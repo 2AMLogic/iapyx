@@ -3238,6 +3238,263 @@ fn methods_are_declared_outside_their_class_and_prototyped_inside_it() {
     );
 }
 
+/// The segments of a scoped name, as the typed view lists them.
+fn scoped_path(segments: &[&str]) -> Vec<String> {
+    segments.iter().map(|segment| segment.to_string()).collect()
+}
+
+/// `$unit ::` is a `package_scope` (§A.1.9, §3.12.1), so a type is named
+/// through it wherever one is named through a package (§A.2.1.1
+/// `ps_type_identifier`). The scope is the first segment of the type's
+/// path, the system identifier it is in an expression.
+#[test]
+fn unit_scope_qualifies_a_type() {
+    let parsed = ok(concat!(
+        "typedef int T;\n",
+        "class C; endclass\n",
+        "module top($unit::T p, input $unit::T q);\n",
+        "  $unit::T x = 1;\n",
+        "  wire $unit::T w;\n",
+        "  var $unit::T v;\n",
+        "  input $unit::T r;\n",
+        "  parameter $unit::T P = 3;\n",
+        "  typedef $unit::T U;\n",
+        "  $unit::T [3:0] a;\n",
+        "  $unit::C #(T) h;\n",
+        "  struct packed { $unit::T m; } s;\n",
+        "  function $unit::T f($unit::T b);\n",
+        "    $unit::T l = b;\n",
+        "    return l;\n",
+        "  endfunction\n",
+        "  initial $display(x, $unit::T'(3));\n",
+        "endmodule\n",
+        "$unit::T y;\n",
+    ));
+    let mut data_types = Vec::new();
+    let mut scoped = Vec::new();
+    for data_type in parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == DATA_TYPE)
+    {
+        data_types.push(data_type.text().to_owned());
+        if data_type.first_token_text() == Some("$unit") {
+            let path = ast::DataType::cast(data_type).unwrap().type_name().unwrap();
+            scoped.push((path.segments().collect::<Vec<_>>(), path.is_system()));
+        }
+    }
+    assert_eq!(
+        data_types,
+        [
+            "$unit::T",                      // p
+            "$unit::T",                      // q
+            "$unit::T",                      // x
+            "$unit::T",                      // w
+            "$unit::T",                      // v
+            "$unit::T",                      // r
+            "$unit::T",                      // P
+            "$unit::T",                      // U
+            "$unit::T [3:0]",                // a
+            "$unit::C #(T)",                 // h
+            "struct packed { $unit::T m; }", // s
+            "$unit::T",                      // m
+            "$unit::T",                      // the return type of f
+            "$unit::T",                      // b
+            "$unit::T",                      // l
+            "$unit::T",                      // y
+        ]
+    );
+    let unit_t = (scoped_path(&["$unit", "T"]), true);
+    let unit_c = (scoped_path(&["$unit", "C"]), true);
+    let expected: Vec<_> = data_types
+        .iter()
+        .filter(|text| text.starts_with("$unit::"))
+        .map(|text| {
+            if text.starts_with("$unit::C") {
+                unit_c.clone()
+            } else {
+                unit_t.clone()
+            }
+        })
+        .collect();
+    assert_eq!(scoped, expected);
+    // The scope is read in IEEE 1800 alone, and only as the first name of
+    // the type, which a declared name follows; a `$unit::name` of an
+    // expression is no type.
+    assert!(!parse("module m; $unit::T x; endmodule\n").is_ok());
+    for source in [
+        "module m; $unit x; endmodule\n",
+        "module m; pkg::$unit::T x; endmodule\n",
+        "module m; $unit::T; endmodule\n",
+    ] {
+        assert!(!parse_systemverilog(source).is_ok(), "{source} is read");
+    }
+    let expression = ok("module m; initial $display($unit::x, $unit::T'(x)); endmodule\n");
+    assert!(expression.syntax().descendant(DATA_TYPE).is_none());
+    let path = ast::PathExpr::cast(
+        expression
+            .syntax()
+            .descendants()
+            .find(|inner| inner.kind() == PATH_EXPR && inner.text() == "$unit::x")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "x"]);
+    assert!(path.is_system());
+}
+
+/// `class_type` is a `ps_type_identifier` (§A.2.2.2), so the base of an
+/// `extends` clause and the interface classes of an `implements` clause are
+/// named through `$unit ::` as through a package (§8.13, §8.26).
+#[test]
+fn unit_scope_qualifies_a_base_class() {
+    let parsed = ok(concat!(
+        "class G; function new(int v); endfunction endclass\n",
+        "interface class I; endclass\n",
+        "class D extends $unit::G; endclass\n",
+        "class E extends $unit::G (1); endclass\n",
+        "class F implements $unit::I; endclass\n",
+        "interface class J extends $unit::I, $unit::G; endclass\n",
+    ));
+    let classes: Vec<ast::ClassDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_DECL)
+        .map(ast::ClassDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        classes.iter().map(|class| class.name()).collect::<Vec<_>>(),
+        [
+            Some("G"),
+            Some("I"),
+            Some("D"),
+            Some("E"),
+            Some("F"),
+            Some("J")
+        ]
+    );
+    let bases = |class: &ast::ClassDecl| -> Vec<(String, Vec<String>, bool)> {
+        class
+            .extends()
+            .chain(class.implements())
+            .map(|base| {
+                let path = base.path().unwrap();
+                (
+                    base.name().unwrap().to_owned(),
+                    path.segments().collect(),
+                    path.is_system(),
+                )
+            })
+            .collect()
+    };
+    let g = ("G".to_owned(), scoped_path(&["$unit", "G"]), true);
+    let i = ("I".to_owned(), scoped_path(&["$unit", "I"]), true);
+    assert_eq!(bases(&classes[2]).as_slice(), std::slice::from_ref(&g));
+    // The constructor arguments of the base follow its type.
+    assert_eq!(
+        classes[3].syntax().text(),
+        "class E extends $unit::G (1); endclass"
+    );
+    assert_eq!(bases(&classes[3]).as_slice(), std::slice::from_ref(&g));
+    assert!(classes[4].extends().next().is_none());
+    assert_eq!(bases(&classes[4]).as_slice(), std::slice::from_ref(&i));
+    assert_eq!(bases(&classes[5]), [i, g]);
+    assert!(!parse_systemverilog("class D extends G::$unit; endclass\n").is_ok());
+}
+
+/// `class_scope` is `class_type ::` (§A.1.9), so a method declared outside
+/// its class names the class through `$unit ::` (§8.24, A.1.4) as
+/// `pk::G::f` names it through a package, and so does a constraint declared
+/// outside the class (§18.5.11).
+#[test]
+fn unit_scope_qualifies_the_class_of_a_method_declared_outside_it() {
+    let parsed = ok(concat!(
+        "class G;\n",
+        "  extern function int f();\n",
+        "  extern task t();\n",
+        "  extern function new();\n",
+        "  int x;\n",
+        "  extern constraint c;\n",
+        "endclass\n",
+        "function int $unit::G::f(); return 2; endfunction\n",
+        "task $unit::G::t(); endtask\n",
+        "function $unit::G::new(); endfunction\n",
+        "function $unit::G::g(); return 1; endfunction\n",
+        "constraint $unit::G::c { x > 0; }\n",
+    ));
+    let mut scoped = Vec::new();
+    for declaration in parsed
+        .syntax()
+        .descendants()
+        .filter(|node| matches!(node.kind(), FUNCTION_DECL | TASK_DECL))
+    {
+        let Some(path) = declaration
+            .child_node(NAME)
+            .and_then(|name| name.child_node(PATH_EXPR))
+        else {
+            continue;
+        };
+        let path = ast::PathExpr::cast(path).unwrap();
+        scoped.push((
+            declaration.kind(),
+            path.segments().collect::<Vec<_>>(),
+            path.is_system(),
+        ));
+    }
+    let names = |segments: &[&str], kind| {
+        (
+            kind,
+            segments
+                .iter()
+                .map(|segment| segment.to_string())
+                .collect::<Vec<_>>(),
+            true,
+        )
+    };
+    assert_eq!(
+        scoped,
+        [
+            names(&["$unit", "G", "f"], FUNCTION_DECL),
+            names(&["$unit", "G", "t"], TASK_DECL),
+            names(&["$unit", "G", "new"], FUNCTION_DECL),
+            names(&["$unit", "G", "g"], FUNCTION_DECL),
+        ]
+    );
+    let outside = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .find(|inner| inner.child_node(PATH_EXPR).is_some())
+        .unwrap();
+    assert_eq!(outside.text(), "constraint $unit::G::c { x > 0; }");
+    let path = ast::PathExpr::cast(outside.child_node(PATH_EXPR).unwrap()).unwrap();
+    assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "G", "c"]);
+    // The return type of the declaration is a type of its own, read in the
+    // scope of the declaration, and the class may be named without `$unit`.
+    let typed = ok(concat!(
+        "typedef int T;\n",
+        "class G; extern function T f(); endclass\n",
+        "function $unit::T G::f(); return 1; endfunction\n",
+    ));
+    let function = typed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == FUNCTION_DECL)
+        .find(|inner| inner.text().contains("$unit::T G::f"))
+        .map(ast::FunctionDecl::from_syntax)
+        .unwrap();
+    assert_eq!(
+        function.syntax().child_node(DATA_TYPE).unwrap().text(),
+        "$unit::T"
+    );
+    assert_eq!(function.name(), Some("G"));
+    assert!(!parse("module m; function $unit::G::f(); endfunction endmodule\n").is_ok());
+    assert!(!parse_systemverilog(
+        "class G; extern function int f(); endclass\nfunction int G::$unit::f(); endfunction\n"
+    )
+    .is_ok());
+}
+
 #[test]
 fn assertions_properties_and_sequences() {
     // §A.6.15, §16.
