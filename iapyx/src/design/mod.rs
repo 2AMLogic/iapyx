@@ -260,11 +260,23 @@ impl GateKind {
 /// A port of a definition, as its header lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
-    /// Empty for a blank slot in a non-ANSI header.
+    /// The name an instance connects, empty for a blank slot in a non-ANSI
+    /// header.
     pub name: String,
+    /// The object the port binds when a non-ANSI header names it apart from
+    /// the port, `.EXT(sig)` (IEEE 1364-2005 §12.3.2): `sig`.
+    pub object: Option<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
     pub loc: Loc,
+}
+
+impl Port {
+    /// The name of the object the port binds: its own, or the one its
+    /// header names apart from it.
+    pub fn object_name(&self) -> &str {
+        self.object.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// A parameter of a definition's header, with its default.

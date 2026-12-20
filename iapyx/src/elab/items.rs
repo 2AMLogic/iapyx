@@ -454,7 +454,7 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            if let Some(formal) = self.design().lookup(ctx.scope, &port.name) {
+            if let Some(formal) = self.design().lookup(ctx.scope, port.object_name()) {
                 let storage = self.ref_actual(formal, expr);
                 self.builder
                     .bind_ref_port(ctx.instance, index, formal, storage);

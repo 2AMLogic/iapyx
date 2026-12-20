@@ -405,6 +405,14 @@ impl Plan {
                                 .and_then(|port| port.name().map(str::to_owned))
                             {
                                 definition.port_names.push(name);
+                                // A port written `.EXT(sig)` binds the object
+                                // `sig`, which the body declares (IEEE
+                                // 1364-2005 §12.3.2).
+                                if let super::PortObject::Name(object)
+                                | super::PortObject::Select(object) = super::port_object(&port)
+                                {
+                                    definition.port_names.push(object);
+                                }
                             }
                             definition.port_names.extend(
                                 port.child_nodes(iapyx_syntax::SyntaxKind::DECL_ITEM)

@@ -390,7 +390,9 @@ impl Elaborator<'_> {
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
-            let name = port.name.as_str();
+            // A port a non-ANSI header names apart from its object binds
+            // that object (IEEE 1364-2005 §12.3.2).
+            let name = port.object_name();
             if name.is_empty() {
                 continue;
             }
@@ -401,7 +403,7 @@ impl Elaborator<'_> {
                 }
                 continue;
             }
-            let key = (ctx.instance, port.name.clone());
+            let key = (ctx.instance, name.to_owned());
             let view = self.port_views.remove(&key);
             let data = self.port_data.remove(&key);
             let Some(direction) = port.direction else {
@@ -409,12 +411,15 @@ impl Elaborator<'_> {
                 self.error(
                     Code::Port,
                     loc,
-                    format!("the port `{name}` has no input, output or inout declaration"),
+                    format!(
+                        "the port `{}` has no input, output or inout declaration",
+                        port.name
+                    ),
                 );
                 if let Some(data) = data {
                     let kind = data.net.map_or(ObjKind::Var, ObjKind::Net);
                     self.declare(Object {
-                        name: port.name.clone(),
+                        name: name.to_owned(),
                         scope: ctx.scope,
                         kind,
                         ty: data.ty,
@@ -756,7 +761,7 @@ impl Elaborator<'_> {
             .def(def)
             .ports
             .iter()
-            .any(|port| port.name == name)
+            .any(|port| port.object_name() == name)
     }
 
     /// Reads the tokens of a declaration before its names.
