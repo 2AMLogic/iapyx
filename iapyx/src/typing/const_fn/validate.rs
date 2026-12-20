@@ -4,9 +4,10 @@ use std::collections::HashMap;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
+use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 use crate::typing::ConstantOperands;
@@ -36,8 +37,13 @@ enum Local {
 enum Access {
     /// A value is read, so a variable of the scope is an error.
     Read,
+    /// A function body's untaken arm still has its usual static checks.
+    /// A query in it only needs its argument's type.
+    UntakenRead,
     /// A constant expression must also read constant values in its selects.
     Constant,
+    /// A constant expression whose conditional operands were already checked.
+    EvaluatedConstant,
     /// A name shall resolve and need not have a constant value: a type
     /// reference, or a select of a path, whose index has a value only where
     /// the statement runs.
@@ -52,7 +58,11 @@ enum Access {
 
 impl Access {
     fn reads_value(self) -> bool {
-        matches!(self, Self::Read | Self::Constant)
+        matches!(self, Self::Read | Self::UntakenRead) || self.requires_constant()
+    }
+
+    fn requires_constant(self) -> bool {
+        matches!(self, Self::Constant | Self::EvaluatedConstant)
     }
 }
 
@@ -65,7 +75,7 @@ enum Visit {
 /// A statically referenced call and the defaults it uses.
 struct ReferencedCall {
     function: ast::FunctionDecl,
-    range: TextRange,
+    node: SyntaxNode,
     defaults: Vec<SyntaxNode>,
     access: Access,
 }
@@ -77,7 +87,7 @@ pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
 ) -> Result<DisableTargets, BodyError> {
-    function_body(function, scope, None)
+    function_body(function, scope, None, None)
 }
 
 /// Omitted directions default to input or inherit the preceding port.
@@ -96,28 +106,63 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
 }
 
 /// Only the standalone expression site can resolve calls through callbacks.
+type ReadSite<'a> = (&'a SkippedReads, Option<&'a [SyntaxNode]>);
+
 #[derive(Clone, Copy)]
 enum WalkSite<'a> {
-    Expression(Option<&'a dyn ConstantOperands>),
-    FunctionBody,
+    Expression(Option<&'a dyn ConstantOperands>, Option<ReadSite<'a>>),
+    FunctionBody(Option<ReadSite<'a>>),
 }
 
-/// Check constant reads after evaluation. Called bodies and skipped
-/// conditional operands have already been checked by the evaluator.
+impl<'a> WalkSite<'a> {
+    fn skipped_reads(self) -> Option<ReadSite<'a>> {
+        let (Self::Expression(_, reads) | Self::FunctionBody(reads)) = self;
+        reads
+    }
+}
+
+/// Check constant reads, descending into conditionals that were only typed.
 pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
+    evaluated: bool,
     operands: Option<&dyn ConstantOperands>,
 ) -> Result<(), BodyError> {
+    let access = if evaluated {
+        Access::EvaluatedConstant
+    } else {
+        Access::Constant
+    };
+    let mut calls = Vec::new();
+    walk(
+        vec![Visit::Node(node.clone(), access)],
+        Vec::new(),
+        site,
+        WalkSite::Expression(operands, None),
+        Some(&mut calls),
+    )?;
+    Ok(())
+}
+
+/// Check a constant expression's operand that is typed but not run. Its
+/// reads shall be constant, as in an evaluated one, and so shall the
+/// defaults of the calls in it, which are read in their declaration scope
+/// though no call runs (IEEE 1800-2017 §11.4.7, §13.5.3). Returns the
+/// functions it references so the caller can check their bodies.
+pub(super) fn skipped_operand(
+    node: &SyntaxNode,
+    site: &dyn Resolver,
+    reads: &SkippedReads,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        WalkSite::Expression(operands),
+        WalkSite::Expression(None, Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
-    Ok(())
+    referenced_bodies(calls, site, Some(reads))
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -141,49 +186,107 @@ pub(super) fn typed_call_tree(
             record_call(
                 function,
                 &args,
-                call.syntax().text_range(),
+                call.syntax(),
                 Access::Names,
                 Some(&mut calls),
             )?;
         }
     }
-    referenced_bodies(calls, site)
+    referenced_bodies(calls, site, None)
 }
 
 fn referenced_bodies(
     calls: Vec<ReferencedCall>,
     site: &dyn Resolver,
+    reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
-    let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
+    let mut pending: Vec<_> = calls
+        .into_iter()
+        .map(|call| (call, site, reads.map(|reads| (reads, Vec::new()))))
+        .collect();
     let mut checked = Vec::new();
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
-    while let Some((call, scope)) = pending.pop() {
+    while let Some((call, scope, caller)) = pending.pop() {
         let mut callees = Vec::new();
-        if !checked.contains(call.function.syntax()) {
+        let needs_body_values = call.access.reads_value() && call.access != Access::UntakenRead;
+        let body = caller.as_ref().and_then(|(reads, path)| {
+            if !reads.fold_predicates || !needs_body_values {
+                return None;
+            }
+            let mut body_path = path.clone();
+            body_path.push(call.node.clone());
+            reads.has_site(&body_path).then_some((*reads, body_path))
+        });
+        if let Some((reads, path)) = &body {
+            if let Some(diagnostics) = reads.probe_diagnostics(path) {
+                if let Some(error) = diagnostics.errors().first() {
+                    return Err(if diagnostics.failed_constant_probe() {
+                        BodyError::Invalid(error.range, error.message.clone())
+                    } else {
+                        BodyError::VariableRead(error.range, error.message.clone())
+                    });
+                }
+            }
+        }
+        if body.is_some() || !checked.contains(call.function.syntax()) {
             scope
                 .enter_constant_function(&call.function)
-                .map_err(|message| BodyError::Invalid(call.range, message.into()))?;
-            checked.push(call.function.syntax().clone());
-            functions.push(call.function.clone());
+                .map_err(|message| BodyError::Invalid(call.node.text_range(), message.into()))?;
+            if body.is_none() {
+                checked.push(call.function.syntax().clone());
+                functions.push(call.function.clone());
+            }
             ports(&call.function)?;
-            function_body(&call.function, declaring_scope, Some(&mut callees))?;
+            function_body(
+                &call.function,
+                declaring_scope,
+                Some(&mut callees),
+                if let Some((reads, path)) = &body {
+                    Some((*reads, Some(path.as_slice())))
+                } else if let Some(reads) = reads.filter(|reads| !reads.fold_predicates) {
+                    Some((reads, Some(&[])))
+                } else if let Some((reads, path)) = &caller {
+                    // A recursive reference has no new argument frame. The
+                    // probe that ran the enclosing call has followed it.
+                    (needs_body_values && !reads.probe_checked(path)).then_some((*reads, None))
+                } else {
+                    None
+                },
+            )?;
         }
+        pending.extend(
+            callees
+                .drain(..)
+                .map(|callee| (callee, declaring_scope, body.clone())),
+        );
         for default in call.defaults {
-            let key = (default.clone(), call.access);
+            let key = (
+                default.clone(),
+                call.access,
+                caller.as_ref().map(|(_, path)| path.clone()),
+            );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
                 walk(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
                     declaring_scope,
-                    WalkSite::FunctionBody,
+                    WalkSite::FunctionBody(
+                        caller
+                            .as_ref()
+                            .map(|(reads, path)| (*reads, Some(path.as_slice()))),
+                    ),
                     Some(&mut callees),
                 )?;
             }
         }
-        pending.extend(callees.into_iter().map(|callee| (callee, declaring_scope)));
+        pending.extend(
+            callees
+                .into_iter()
+                .map(|callee| (callee, declaring_scope, caller.clone())),
+        );
     }
     Ok(functions)
 }
@@ -192,6 +295,7 @@ fn function_body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
     calls: Option<&mut Vec<ReferencedCall>>,
+    reads: Option<ReadSite<'_>>,
 ) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<_> = function
         .ports()
@@ -209,7 +313,7 @@ fn function_body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
-    walk(pending, locals, scope, WalkSite::FunctionBody, calls)
+    walk(pending, locals, scope, WalkSite::FunctionBody(reads), calls)
 }
 
 fn walk(
@@ -219,7 +323,7 @@ fn walk(
     site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<DisableTargets, BodyError> {
-    let at_site = matches!(site, WalkSite::Expression(_));
+    let at_site = matches!(site, WalkSite::Expression(..));
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
@@ -233,9 +337,20 @@ fn walk(
                 continue;
             }
         };
-        if matches!(site, WalkSite::Expression(Some(reader)) if reader.checked_operand(node.text_range()))
+        if matches!(site, WalkSite::Expression(Some(reader), _) if reader.checked_operand(node.text_range()))
         {
             continue;
+        }
+        if matches!(access, Access::Read | Access::Constant)
+            && site
+                .skipped_reads()
+                .is_some_and(|(reads, path)| path.is_some_and(|path| reads.is_untaken(path, &node)))
+        {
+            access = if access == Access::Read {
+                Access::UntakenRead
+            } else {
+                Access::Names
+            };
         }
         let message = match node.kind() {
             DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
@@ -256,7 +371,7 @@ fn walk(
             // own evaluator has checked both types and the value reads in
             // the selected arm (or both arms for an ambiguous predicate).
             // A second value-only walk would reject legitimate skipped reads.
-            CONDITIONAL_EXPR if access == Access::Constant => continue,
+            CONDITIONAL_EXPR if access == Access::EvaluatedConstant => continue,
             SEQ_BLOCK => {
                 pending.push(Visit::LeaveScope(locals.len()));
                 if let Some(name) = node.child_text(NAME) {
@@ -306,6 +421,19 @@ fn walk(
         }
         let start = pending.len();
         match node.kind() {
+            MIN_TYP_MAX => {
+                let values = crate::typing::expr::operands(&node);
+                let typical = values.get(1).or_else(|| values.first());
+                for child in node.children() {
+                    if matches!(typical, Some(SyntaxElement::Node(value)) if value == &child) {
+                        pending.push(Visit::Node(child, access));
+                    } else if access != Access::EvaluatedConstant {
+                        // The evaluator has already checked the types of
+                        // the unselected arms of an evaluated expression.
+                        pending.push(Visit::Node(child, Access::Names));
+                    }
+                }
+            }
             TYPE_EXPR => pending.extend(
                 node.children()
                     .map(|child| Visit::Node(child, Access::Names)),
@@ -444,14 +572,14 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
 /// index when it runs.
 fn select_access(path: Access) -> Access {
     match path {
-        Access::Names | Access::Constant => path,
+        Access::Names | Access::Constant | Access::EvaluatedConstant => path,
         _ => Access::Index,
     }
 }
 
 /// An enum query reads its receiver and any selects only for their type.
 fn path_access(node: &SyntaxNode, access: Access, scope: &dyn Resolver) -> Access {
-    if access == Access::Constant
+    if access.requires_constant()
         && node
             .child_text(PATH_NAME)
             .is_some_and(|name| enum_type_query(node, name, scope))
@@ -510,7 +638,7 @@ fn call_children(
             access,
             locals,
             scope,
-            matches!(site, WalkSite::Expression(_)),
+            matches!(site, WalkSite::Expression(..)),
         )?;
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
@@ -524,7 +652,7 @@ fn call_children(
         // about to run is read by the evaluator, which reports a statement
         // where the call reaches it.
         check_system_call(name, call.syntax().text_range(), access, calls.is_some())?;
-    } else if let WalkSite::Expression(Some(operands)) = site {
+    } else if let WalkSite::Expression(Some(operands), _) = site {
         if !operands.check_call(&call, name) {
             return Err((
                 callee.syntax().text_range(),
@@ -546,7 +674,7 @@ fn call_children(
             };
             (callee.syntax().text_range(), message)
         })?;
-        record_call(function, &args, call.syntax().text_range(), access, calls)?;
+        record_call(function, &args, call.syntax(), access, calls)?;
     }
 
     let type_query = callee.is_system()
@@ -554,7 +682,11 @@ fn call_children(
             .strip_prefix('$')
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
-        let operand = if type_query && index == 0 {
+        let needs_value = access != Access::UntakenRead
+            && site.skipped_reads().is_some_and(|(reads, path)| {
+                reads.needs_query_value(path, arg.syntax(), access.reads_value())
+            });
+        let operand = if type_query && index == 0 && !needs_value {
             Access::Names
         } else {
             access
@@ -567,12 +699,17 @@ fn call_children(
 fn record_call(
     function: ast::FunctionDecl,
     args: &[ast::Arg],
-    range: TextRange,
+    node: &SyntaxNode,
     access: Access,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
     let ports: Vec<_> = function.ports().collect();
-    let actuals = match_arguments(function.name().unwrap_or_default(), &ports, args, range)?;
+    let actuals = match_arguments(
+        function.name().unwrap_or_default(),
+        &ports,
+        args,
+        node.text_range(),
+    )?;
     if let Some(calls) = calls {
         let defaults = ports
             .iter()
@@ -587,7 +724,7 @@ fn record_call(
             .collect();
         calls.push(ReferencedCall {
             function,
-            range,
+            node: node.clone(),
             defaults,
             access,
         });

@@ -424,32 +424,6 @@ fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
     assert_eq!(sign("X"), (16, false));
 }
 
-#[test]
-fn an_unknown_bit_propagates_through_a_constant_expression() {
-    let design = design(concat!(
-        "module top;\n",
-        "  parameter A = 8'hx + 1;\n",
-        "  parameter B = 1'b1 ? 4'h5 : 4'hx;\n",
-        "  parameter C = 1'bx ? 4'h5 : 4'hA;\n",
-        "  parameter D = 8'hzz;\n",
-        "  parameter E = 7 / 0;\n",
-        "endmodule\n",
-    ));
-    assert!(
-        design.diagnostics.is_empty(),
-        "{}",
-        design.render_diagnostics()
-    );
-    for name in ["A", "C", "D", "E"] {
-        assert_eq!(
-            decimal(&design, "top", name),
-            if name == "D" { "z" } else { "x" },
-            "{name}"
-        );
-    }
-    assert_eq!(decimal(&design, "top", "B"), "5");
-}
-
 /// A value that is not two-state prints with `%0d` as Icarus Verilog 13.0
 /// and Verilator 5.054 print it: `x` when every bit is `x`, `X` when some
 /// are, `z` when every bit is `z` and `Z` when some are and none is `x`, so

@@ -9,6 +9,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
 };
@@ -101,6 +102,16 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+/// The result determined by the left operand alone, if any.
+fn short_circuit(kind: SyntaxKind, left: &Evaluated) -> Option<bool> {
+    match (kind, left.value.as_ref().and_then(truth_of)) {
+        (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
+            Some(kind != SyntaxKind::AND2)
+        }
+        _ => None,
+    }
 }
 
 /// A binary operand, including a value read through an already resolved lvalue.
@@ -763,8 +774,29 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        let first_operand = self.value_of_element(lhs, SELF, false);
+        // A standalone scope may need to run a reached call to know its
+        // return type. First try a type-only read when this operator is an
+        // operand of another expression, as for a conditional.
+        if !want && self.call_value_for_type {
+            if let Some(operands) = self.constant_operands {
+                let pending = operands.pending_calls();
+                let diagnostics = self.diags.error_count();
+                self.call_value_for_type = false;
+                let typed = self.logical(kind, lhs, rhs, false);
+                self.call_value_for_type = true;
+                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
+                    return typed;
+                }
+                operands.discard_pending_calls(pending);
+            }
+        }
+        let saved = self.call_value_for_type;
+        let fallback = self.constant_operands.is_some() && (want || saved);
+        self.call_value_for_type = fallback;
+        let first_operand = self.value_of_element(lhs, SELF, fallback);
+        self.call_value_for_type = fallback && short_circuit(kind, &first_operand).is_none();
         let second_operand = self.value_of_element(rhs, SELF, false);
+        self.call_value_for_type = saved;
         let (first, second) = (&first_operand.ty, &second_operand.ty);
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
@@ -784,18 +816,18 @@ impl Evaluator<'_> {
                 first_operand.operand_two_state() && second_operand.operand_two_state(),
             );
         }
-        let left = self.eval_element(lhs, SELF, want);
+        let left = if fallback {
+            first_operand
+        } else {
+            self.eval_element(lhs, SELF, want)
+        };
         // The right operand of `&&`, `||` and `->` is not evaluated once the
         // left one decides the result, so a pop it holds removes nothing
         // (IEEE 1800-2017 §11.4.7); it is still typed.
-        let skipped = match (kind, left.value.as_ref().and_then(truth_of)) {
-            (SyntaxKind::AND2 | SyntaxKind::ARROW, Some(false)) | (SyntaxKind::OR2, Some(true)) => {
-                Some(kind != SyntaxKind::AND2)
-            }
-            _ => None,
-        };
-        let right = if let Some(result) = skipped {
-            let right = self.eval_element(rhs, SELF, false);
+        let right = if let Some(result) = short_circuit(kind, &left) {
+            self.call_value_for_type = false;
+            let right = self.skipped_logical_operand(rhs);
+            self.call_value_for_type = saved;
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
             }
@@ -837,6 +869,18 @@ impl Evaluator<'_> {
             },
         };
         flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
+    }
+
+    /// A skipped conditional may use a constant function's result to select
+    /// an arm. Fold its predicate with the enclosing evaluator's limits
+    /// and keep speculative diagnostics local to the probe.
+    fn skipped_predicate_truth(&self, condition: &SyntaxElement) -> Option<bool> {
+        let SyntaxElement::Node(condition) = condition else {
+            return None;
+        };
+        self.skipped_value(|probe| probe.eval(condition, SELF, true).value)
+            .as_ref()
+            .and_then(truth_of)
     }
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
@@ -918,6 +962,23 @@ impl Evaluator<'_> {
             );
         }
         if !want {
+            if let Some(reads) = &self.skipped_reads {
+                // Check both arms first. If both are legal value reads,
+                // even a recursive predicate can stay unevaluated.
+                let truth = early_truth.or_else(|| {
+                    if reads.borrow().fold_predicates {
+                        self.skipped_predicate_truth(condition)
+                    } else {
+                        reads.borrow_mut().has_deferred_predicate = true;
+                        None
+                    }
+                });
+                if let Some(take_true) = truth {
+                    if let SyntaxElement::Node(node) = if take_true { if_false } else { if_true } {
+                        reads.borrow_mut().site().untaken_arms.push(node.clone());
+                    }
+                }
+            }
             let ty = if aggregate {
                 true_type
             } else {
@@ -1041,7 +1102,10 @@ impl Evaluator<'_> {
             true_type.sign().unwrap_or_default(),
             false_type.sign().unwrap_or_default(),
         );
-        let vector = result_vector(width, own_sign, [&true_type, &false_type]);
+        // The type is the one a read without a value gives (above): the
+        // wider branch, of a two-state element when the condition and each
+        // branch give a two-state type to the operator they stand in.
+        let vector = type_of_branches(&true_type, &false_type, typed_two_state);
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
@@ -1462,7 +1526,8 @@ impl Evaluator<'_> {
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
-    /// `min:typ:max`: the typical value, at the width of the widest.
+    /// Type-check all three expressions and read the typical one in the
+    /// context of the enclosing operand (IEEE 1800-2017 §11.11).
     pub(crate) fn min_typ_max(
         &mut self,
         min_typ_max: &ast::MinTypMax,
@@ -1471,28 +1536,38 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
-        if values.is_empty() {
+        let Some(typical) = values.get(1).or_else(|| values.first()) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
-        }
-        let mut widest = ctx.width;
-        for value in &values {
-            let ty = self.element_type(value);
-            if ty == DataType::Error {
-                return Self::poison();
-            }
-            if let (Some(bits), Some(context)) = (ty.bit_width(), widest) {
-                widest = Some(bits.max(context));
-            } else {
-                widest = widest.or(ty.bit_width());
-            }
+        };
+        // The enclosing operator may run reached callbacks for their types.
+        // The minimum and maximum need only the types the scope can supply.
+        let saved = std::mem::take(&mut self.call_value_for_type);
+        let valid = values
+            .iter()
+            .filter(|value| *value != typical)
+            .all(|value| {
+                let pending = self
+                    .constant_operands
+                    .map(|operands| (operands, operands.pending_calls()));
+                let errors = self.diags.error_count();
+                let ty = self.element_type(value);
+                if let Some((operands, pending)) = pending {
+                    if operands.pending_calls() > pending && self.diags.error_count() == errors {
+                        operands.discard_pending_calls(pending);
+                        return true;
+                    }
+                }
+                ty != DataType::Error
+            });
+        self.call_value_for_type = saved;
+        if !valid {
+            return Self::poison();
         }
         let at = Context {
-            width: widest,
-            sign: ctx.sign,
             zero_replication: false,
+            ..ctx
         };
-        let typical = values.get(1).unwrap_or(&values[0]);
-        self.eval_element(typical, at, want)
+        self.value_of_element(typical, at, want)
     }
 }
 
@@ -1625,4 +1700,47 @@ pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
         SyntaxKind::ARROW => "->",
         _ => "<->",
     }
+}
+
+/// The operation of the step of a loop generate (IEEE 1800-2017 §27.4),
+/// `i += 1` or `i <<= 2`, over two integral or real values: as
+/// [`Evaluator::arithmetic`] and [`Evaluator::shift`] read the operands of
+/// the operator, each in its own type, with the result in the width of the
+/// wider one and the signedness of both (Table 11-21), converted to no
+/// type. `None` for a value of another kind, and after a diagnostic at
+/// `range`.
+pub(crate) fn compound_step(
+    diags: &mut Diagnostics,
+    kind: SyntaxKind,
+    lhs: &Value,
+    rhs: &Value,
+    range: TextRange,
+) -> Option<Value> {
+    let scope = crate::typing::MapScope::new();
+    let mut evaluator = Evaluator::new(&scope, diags);
+    let scalar = |value: &Value| match value {
+        Value::Int(bits, sign) => Some(DataType::vector(bits.width(), *sign)),
+        Value::Real(_) => Some(DataType::real()),
+        _ => None,
+    };
+    let (Some(first), Some(second)) = (scalar(lhs), scalar(rhs)) else {
+        return evaluator
+            .error(
+                range,
+                format!("`{}` needs integral or real operands", operator_name(kind)),
+            )
+            .value;
+    };
+    let (lhs, rhs) = (
+        Operand::Value(&first, Some(lhs), range),
+        Operand::Value(&second, Some(rhs), range),
+    );
+    match class_of(kind) {
+        Some(Class::Arithmetic | Class::Bitwise) => {
+            evaluator.arithmetic(kind, lhs, rhs, SELF, true)
+        }
+        Some(Class::Shift) => evaluator.shift(kind, lhs, rhs, SELF, true),
+        _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
+    }
+    .value
 }

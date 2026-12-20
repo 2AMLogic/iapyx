@@ -263,7 +263,7 @@ impl Evaluator<'_> {
             SyntaxElement::Token(_) => None,
         };
         let evaluated = match prepared {
-            Some(operand) => (operand.read)(None),
+            Some(operand) => operand,
             None => {
                 // The width needs a value even when only the cast's type was
                 // requested. A reached call can supply its own return type.
