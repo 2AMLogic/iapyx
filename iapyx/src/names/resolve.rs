@@ -200,6 +200,18 @@ fn compact(node: &SyntaxNode) -> String {
     node.text().replace(char::is_whitespace, "")
 }
 
+/// The expression parentheses enclose, past the `EXPR` that wraps it: `(v)`
+/// and `((v))` are the name `v`, and `(make())` the call.
+fn enclosed(mut node: SyntaxNode) -> SyntaxNode {
+    while matches!(node.kind(), PAREN_EXPR | EXPR) {
+        let Some(inner) = node.children().next() else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 /// The return type the header of a function writes before its name (IEEE
 /// 1800 A.2.7), for a diagnostic.
 struct ReturnType {
@@ -207,6 +219,19 @@ struct ReturnType {
     void: bool,
     /// How the type is written, or that none is.
     written: String,
+}
+
+/// The value a cast produces (IEEE 1800 §6.24), for the first member read
+/// after it: how the type is written, and the declaration of that type
+/// when it is a named one.
+#[derive(Clone)]
+struct CastValue {
+    /// The cast as written, without white space.
+    text: String,
+    written: String,
+    /// `None` for a built-in type or a size, whose values have no member a
+    /// name reads.
+    declaration: Option<SymbolId>,
 }
 
 /// A value in a call chain, with the class arguments of its declaration
@@ -224,7 +249,14 @@ struct ResultReceiver {
     enclosing: Option<ClassBindings>,
     /// The name that gave `value`, for a member read after a type.
     previous: Option<Segment>,
+    /// The value is the one a cast produces, whose type is its own.
+    cast: Option<CastValue>,
 }
+
+/// What a chain of members starts from: the text of its receiver, the
+/// values the first member is read in, the callee of a deferred member
+/// and the element selects the receiver already applies.
+type Receiver = (String, Vec<ResultReceiver>, Option<Use>, usize);
 
 impl ResultReceiver {
     fn callee(id: SymbolId, bindings: ClassBindings) -> Self {
@@ -6545,14 +6577,17 @@ impl Builder {
 
     /// A member, or a method, read after the argument list of a call (IEEE
     /// 1800 A.8.1: a `select` may follow a `function_subroutine_call`):
-    /// `make().x`, `u.f(1).g()` and `make().x.y`. The first of them is read
-    /// in the type of the value the call returns (§13.4.1) and each one
-    /// after it in the type of the member before it, as a member of a value
-    /// is. Each element index consumes an unpacked or packed dimension.
-    /// The parser nests each member within the one after it, so the chain
-    /// is collected whole and read from the call outward without one stack
-    /// frame per link. If the call names no function of the design, the
-    /// result type is unknown and its members are not read.
+    /// `make().x`, `u.f(1).g()` and `make().x.y`, or after a parenthesized
+    /// expression, `(v).a` and `(make()).x`, or after a cast, `s_t'(y).a`.
+    /// The first of them is read in the type of the value the call returns
+    /// (§13.4.1), of what the parentheses enclose or of the type the cast
+    /// names (§6.24), and each one after it in the type of the member before
+    /// it, as a member of a value is. Each element index consumes an
+    /// unpacked or packed dimension. The parser nests each member within
+    /// the one after it, so the chain is collected whole and read from the
+    /// call outward without one stack frame per link. If the call names no
+    /// function of the design, the result type is unknown and its members
+    /// are not read.
     fn result_member(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         // Each member of the chain, outermost first, with the nodes that
         // follow its receiver in it and the text of all that follows; a
@@ -6585,25 +6620,29 @@ impl Builder {
                 other => break other,
             }
         };
-        let (text, mut receivers, deferred) = match receiver {
+        // What follows the receiver, for a diagnostic on the receiver itself.
+        let following: String = chain
+            .iter()
+            .rev()
+            .map(|(_, written)| written.as_str())
+            .collect();
+        let (text, mut receivers, deferred, indices) = match receiver {
             Some(call) if call.kind() == CALL => {
-                let callees = self.read_call(scope, file, &call);
-                let receivers = self.module_call_receivers(callees, scope);
-                let callee = call
-                    .child_node(PATH_EXPR)
-                    .and_then(|path| path.child_nodes(PATH_NAME).last())
-                    .map(|name| Use::at(file, &name));
-                (compact(&call), receivers, callee)
+                self.call_receiver(scope, file, &call, &compact(&call))
             }
+            Some(paren) if paren.kind() == PAREN_EXPR => {
+                self.parenthesized_receiver(scope, file, &paren, &following)
+            }
+            Some(cast) if cast.kind() == CAST_EXPR => self.cast_receiver(scope, file, &cast),
             Some(other) => {
                 self.walk(scope, file, &other);
-                (String::new(), Vec::new(), None)
+                (String::new(), Vec::new(), None, 0)
             }
-            None => (String::new(), Vec::new(), None),
+            None => (String::new(), Vec::new(), None, 0),
         };
         let mut steps = Vec::new();
         let mut suffix = String::new();
-        let mut receiver_indices = 0;
+        let mut receiver_indices = indices;
         for (rest, written) in chain.into_iter().rev() {
             suffix.push_str(&written);
             receiver_indices += rest
@@ -6656,6 +6695,198 @@ impl Builder {
         } else {
             self.read_result_steps(scope, file, receivers, tail);
         }
+    }
+
+    /// The call a chain of members follows, `make()` or `(make())`: read
+    /// where it is written, and the values are what it returns (§13.4.1).
+    fn call_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        call: &SyntaxNode,
+        written: &str,
+    ) -> Receiver {
+        let callees = self.read_call(scope, file, call);
+        let receivers = self.module_call_receivers(callees, scope);
+        let callee = call
+            .child_node(PATH_EXPR)
+            .and_then(|path| path.child_nodes(PATH_NAME).last())
+            .map(|name| Use::at(file, &name));
+        (written.to_owned(), receivers, callee, 0)
+    }
+
+    /// A member after a parenthesized expression (IEEE 1800 A.8.1): the
+    /// parentheses are the expression they enclose, so the chain starts
+    /// from that expression as it does from the same one written alone: a
+    /// call gives the values it returns, a name the value it denotes and a
+    /// cast the type it names. The type of any other expression in
+    /// parentheses is not computed, and a member after it is not read.
+    fn parenthesized_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        paren: &SyntaxNode,
+        following: &str,
+    ) -> Receiver {
+        let written = compact(paren);
+        let inner = enclosed(paren.clone());
+        match inner.kind() {
+            CALL => self.call_receiver(scope, file, &inner, &written),
+            PATH_EXPR => self.named_receiver(scope, file, &inner, &written, following),
+            CAST_EXPR => {
+                let (_, receivers, deferred, _) = self.cast_receiver(scope, file, &inner);
+                (written, receivers, deferred, 0)
+            }
+            _ => {
+                self.walk(scope, file, paren);
+                (written, Vec::new(), None, 0)
+            }
+        }
+    }
+
+    /// A name in parentheses, `(v)`, `(arr[0])`, `(u1.v)`, `(this)` or
+    /// `(super)`: read where it is written, as the name alone is, and the
+    /// member after it in the type of the value the name denotes, past the
+    /// element selects the name applies. A name that denotes no value names
+    /// no members.
+    fn named_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        path: &SyntaxNode,
+        written: &str,
+        following: &str,
+    ) -> Receiver {
+        for select in path.child_nodes(SELECT) {
+            self.walk(scope, file, &select);
+        }
+        let (target, _) = self.reference_path(scope, file, path.clone(), false, None);
+        for assignment in path.child_nodes(PARAM_VALUE_ASSIGNMENT) {
+            self.walk(scope, file, &assignment);
+        }
+        let parsed = path::parse(path);
+        let indices = parsed.segments.last().map_or(0, |last| {
+            last.selects
+                .iter()
+                .filter(|select| !is_range(select))
+                .count()
+        });
+        let value = match parsed.segments.as_slice() {
+            // `this` and `super` name the object of the class the name is
+            // written in (§8.11), and the class of its base (§8.15).
+            [only] if matches!(only.keyword, Some("this" | "super")) => self.class_context(
+                scope,
+                file,
+                only,
+                &format!("{written}{following}"),
+                only.keyword == Some("super"),
+            ),
+            _ => match target {
+                Some(Target::Symbol(symbol))
+                    if matches!(self.cursor_of(symbol, None), Some(Cursor::Symbol(_))) =>
+                {
+                    Some(Cursor::Symbol(symbol))
+                }
+                Some(Target::Member(symbol)) => Some(Cursor::Member(symbol)),
+                _ => None,
+            },
+        };
+        let receivers = value
+            .map(|value| ResultReceiver {
+                value: Some(value),
+                ..ResultReceiver::default()
+            })
+            .into_iter()
+            .collect();
+        (written.to_owned(), receivers, None, indices)
+    }
+
+    /// A member after a cast, `s_t'(y).a` (IEEE 1800 §6.24): the value has
+    /// the type written before the apostrophe, so the member is read in it
+    /// as the member of a value of that type is. A named type gives its
+    /// members. A built-in type and a size have none a name reads, which is
+    /// reported at the member. The constant cast and a signing alone give
+    /// the operand its own type, which is not computed, and a member after
+    /// either is not read.
+    fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
+        let written = compact(cast);
+        let before: Vec<SyntaxElement> = cast
+            .children_with_tokens()
+            .take_while(|element| element.kind() != APOSTROPHE)
+            .filter(|element| !element.is_trivia())
+            .collect();
+        let named = match before.as_slice() {
+            [SyntaxElement::Node(path)] if path.kind() == PATH_EXPR => Some(path.clone()),
+            _ => None,
+        };
+        let read = self.references.len();
+        self.walk(scope, file, cast);
+        let cast = if let Some(path) = &named {
+            // The name denotes a type when it is a typedef (§6.18); a
+            // name of anything else is no cast to a type, which the typing
+            // reports where the cast is read.
+            self.references[read..]
+                .iter()
+                .rev()
+                .find(|reference| reference.node == *path)
+                .and_then(|reference| reference.target)
+                .and_then(|target| match target {
+                    Target::Symbol(declaration)
+                        if matches!(self.symbols[declaration].kind, SymbolKind::Typedef { .. }) =>
+                    {
+                        Some(CastValue {
+                            text: written.clone(),
+                            written: format!("`{}`", compact(path)),
+                            declaration: Some(declaration),
+                        })
+                    }
+                    _ => None,
+                })
+        } else {
+            match before.as_slice() {
+                [SyntaxElement::Token(token), ..] if token.kind().is_data_type_keyword() => {
+                    Some(CastValue {
+                        text: written.clone(),
+                        written: format!(
+                            "`{}`",
+                            before
+                                .iter()
+                                .map(|element| match element {
+                                    SyntaxElement::Node(node) => compact(node),
+                                    SyntaxElement::Token(token) => token.text().to_owned(),
+                                })
+                                .collect::<String>()
+                        ),
+                        declaration: None,
+                    })
+                }
+                [SyntaxElement::Node(size)] if size.kind() == NUMBER => Some(CastValue {
+                    text: written.clone(),
+                    written: match size.first_token() {
+                        Some(token) => format!("a vector of `{}` bits", token.text()),
+                        None => "a vector type".to_owned(),
+                    },
+                    declaration: None,
+                }),
+                [SyntaxElement::Node(size)] if size.kind() == PAREN_EXPR => Some(CastValue {
+                    text: written.clone(),
+                    written: "a vector type".to_owned(),
+                    declaration: None,
+                }),
+                // `const'`, a signing alone or `type ( ... )`: the type of
+                // the operand, which is not computed.
+                _ => None,
+            }
+        };
+        let receivers = cast
+            .map(|cast| ResultReceiver {
+                value: Some(cast.declaration.map_or(Cursor::Builtin, Cursor::Symbol)),
+                cast: Some(cast),
+                ..ResultReceiver::default()
+            })
+            .into_iter()
+            .collect();
+        (written, receivers, None, 0)
     }
 
     fn walk_array_predicate(
@@ -6840,7 +7071,18 @@ impl Builder {
         } else {
             None
         };
-        let next = if let Some(ty) = &key_type {
+        let next = if let Some(cast) = receiver.cast.take() {
+            self.cast_member(
+                &cast,
+                segment,
+                file,
+                text,
+                is_call,
+                step.receiver_indices,
+                bindings,
+                scope,
+            )
+        } else if let Some(ty) = &key_type {
             match self.value_member(ty, &segment.text, is_call, step.receiver_indices) {
                 Ok(cursor) => Some(cursor),
                 Err(_) => {
@@ -6879,7 +7121,14 @@ impl Builder {
                 scope,
             )
         };
-        receiver.value = next;
+        receiver.value = match next {
+            // A member read after `this` or `super`, in parentheses, is a
+            // member of the object they name (§8.11, §8.15).
+            Some(Cursor::Symbol(symbol)) if matches!(value, Cursor::Scope(..)) => {
+                Some(Cursor::Member(symbol))
+            }
+            next => next,
+        };
         let Some(Cursor::Member(member)) = receiver.value else {
             return;
         };
@@ -7090,6 +7339,52 @@ impl Builder {
             self.symbols[id].kind,
             SymbolKind::Function | SymbolKind::Task
         )
+    }
+
+    /// The member `segment` of the value a cast produces (IEEE 1800 §6.24):
+    /// a value of the type the cast names, whose members are read as those
+    /// of a value of the type are. A built-in type and a size have no
+    /// member a name reads.
+    #[allow(clippy::too_many_arguments)]
+    fn cast_member(
+        &mut self,
+        cast: &CastValue,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+        receiver_indices: usize,
+        bindings: &ClassBindings,
+        written_in: ScopeId,
+    ) -> Option<Cursor> {
+        let name = &segment.text;
+        let ty = cast
+            .declaration
+            .map_or_else(ValueMembers::default, |declaration| {
+                self.value_members(declaration, bindings, None)
+            });
+        let members = match self.value_member(&ty, name, is_call, receiver_indices) {
+            Ok(cursor) => return Some(cursor),
+            Err(members) => members,
+        };
+        let message = if let Some(enumeration) =
+            members.filter(|&members| self.scopes[members].kind == ScopeKind::Enum)
+        {
+            let guidance =
+                self.enum_literal_guidance(enumeration, name, &segment.node, file, written_in);
+            format!(
+                "`{}` casts to a value of {} and has no member `{name}`: {guidance} ({text})",
+                cast.text,
+                self.enum_type_name(enumeration)
+            )
+        } else {
+            format!(
+                "`{}` casts to {}, which has no member `{name}` ({text})",
+                cast.text, cast.written
+            )
+        };
+        self.error(file, segment.node.text_range(), message);
+        None
     }
 
     /// The return type the header of `function` writes before its name (IEEE

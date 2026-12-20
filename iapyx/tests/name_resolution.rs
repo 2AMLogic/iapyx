@@ -19389,3 +19389,282 @@ fn returned_class_randomization_methods_check_the_receiver() {
         );
     }
 }
+
+// ---- a member read after parentheses or a cast (A.8.1, §6.24)
+
+/// The members of the typedef `name` of the compilation unit, through its
+/// declaration in the design.
+fn members_of(design: &Design, name: &str) -> std::collections::BTreeMap<String, SymbolId> {
+    match design.symbol(design.symbols_of(design.unit())[name]).kind {
+        SymbolKind::Typedef { members } => design
+            .symbols_of(members.expect("an aggregate typedef"))
+            .clone(),
+        _ => panic!("`{name}` is a typedef"),
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose() {
+    // A parenthesized expression is the expression it encloses, so a member
+    // after it is read as the member of the value that expression denotes
+    // is: of a variable of a struct type, through nested parentheses, of an
+    // indexed element of an array of structs, of a class handle a method is
+    // called on, and of the result of a call (§13.4.1). A variable of the
+    // module that has the name of the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; endclass\n",
+        "class C; D d; function D f(); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  s_t arr[4];\n",
+        "  C c;\n",
+        "  int a, x;\n",
+        "  initial $display((v).a, ((v)).b, (arr[0]).a, (c).f().x, (c).d, (make()).d.x);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(v).a", s_t["a"]),
+        ("((v)).b", s_t["b"]),
+        ("(arr[0]).a", s_t["a"]),
+        ("(c).f", symbol_of(&design, "C", "f")),
+        ("(c).f().x", symbol_of(&design, "D", "x")),
+        ("(c).d", symbol_of(&design, "C", "d")),
+        ("(make()).d", symbol_of(&design, "C", "d")),
+        ("(make()).d.x", symbol_of(&design, "D", "x")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The names in parentheses are read where they are written, as the
+    // same names without parentheses are.
+    for (name, symbol) in [("v", "v"), ("arr[0]", "arr"), ("c", "c")] {
+        let Target::Symbol(found) = target(&design, name) else {
+            panic!("{name} names its declaration");
+        };
+        assert_eq!(found, symbol_of(&design, "top", symbol), "{name}");
+    }
+}
+
+#[test]
+fn a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name() {
+    // What the parentheses enclose names the value in the diagnostic, as it
+    // does without the parentheses.
+    let head = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "s_t v; initial $display((v).nope);",
+            "nope)",
+            "`v` is a variable and has no member `nope` ((v).nope)",
+        ),
+        (
+            "int y; initial $display(((y)).a);",
+            "a)",
+            "`y` is a variable and has no member `a` (((y)).a)",
+        ),
+        (
+            "C c; initial $display((c).nope);",
+            "nope)",
+            "`c` is a variable and has no member `nope` ((c).nope)",
+        ),
+        (
+            "s_t arr[4]; initial $display((arr).a);",
+            "a)",
+            "`arr` is a variable and has no member `a` ((arr).a)",
+        ),
+        (
+            "initial $display((make()).y);",
+            "y)",
+            "`make()` returns `C`, which has no member `y` ((make()).y)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_cast_is_read_in_the_type_the_cast_names() {
+    // A cast has the type written before its apostrophe (§6.24), so a
+    // member after it is read in that type as the member of a value of the
+    // type is: a field of the struct, a field of a field's type, a method
+    // of a class the typedef names, and the built-in methods of an enum
+    // type. The cast in parentheses reads the same, and a variable of the
+    // module named like the member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} inner_t;\n",
+        "typedef struct packed {int a; inner_t n;} s_t;\n",
+        "typedef enum { RED, GREEN } color_t;\n",
+        "class C; int x; function int m(); return x; endfunction endclass\n",
+        "typedef C handle_t;\n",
+        "module top;\n",
+        "  int y;\n",
+        "  int a;\n",
+        "  initial $display(s_t'(y).a, (s_t'(y)).n.b, s_t'((y)).n.a, color_t'(y).next(), handle_t'(y).m());\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    let inner = members_of(&design, "inner_t");
+    for (chain, member) in [
+        ("s_t'(y).a", s_t["a"]),
+        ("(s_t'(y)).n", s_t["n"]),
+        ("(s_t'(y)).n.b", inner["b"]),
+        ("s_t'((y)).n", s_t["n"]),
+        ("s_t'((y)).n.a", inner["a"]),
+        ("handle_t'(y).m", symbol_of(&design, "C", "m")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    assert_eq!(
+        after_call(program, &design, "color_t'(y).next"),
+        Some(Target::Builtin)
+    );
+    // The name of the type is read where it is written.
+    assert!(matches!(
+        reference(&design, "s_t").target,
+        Some(Target::Symbol(symbol)) if symbol == design.symbols_of(design.unit())["s_t"]
+    ));
+}
+
+#[test]
+fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
+    // The diagnostic names the cast and its type, and points at the member.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "int y; initial $display(s_t'(y).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` (s_t'(y).nope)",
+        ),
+        (
+            "int y; initial $display((s_t'(y)).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` ((s_t'(y)).nope)",
+        ),
+        (
+            "int y; initial $display(s_t'(y).a.nope);",
+            "nope)",
+            "`a` is a variable and has no member `nope` (s_t'(y).a.nope)",
+        ),
+        (
+            "int y; initial $display(int'(y).a);",
+            "a)",
+            "`int'(y)` casts to `int`, which has no member `a` (int'(y).a)",
+        ),
+        (
+            "int y; initial $display(32'(y).a);",
+            "a)",
+            "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A type the cast names that is not declared is reported at its name,
+    // and the member after the cast is not read.
+    one_error_at(
+        "module top; int y; initial $display(nosuch'(y).a); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+}
+
+#[test]
+fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
+    // The type of a parenthesized expression that is neither a name nor a
+    // call, of a cast that gives the operand its own type and of a
+    // parenthesized member is not computed: the expression is read, and the
+    // member after it is not.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class C; C d; endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  int y;\n",
+        "  initial $display((v + v).a, (signed'(v)).a, (const'(v)).a, ((make()).d).d);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in [
+        "(v + v).a",
+        "(signed'(v)).a",
+        "(const'(v)).a",
+        "((make()).d).d",
+    ] {
+        assert_eq!(after_call(program, &design, chain), None, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_after_parentheses_names_what_the_name_in_them_denotes() {
+    // A hierarchical name in parentheses is read through the instance as
+    // the name alone is, and `this` and `super` in parentheses name the
+    // object of the class the name is written in and the object of its
+    // base (§8.11, §8.15); outside a class, `this` in parentheses is
+    // reported as `this` is.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module leaf; s_t v; s_t arr[2]; endmodule\n",
+        "class A; int p; endclass\n",
+        "class B extends A;\n",
+        "  int q;\n",
+        "  function int f(); return (this).q + (super).p; endfunction\n",
+        "endclass\n",
+        "module top;\n",
+        "  leaf u1();\n",
+        "  B b;\n",
+        "  int p, q;\n",
+        "  initial $display((u1.v).a, (u1.arr[1]).b, (b).q);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("(u1.v).a", s_t["a"]),
+        ("(u1.arr[1]).b", s_t["b"]),
+        ("(b).q", symbol_of(&design, "B", "q")),
+        ("(this).q", symbol_of(&design, "B", "q")),
+        ("(super).p", symbol_of(&design, "A", "p")),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    one_error_at(
+        "module top; initial $display((this).x); endmodule\n",
+        1,
+        "this)",
+        &["`this` is used outside a class ((this).x)".to_owned()],
+    );
+}
