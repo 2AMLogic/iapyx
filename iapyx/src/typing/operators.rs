@@ -13,12 +13,11 @@ use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
 };
 use crate::typing::expr::{
-    class_of, condition_truth, integral_bits, real_of, signs_together, truth_of, wildcard_eq,
-    Class, Index,
+    class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::compare;
-use crate::typing::value::{collapse_unknown, real_of_bits, Value};
+use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when a
 /// branch is one (IEEE 1800-2017 §6.16), and else the wider branch with the
@@ -100,21 +99,11 @@ fn bits_of(value: &Option<Value>) -> Option<Vec4> {
     value.as_ref().and_then(integral_bits)
 }
 
-/// The real of an evaluated operand of an operator over reals: NaN when
-/// an unknown bit is in it.
+/// The real of an evaluated operand of an operator over reals.
 fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
-}
-
-/// The real of an arm of `?:` beside a real arm: an integral value by its
-/// known bits, whatever unknown bit is in it, and a real as it is.
-fn real_arm(value: &Option<Value>) -> f64 {
-    match value {
-        Some(Value::Int(bits, sign)) => real_of_bits(&collapse_unknown(bits), *sign),
-        other => real_number(other).unwrap_or(f64::NAN),
-    }
 }
 
 /// A binary operand, including a value read through an already resolved lvalue.
@@ -699,7 +688,9 @@ impl Evaluator<'_> {
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
             let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) if !left.is_nan() && !right.is_nan() => {
+                (Some(left), Some(right)) => {
+                    // A NaN compares as in IEEE 754: every relation is
+                    // false but `!=`, which is true.
                     Some(Bit::from_bool(match kind {
                         SyntaxKind::LT => left < right,
                         SyntaxKind::LE => left <= right,
@@ -914,7 +905,7 @@ impl Evaluator<'_> {
         if condition.ty == DataType::Error {
             return Self::poison();
         }
-        let truth = condition.value.as_ref().and_then(condition_truth);
+        let truth = condition.value.as_ref().and_then(truth_of);
         if let Some(take_true) = truth {
             let skipped = if take_true { if_false } else { if_true };
             if !self.check_untaken_expression(skipped) {
@@ -957,18 +948,13 @@ impl Evaluator<'_> {
             // `z` bit reading 0 (IEEE 1364-2005 §4.8.2), as Icarus Verilog
             // 13.0 and Verilator 5.054 read `1 ? 8'hx1 : 2.0`: 1.0.
             let value = match truth {
-                Some(true) => Some(real_arm(&left.value)),
-                Some(false) => Some(real_arm(&right.value)),
+                Some(true) => real_number(&left.value),
+                Some(false) => real_number(&right.value),
                 // With an ambiguous condition the real result is the common
                 // value when the branches agree, and zero otherwise.
-                None => Some({
-                    let (left, right) = (real_arm(&left.value), real_arm(&right.value));
-                    if left == right {
-                        left
-                    } else {
-                        0.0
-                    }
-                }),
+                None => real_number(&left.value)
+                    .zip(real_number(&right.value))
+                    .map(|(left, right)| if left == right { left } else { 0.0 }),
             }
             .map(Value::Real);
             return Evaluated::new(real_result(&true_type, &false_type), value);

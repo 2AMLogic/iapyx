@@ -97,17 +97,6 @@ pub(crate) fn truth_of(value: &Value) -> Option<bool> {
     value.truth()
 }
 
-/// The truth of the condition of `?:` (IEEE 1800-2017 §11.4.11): as
-/// [`truth_of`], and a real that is no number is no zero either, so it takes
-/// the branch a nonzero real takes, as Icarus Verilog 13.0 and Verilator
-/// 5.054 read `NAN ? 1 : 2`.
-pub(crate) fn condition_truth(value: &Value) -> Option<bool> {
-    match value {
-        Value::Real(real) if real.is_nan() => Some(true),
-        value => truth_of(value),
-    }
-}
-
 /// Wildcard equality `a ==? b`: an `x`, `z` or `?` bit of `b` matches any bit
 /// of `a`; otherwise the bits compare, and an `x` or `z` bit of `a` against a
 /// known bit of `b` leaves the result unknown (IEEE 1800-2017 §11.4.6).

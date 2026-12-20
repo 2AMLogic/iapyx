@@ -1592,8 +1592,7 @@ pub(in crate::elab) fn expression_resolved(
     )
 }
 
-/// A concatenation, replication, select or bit-vector query (IEEE 1800-2017
-/// §11.4.12, §20.9) evaluated by the typing layer over the scope `id`.
+/// A delegated constant expression evaluated by the typing layer over the scope `id`.
 /// With a `target`, the type of the parameter the expression initializes,
 /// the value is converted to it as an assignment
 /// converts it (§6.20.2), and a string it cannot take is an error there.
@@ -1618,7 +1617,10 @@ fn read(
     let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics, target: Option<&DataType>| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
-            let value = evaluator.evaluate(node, target);
+            let value = match target {
+                Some(_) => evaluator.evaluate(node, target),
+                None => evaluator.evaluate_with_type(node, SELF, true).value,
+            };
             if value.is_some() && !evaluator.check_constant_expression(node) {
                 return None;
             }
