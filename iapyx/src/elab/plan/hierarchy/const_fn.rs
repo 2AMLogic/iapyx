@@ -15,11 +15,9 @@
 //! of it, a literal, a name, an operator, a conditional, a concatenation, a
 //! cast, a call of a constant function, a system function, an `inside`
 //! expression or a streaming concatenation, and reports each construct it
-//! does not read where it stands. Through the parentheses and the
-//! `min:typ:max` that hold it, an expression that is one name on its own is
-//! read by [`read_name`], which keeps the rule of a name that is no value
-//! at all, and one that is a call of a constant function on its own by
-//! [`run`], the pass-through a call of one still takes.
+//! does not read where it stands. After grouping parentheses are removed,
+//! [`read_name`] handles a bare name, including one that names no value,
+//! and [`run`] handles a bare constant function call.
 //!
 //! A method or an index of a string (IEEE 1800-2017 §6.16) is read the
 //! same way, through the typing layer's evaluator over the scope.
@@ -30,8 +28,7 @@ use std::collections::{BTreeMap, HashSet};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{
-    self, ATTRIBUTE, CALL, CONCAT, EXPR, MIN_TYP_MAX, PAREN_EXPR, PATH_EXPR, PATH_NAME,
-    REPLICATION, SELECT,
+    self, ATTRIBUTE, CALL, CONCAT, EXPR, PAREN_EXPR, PATH_EXPR, PATH_NAME, REPLICATION, SELECT,
 };
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
@@ -1339,12 +1336,9 @@ pub(in crate::elab) fn expression_type_resolved(
 /// the walk (§11.4.11), the constant functions it calls checked without
 /// running.
 ///
-/// An expression that is one name on its own, through the wrapper, the
-/// parentheses and the `min:typ:max` that hold it, is read by
-/// [`read_name`], and one that is a call of a constant function on its own
-/// by [`run`]; the evaluator reads every other expression whole, a
-/// construct of a later stage it does not read included, which it reports
-/// where it stands.
+/// After grouping parentheses are removed, a bare name goes to [`read_name`]
+/// and a bare constant function call to [`run`]. A `min:typ:max` goes to the
+/// evaluator whole, including when its typical arm is a bare name or call.
 fn read(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
@@ -1430,28 +1424,25 @@ fn in_width(
     node: &SyntaxNode,
     width: Option<u32>,
 ) -> ExpressionResult {
-    let mut result = dispatch(scopes, id, node, |_| {
-        let top = through_paren(node);
-        match width {
-            Some(width) if matches!(top.kind(), CONCAT | REPLICATION) => read_typed(
-                scopes,
-                id,
-                &top,
-                Some(&DataType::vector(width, Sign::Unsigned)),
-                SELF,
-            ),
-            _ => read_typed(
-                scopes,
-                id,
-                node,
-                None,
-                EvaluationContext {
-                    width,
-                    sign: None,
-                    ..SELF
-                },
-            ),
-        }
+    let mut result = dispatch(scopes, id, node, |top| match width {
+        Some(width) if matches!(top.kind(), CONCAT | REPLICATION) => read_typed(
+            scopes,
+            id,
+            &top,
+            Some(&DataType::vector(width, Sign::Unsigned)),
+            SELF,
+        ),
+        _ => read_typed(
+            scopes,
+            id,
+            node,
+            None,
+            EvaluationContext {
+                width,
+                sign: None,
+                ..SELF
+            },
+        ),
     });
     if let Value::Int(bits, sign) = &result.value {
         if let Some(width) = width.filter(|width| *width > bits.width()) {
@@ -1605,17 +1596,14 @@ fn finish(
     }
 }
 
-/// What an expression is on its own, through the `EXPR` wrapper a parser
-/// may put around it, its grouping parentheses and the typical expression
-/// of a `min:typ:max` (IEEE 1364-2005 §5.4; IEEE 1800-2017 §11.11): the
-/// reader [`read`] hands it to.
+/// The expression inside any `EXPR` wrapper and grouping parentheses.
 enum Bare {
     /// A path of one name and no select.
     Name(SyntaxNode),
     /// A call of a function the callee names by one identifier, with that name.
     Call { call: ast::Call, name: String },
     /// Anything else, which the evaluator reads whole: the node through the
-    /// wrapper, the parentheses and the `min:typ:max`.
+    /// wrapper and grouping parentheses.
     Expression(SyntaxNode),
 }
 
@@ -1652,13 +1640,7 @@ pub(in crate::elab::plan) fn through_paren(node: &SyntaxNode) -> SyntaxNode {
 }
 
 fn bare(node: &SyntaxNode) -> Bare {
-    let mut node = through_paren(node);
-    while node.kind() == MIN_TYP_MAX {
-        let Some(typical) = node.children().nth(1) else {
-            break;
-        };
-        node = through_paren(&typical);
-    }
+    let node = through_paren(node);
     let call = (node.kind() == CALL)
         .then(|| ast::Call::from_syntax(node.clone()))
         .filter(|call| {

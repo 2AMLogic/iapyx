@@ -22823,16 +22823,47 @@ fn queries_type_all_three_min_typ_max_expressions() {
     }
 }
 
+/// A name or a function call in the typical arm still requires the other
+/// arms to type-check, in both an initializer and a constant function.
+#[test]
+fn min_typ_max_reports_an_unknown_name_in_an_unselected_arm() {
+    for (expression, declarations) in [
+        ("(missing : (P) : 0)", "localparam P = 7;"),
+        (
+            "(0 : f() : missing)",
+            "function automatic int f(); return 7; endfunction",
+        ),
+    ] {
+        let function = format!(
+            "{declarations} function automatic int read_it(); return {expression}; endfunction"
+        );
+        for (found, values) in [
+            parameter_values(declarations, &[expression]),
+            parameter_values(&function, &["read_it()"]),
+        ] {
+            assert_eq!(values, [None], "{expression}: {}", found.render());
+            assert!(
+                found.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.message.contains("`missing`")
+                        && diagnostic
+                            .loc
+                            .is_some_and(|loc| found.design.sources().text(loc) == Some("missing"))
+                }),
+                "{expression}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// Of a `min:typ:max` only the typical expression gives the value, so a
 /// call it holds runs and a call the minimum or the maximum holds does not
-/// (IEEE 1800-2017 §11.11): a function the minimum names but the scope does
-/// not declare is still checked, and reported.
+/// (IEEE 1800-2017 §11.11).
 #[test]
 fn min_typ_max_only_reads_the_typical_call() {
+    let recursive = "function automatic int g(); return g(); endfunction";
     let (found, values) = parameter_values(
-        "function automatic int f(); return 9; endfunction\n\
-         function automatic int g(); return 5; endfunction\n\
-         localparam G = g();\n",
+        &format!("function automatic int f(); return 9; endfunction\n{recursive}"),
         &[
             "(f():3:g())",
             "+(f():3:g())",
@@ -22857,6 +22888,20 @@ fn min_typ_max_only_reads_the_typical_call() {
             Some(int_const(3)),
             Some(int_const(9)),
         ]
+    );
+
+    // Each skipped call is the only use outside the function itself.
+    for expression in ["(g():3:0)", "(0:3:g())"] {
+        let (found, values) = parameter_values(recursive, &[expression]);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(values, [Some(int_const(3))]);
+    }
+    let (found, values) = parameter_values(recursive, &["(0:g():0)"]);
+    assert_eq!(values, [None]);
+    assert!(
+        has(&errors_of(&found), "deeper than 64 levels"),
+        "{}",
+        found.render()
     );
 }
 

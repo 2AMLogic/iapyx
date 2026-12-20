@@ -345,8 +345,8 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The conditional has already typed both operands. Check the skipped
-    /// operand's referenced function bodies without evaluating it.
+    /// Check the functions referenced by an already typed, unselected arm
+    /// of a conditional or min:typ:max without evaluating the arm.
     pub(super) fn check_untaken_expression(&mut self, operand: &SyntaxElement) -> bool {
         let SyntaxElement::Node(node) = operand else {
             return true;

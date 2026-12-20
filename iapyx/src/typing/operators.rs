@@ -1557,7 +1557,7 @@ impl Evaluator<'_> {
                         return true;
                     }
                 }
-                ty != DataType::Error
+                ty != DataType::Error && (!want || self.check_untaken_expression(value))
             });
         self.call_value_for_type = saved;
         if !valid {
