@@ -799,10 +799,12 @@ impl Elaborator<'_> {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
             (Some(view), Some(data))
-                if (view.net_named || view.typed || view.net.is_none()) && view.net == data.net =>
+                if (view.typed && view.net.is_some() && data.net.is_some())
+                    || ((view.net_named || view.net.is_none()) && view.net == data.net) =>
             {
-                // Both declarations specify the object kind. Keep the first
-                // declaration for recovery, whichever one gives the direction.
+                // An explicitly typed net port already declares its object,
+                // even if another declaration specifies a different net kind.
+                // Keep the first declaration for recovery.
                 let (first, second) = if view.loc < data.loc {
                     (view, &data)
                 } else {

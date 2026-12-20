@@ -12052,26 +12052,55 @@ fn a_concatenation_port_rejects_a_data_typed_direction_with_a_net_declaration() 
             };
             let control = systemverilog(&source(&format!("{direction} int a;")));
             assert!(control.diagnostics.is_empty(), "{}", control.render());
-            let split = systemverilog(&source(&format!("{direction} a; wire a;")));
-            assert!(split.diagnostics.is_empty(), "{}", split.render());
+            for path in ["top.u", "top.v"] {
+                assert_eq!(selects(&control, path), [Some("{a, b}".to_owned())]);
+                let member = control.design.object(object(&control, &format!("{path}.a")));
+                assert_eq!(control.design.r#type(member.ty).width(), Some(32));
+            }
 
-            for body in [
-                format!("{direction} int a; wire a;"),
-                format!("wire a; {direction} int a;"),
+            for kind in [
+                NetType::Wire,
+                NetType::Tri,
+                NetType::Tri0,
+                NetType::Tri1,
+                NetType::Wand,
+                NetType::Wor,
             ] {
-                let source = source(&body);
-                let found = systemverilog(&source);
-                let [error] = found.diagnostics.as_slice() else {
-                    panic!("{source}: {}", found.render());
-                };
-                assert_eq!(error.code, Code::Duplicate, "{source}");
-                assert_eq!(
-                    error.loc.unwrap().start as usize,
-                    source.rfind("a;").unwrap(),
-                    "{source}"
-                );
-                for path in ["top.u", "top.v"] {
-                    assert_eq!(selects(&found, path), [None], "{source}");
+                for body in [
+                    format!("{direction} a; {kind} a;"),
+                    format!("{kind} a; {direction} a;"),
+                ] {
+                    let split = systemverilog(&source(&body));
+                    assert!(split.diagnostics.is_empty(), "{body}: {}", split.render());
+                    for path in ["top.u", "top.v"] {
+                        assert_eq!(selects(&split, path), [Some("{a, b}".to_owned())]);
+                        let member = split.design.object(object(&split, &format!("{path}.a")));
+                        assert_eq!(member.kind, ObjKind::Net(kind));
+                        assert_eq!(split.design.r#type(member.ty).width(), Some(1));
+                    }
+                }
+
+                for (body, first_kind, first_width) in [
+                    (format!("{direction} int a; {kind} a;"), NetType::Wire, 32),
+                    (format!("{kind} a; {direction} int a;"), kind, 1),
+                ] {
+                    let source = source(&body);
+                    let found = systemverilog(&source);
+                    let [error] = found.diagnostics.as_slice() else {
+                        panic!("{source}: {}", found.render());
+                    };
+                    assert_eq!(error.code, Code::Duplicate, "{source}");
+                    assert_eq!(
+                        error.loc.unwrap().start as usize,
+                        source.rfind("a;").unwrap(),
+                        "{source}"
+                    );
+                    for path in ["top.u", "top.v"] {
+                        assert_eq!(selects(&found, path), [None], "{source}");
+                        let member = found.design.object(object(&found, &format!("{path}.a")));
+                        assert_eq!(member.kind, ObjKind::Net(first_kind));
+                        assert_eq!(found.design.r#type(member.ty).width(), Some(first_width));
+                    }
                 }
             }
         }
