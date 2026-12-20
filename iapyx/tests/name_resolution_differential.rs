@@ -230,6 +230,22 @@
 //! program and reads a range select that no member follows, which
 //! `members_after_a_range_select_agree_with_verilator` holds both to.
 //!
+//! The programs with a hierarchical name that enters an instance of a module,
+//! an interface or a program having a type parameter (IEEE 1800 §6.20.3,
+//! §23.6) read a member of a value of the instance in the type the
+//! instantiation gives the parameter. Both references accept each program
+//! that gives the parameter a struct and refuse each one that gives `int` or
+//! nothing, where the member is read in the default: Icarus Verilog 13.0
+//! reports `does not have a field named: a` and Verilator 5.054 reports
+//! `Unsupported: Member call on object`, so both refuse, and
+//! `members_through_instances_with_type_arguments_match_the_references`
+//! holds all three to those verdicts. A class handle of the instance and an
+//! interface port have Verilator 5.054 for their one reference, Icarus
+//! Verilog 13.0 reading no class and no interface port;
+//! `members_through_instances_of_classes_agree_with_verilator` records both
+//! verdicts where Verilator accepts a local or protected field access. An aggregate written in place at the
+//! instantiation has a rule test only: Verilator 5.054 faults on it.
+//!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
 //! resolves `l.q` through the instances that enclose it, so one name may
@@ -8583,6 +8599,509 @@ fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) 
     let work = Scratch::new("iapyx-names", tag);
     let mut failures = Vec::new();
     for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, errors) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A program a hierarchical name reads through an instance of, beside the
+/// fragment of the diagnostic of each reference, or nothing when it
+/// elaborates the program, and the fragments of the resolver's diagnostics.
+struct Typed<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a str,
+    iverilog: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// A packed struct, and a module whose value `v` has the type its type
+/// parameter is given.
+const TYPED_LEAF: &str = concat!(
+    "typedef struct packed {int a; int b;} s_t;\n",
+    "module leaf #(type T = int); T v; endmodule\n",
+);
+
+/// What the references and the resolver say of each program.
+fn check_typed(scratch: &str, programs: &[Typed<'_>]) {
+    let references = references();
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, probe) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, probe.program).expect("the source");
+        let ours = ours(probe.program);
+        eprintln!("case {index} ({}): {ours:?}", probe.name);
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({}): iapyx: {error}", probe.name));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            let expected = match *simulator {
+                "iverilog" => probe.iverilog,
+                _ => probe.verilator,
+            };
+            let as_expected = match (&reference, expected.is_empty()) {
+                (Ok(()), true) => true,
+                (Err(error), false) => error.contains(expected),
+                _ => false,
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    probe.name
+                ));
+            }
+        }
+        let Ok(diagnostics) = &ours else {
+            continue;
+        };
+        let as_expected = diagnostics.len() == probe.ours.len()
+            && probe
+                .ours
+                .iter()
+                .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({}): iapyx {diagnostics:?}",
+                probe.name
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A value of an instance of an element with a type parameter is declared
+/// against the parameters of the element, and each instance reads the
+/// declaration with the arguments its own instantiation gives (IEEE 1800
+/// §6.20.3, §23.3.2.1): a hierarchical name that enters the instance (§23.6)
+/// reads a member of the value in the type the instance gives the parameter.
+/// Before, the resolver read the member in the default of the parameter,
+/// whatever the instantiation gave, so it refused the programs both
+/// references accept. Where the instantiation gives `int`, or nothing, both
+/// references refuse the member and so does the resolver; Verilator 5.054
+/// says the read is unsupported there, and does not read a member of a value
+/// of an interface port at all.
+#[test]
+fn members_through_instances_with_type_arguments_match_the_references() {
+    let missing = "`v` is a variable and has no member `a`";
+    let read = |body: &str| format!("{TYPED_LEAF}module top; {body} endmodule\n");
+    let forwarded = |instances: &str, read: &str| {
+        format!(
+            "{TYPED_LEAF}module middle #(type U = int); leaf #(U) u(); endmodule\nmodule top; {instances} int y = {read}; endmodule\n"
+        )
+    };
+    let (u, w, m, n, c) = (
+        format!("{missing} (u.v.a)"),
+        format!("{missing} (w.v.a)"),
+        format!("{missing} (m.u.v.a)"),
+        format!("{missing} (n.u.v.a)"),
+        "`v` is a variable and has no member `c` (u.g[0].v.c)".to_owned(),
+    );
+    let (unsupported, icarus, verilator) = (
+        "Unsupported: Member call on object",
+        "does not have a field named: a",
+        "Member 'c' not found in structure",
+    );
+    let programs = [
+        Typed {
+            name: "by_position",
+            program: &read("leaf #(s_t) u(); int y = u.v.a + u.v.b;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "by_name",
+            program: &read("leaf #(.T(s_t)) u(); int y = u.v.a;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "through_a_typedef",
+            program: &format!(
+                "{TYPED_LEAF}typedef s_t alias_t;\nmodule top; leaf #(alias_t) u(); int y = u.v.a; endmodule\n"
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "through_an_import",
+            program: concat!(
+                "package pk; typedef struct packed {int a; int b;} s_t; endpackage\n",
+                "import pk::*;\n",
+                "module leaf #(type T = int); T v; endmodule\n",
+                "module top; leaf #(s_t) u(); int y = u.v.a; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "beside_a_value_parameter",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf #(W = 3, type T = int); T v; wire [W-1:0] w; endmodule\n",
+                "module top; leaf #(.T(s_t), .W(2)) u(); int y = u.v.a; int z = u.w[1]; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "the_default",
+            program: &read("leaf u(); int y = u.v.a;"),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[&u],
+        },
+        Typed {
+            name: "each_instance_with_its_own_arguments",
+            program: &read("leaf #(s_t) u(); leaf #(int) w(); int x = u.v.a; int y = w.v.a;"),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[&w],
+        },
+        Typed {
+            name: "a_member_the_type_lacks",
+            program: &read("leaf #(s_t) u(); int y = u.v.c;"),
+            verilator,
+            iverilog: "Member c is not a member of struct type of v",
+            ours: &["`v` is a variable and has no member `c` (u.v.c)"],
+        },
+        Typed {
+            name: "an_instance_array",
+            program: &read("leaf #(s_t) u[2](); int y = u[1].v.a; initial $display(u[0].v.b);"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "forwarded_through_another_element",
+            program: &forwarded("middle #(s_t) m();", "m.u.v.a"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "forwarded_with_the_default",
+            program: &forwarded("middle m();", "m.u.v.a"),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[&m],
+        },
+        Typed {
+            name: "each_outer_instance_with_its_own_arguments",
+            program: &forwarded("middle #(s_t) m(); middle n();", "n.u.v.a"),
+            verilator: unsupported,
+            iverilog: icarus,
+            ours: &[&n],
+        },
+        Typed {
+            name: "an_instance_a_loop_generate_block_repeats",
+            program: &format!(
+                "{TYPED_LEAF}module top;\n  for (genvar i = 0; i < 2; i++) begin : g leaf #(s_t) u(); end\n  int y = g[1].u.v.a;\nendmodule\n"
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_generate_block_of_the_instance",
+            program: &format!(
+                "{TYPED_LEAF}module leaf2 #(type T = int);\n  if (1) begin : g T v; end\nendmodule\nmodule top; leaf2 #(s_t) u(); int y = u.g.v.a; endmodule\n"
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_loop_generate_block_of_the_instance",
+            program: &format!(
+                "{TYPED_LEAF}module leaf2 #(type T = int);\n  for (genvar i = 0; i < 2; i++) begin : g T v; end\nendmodule\nmodule top; leaf2 #(s_t) u();\n  int y = u.g[0].v.a; int z = u.g[1].v.b;\nendmodule\n"
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_a_loop_block_of_the_instance_lacks",
+            program: &format!(
+                "{TYPED_LEAF}module leaf2 #(type T = int);\n  for (genvar i = 0; i < 2; i++) begin : g T v; end\nendmodule\nmodule top; leaf2 #(s_t) u(); int y = u.g[0].v.c; endmodule\n"
+            ),
+            verilator,
+            iverilog: "Member c is not a member of struct type of v",
+            ours: &[&c],
+        },
+        Typed {
+            name: "an_interface",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "interface ib #(type T = int); T v; endinterface\n",
+                "module top; ib #(s_t) i(); int y = i.v.a; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_program",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "program pg #(type T = int); T v; endprogram\n",
+                "module top; pg #(s_t) u(); int y = u.v.a; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "from_a_sibling_module",
+            program: &format!(
+                "{TYPED_LEAF}module peek; int y = u.v.a; endmodule\nmodule top; leaf #(s_t) u(); peek p(); endmodule\n"
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "an_enum_and_its_methods",
+            program: concat!(
+                "typedef enum {RED, BLUE} e_t;\n",
+                "module leaf #(type T = int); T v; endmodule\n",
+                "module top; leaf #(e_t) u(); initial $display(u.v.name(), u.v.next(), u.v.first()); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+    ];
+    check_typed("instance-type-arguments", &programs);
+}
+
+/// A class handle of an instance, a class given to the type parameter and an
+/// interface port are read with the type arguments of the instance as a
+/// value is (IEEE 1800 §8.25, §8.7, §8.18, §25.3.3). Icarus Verilog 13.0
+/// reads no class and no interface port, so Verilator 5.054 is the one
+/// reference. It rejects a call to a local constructor through either field
+/// declaration. It accepts a local field reached through a type parameter
+/// and a protected field in a different specialization selected by a generate
+/// index. The resolver diagnoses both accesses (§8.18, §8.25).
+#[test]
+fn members_through_instances_of_classes_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    const UNSUPPORTED: &str = "Unsupported: Member call on object";
+    const HIDDEN: &str = "is hidden as 'local' within this context";
+    let handle = |declarations: &str, instances: &str, reads: &str| {
+        format!(
+            concat!(
+                "class C #(type T = int); {declarations} endclass\n",
+                "typedef struct packed {{int a; int b;}} s_t;\n",
+                "module leaf #(type T = int); C #(T) c; endmodule\n",
+                "module top; {instances} initial $display({reads}); endmodule\n",
+            ),
+            declarations = declarations,
+            instances = instances,
+            reads = reads,
+        )
+    };
+    let open = "class Open; int x = 1; function new(); endfunction endclass";
+    let hidden = "class Hidden; int x = 1; local function new(); endfunction endclass";
+    let given = |class: &str, name: &str, statement: &str| {
+        format!(
+            concat!(
+                "{class}\n",
+                "module leaf #(type T = int); T d; endmodule\n",
+                "module top; leaf #({name}) u(); initial {statement} endmodule\n",
+            ),
+            class = class,
+            name = name,
+            statement = statement,
+        )
+    };
+    let generated = |index| {
+        format!(
+            "module leaf #(type T = int); T v; endmodule\n\
+         module top; localparam int IDX = 1 - {index};\n\
+           class C #(int P); protected int x; endclass\n\
+           class D extends C#(1); localparam int IDX = {index};\n\
+             function int f(); return $root.top.g[IDX].u.v.x; endfunction endclass\n\
+           for (genvar i=0; i<2; i++) begin : g leaf #(C#(i)) u(); end\n\
+           D d; initial $display(d.f()); endmodule\n"
+        )
+    };
+    let programs: Vec<(&str, String, &[&str], &[&str])> = vec![
+        (
+            "a_member_of_a_class_handle",
+            handle("T x;", "leaf #(s_t) u();", "u.c.x.a"),
+            &[],
+            &[],
+        ),
+        (
+            "a_method_of_a_class_handle",
+            handle(
+                "T x; function int f(int i = 0); return i; endfunction",
+                "leaf #(s_t) u();",
+                "u.c.f(.i(1))",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_handle_lacks",
+            handle("T x;", "leaf #(s_t) u();", "u.c.x.nope"),
+            &["Member 'nope' not found in structure"],
+            &["`x` is a variable and has no member `nope` (u.c.x.nope)"],
+        ),
+        (
+            "a_named_argument_not_declared",
+            handle(
+                "T x; function int f(int i = 0); return i; endfunction",
+                "leaf #(s_t) u();",
+                "u.c.f(.nope(1))",
+            ),
+            &["No such argument 'nope' in call to function 'f'"],
+            &["argument `nope` is not declared by `f`"],
+        ),
+        (
+            "a_local_member_through_the_instance",
+            handle("T x; local int secret = 1;", "leaf #(s_t) u();", "u.c.secret"),
+            &[HIDDEN],
+            &["`secret` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (u.c.secret)"],
+        ),
+        (
+            "a_class_handle_with_the_default",
+            handle("T x;", "leaf u();", "u.c.x.a"),
+            &[UNSUPPORTED],
+            &["`x` is a variable and has no member `a` (u.c.x.a)"],
+        ),
+        (
+            "a_class_given_to_the_parameter",
+            given(open, "Open", "$display(u.d.x);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_new_through_the_instance_calling_a_public_constructor",
+            given(open, "Open", "u.d = new;"),
+            &[],
+            &[],
+        ),
+        (
+            "a_new_through_the_instance_calling_a_local_constructor",
+            given(hidden, "Hidden", "u.d = new;"),
+            &[HIDDEN],
+            &["`new` is `local` in the class `Hidden`, so it is called in that class alone, and this `new` is written in module `top` (u.d = new)"],
+        ),
+        (
+            "new_selects_different_field_declarations",
+            format!("{open}\n{hidden}\nclass A; Open d; endclass\nclass B; Hidden d; endclass\n\
+                module leaf #(type T=A); T v; endmodule\n\
+                module parent #(type U=A); leaf #(U) u(); initial u.v.d = new; endmodule\n\
+                module top; parent #(A) a(); parent #(B) b(); endmodule\n"),
+            &[HIDDEN],
+            &["`new` is `local` in the class `Hidden`"],
+        ),
+        (
+            "new_selects_different_interface_declarations",
+            format!("{open}\n{hidden}\ninterface ia; Open d; endinterface\ninterface ib; Hidden d; endinterface\n\
+                module leaf(interface p); initial p.d = new; endmodule\n\
+                module top; ia i(); ib j(); leaf a(i); leaf b(j); endmodule\n"),
+            &[HIDDEN],
+            &["`new` is `local` in the class `Hidden`"],
+        ),
+        ("index_names_the_base_specialization", generated(1), &[], &[]),
+        (
+            "index_names_another_specialization",
+            generated(0),
+            &[],
+            &["this access selects a different specialization"],
+        ),
+        // Verilator 5.054 passes a member that is `local` read through a
+        // value whose type a type parameter gives; the resolver follows
+        // §8.18 and reports it, as it does for a handle of a class type.
+        (
+            "a_local_member_of_a_class_given_to_the_parameter",
+            given("class Hidden; local int x = 1; endclass", "Hidden", "$display(u.d.x);"),
+            &[],
+            &["`x` is `local` in the class `Hidden`, so it is read in that class alone, and this name is written in module `top` (u.d.x)"],
+        ),
+        (
+            "a_class_declared_in_the_element",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf #(type T = int);\n",
+                "  class C; T v; function T f(); return v; endfunction endclass\n",
+                "  C c;\n",
+                "endmodule\n",
+                "module top; leaf #(s_t) u(); initial $display(u.c.v.a, u.c.f().b); endmodule\n",
+            )
+            .to_owned(),
+            &[],
+            &[],
+        ),
+        (
+            "a_generic_interface_port",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "interface ib #(type T = int); T v; endinterface\n",
+                "module leaf(ib p); int y = p.v.a; endmodule\n",
+                "module top; ib #(s_t) i(); leaf u(.p(i)); endmodule\n",
+            )
+            .to_owned(),
+            &[],
+            &[],
+        ),
+        (
+            "a_port_naming_a_modport",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "interface ib #(type T = int); T v; modport m(output v); endinterface\n",
+                "module leaf(ib.m p); int y = p.v.a; endmodule\n",
+                "module top; ib #(s_t) i(); leaf u(.p(i)); endmodule\n",
+            )
+            .to_owned(),
+            &[],
+            &[],
+        ),
+        (
+            "a_generic_interface_port_with_the_default",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "interface ib #(type T = int); T v; endinterface\n",
+                "module leaf(ib p); int y = p.v.a; endmodule\n",
+                "module top; ib i(); leaf u(.p(i)); endmodule\n",
+            )
+            .to_owned(),
+            &[UNSUPPORTED],
+            &["`v` is a variable and has no member `a` (p.v.a)"],
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "instance-type-arguments-classes");
+    let mut failures = Vec::new();
+    for (index, (name, program, errors, ours_expected)) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
