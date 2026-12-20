@@ -8558,6 +8558,33 @@ fn members_after_a_range_select_agree_with_verilator() {
             &["top.sv:2:44: error: `e[3:0]` is a range select of the enum type `e_t` and has no member `name`"],
         ),
         (
+            "a_member_after_a_bit_select_of_an_iterator_key",
+            concat!(
+                "typedef struct packed { int x; } Key;\n",
+                "module top; int m[Key]; int q[$]; initial q = m.find with (item.index[0].x > 0); endmodule\n",
+            ),
+            &["Member call on object 'SEL'"],
+            &["the iterator index has no member `x` (item.index[0].x)"],
+        ),
+        (
+            "a_member_after_a_range_select_of_an_iterator_key",
+            concat!(
+                "typedef struct packed { int x; } Key;\n",
+                "module top; int m[Key]; int q[$]; initial q = m.find with (item.index[7:4].x > 0); endmodule\n",
+            ),
+            &["Member call on object 'SEL'"],
+            &["the iterator index has no member `x` (item.index[7:4].x)"],
+        ),
+        (
+            "a_field_of_an_element_of_a_packed_iterator_key",
+            concat!(
+                "typedef struct packed { int x; } Key; typedef Key [1:0] Keys;\n",
+                "module top; int m[Keys]; int q[$]; initial q = m.find with (item.index[0].x > 0); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
             "a_range_select_that_no_member_follows",
             concat!(
                 "typedef struct packed {logic [3:0] a; logic [3:0] b;} s_t;\n",

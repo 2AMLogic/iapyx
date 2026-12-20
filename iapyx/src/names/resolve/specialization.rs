@@ -379,17 +379,19 @@ impl Builder {
         // A range select of the bits of the value leaves a vector, which has
         // no member (§11.5.1), whatever the type parameters are given.
         if ty.bits_selected(&member.selects.ranges) {
-            let typed = self.value_type_written(member.handle, ty.scope);
-            return (
-                None,
-                Vec::new(),
-                Some(Self::range_select_problem(
+            let problem = if member.index_dimension.is_some() {
+                // The handle declares the array, while the selected bits are the key's.
+                self.missing_member(member, receiver, None)
+            } else {
+                let typed = self.value_type_written(member.handle, ty.scope);
+                Self::range_select_problem(
                     &member.selects.written,
                     &typed,
                     &member.name,
                     &member.text,
-                )),
-            );
+                )
+            };
+            return (None, Vec::new(), Some(problem));
         }
         match self.value_member(&ty, &member.name, member.call, member.selects.indices) {
             Ok(super::Cursor::Member(symbol)) => {

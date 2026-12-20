@@ -9142,26 +9142,35 @@ impl Builder {
             let first_field = if index_query { 2 } else { 1 };
             if parsed.segments.len() > first_field {
                 let iterator = iterator.clone();
-                let head = head.expect("the iterator is the head of the path");
-                // The selects written after the name before each member.
-                let mut written = head.selects.iter().map(compact).collect::<String>();
-                let mut selects = ReceiverSelects::named(&iterator.name);
-                if !index_query {
-                    selects.indices = iterator.dimension + 1;
-                }
-                for select in &head.selects {
-                    selects.push(select);
-                }
+                let text = if index_query {
+                    format!("{}.index", iterator.name)
+                } else {
+                    iterator.name
+                };
+                let mut receiver = text.clone();
                 let mut steps = Vec::new();
                 for (index, segment) in parsed.segments.iter().enumerate().skip(first_field) {
-                    let receiver = std::mem::take(&mut selects);
+                    let mut selects = ReceiverSelects::default();
+                    if index == first_field && !index_query {
+                        selects.indices = iterator.dimension + 1;
+                    }
+                    // Each field uses the selects on the preceding segment,
+                    // including those on `index` when the receiver is the key.
+                    for select in &parsed.segments[index - 1].selects {
+                        selects.push(select);
+                    }
+                    let written = format!("{}.{}", selects.written, segment.text);
+                    if !selects.ranges.is_empty() {
+                        selects.written.insert_str(0, &receiver);
+                    }
+                    receiver.push_str(&written);
                     steps.push(ResultStep {
                         segment: segment.clone(),
                         index_dimension: (index_query && index == first_field)
                             .then_some(iterator.dimension),
-                        selects: receiver.clone(),
+                        selects,
                         call: is_call && index + 1 == parsed.segments.len(),
-                        written: format!("{written}.{}", segment.text),
+                        written,
                         arguments: None,
                         filter: if index + 1 == parsed.segments.len() {
                             predicate.take()
@@ -9169,21 +9178,9 @@ impl Builder {
                             None
                         },
                     });
-                    // The member read, with its selects, is the receiver of
-                    // the member after it.
-                    written = segment.selects.iter().map(compact).collect();
-                    selects =
-                        ReceiverSelects::named(&format!("{}{}", receiver.written, segment.text));
-                    for select in &segment.selects {
-                        selects.push(select);
-                    }
                 }
                 let tail = ResultTail {
-                    text: if index_query {
-                        format!("{}.index", iterator.name)
-                    } else {
-                        iterator.name
-                    },
+                    text,
                     steps,
                     path_node: Some(node),
                 };

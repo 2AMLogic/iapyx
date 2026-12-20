@@ -19242,6 +19242,16 @@ fn call_result_locator_index_uses_the_specialized_key() {
         "x >",
         &["has no member `x`".into()],
     );
+    let expression = "item.index[7:4].x";
+    one_error_at(
+        &program.replace("item.index.x", expression),
+        3,
+        "x >",
+        &[
+            "the iterator index has no member `x` where `K` is".into(),
+            format!("({expression})"),
+        ],
+    );
 }
 
 #[test]
@@ -19659,5 +19669,58 @@ fn a_member_after_a_range_select_of_an_iterator_is_reported() {
         "item[7:4].a",
         "a",
         range_select("item[7:4]", "`A`", "a", "item[7:4].a"),
+    );
+}
+
+#[test]
+fn a_range_select_of_a_nested_iterator_field_names_its_receiver() {
+    member_reported(
+        concat!(
+            "typedef struct packed { int x; } Field;\n",
+            "typedef struct packed { Field field; } Element;\n",
+            "module top; Element arr[2]; int q[$];\n",
+            "  initial q = arr.find_index with (item.field[7:4].x > 0);\n",
+            "endmodule\n",
+        ),
+        4,
+        "item.field[7:4].x",
+        "x",
+        range_select("item.field[7:4]", "`Field`", "x", "item.field[7:4].x"),
+    );
+}
+
+#[test]
+fn iterator_index_selects_apply_to_the_associative_key() {
+    let program = |key: &str, expression: &str| {
+        format!(
+            "typedef struct packed {{ int x; }} Key;\n\
+             typedef Key [1:0] Keys;\n\
+             module top; int m[{key}]; int q[$];\n\
+               initial q = m.find with ({expression} > 0);\n\
+             endmodule\n"
+        )
+    };
+    for (key, expression) in [
+        ("Key", "item.index[0].x"),
+        ("Key", "item.index[7:4].x"),
+        ("Keys", "item.index[0][7:4].x"),
+    ] {
+        member_reported(
+            &program(key, expression),
+            4,
+            expression,
+            "x",
+            format!("the iterator index has no member `x` ({expression})"),
+        );
+    }
+
+    let expression = "item.index[0].x";
+    let design = resolve(&program("Keys", expression));
+    clean(&design);
+    let key = design.symbols_of(design.unit())["Key"];
+    let fields = design.symbol(key).members.unwrap();
+    assert_eq!(
+        target(&design, expression),
+        Target::Member(design.symbols_of(fields)["x"])
     );
 }
