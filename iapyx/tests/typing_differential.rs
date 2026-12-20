@@ -31,7 +31,7 @@ use iapyx::typing::{
 };
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
-use typing_common::{ASSOCIATIVE_KEYS, POP_OPERANDS};
+use typing_common::{ASSOCIATIVE_KEYS, NESTED_ROWS, POP_OPERANDS};
 
 #[path = "../../tools/oracle/iverilog.rs"]
 mod oracle_iverilog;
@@ -6254,6 +6254,78 @@ fn associative_array_iterators_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that find a key of an associative array, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// A `foreach` whose loop variable takes the elements of a dynamic array or
+/// a queue nested in another dimension of its array, in a constant function
+/// (IEEE 1800-2017 §12.7.5, §7.5.1, §7.10.1): under a dynamic array, a
+/// fixed-size array, a queue and an associative array, above a fixed size
+/// and a packed dimension, at three levels, over a member of a struct and a
+/// constant of the scope, over arrays that hold none, with a
+/// loop variable the body assigns and with `break`, `continue` and
+/// `return`. Verilator 5.050 reads the same function bodies at run time. A
+/// loop whose body changes the size of the array it iterates has results
+/// the standard leaves undefined (§12.7.5), and Verilator reads it
+/// otherwise: that loop is in `tests/typing_sv.rs` alone. The rule tests
+/// also check fixed dimensions with bounds [4:5], [-2:-1] and [3:2] in
+/// nested positions. Verilator 5.050 gave incorrect visit counts for
+/// `fixed_offset` and `fixed_middle`, and crashed running `fixed_negative`.
+#[test]
+fn foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare a foreach over a nested dynamic array") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: NESTED_ROWS,
+    };
+    let cases = cases_of(&[
+        "passes()",
+        "written()",
+        "fixed_outer()",
+        "fixed_descending()",
+        "queue_rows()",
+        "fixed_queue()",
+        "dyn_queue()",
+        "fixed_inner()",
+        "three_levels()",
+        "of_member()",
+        "of_constant()",
+        "keyed_outer()",
+        "none()",
+        "empty_rows()",
+        "resized_before()",
+        "assigned_variable()",
+        "leaves()",
+        "leaves_with_return()",
+        "packed_after()",
+    ]);
+    let source = module(&fixture, &cases);
+    // The constant of two dynamic dimensions is a variable initialized
+    // where it is declared in the reference, which reads no constant of
+    // either type: a call that passes it to a function is compared with
+    // nothing.
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam int A[][]", "int A[][]")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "nested-foreach");
+    let output = run_verilator(&dir, "nested_foreach", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls of a foreach over a nested dynamic array or queue, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

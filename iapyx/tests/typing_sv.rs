@@ -4918,9 +4918,11 @@ fn a_constant_function_iterates_with_foreach() {
 
     // The values of an associative array with the wildcard index type are
     // not iterated, and an associative array nested in another dimension
-    // is not gone into for each pass of the loop over it, as the elements
-    // of a dynamic array or a queue are not: a loop variable for such a
-    // dimension is reported where it is written.
+    // is not gone into for each pass of the loop over it: a loop variable
+    // for such a dimension is reported where it is written. A dynamic array
+    // or a queue nested after an empty loop variable is reported too: the
+    // empty slot names no index of the dimension before it to select the
+    // elements of the nested one.
     for (locals, statement, context, construct, nested) in [
         (
             "int a[*]; int n = 0;",
@@ -4938,17 +4940,17 @@ fn a_constant_function_iterates_with_foreach() {
         ),
         (
             "int a[2][]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
+            "foreach (a[, j]) n++;",
+            "foreach (a[, ",
             "a dynamic array",
-            ", nested in another dimension of its array,",
+            ", nested after an empty loop variable,",
         ),
         (
-            "int a[2][$]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
+            "int a[2][3][$]; int n = 0;",
+            "foreach (a[i, , j]) n++;",
+            "foreach (a[i, , ",
             "a queue",
-            ", nested in another dimension of its array,",
+            ", nested after an empty loop variable,",
         ),
     ] {
         let source = format!(
@@ -16586,6 +16588,358 @@ fn a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue() {
     ] {
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
     }
+}
+
+/// A `foreach` over a dynamic array nested in another dimension whose body
+/// names a name the function does not declare, on a branch a call may leave
+/// untaken.
+const MISWRITTEN_ROW: &str = "function automatic int miswritten(input int c);
+           int d[][]; int n = 0;
+           d = new[2];
+           foreach (d[i]) d[i] = new[2];
+           if (c) foreach (d[i, j]) n = d[i][j] + missing;
+           return n;
+           endfunction";
+
+/// A `foreach` whose loop variable takes the elements of a dynamic array or
+/// a queue nested in another dimension of its array (IEEE 1800-2017
+/// §12.7.5, §7.5.1, §7.10.1): the inner loop runs its body once for each
+/// element the array holds when that loop starts, at the element the loop
+/// variables before it select, whatever the dimension before it is, and for
+/// as many levels as the array has. The body writes the elements, reads
+/// them, and `break`, `continue`, `return` and an assigned loop variable
+/// act as in any `foreach`. A row that holds none runs no pass, and so does
+/// an array that holds none. The bound of a nested loop is taken when that
+/// loop starts, at each pass of the loop before it: a row resized before its
+/// loop starts is read at its new size, and one resized by the loop over it
+/// keeps the size it had when that loop started, as the standard leaves the
+/// results of a size that changes during a loop undefined (§12.7.5) and as
+/// the first dimension is read.
+#[test]
+fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
+    let scope = scope_of_sv(common::NESTED_ROWS);
+    for (text, expected) in [
+        ("passes()", 6),
+        ("written()", 3084),
+        ("fixed_outer()", 6084),
+        ("fixed_offset()", 566),
+        ("fixed_negative()", 122),
+        ("fixed_descending()", 211),
+        ("fixed_middle()", 211555),
+        ("queue_rows()", 5034),
+        ("fixed_queue()", 406),
+        ("dyn_queue()", 534),
+        ("fixed_inner()", 636),
+        ("three_levels()", 6342),
+        ("of_member()", 534),
+        ("packed_after()", 12),
+        ("over_argument(A)", 311),
+        ("of_constant()", 423),
+        ("keyed_outer()", 205351),
+        ("none()", 7),
+        ("empty_rows()", 7),
+        ("resized_before()", 8),
+        ("bound_at_start()", 6),
+        ("outer_replaced()", 2),
+        ("assigned_variable()", 9),
+        ("leaves()", 2),
+        ("leaves_with_return()", 108),
+        ("untaken(0)", 0),
+        ("untaken(1)", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    // The loop is typed where no value is read: a name the body of an
+    // untaken loop does not declare is an error at the name, in a call that
+    // takes the other branch.
+    let (found, at) = one_diagnostic(&format!(
+        "{MISWRITTEN_ROW} localparam int R = miswritten(0);"
+    ));
+    assert!(found.contains("`missing`"), "{found}");
+    assert_eq!(at, "missing");
+}
+
+#[test]
+fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
+    // The header must be valid even when the loop or the whole call is
+    // untaken. Report the first excess variable or the nested variable
+    // whose enclosing dimension is skipped, where it is written.
+    for (declaration, header, message, expected_at) in [
+        (
+            "int d[2][];",
+            "d[i, j, k, l]",
+            "`d` has 3, and this one names 4 loop variables",
+            "l",
+        ),
+        (
+            "int d[2][];",
+            "d[, j]",
+            "nested after an empty loop variable",
+            "j",
+        ),
+        (
+            "int q[2][3][$];",
+            "q[i, , k]",
+            "nested after an empty loop variable",
+            "k",
+        ),
+        (
+            "int a[2][string];",
+            "a[i, j]",
+            "nested in another dimension",
+            "j",
+        ),
+        (
+            "int a[*];",
+            "a[i]",
+            "associative array with the index type `*`",
+            "i",
+        ),
+    ] {
+        for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
+            let (found, at) = one_diagnostic(&format!(
+                "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
+                 return 0; endfunction localparam int R = {call};"
+            ));
+            assert!(found.contains(message), "{found}");
+            assert_eq!(at, expected_at);
+        }
+    }
+
+    // A block declaration's type is visible in the header even if the
+    // block never runs.
+    let (found, at) = one_diagnostic(
+        "function automatic int bad(); if (0) begin int d[2][]; \
+         foreach (d[, j]) return 1; end return 0; endfunction localparam int R = bad();",
+    );
+    assert!(
+        found.contains("nested after an empty loop variable"),
+        "{found}"
+    );
+    assert_eq!(at, "j");
+
+    // A valid header in an untaken block needs only the selected array's
+    // type. Even an index with no constant value may select that type.
+    let scope = scope_of_sv(
+        "int index; function automatic int valid(); if (0) begin int d[2][4:5][]; \
+         foreach (d[index][j, k]) return j + k; end return 9; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "valid()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(9)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+#[test]
+fn foreach_header_check_reuses_local_parameters_within_the_statement_budget() {
+    // The budget covers one evaluation of the initializer, with one extra
+    // statement when the declarations and loop are inside a block.
+    for (open, close, max_steps) in [("", "", 44), ("begin", "end", 45)] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int size_of_row();
+                 int v = 0;
+                 repeat (10) v++;
+                 return v;
+             endfunction
+             function automatic int f();
+                 {open}
+                 localparam int N = size_of_row();
+                 int row[N];
+                 int count = 0;
+                 foreach (row[i]) count++;
+                 return count;
+                 {close}
+             endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{open} {close} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    }
+}
+
+#[test]
+fn foreach_headers_are_checked_once_per_function_declaration() {
+    use iapyx::typing::Resolver;
+    use iapyx_syntax::ast::FunctionDecl;
+    use std::cell::Cell;
+
+    struct Scope {
+        declarations: MapScope,
+        width_calls: Cell<usize>,
+    }
+    impl Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            self.declarations.lookup(path)
+        }
+        fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+            if function.name() == Some("width_of_row") {
+                self.width_calls.set(self.width_calls.get() + 1);
+            }
+            Ok(())
+        }
+    }
+    let scope = Scope {
+        declarations: scope_of_sv(
+            "function automatic int width_of_row(); return 2; endfunction
+             function automatic int count(input int start);
+                 localparam int N = width_of_row();
+                 int rows[N];
+                 foreach (rows[i]) start++;
+                 return start;
+             endfunction
+             function automatic int twice(input int n); return count(count(n)); endfunction",
+        ),
+        width_calls: Cell::new(0),
+    };
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expr_sv("twice(1) + twice(2)"), None);
+    assert_eq!(value.and_then(|v| v.to_i128()), Some(11), "{diagnostics:?}");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(scope.width_calls.get(), 1);
+}
+
+#[test]
+fn nested_foreach_header_checks_share_one_statement_budget() {
+    let scope = scope_of_sv(
+        "function automatic int width_of_row();
+             int n = 0;
+             repeat (2) n++;
+             return n;
+         endfunction
+         function automatic int inner_width();
+             localparam int N = width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction
+         function automatic int outer_width();
+             localparam int N = inner_width() + width_of_row();
+             int row[N];
+             foreach (row[i]) return N;
+             return 0;
+         endfunction",
+    );
+    // Checking outer_width spends six steps in each width_of_row call
+    // and three executing inner_width. Executing outer_width spends three.
+    for (max_steps, expected) in [(15, Some(4)), (14, None)] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        )
+        .evaluate(&expr_sv("outer_width()"), None);
+        assert_eq!(value.and_then(|v| v.to_i128()), expected, "{diagnostics:?}");
+        if expected.is_some() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert!(
+                diagnostics.errors().iter().any(|error| error
+                    .message
+                    .contains("did not finish within 14 statements")),
+                "{diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn foreach_header_check_keeps_the_execution_statement_budget() {
+    // The header pass reads declarations the call may never execute. It
+    // shall not charge the budget that execution alone met before.
+    const HELPER: &str = "function automatic int size_of_row();
+             int v = 0;
+             repeat (10) v++;
+             return v;
+         endfunction";
+    for (name, body, max_steps) in [
+        (
+            "array dimension called directly",
+            "int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "block-local array dimension",
+            "begin int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count; end",
+            45,
+        ),
+        (
+            "typedef dimension",
+            "typedef int row_t[size_of_row()]; row_t row; int count = 0; \
+             foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "untaken local parameter",
+            "int row[10]; int count = 0; if (0) begin localparam int N = size_of_row(); end \
+             foreach (row[i]) count++; return count;",
+            23,
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{HELPER} function automatic int f(); {body} endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{name} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{name}: {:?}", diagnostics.all());
+    }
+
+    // Input port and return widths are typed by the header pass as well.
+    let scope = scope_of_sv(&format!(
+        "{HELPER} function automatic int f(input bit [size_of_row()-1:0] w);
+             int row[10]; int count = 0; foreach (row[i]) count++; return count;
+         endfunction"
+    ));
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 44,
+            ..Options::default()
+        },
+    );
+    let value = evaluator.evaluate(&expr_sv("f(0)"), None);
+    assert_eq!(
+        value.and_then(|value| value.to_i128()),
+        Some(10),
+        "{:?}",
+        diagnostics.all()
+    );
 }
 
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
