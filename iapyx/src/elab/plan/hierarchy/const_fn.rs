@@ -1343,6 +1343,7 @@ pub(super) fn call(
     super::Called {
         value: result.value,
         two_state: result.two_state,
+        ty: None,
     }
 }
 
@@ -1933,6 +1934,7 @@ pub(super) fn string_index(
     super::Called {
         value: result.value,
         two_state: result.two_state,
+        ty: None,
     }
 }
 
@@ -2019,6 +2021,7 @@ pub(super) fn string_method(
     super::Called {
         value: result.value,
         two_state: result.two_state,
+        ty: None,
     }
 }
 

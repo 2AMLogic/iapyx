@@ -907,9 +907,17 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Path(path)))
                     if path.selects().next().is_some() =>
                 {
-                    let mut segments = path.segments();
-                    if let (Some(name), None) = (segments.next(), segments.next()) {
-                        if let Some(Binding::Type(ty)) = self.scope.lookup_type(&[&name]) {
+                    let segments: Vec<_> = path.segments().collect();
+                    let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+                    // The use-site checks of a name apply as they do for the
+                    // name alone, `T` used before its declaration included.
+                    if let Some(message) = names.first().and_then(|name| {
+                        self.scope.reference_error(name, path.syntax().text_range())
+                    }) {
+                        return self.error(path.syntax().text_range(), message);
+                    }
+                    if !names.is_empty() {
+                        if let Some(Binding::Type(ty)) = self.scope.lookup_type(&names) {
                             return Evaluated {
                                 ty: self.referenced_named_type(ty, &path),
                                 value: None,

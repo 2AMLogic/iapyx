@@ -167,6 +167,11 @@ fn two_state(ty: &DataType) -> bool {
 pub struct Called {
     pub value: Value,
     pub two_state: Option<bool>,
+    /// The declared return type of a call, with its bounds and dimensions,
+    /// when the scope reads it; the standalone evaluator reads the array
+    /// queries of the result from it (IEEE 1800-2017 §20.7). `None` reads
+    /// the type of the value alone.
+    pub ty: Option<DataType>,
 }
 
 impl Called {
@@ -174,6 +179,7 @@ impl Called {
         Self {
             value: Value::Error,
             two_state: None,
+            ty: None,
         }
     }
 }
@@ -317,16 +323,7 @@ pub trait Constants {
             pending = resolver.pending.take();
             evaluated
         };
-        for (start, (end, escape)) in escapes.into_inner() {
-            let mut literal = node.clone();
-            while let Some(inner) = literal
-                .children()
-                .find(|child| child.text_range().contains(start))
-            {
-                literal = inner;
-            }
-            self.undefined_escape(&literal, TextRange::new(start, end), escape.message());
-        }
+        report_escapes(self, node, escapes.into_inner());
         report_pending(self, pending);
         for diagnostic in diagnostics
             .errors()
@@ -503,6 +500,7 @@ pub trait Constants {
         };
         Called {
             two_state: Some(evaluated.ty.is_integral() && evaluated.ty.is_two_state()),
+            ty: None,
             value,
         }
     }
@@ -2224,6 +2222,27 @@ impl<'a, C: ?Sized> ConstantResolver<'a, C> {
     }
 }
 
+/// An undefined escape of a string literal, by where it starts: where it
+/// ends, and what it is.
+type Escapes = std::collections::BTreeMap<
+    iapyx_syntax::TextSize,
+    (iapyx_syntax::TextSize, iapyx_syntax::string::Undefined),
+>;
+
+/// Report each written escape once, at the literal inside `node` that holds it.
+fn report_escapes(scope: &mut (impl Constants + ?Sized), node: &SyntaxNode, escapes: Escapes) {
+    for (start, (end, escape)) in escapes {
+        let mut literal = node.clone();
+        while let Some(inner) = literal
+            .children()
+            .find(|child| child.text_range().contains(start))
+        {
+            literal = inner;
+        }
+        scope.undefined_escape(&literal, TextRange::new(start, end), escape.message());
+    }
+}
+
 /// Report each call whose return type no hook reads.
 fn report_pending(scope: &mut (impl Constants + ?Sized), mut pending: Vec<(SyntaxNode, String)>) {
     pending.sort_by_key(|(node, _)| node.text_range().start);
@@ -2268,7 +2287,15 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
                 .push((call.syntax().clone(), name.to_string()));
             return Evaluated::error();
         };
-        let Some(ty) = type_of_value(&called.value, called.two_state.unwrap_or(false)) else {
+        // A value read is an error once it is; a type read has none.
+        if want && called.value == Value::Error {
+            return Evaluated::error();
+        }
+        let Some(ty) = called
+            .ty
+            .clone()
+            .or_else(|| type_of_value(&called.value, called.two_state.unwrap_or(false)))
+        else {
             return Evaluated::error();
         };
         let value = if want {
@@ -2346,9 +2373,17 @@ impl<C: Constants + ?Sized> Resolver for ConstantResolver<'_, C> {
 /// What the read reports is reported by the scope where it stands.
 fn read_typed(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Value {
     let mut diagnostics = Diagnostics::new();
+    // The evaluator may read an operand more than once; each written escape
+    // is reported once, as the literal reader does.
+    let escapes = RefCell::new(Escapes::new());
+    let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
+        let start = range.start + escape.offset.into();
+        escapes.borrow_mut().insert(start, (range.end, escape));
+    };
     let value = {
         let resolver = ConstantResolver::new(scope, node, CallMemo::default());
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.on_undefined_escape = Some(&report);
         evaluator.constant_operands = Some(&resolver);
         evaluator.call_value_for_type = want;
         let value = if want {
@@ -2362,6 +2397,7 @@ fn read_typed(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Valu
         report_pending(&mut **resolver.scope.borrow_mut(), pending);
         value
     };
+    report_escapes(scope, node, escapes.into_inner());
     for diagnostic in diagnostics
         .errors()
         .iter()

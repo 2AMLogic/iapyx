@@ -13110,6 +13110,7 @@ fn conditionals_use_the_callers_constant_functions_and_operand_widths() {
         Called {
             value: Value::int32(value),
             two_state: Some(true),
+            ty: None,
         }
     }
 
@@ -13232,6 +13233,7 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
             Called {
                 value: Value::int32(self.result),
                 two_state: Some(true),
+                ty: None,
             }
         }
 
@@ -17435,6 +17437,7 @@ fn standalone_evaluator_keeps_caller_functions_inside_a_query() {
             Called {
                 value: Value::Int(Vec4::from_u128(32, 8), Sign::Signed),
                 two_state: Some(true),
+                ty: None,
             }
         }
         fn has_value_name(&self, _: &str) -> bool {
@@ -19530,4 +19533,138 @@ fn string_index_in_a_probe_reads_a_specparam_subject_to_declaration_order() {
     assert!(found
         .render()
         .contains("`I` is a specparam: its value is unavailable"));
+}
+
+/// A caller's constant function keeps its declared return type through the
+/// public standalone evaluator: the bounds and dimensions of the array
+/// queries come from `Called::ty`, with no value run (#523, IEEE 1800-2017
+/// §20.7).
+#[test]
+fn standalone_evaluator_reads_the_declared_return_type_of_a_caller_function() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, ElementType, Range, VectorType};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Scope {
+        dims: Vec<Range>,
+        runs: usize,
+        reports: Vec<String>,
+    }
+    impl Constants for Scope {
+        fn constant_function(
+            &mut self,
+            _: &SyntaxNode,
+            _: &iapyx_syntax::ast::Call,
+            _: &str,
+        ) -> Called {
+            self.runs += 1;
+            Called {
+                value: Value::int32(0),
+                two_state: Some(false),
+                ty: None,
+            }
+        }
+        fn constant_function_type(
+            &mut self,
+            _: &SyntaxNode,
+            _: &iapyx_syntax::ast::Call,
+            _: &str,
+        ) -> Called {
+            Called {
+                value: Value::int32(0),
+                two_state: Some(false),
+                ty: Some(DataType::Vector(VectorType {
+                    element: ElementType::Logic,
+                    sign: Sign::Unsigned,
+                    dims: self.dims.clone(),
+                })),
+            }
+        }
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.reports.push(message);
+        }
+    }
+
+    for (dims, expression, expected) in [
+        (vec![Range::new(0, 7)], "$left(f())", 0),
+        (vec![Range::new(0, 7)], "$right(f())", 7),
+        (vec![Range::new(0, 7)], "$increment(f())", -1),
+        (vec![Range::new(0, 7)], "$bits(f())", 8),
+        (
+            vec![Range::new(2, 3), Range::new(7, 4)],
+            "$dimensions(f())",
+            2,
+        ),
+        (vec![Range::new(2, 3), Range::new(7, 4)], "$size(f(), 1)", 2),
+        (vec![Range::new(2, 3), Range::new(7, 4)], "$size(f(), 2)", 4),
+        (vec![Range::new(2, 3), Range::new(7, 4)], "$left(f(), 2)", 7),
+        (vec![Range::new(2, 3), Range::new(7, 4)], "$bits(f())", 8),
+    ] {
+        let mut scope = Scope {
+            dims,
+            runs: 0,
+            reports: Vec::new(),
+        };
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::int32(expected),
+            "{expression}: {:?}",
+            scope.reports
+        );
+        assert_eq!(scope.runs, 0, "{expression}");
+        assert!(
+            scope.reports.is_empty(),
+            "{expression}: {:?}",
+            scope.reports
+        );
+    }
+}
+
+/// Each written escape in a string literal inside a query is reported once
+/// through the public standalone evaluator, for all ten functions of the
+/// family and in a nested query (IEEE 1364-2005 §2.6.1).
+#[test]
+fn standalone_evaluator_reports_an_undefined_escape_in_a_query_once() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn undefined_escape(&mut self, _: &SyntaxNode, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, escapes) in [
+        (r#"$bits("\q")"#, 1),
+        (r#"$clog2("\q")"#, 1),
+        (r#"$size("\q")"#, 1),
+        (r#"$left("\q")"#, 1),
+        (r#"$right("\q")"#, 1),
+        (r#"$high("\q")"#, 1),
+        (r#"$low("\q")"#, 1),
+        (r#"$increment("\q")"#, 1),
+        (r#"$dimensions("\q")"#, 1),
+        (r#"$unpacked_dimensions("\q")"#, 1),
+        (r#"$clog2($bits("\q"))"#, 1),
+        (r#"$size("\q\q")"#, 2),
+        (r#"1 ? $bits("\q") : 0"#, 1),
+        (r#"0 ? $bits("\q") : 0"#, 1),
+    ] {
+        let mut scope = Scope::default();
+        eval(&mut scope, &typing::expr_sv(expression));
+        assert_eq!(scope.0.len(), escapes, "{expression}: {:?}", scope.0);
+    }
 }

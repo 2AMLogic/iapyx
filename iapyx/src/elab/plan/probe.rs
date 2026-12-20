@@ -451,6 +451,7 @@ impl Constants for ScopeConstants<'_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
+            ty: None,
         }
     }
 
@@ -467,6 +468,7 @@ impl Constants for ScopeConstants<'_> {
         Some(eval::Called {
             value: result.value,
             two_state: result.two_state,
+            ty: None,
         })
     }
 
@@ -622,6 +624,7 @@ impl Constants for Probe<'_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
+            ty: None,
         }
     }
 
@@ -645,6 +648,7 @@ impl Constants for Probe<'_> {
         Some(eval::Called {
             value: result.value,
             two_state: result.two_state,
+            ty: None,
         })
     }
 

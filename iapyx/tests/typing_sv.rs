@@ -19041,3 +19041,54 @@ fn array_queries_read_values_only_for_length_dependent_results() {
         );
     }
 }
+
+/// A type named with packed dimensions meets the use-site checks of the
+/// name, and a qualified name reads as the type it names (IEEE 1800-2017
+/// A.2.2.1, §7.4.1, §26.3): `T [1:0]` is the error `T` is, and `p::T [1:0]`
+/// the packed array `type(p::T [1:0])` is (#523).
+#[test]
+fn a_type_with_packed_dimensions_keeps_the_checks_of_its_name() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["T"] | ["p", "T"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+        fn reference_error(&self, name: &str, _: iapyx_syntax::TextRange) -> Option<String> {
+            (name == "T").then(|| "`T` used before its declaration".to_owned())
+        }
+    }
+    for expression in [
+        "$bits(T)",
+        "$bits(T [1:0])",
+        "$size(T [1:0])",
+        "$left(T [1:0])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(value, None, "{expression}");
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("used before its declaration")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    for (expression, expected) in [
+        ("$bits(p::T [1:0])", 8),
+        ("$bits(type(p::T [1:0]))", 8),
+        ("$size(p::T [1:0])", 2),
+        ("$left(p::T [1:0])", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(expression), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(expected),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
