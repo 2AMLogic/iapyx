@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #597**: feat(elab): bind the ports and terminals of an instance array by bit
+- **PR #586**: feat(names): read a member written after the argument list of a call
+- **PR #604**: feat: read a foreach over nested dynamic array and queue dimensions
+- **PR #603**: fix: report a packed select as the argument of a key iterator
+- **Issue #598** (closed): first/last/next/prev of an associative array accept a packed select as their argument
+- **PR #601**: fix(syntax): read $unit:: before a type and in a class scope
+- **Issue #571** (closed): syntax: read $unit:: before a type and in the class scope of an external method
 - **PR #602**: fix(syntax): read $unit:: at the start of a statement
 - **PR #594**: feat: find a key of an associative array and iterate one with foreach
 - **Issue #600** (closed): syntax: read $unit:: at the start of a statement, $unit::x = 1;
