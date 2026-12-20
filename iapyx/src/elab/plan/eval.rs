@@ -65,6 +65,13 @@
 //! answers [`Constants::cast_expression`] with the value and the state of
 //! the type, so a parameter and a constant function give a cast one value.
 //!
+//! An `inside` expression (IEEE 1800-2017 §11.4.13) and a streaming
+//! concatenation (§11.4.14) are read the same way, so both layers give them
+//! one value. A `matches` expression (§11.4.13), an assignment pattern
+//! (§10.9) and `type(...)` as a value (§6.23) are refused by that layer, in
+//! its words; only a construct of a later stage it does not name is
+//! reported where it stands as not elaborated yet.
+//!
 //! Every other select of a named constant, a bit, a part, an indexed part
 //! select and an element of an unpacked array, is read by the typing
 //! layer's evaluator over the elaboration scope ([`Constants::selection`]):
@@ -1002,16 +1009,16 @@ fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Va
 
 /// A leaf the evaluator reads by its value: a call and a cast come with the
 /// state of the type they give, and a construct of a later stage or an error
-/// is of no two-state type.
+/// is of no two-state type. An `inside` expression and a streaming
+/// concatenation (IEEE 1800-2017 §11.4.13, §11.4.14) are read through the
+/// typing layer, as a cast is, and a `matches` expression, an assignment
+/// pattern and `type(...)` as a value are refused by it, in its words.
 fn unread_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     match node.kind() {
         CALL => call(cx, node),
-        INSIDE_EXPR => unread(cx.scope, node, "an `inside` expression"),
-        MATCHES_EXPR => unread(cx.scope, node, "a `matches` expression"),
-        ASSIGN_PATTERN => unread(cx.scope, node, "an assignment pattern"),
-        STREAM_CONCAT => unread(cx.scope, node, "a streaming concatenation"),
-        CAST_EXPR => typed(cx, node),
-        TYPE_EXPR => unread(cx.scope, node, "a `type(...)` expression"),
+        INSIDE_EXPR | STREAM_CONCAT | MATCHES_EXPR | ASSIGN_PATTERN | CAST_EXPR | TYPE_EXPR => {
+            typed(cx, node)
+        }
         NEW_EXPR => unread(cx.scope, node, "`new`"),
         TAGGED_EXPR => unread(cx.scope, node, "a tagged union expression"),
         POSTFIX_EXPR => unread(cx.scope, node, "an increment or a decrement"),
