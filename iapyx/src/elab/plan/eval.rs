@@ -1956,8 +1956,20 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     (value.clone(), State::of_type(two_state, &value))
 }
 
-/// The values a standalone scope supplied for one conditional expression.
-type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CallRead {
+    Value,
+    Type,
+}
+
+/// Reads shared by the type and value passes over one standalone expression.
+#[derive(Default)]
+struct CallReads {
+    functions: HashMap<(TextRange, CallRead), Called>,
+    widths: HashMap<TextRange, u32>,
+}
+
+type CallMemo = Rc<RefCell<CallReads>>;
 
 /// Carry a memo across the two trait calls for one prepared conditional.
 /// The default implementation takes the memo before invoking any scope hooks,
@@ -2073,13 +2085,16 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
     ) -> Evaluated {
         let mut scope = self.scope.borrow_mut();
         let run = |scope: &mut C| {
-            let key = (call.syntax().text_range(), name.to_string());
-            let cached = self.calls.borrow().get(&key).cloned();
+            let key = (call.syntax().text_range(), CallRead::Value);
+            let cached = self.calls.borrow().functions.get(&key).cloned();
             match cached {
                 Some(called) => called,
                 None => {
                     let called = scope.constant_function(call.syntax(), call, name);
-                    self.calls.borrow_mut().insert(key, called.clone());
+                    self.calls
+                        .borrow_mut()
+                        .functions
+                        .insert(key, called.clone());
                     called
                 }
             }
@@ -2089,11 +2104,14 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         } else if let Some(called) = {
             // A type read of the same call by another pass of the same
             // conditional is answered from the first.
-            let key = (call.syntax().text_range(), format!("type {name}"));
-            let cached = self.calls.borrow().get(&key).cloned();
+            let key = (call.syntax().text_range(), CallRead::Type);
+            let cached = self.calls.borrow().functions.get(&key).cloned();
             cached.or_else(|| {
                 let probed = probe_call_type(&mut **scope, call.syntax(), call, name)?;
-                self.calls.borrow_mut().insert(key, probed.clone());
+                self.calls
+                    .borrow_mut()
+                    .functions
+                    .insert(key, probed.clone());
                 Some(probed)
             })
         } {
@@ -2127,28 +2145,13 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
 
     fn operand_bits(&self, operand: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         // Another pass of the same conditional asks for the same operand.
-        let key = (operand.text_range(), "bits".to_owned());
-        let cached = self
-            .calls
-            .borrow()
-            .get(&key)
-            .and_then(|called| match &called.value {
-                Value::Int(bits, _) => u32::try_from(bits.to_u128()?).ok(),
-                _ => None,
-            });
-        if let Some(width) = cached {
-            return Some(Ok(width));
+        let range = operand.text_range();
+        if let Some(width) = self.calls.borrow().widths.get(&range) {
+            return Some(Ok(*width));
         }
         let read = self.scope.borrow_mut().operand_bits(operand)?;
         if let Ok(width) = &read {
-            self.calls.borrow_mut().insert(
-                key,
-                Called {
-                    value: Value::integer(i128::from(*width)),
-                    two_state: None,
-                    dimensions: None,
-                },
-            );
+            self.calls.borrow_mut().widths.insert(range, *width);
         }
         Some(read)
     }
@@ -2284,6 +2287,22 @@ fn has_operand_callback(node: &SyntaxNode) -> bool {
     }
 }
 
+/// The self-determined operand of the positional `$clog2` that elaboration
+/// can prepare. Other call forms stay with the typing evaluator.
+fn clog2_operand(node: SyntaxNode) -> Option<SyntaxNode> {
+    let call = ast::Call::from_syntax(node);
+    if call.callee()?.name()? != "$clog2" {
+        return None;
+    }
+    let args = call.args()?;
+    let mut arguments = args.args();
+    let arg = arguments.next()?;
+    if arg.name().is_some() || args.has_trailing_comma() || arguments.next().is_some() {
+        return None;
+    }
+    arg.expr()?.node().cloned()
+}
+
 /// Prepare an operator tree together when its leaves use caller callbacks so
 /// a cast can obtain the type and apply its width with a single callback read.
 /// Other constructs stay with typing, which asks for their leaves as it walks.
@@ -2297,6 +2316,12 @@ fn can_prepare_operand(node: &SyntaxNode) -> bool {
         }
         match node.kind() {
             NUMBER | PATH_EXPR => {}
+            CALL => {
+                let Some(argument) = clog2_operand(node) else {
+                    return false;
+                };
+                pending.push(argument);
+            }
             BINARY_EXPR if matches!(operator(&node), Some(EQ_QUESTION | NE_QUESTION)) => {
                 return false
             }
@@ -2339,15 +2364,13 @@ impl<C: Constants> ConstantResolver<'_, C> {
             } = {
                 // One conditional reads its arms in more than one pass: a
                 // call is read once per kind, whichever pass reaches it.
-                let key = (
-                    call.syntax().text_range(),
-                    if cx.want_value {
-                        name.clone()
-                    } else {
-                        format!("type {name}")
-                    },
-                );
-                let cached = self.calls.borrow().get(&key).cloned();
+                let read = if cx.want_value {
+                    CallRead::Value
+                } else {
+                    CallRead::Type
+                };
+                let key = (call.syntax().text_range(), read);
+                let cached = self.calls.borrow().functions.get(&key).cloned();
                 match cached {
                     Some(called) => called,
                     None => {
@@ -2356,7 +2379,10 @@ impl<C: Constants> ConstantResolver<'_, C> {
                         } else {
                             read_call_type(cx.scope, &inner, &call, &name)
                         };
-                        self.calls.borrow_mut().insert(key, called.clone());
+                        self.calls
+                            .borrow_mut()
+                            .functions
+                            .insert(key, called.clone());
                         called
                     }
                 }

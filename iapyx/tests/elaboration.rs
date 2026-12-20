@@ -13276,6 +13276,7 @@ fn casts_preserve_the_public_elaboration_evaluator() {
             Value::Int(Vec4::from_u128(4, 15), Sign::Signed),
         ),
         ("int'(2.5)", Value::int32(3)),
+        ("int'($clog2(2 + (3 inside {3})))", Value::int32(2)),
         ("T'(300)", Value::Int(Vec4::from_u128(8, 44), Sign::Signed)),
         ("real'(P)", Value::Real(4.0)),
         ("int'($bitstoshortreal(32'h40000000))", Value::int32(2)),
@@ -13436,6 +13437,7 @@ fn standalone_casts_use_the_callers_value_and_type_callbacks() {
 
     for (expression, expected, values, types) in [
         ("int'(f())", Value::int32(4), 1, 0),
+        ("1 ? 7 : int'($clog2(f()))", Value::int32(7), 0, 1),
         ("$signed(f())", Value::int32(4), 1, 0),
         (
             "f()'(8'hAB)",
@@ -14118,7 +14120,7 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
 
     impl Constants for Scope {
         fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
-            assert!(matches!(name, "f" | "g"));
+            assert!(matches!(name, "f" | "g" | "bits"));
             self.runs += 1;
             if name == "g" {
                 // Reenter eval and the direct conditional hook with another
@@ -14164,6 +14166,9 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         ("1 ? (f() ? f() : 0) : 0", 7, 2),
         ("1'bx ? f() : 7", 7, 1),
         ("1'bx ? f() : f()", 7, 2),
+        ("1 ? $bits(bits()) : 0", 32, 1),
+        ("0 ? 0 : $bits(bits())", 32, 1),
+        ("1 ? int'($bits(bits())) : 0", 32, 1),
         ("1 ? $bits(f()) : 5", 32, 1),
         ("1 ? $bits(f() ? 1 : 2) : 0", 32, 1),
         ("(1 ? f() : 0) + (1 ? g() : 0)", 14, 2),
@@ -14177,6 +14182,27 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
             scope.reports
         );
         assert_eq!(scope.runs, runs, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    for (expr, expected) in [
+        ("int'($clog2(f()))", Value::int32(3)),
+        (
+            "4'($clog2(f()))",
+            Value::Int(Vec4::from_u128(4, 3), iapyx_value::Sign::Signed),
+        ),
+        ("int'($clog2(2 + f()))", Value::int32(4)),
+        ("int'(1 + $clog2(f()))", Value::int32(4)),
+        ("1 ? int'($clog2(f())) : 0", Value::int32(3)),
+    ] {
+        let mut scope = Scope::new(7);
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expr)),
+            expected,
+            "{expr}: {:?}",
+            scope.reports
+        );
+        assert_eq!(scope.runs, 1, "{expr}");
         assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
     }
 
@@ -14224,6 +14250,7 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         "0 ? (1 ? f() : 0) : 5",
         "0 ? f() + 1 : 5",
         "0 ? $bits(f()) : 5",
+        "0 ? int'($clog2(f())) : 5",
         "$size(f())",
         "$left(f())",
         "$right(f())",
