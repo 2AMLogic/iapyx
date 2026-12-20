@@ -8023,6 +8023,327 @@ fn only_builtin_method_keywords_can_name_a_member_after_a_call() {
     ));
 }
 
+/// After a parenthesized expression IEEE 1800 reads a member of its value,
+/// `(v).a`, and a method called on it, `(c).m()`, and after a cast
+/// `s_t'(y).a` a member of a value of the type the cast names (Annex A.8.1;
+/// §6.24): the parentheses are the expression they enclose, and the cast
+/// has the type written before its apostrophe. Each is the node a suffix
+/// after a call is, a `MEMBER_EXPR` whose first child is the expression it
+/// applies to, so a chain nests to the left. A member is read after the `)`
+/// and after the cast alone: a select of a parenthesized expression,
+/// `(v)[3:0]`, is not read, nor is a member after a sequence in
+/// parentheses, `(a ##1 b).matched`. IEEE 1364-2005 has none of the
+/// readings: read as Verilog-2005, the `.` and the `'` are errors where they
+/// stand. The references part on the forms: Verilator 5.054 lints the
+/// parenthesized ones without an error and reads a cast as having the type
+/// it names, and Icarus Verilog 13.0 reports a syntax error at each.
+#[test]
+fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
+    let parsed = ok(concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; int z[3]; endclass\n",
+        "class C; D d; function D f(input int a); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  int y;\n",
+        "  s_t arr[4];\n",
+        "  C c;\n",
+        "  int out;\n",
+        "  wire [31:0] w = (v).b;\n",
+        "  wire [31:0] z = s_t'(y).b;\n",
+        "  initial begin\n",
+        "    out = (v).a;\n",
+        "    out = ((v)).b;\n",
+        "    out = (arr[0]).a;\n",
+        "    out = (c).f(1).x;\n",
+        "    out = (make()).x;\n",
+        "    out = s_t'(y).a;\n",
+        "    out = (s_t'(y)).a;\n",
+        "    out = ((make()).d).x;\n",
+        "    if ((v).a) out = (c).f(1).z[1];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // The first node of a kind under `parsed` whose text is `text`.
+    fn found(parsed: &iapyx_syntax::Parse, text: &str, kind: SyntaxKind) -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    }
+    let member = |text: &str| ast::MemberExpr::cast(found(&parsed, text, MEMBER_EXPR)).unwrap();
+
+    // A member of the value a parenthesized expression has: the
+    // parentheses are the receiver, and the member has no argument list.
+    for (text, name, receiver) in [
+        ("(v).a", "a", "(v)"),
+        ("((v)).b", "b", "((v))"),
+        ("(arr[0]).a", "a", "(arr[0])"),
+        ("(make()).x", "x", "(make())"),
+    ] {
+        let member = member(text);
+        let value = member.receiver().unwrap();
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        assert_eq!(member.name(), Some(name), "{text}");
+        assert!(member.args().is_none(), "{text}");
+    }
+    // The parentheses hold the expression itself: a name with its select,
+    // or the call whose result has the member.
+    let inside = |text: &str, kind: SyntaxKind| {
+        let paren = ast::ParenExpr::cast(found(&parsed, text, PAREN_EXPR)).unwrap();
+        assert!(matches!(paren.inner().unwrap().kind(), EXPR), "{text}");
+        found(&parsed, text, PAREN_EXPR)
+            .descendants()
+            .find(|node| node.kind() == kind)
+            .unwrap_or_else(|| panic!("no {kind:?} in {text:?}"))
+    };
+    assert_eq!(
+        inside("(arr[0])", SELECT).text(),
+        "[0]",
+        "the index belongs to the name in parentheses"
+    );
+    let call = ast::Call::cast(inside("(make())", CALL)).unwrap();
+    assert_eq!(call.callee().unwrap().name(), Some("make"));
+    assert_eq!(call.syntax().text(), "make()");
+
+    // The result of `(c).f(1)` is the receiver of `x`, and the parentheses
+    // hold the handle the method is called on.
+    let chain = member("(c).f(1).x");
+    assert_eq!(chain.name(), Some("x"));
+    assert_eq!(chain.receiver().unwrap().text(), "(c).f(1)");
+    let method = member("(c).f(1)");
+    assert_eq!(method.name(), Some("f"));
+    assert_eq!(method.args().unwrap().exprs().count(), 1);
+    assert_eq!(method.receiver().unwrap().text(), "(c)");
+
+    // A cast is the receiver of a member of a value of the type it names,
+    // written before its apostrophe; the parentheses of its operand are its
+    // own.
+    let cast = member("s_t'(y).a");
+    assert_eq!(cast.name(), Some("a"));
+    assert!(cast.args().is_none());
+    let value = cast.receiver().unwrap();
+    assert_eq!(value.text(), "s_t'(y)");
+    let Expr::Node(ExprKind::Cast(ty)) = value else {
+        panic!("the receiver of a member after a cast is the cast");
+    };
+    assert_eq!(ty.type_text(), Some("s_t"));
+    assert_eq!(ty.expression().unwrap().text(), "(y)");
+
+    // Parentheses around a cast or around a member keep the outer
+    // parentheses as the receiver.
+    for (text, kind) in [("(s_t'(y)).a", CAST_EXPR), ("((make()).d).x", MEMBER_EXPR)] {
+        let member = member(text);
+        let value = member.receiver().unwrap();
+        let receiver = &text[..text.rfind(").").unwrap() + 1];
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        let paren = ast::ParenExpr::cast(value.node().unwrap().clone()).unwrap();
+        assert_eq!(
+            paren.inner().unwrap().children().next().unwrap().kind(),
+            kind,
+            "{text}"
+        );
+    }
+
+    // A member after a select of a member, as the condition of an `if`: the
+    // select is the receiver of the member.
+    let select = ast::SelectExpr::cast(found(&parsed, "(c).f(1).z[1]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "(c).f(1).z");
+    assert_eq!(select.select().unwrap().text(), "[1]");
+
+    // In the initializer of a net too, and the tree round-trips with
+    // comments and white space in the chain.
+    assert_eq!(member("(v).b").receiver().unwrap().text(), "(v)");
+    assert_eq!(member("s_t'(y).b").receiver().unwrap().text(), "s_t'(y)");
+    let source = concat!(
+        "module top; s_t v; int out;\n",
+        "  initial out = ( /* the value */ v )\n",
+        "    .a;\n",
+        "endmodule\n",
+    );
+    let spaced = ok(source);
+    let spaced =
+        ast::MemberExpr::cast(found(&spaced, "( /* the value */ v )\n    .a", MEMBER_EXPR))
+            .unwrap();
+    assert_eq!(spaced.name(), Some("a"));
+    assert_eq!(spaced.receiver().unwrap().text(), "( /* the value */ v )");
+
+    // A member named by a keyword, a `with` clause after a method called
+    // through parentheses, an attribute instance before its argument list,
+    // and a select after a member of a cast.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  typedef struct packed {int a; int b;} s_t;\n",
+        "  typedef int q_t[$];\n",
+        "  function q_t bag(); bag = {1, 2}; endfunction\n",
+        "  class C; int x; function int g(); return x; endfunction endclass\n",
+        "  C c;\n",
+        "  int y;\n",
+        "  int out;\n",
+        "  initial begin\n",
+        "    out = (bag()).unique;\n",
+        "    out = (bag()).sum() with (item > 0);\n",
+        "    out = (c).g (* keep *) ();\n",
+        "    out = s_t'(y).a[3:0];\n",
+        "    out = (c).x;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let member = |text: &str| ast::MemberExpr::cast(found(&parsed, text, MEMBER_EXPR)).unwrap();
+    let keyword = member("(bag()).unique");
+    assert_eq!(keyword.name(), Some("unique"));
+    assert_eq!(
+        keyword
+            .syntax()
+            .child_node(PATH_NAME)
+            .unwrap()
+            .first_token()
+            .unwrap()
+            .kind(),
+        KW_unique
+    );
+    let with = member("(bag()).sum() with (item > 0)");
+    assert_eq!(with.name(), Some("sum"));
+    assert!(with.args().is_some());
+    assert!(with.syntax().child_node(WITH_CLAUSE).is_some());
+    let attributed = member("(c).g (* keep *) ()");
+    assert_eq!(attributed.name(), Some("g"));
+    assert_eq!(attributed.args().unwrap().exprs().count(), 0);
+    assert_eq!(
+        attributed.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    let select = ast::SelectExpr::cast(found(&parsed, "s_t'(y).a[3:0]", SELECT_EXPR)).unwrap();
+    assert_eq!(select.receiver().unwrap().text(), "s_t'(y).a");
+    assert_eq!(select.select().unwrap().text(), "[3:0]");
+
+    // In a sequence, a method called through parentheses is a match item,
+    // and in a property a member of a name in parentheses is an operand; a
+    // member is not read after a sequence in parentheses.
+    let parsed = ok(concat!(
+        "module m(input clk, a, b);\n",
+        "  class C; function void t(int x); endfunction endclass\n",
+        "  C h;\n",
+        "  int s;\n",
+        "  sequence s_q; first_match(a, (h).t(2)); endsequence\n",
+        "  assert property (@(posedge clk) (s).a |-> b);\n",
+        "endmodule\n",
+    ));
+    let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+    let expression = sequence.spec().unwrap().expression().unwrap();
+    let Expr::Node(ExprKind::FirstMatch(first)) = expression else {
+        panic!("expected a first_match in {}", expression.text());
+    };
+    let items = first.sequence_match_items().collect::<Vec<_>>();
+    let [ast::SequenceMatchItem::Member(item)] = items.as_slice() else {
+        panic!("expected one member call among the match items");
+    };
+    assert_eq!(item.receiver().unwrap().text(), "(h)");
+    assert_eq!(item.name(), Some("t"));
+    assert_eq!(found(&parsed, "(s).a", MEMBER_EXPR).text(), "(s).a");
+    let source = concat!(
+        "module m(input clk, a, b);\n",
+        "  assert property (@(posedge clk) (a ##1 b).matched |-> b);\n",
+        "endmodule\n",
+    );
+    let parsed = round_trip(source);
+    assert!(
+        parsed.render("test.sv").starts_with(&format!(
+            "test.sv:2:{}: error:",
+            position(source, ".matched").1
+        )),
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert!(parsed
+        .syntax()
+        .descendants()
+        .all(|node| node.kind() != MEMBER_EXPR));
+
+    // A `.` with no name after it is reported at what stands there.
+    let source = "module top; int v; initial $display((v).); endmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!(
+            "test.sv:1:{}: error: expected a name\n",
+            position(source, ".)").1 + 1
+        )
+    );
+
+    // A select is not read after a parenthesized expression or after a
+    // cast: the bracket is reported there and is no select of the value.
+    for expression in ["(v)[3:0]", "s_t'(y)[3:0]"] {
+        let source = format!("module top; initial $display({expression}); endmodule\n");
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.render("test.sv").starts_with(&format!(
+                "test.sv:1:{}: error: expected `)`, found `[`\n",
+                position(&source, "[3:0]").1
+            )),
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert!(parsed
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != SELECT_EXPR));
+    }
+
+    // IEEE 1364-2005 has none of the readings: the `.` after a
+    // parenthesized expression and the `'` of a cast are errors where they
+    // stand, and the tree holds no node of the chain.
+    for (source, at, message) in [
+        (
+            "module top; reg [31:0] v; initial $display((v).a); endmodule",
+            ".a",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg [31:0] v; initial $display(((v)).b); endmodule",
+            ".b",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg [31:0] arr[4]; initial $display((arr[0]).a); endmodule",
+            ".a",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg c; initial $display((c).m()); endmodule",
+            ".m",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; reg c; initial $display((make()).x); endmodule",
+            ".x",
+            "expected `)`, found `.`",
+        ),
+        (
+            "module top; int y; initial $display(s_t'(y).a); endmodule",
+            "'(y)",
+            "expected a number base after `'`",
+        ),
+    ] {
+        let verilog = parse(source);
+        let rendered = verilog.render("test.sv");
+        let column = position(source, at).1;
+        assert!(
+            rendered.starts_with(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert!(verilog
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != MEMBER_EXPR));
+        ok(source);
+    }
+}
+
 #[test]
 fn a_case_generate_construct_takes_case_not_casez_or_casex() {
     for (source, keyword, arms) in [
