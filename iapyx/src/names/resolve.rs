@@ -1893,12 +1893,14 @@ impl Builder {
     /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
     /// §8.24); `C::D::m` after both classes is outside that scope. The class
     /// is named where the declaration is: through the class that declares
-    /// it, `C::D::m` inside `C`, or through its package, `pk::G::m`, which
-    /// is in the scope of the class only where it is written in the package.
-    /// Each name before the last is a class declared in the class before it.
-    /// The type before the name of the method is read in the scope of the
-    /// declaration, and the arguments and the body in the class. Each rule
-    /// the declaration breaks is reported at the declaration.
+    /// it, `C::D::m` inside `C`, through its package, `pk::G::m`, which
+    /// is in the scope of the class only where it is written in the package,
+    /// or through `$unit`, `$unit::G::m`, for a class the compilation unit
+    /// declares (§3.12.1), in the compilation unit alone. Each name before
+    /// the last is a class declared in the class before it. The type before
+    /// the name of the method is read in the scope of the declaration, and
+    /// the arguments and the body in the class. Each rule the declaration
+    /// breaks is reported at the declaration.
     fn resolve_out_of_block(
         &mut self,
         scope: ScopeId,
@@ -1923,19 +1925,25 @@ impl Builder {
         let method = &last.text;
         // The first name is read where the declaration is (§8.24). It
         // names the class, or the package the class is named in,
-        // `pk::G::m` (A.1.4, A.2.2.2).
+        // `pk::G::m` (A.1.4, A.2.2.2); `$unit::G::m` names a class the
+        // compilation unit declares (§3.12.1).
+        let unit = first.system && first.text == "$unit";
         let used = Use::at(file, &path);
-        let found = match self.lookup(scope, &first.text, Some(used)) {
-            // Preserve the more specific diagnostic for the class that follows
-            // its method definition.
-            Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
-            // Two wildcard imports supplying the name leave it ambiguous, as
-            // at a type use (§26.3); that is not a missing class.
-            Err(ambiguous @ Miss::Ambiguous(_)) => {
-                self.miss(file, &first.node, &first.text, ambiguous);
-                return None;
+        let found = if unit {
+            None
+        } else {
+            match self.lookup(scope, &first.text, Some(used)) {
+                // Preserve the more specific diagnostic for the class that follows
+                // its method definition.
+                Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
+                // Two wildcard imports supplying the name leave it ambiguous, as
+                // at a type use (§26.3); that is not a missing class.
+                Err(ambiguous @ Miss::Ambiguous(_)) => {
+                    self.miss(file, &first.node, &first.text, ambiguous);
+                    return None;
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
         };
         let package = match found.map(|symbol| &self.symbols[symbol].kind) {
             Some(SymbolKind::Element(element)) => {
@@ -1943,10 +1951,23 @@ impl Builder {
             }
             _ => None,
         };
-        let (outer, nested, declared): (&Segment, &[Segment], Option<SymbolId>) = if let Some(
-            package,
-        ) = package
-        {
+        let (outer, nested, declared): (&Segment, &[Segment], Option<SymbolId>) = if unit {
+            let Some((outer, nested)) = rest.split_first() else {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` names `$unit`, which is the compilation-unit scope, not a class: a declaration outside the class names the class that declares the method ({written})"
+                    ),
+                );
+                return None;
+            };
+            (
+                outer,
+                nested,
+                self.scopes[self.unit].symbols.get(&outer.text).copied(),
+            )
+        } else if let Some(package) = package {
             let Some((outer, nested)) = rest.split_first() else {
                 self.error(
                         file,
@@ -1975,7 +1996,7 @@ impl Builder {
                 .elements
                 .iter()
                 .any(|element| element.kind == ElementKind::Class && element.name == outer.text);
-            let rule = if elsewhere && package.is_none() {
+            let rule = if elsewhere && package.is_none() && !unit {
                 "a declaration outside the class shall be in the scope of the class"
             } else {
                 "a declaration outside the class names the class that declares the method"
@@ -1984,6 +2005,11 @@ impl Builder {
                 format!(
                     "names `{}`, which the package `{}` does not declare as a class",
                     outer.text, self.elements[package].name
+                )
+            } else if unit {
+                format!(
+                    "names `{}`, which `$unit` does not declare as a class",
+                    outer.text
                 )
             } else if elsewhere {
                 format!(
@@ -2058,7 +2084,8 @@ impl Builder {
         }
         // The class is defined in the scope that declares it (§8.24): for
         // `C::D::m`, the scope of the class `C`, as `D::m` there; for
-        // `pk::G::m`, the package `pk`.
+        // `pk::G::m`, the package `pk`; for `$unit::G::m`, the compilation
+        // unit.
         let scope_of_class = self.scopes[self.elements[element].scope].parent;
         if scope_of_class != Some(scope) {
             let last_class = &classes[classes.len() - 1].text;

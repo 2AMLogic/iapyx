@@ -10248,6 +10248,315 @@ fn a_method_declared_outside_its_class_is_named_through_its_package() {
     );
 }
 
+// A class is named through `$unit::` in a declaration outside the class
+// (IEEE 1800 §8.24, §3.12.1, A.1.4, A.2.2.2): `function int $unit::G::f()`
+// in the compilation unit, as `function int pk::G::f()` names it through its
+// package. The declaration is in the scope of the class only in the
+// compilation unit; in a module, before the class, through `$unit` alone and
+// through a name the unit does not declare as a class, it is reported at the
+// declaration.
+#[test]
+fn a_method_declared_outside_its_class_is_named_through_the_unit() {
+    let design = resolve(concat!(
+        "localparam int k = 3;\n",
+        "class G;\n",
+        "  int p = 1;\n",
+        "  extern function int f(int i, int j = 2);\n",
+        "  extern task t();\n",
+        "endclass\n",
+        "function int $unit::G::f(int i, int j = 2);\n",
+        "  int l = 1;\n",
+        "  return i + j + l + p + k;\n",
+        "endfunction\n",
+        "task $unit::G::t();\n",
+        "  begin : b end\n",
+        "endtask\n",
+        "module top; initial begin automatic G h = new; $display(h.f(1)); h.t(); end endmodule",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.unit());
+    let SymbolKind::Element(g) = design.symbol(names["G"]).kind else {
+        panic!("`G` is not a class");
+    };
+    let g = design.element_by_id(g);
+    let g_names = design.symbols_of(g.scope);
+    let f = design.symbol(g_names["f"]).members.unwrap();
+    let locals = design.symbols_of(f);
+    for (name, declared) in [
+        ("p", g_names["p"]),
+        ("k", names["k"]),
+        ("l", locals["l"]),
+        ("i", locals["i"]),
+        ("j", locals["j"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    // The name of the class through `$unit` is a reference to the class,
+    // for the function and the task alike.
+    for written in ["$unit::G::f", "$unit::G::t"] {
+        assert_eq!(
+            reference(&design, written).target,
+            Some(Target::Symbol(names["G"])),
+            "{written}"
+        );
+    }
+    let t = design.symbol(g_names["t"]).members.unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(t));
+    // A nested class is named through `$unit` and the class that declares
+    // it, in the scope of that class; its body is the prototype's.
+    let design = resolve(concat!(
+        "class Outer;\n",
+        "  class Inner;\n",
+        "    extern function int m();\n",
+        "  endclass\n",
+        "  function int $unit::Outer::Inner::m();\n",
+        "    begin : b end\n",
+        "    return 7;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; initial begin automatic Outer::Inner h = new; $display(h.m()); end endmodule",
+    ));
+    clean(&design);
+    let outer = body(&design, "Outer");
+    let outer_names = design.symbols_of(outer);
+    assert_eq!(
+        reference(&design, "$unit::Outer::Inner::m").target,
+        Some(Target::Symbol(outer_names["Inner"]))
+    );
+    let SymbolKind::Element(inner) = design.symbol(outer_names["Inner"]).kind else {
+        panic!("`Inner` is not a class");
+    };
+    let inner = design.element_by_id(inner);
+    let m = design
+        .symbol(design.symbols_of(inner.scope)["m"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(m));
+    assert_eq!(inner.scopes, [inner.scope, m, block]);
+    // After both classes the declaration is outside the scope of the class
+    // that declares the nested class, and inside it the declaration
+    // follows the nested class.
+    let class = concat!(
+        "class Outer;\n",
+        "  class Inner; extern function int m(); endclass\n",
+        "  static int q = 1;\n",
+        "endclass\n",
+    );
+    one_error_at(
+        &format!("{class}function int $unit::Outer::Inner::m(); return 1; endfunction\n"),
+        5,
+        "$unit::Outer::Inner::m",
+        &[
+            "`$unit::Outer::Inner::m` is declared in another scope than the class `Inner`: \
+             a declaration outside the class shall be in the scope of the class \
+             ($unit::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    one_error_at(
+        concat!(
+            "class Outer;\n",
+            "  function int $unit::Outer::Inner::m(); return 1; endfunction\n",
+            "  class Inner; extern function int m(); endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "$unit::Outer::Inner::m",
+        &[
+            "`$unit::Outer::Inner::m` is declared before the class `Inner`: \
+             a declaration outside the class shall follow the class declaration \
+             ($unit::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    // In a module the declaration is in another scope than the class.
+    one_error_at(
+        concat!(
+            "class G; extern function int f(); endclass\n",
+            "module m; function int $unit::G::f(); return 1; endfunction endmodule\n",
+        ),
+        2,
+        "$unit::G::f",
+        &[
+            "`$unit::G::f` is declared in another scope than the class `G`: \
+             a declaration outside the class shall be in the scope of the class \
+             ($unit::G::f)"
+                .to_owned(),
+        ],
+    );
+    // Before the class.
+    one_error_at(
+        concat!(
+            "function int $unit::G::f(); return 1; endfunction\n",
+            "class G; extern function int f(); endclass\n",
+        ),
+        1,
+        "$unit::G::f",
+        &["`$unit::G::f` is declared before the class `G`: \
+             a declaration outside the class shall follow the class declaration \
+             ($unit::G::f)"
+            .to_owned()],
+    );
+    // `$unit` alone names no class.
+    one_error_at(
+        concat!(
+            "class G; extern function int f(); endclass\n",
+            "function int $unit::f(); return 1; endfunction\n",
+        ),
+        2,
+        "$unit::f",
+        &[
+            "`$unit::f` names `$unit`, which is the compilation-unit scope, not a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::f)"
+                .to_owned(),
+        ],
+    );
+    // A name the compilation unit does not declare as a class: a name it
+    // does not declare, a typedef and a function.
+    for (members, name) in [
+        ("", "Nope"),
+        ("typedef int T;", "T"),
+        ("function int h(); return 1; endfunction", "h"),
+    ] {
+        let program =
+            format!("{members}\nfunction int $unit::{name}::f(); return 1; endfunction\n");
+        one_error_at(
+            &program,
+            2,
+            "$unit::",
+            &[format!(
+                "`$unit::{name}::f` names `{name}`, which `$unit` does not declare as a class: \
+                 a declaration outside the class names the class that declares the method \
+                 ($unit::{name}::f)"
+            )],
+        );
+    }
+    // A class of a module is not declared in the compilation unit.
+    one_error_at(
+        concat!(
+            "module m; class G; extern function int f(); endclass endmodule\n",
+            "function int $unit::G::f(); return 1; endfunction\n",
+        ),
+        2,
+        "$unit::G::f",
+        &[
+            "`$unit::G::f` names `G`, which `$unit` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::G::f)"
+                .to_owned(),
+        ],
+    );
+    // A class missing from the outer class is reported in that class.
+    one_error_at(
+        concat!(
+            "class Outer; endclass\n",
+            "function int $unit::Outer::Nope::f(); return 1; endfunction\n",
+        ),
+        2,
+        "$unit::Outer::Nope::f",
+        &["`$unit::Outer::Nope::f` names `Nope`, which the class `Outer` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             ($unit::Outer::Nope::f)"
+            .to_owned()],
+    );
+    // The declaration is checked as one that names the class by its name:
+    // against the prototype, its kind and its duplicates.
+    for (class_member, outside, message) in [
+        (
+            "extern function int f();",
+            "function int $unit::G::none(); return 1; endfunction",
+            "`$unit::G` declares no method `none` for the declaration outside the class to give a body ($unit::G::none)",
+        ),
+        (
+            "extern function int f();",
+            "task $unit::G::f(); endtask",
+            "the prototype of `f` in `$unit::G` is a function and `$unit::G::f` a task; the declaration outside the class shall match the prototype ($unit::G::f)",
+        ),
+        (
+            "extern function int f();",
+            "function int G::f(); return 1; endfunction function int $unit::G::f(); return 2; endfunction",
+            "`$unit::G::f` is declared outside the class again: the first declaration is at 2:1 ($unit::G::f)",
+        ),
+    ] {
+        let program = format!("class G; {class_member} endclass\n{outside}\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:2:{}: error: {message}",
+                outside.rfind("$unit::").unwrap() + 1
+            )],
+        );
+    }
+}
+
+// `$unit ::` names the compilation-unit scope before a type and as the
+// base of an `extends` clause (IEEE 1800 §3.12.1, §8.13, A.1.9, A.2.1.1):
+// each name is read in the compilation unit, where a package's name is
+// read in the package, and the base of the `extends` clause is the class
+// the unit declares.
+#[test]
+fn a_type_and_a_base_class_are_named_through_the_unit() {
+    let design = resolve(concat!(
+        "parameter W = 4;\n",
+        "typedef logic [W-1:0] T;\n",
+        "class G; int p = W; endclass\n",
+        "class D extends $unit::G;\n",
+        "  $unit::T q = '0;\n",
+        "  function int f(); return p; endfunction\n",
+        "endclass\n",
+        "$unit::T y;\n",
+        "module top($unit::T a, input $unit::T b);\n",
+        "  $unit::T x = '1;\n",
+        "  wire $unit::T w = '0;\n",
+        "  input $unit::T r;\n",
+        "  function $unit::T f($unit::T c); return c; endfunction\n",
+        "  D d = new;\n",
+        "  initial $display(x, w, a, b, r, f(y), d.p, d.q);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.unit());
+    assert!(
+        matches!(design.symbol(names["T"]).kind, SymbolKind::Typedef { .. }),
+        "`T` is not a typedef"
+    );
+    let types: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "$unit::T")
+        .collect();
+    assert_eq!(types.len(), 9, "every `$unit::T` is a reference");
+    for reference in types {
+        assert_eq!(reference.target, Some(Target::Symbol(names["T"])));
+    }
+    // The base of the `extends` clause is the class the unit declares, so
+    // a member of it is read in the derived class.
+    let g = named_element(&design, "G");
+    assert_eq!(
+        reference(&design, "$unit::G").target,
+        Some(Target::Scope(design.element_by_id(g).scope))
+    );
+    assert_eq!(
+        design.element_by_id(named_element(&design, "D")).base,
+        Some(g)
+    );
+    assert_eq!(
+        target(&design, "p"),
+        Target::Symbol(design.symbols_of(body(&design, "G"))["p"])
+    );
+}
+
 // A nested class has no handle to an instance of its outer class: a bare
 // name of a non-static property of the outer class is an error, and a
 // static property or a property through a handle is not (IEEE 1800 §8.23).

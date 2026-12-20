@@ -86,6 +86,36 @@ impl<'s> Parser<'s> {
             }
     }
 
+    /// Whether `$unit ::` stands here: the compilation-unit scope named as
+    /// a `package_scope` (§A.1.9, §3.12.1). `$unit` is lexed as a system
+    /// identifier.
+    pub(super) fn at_unit_scope(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
+    }
+
+    /// The number of tokens of the `$unit ::` that opens a scoped name
+    /// here: `2`, or `0` when none does.
+    fn unit_scope_prefix(&self) -> usize {
+        if self.at_unit_scope() {
+            2
+        } else {
+            0
+        }
+    }
+
+    /// The first name of a path scoped with `::`, the node a `PATH_NAME`:
+    /// `$unit`, the compilation-unit scope (§A.1.9 `package_scope`), or an
+    /// identifier.
+    pub(super) fn scope_name(&mut self) {
+        let part = self.start(PATH_NAME);
+        if self.at_unit_scope() {
+            self.bump();
+        } else {
+            self.name();
+        }
+        self.complete(part);
+    }
+
     // ---- the compilation unit ----------------------------------------------
 
     /// A description of IEEE 1800 that Verilog-2005 has no form of, or an
@@ -136,7 +166,7 @@ impl<'s> Parser<'s> {
             | KW_localparam | KW_genvar | KW_function | KW_task | KW_var | KW_const | KW_let
             | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => Item,
             kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => Item,
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => Item,
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => Item,
             _ => return None,
         })
     }
@@ -236,14 +266,10 @@ impl<'s> Parser<'s> {
     /// by both an import and an export.
     fn package_import_item(&mut self) {
         let item = self.start(IMPORT_ITEM);
-        self.package_name();
+        self.unqualified_name();
         self.expect(COLON2);
         if !self.eat(STAR) {
-            let path = self.start(PATH_EXPR);
-            let part = self.start(PATH_NAME);
-            self.name();
-            self.complete(part);
-            self.complete(path);
+            self.unqualified_name();
         }
         self.complete(item);
     }
@@ -268,8 +294,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The name of a package, before the `::` of an import or an export.
-    fn package_name(&mut self) {
+    /// A path consisting of one simple or escaped identifier.
+    fn unqualified_name(&mut self) {
         let path = self.start(PATH_EXPR);
         let part = self.start(PATH_NAME);
         self.name();
@@ -277,17 +303,16 @@ impl<'s> Parser<'s> {
         self.complete(path);
     }
 
-    /// A name with the scope that may qualify it: `pkg::item`
-    /// (§6.20.2 `ps_or_hierarchical_identifier`).
+    /// A name with the scope that may qualify it: `pkg::item` or
+    /// `$unit::item` (§6.20.2 `ps_or_hierarchical_identifier`). Only the
+    /// first name is a scope a type or a class is named in.
     pub(super) fn scoped_name(&mut self) {
         let path = self.start(PATH_EXPR);
-        loop {
+        self.scope_name();
+        while self.eat(COLON2) {
             let part = self.start(PATH_NAME);
             self.name();
             self.complete(part);
-            if !self.eat(COLON2) {
-                break;
-            }
         }
         self.complete(path);
     }
@@ -330,6 +355,12 @@ impl<'s> Parser<'s> {
                 self.named_type();
                 self.complete(mark);
             }
+            // `$unit::T`: a type named in the compilation-unit scope.
+            SYSTEM_IDENT if self.at_unit_scope() => {
+                let mark = self.start(DATA_TYPE);
+                self.named_type();
+                self.complete(mark);
+            }
             _ => self.error("expected a data type"),
         }
     }
@@ -351,7 +382,7 @@ impl<'s> Parser<'s> {
     /// Whether a parameter value assignment `#( ... )` follows the scoped
     /// name that starts here, making the type a class type.
     fn sv_at_class_type(&self) -> bool {
-        let mut n = 0usize;
+        let mut n = self.unit_scope_prefix();
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
                 return false;
@@ -371,10 +402,12 @@ impl<'s> Parser<'s> {
     fn virtual_type(&mut self) {
         let mark = self.start(CLASS_TYPE);
         self.bump();
-        if !self.eat(KW_class) {
+        if self.eat(KW_class) {
+            self.class_type_name();
+        } else {
             self.eat(KW_interface);
+            self.unqualified_name();
         }
-        self.class_type_name();
         if self.at(HASH) && self.nth(1) == LPAREN {
             self.param_value_assignment();
         }
@@ -419,7 +452,7 @@ impl<'s> Parser<'s> {
                 self.virtual_type();
                 self.complete(mark);
             }
-            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => {
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_type_name() => {
                 let mark = self.start(DATA_TYPE);
                 self.named_type();
                 self.complete(mark);
@@ -432,7 +465,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether the current token is a data type (§A.2.2.1) followed by a
-    /// declared name, for the lookahead of a declaration.
+    /// declared name, for the lookahead of a declaration. `$unit ::` opens
+    /// the name of a type as a package does (§A.1.9).
     pub(super) fn sv_at_data_type(&self) -> bool {
         match self.kind() {
             kind if kind.is_data_type_keyword() => true,
@@ -440,15 +474,22 @@ impl<'s> Parser<'s> {
             KW_struct | KW_union | KW_enum => true,
             KW_type => self.nth(1) == LPAREN,
             KW_virtual => true,
-            IDENT | ESCAPED_IDENT => self.sv_at_type_name(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT => self.sv_at_type_name(),
             _ => false,
         }
     }
 
     /// Whether an identifier here names a type: a declared name, a scope
     /// or a packed dimension stands after it (§A.2.2.1 `type_identifier`).
+    /// The name may open with `$unit ::`, which the type's identifier
+    /// follows (§A.1.9 `package_scope`); another system identifier is no
+    /// type.
     pub(super) fn sv_at_type_name(&self) -> bool {
-        match self.nth(1) {
+        if self.at(SYSTEM_IDENT) && !self.at_unit_scope() {
+            return false;
+        }
+        let n = self.unit_scope_prefix();
+        match self.nth(n + 1) {
             IDENT | ESCAPED_IDENT | COLON2 => true,
             HASH | LBRACKET => self
                 .after_named_type()
@@ -1012,29 +1053,18 @@ impl<'s> Parser<'s> {
     pub(super) fn function_return_type(&mut self) {
         if self.at(KW_void) {
             self.bump();
-        } else if self.at_scoped_method_name() {
-            // `function C::new();`: the scoped name is the method's, and
-            // the return type is implicit (§8.7, §8.24).
+        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope() {
+            // A named return type (including its dimensions) must be followed
+            // by the method name. With an implicit return, the path here is
+            // the method name itself, as in `function $unit::C::f();`.
+            if self.after_named_type().is_some_and(|(end, _)| {
+                matches!(self.nth(end), IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
+            }) {
+                self.sv_data_type();
+            }
         } else {
             self.sv_data_type_or_implicit();
         }
-    }
-
-    /// Whether `C::name` or `C::new` stands here and ends at the `(` or
-    /// `;` of the method's header: the name of a method declared outside
-    /// its class, not a scoped type.
-    fn at_scoped_method_name(&self) -> bool {
-        if !matches!(self.nth(0), IDENT | ESCAPED_IDENT) || self.nth(1) != COLON2 {
-            return false;
-        }
-        let mut n = 1;
-        while self.nth(n) == COLON2 {
-            if !matches!(self.nth(n + 1), IDENT | ESCAPED_IDENT | KW_new) {
-                return false;
-            }
-            n += 2;
-        }
-        matches!(self.nth(n), LPAREN | SEMI)
     }
 
     /// One port of a task or function (§A.2.3 `tf_port_item`):
@@ -1110,7 +1140,9 @@ impl<'s> Parser<'s> {
                 KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
                 KW_virtual => self.sv_data_declaration(VAR_DECL),
                 kind if kind.is_data_type_keyword() => self.var_decl(),
-                IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
+                IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
+                    self.sv_typed_decl()
+                }
                 _ => {
                     self.events.pop();
                     break;
@@ -1184,7 +1216,9 @@ impl<'s> Parser<'s> {
             // list names it, the form without ANSI declarations:
             // `bus.slave p ;` (§A.1.3 `interface_port_declaration`).
             IDENT | ESCAPED_IDENT if self.sv_at_modport_name() => self.interface_port_decl(),
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT if self.sv_at_declaration() => {
+                self.sv_typed_decl()
+            }
             _ => return false,
         }
         true
@@ -1218,9 +1252,16 @@ impl<'s> Parser<'s> {
     }
 
     /// The token after a scoped type name and its packed dimensions, and
-    /// whether its final name has a parameter value assignment.
+    /// whether its final name has a parameter value assignment. The name
+    /// may open with `$unit ::` (§A.1.9).
     fn after_named_type(&self) -> Option<(usize, bool)> {
-        let mut n = 0usize;
+        let (n, specialized) = self.after_type_path()?;
+        Some((self.after_balanced_brackets(n), specialized))
+    }
+
+    /// The end of the name itself, before any dimensions or selects.
+    fn after_type_path(&self) -> Option<(usize, bool)> {
+        let mut n = self.unit_scope_prefix();
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
                 return None;
@@ -1231,7 +1272,7 @@ impl<'s> Parser<'s> {
                 n = self.after_balanced_parens(n + 1);
             }
             if self.nth(n) != COLON2 {
-                return Some((self.after_balanced_brackets(n), specialized));
+                return Some((n, specialized));
             }
             n += 1;
         }
@@ -1532,7 +1573,7 @@ impl<'s> Parser<'s> {
                 let mark = self.start(PATTERN);
                 self.bump();
                 if !self.eat(STAR) {
-                    self.scoped_name();
+                    self.unqualified_name();
                 }
                 self.complete(mark);
             }
@@ -1586,7 +1627,7 @@ impl<'s> Parser<'s> {
     fn tagged_pattern(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at(APOSTROPHE) || self.at(STAR) || self.at_binding_pattern() || self.at_expr_start()
         {
             self.pattern();
@@ -1719,7 +1760,7 @@ impl<'s> Parser<'s> {
     fn tagged_expr(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
-        self.scoped_name();
+        self.unqualified_name();
         if self.at_expr_start() {
             self.expr();
         }
@@ -1743,7 +1784,7 @@ impl<'s> Parser<'s> {
             let item = self.start(PATTERN_ITEM);
             if pattern && self.at(DOT) {
                 self.bump();
-                self.scoped_name();
+                self.unqualified_name();
                 if self.eat(COLON) {
                     self.pattern();
                 }
@@ -1821,15 +1862,24 @@ impl<'s> Parser<'s> {
 
     /// The key of an assignment pattern element: a data type, a member's
     /// name or an index expression (§10.9.1). A name and an index are both
-    /// expressions, and an index may start with a name and continue: `n+1`,
-    /// `a[0]` or `f(n)`.
+    /// expressions, and an index may start with a scoped name and continue,
+    /// as in `$unit::C::I + 1`. A bare path can name either a type or a value.
     fn pattern_key(&mut self) {
         match self.kind() {
             kind if self.sv_at_expr_start(kind) => self.expr(),
             kind if kind.is_data_type_keyword() || matches!(kind, KW_signed | KW_unsigned) => {
                 self.sv_data_type()
             }
-            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => self.sv_data_type(),
+            // Keep a whole pkg::T key as a named type and a plain $unit
+            // path as an expression. A call, select or operator after
+            // either name belongs to the index expression.
+            _ if self.nth(1) == COLON2
+                && self.after_type_path().is_some_and(|(end, specialized)| {
+                    self.nth(end) == COLON && (!self.at_unit_scope() || specialized)
+                }) =>
+            {
+                self.sv_data_type()
+            }
             _ => self.expr(),
         }
     }

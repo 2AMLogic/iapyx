@@ -198,6 +198,14 @@
 //! resolver reports it once, which `docs/name-resolution-coverage.md`
 //! records.
 //!
+//! The programs with `$unit ::` before a type, as the base of an `extends`
+//! clause and as the class of a method declared outside it (IEEE 1800
+//! §3.12.1, §8.24, A.1.9) each resolve without a diagnostic. Both references
+//! read the type, Icarus Verilog 13.0 reads the base while Verilator 5.054
+//! refuses it at syntax, and neither reads the external method, which
+//! follows the standard; `unit_scope_forms_match_the_references` holds each
+//! to its own verdict.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -1136,6 +1144,78 @@ fn unit_qualification_forward_reference_matches_the_standard_not_the_references(
         accepted.unwrap_or_else(|error| {
             panic!("{name} {version} refuses the program, as §3.12.1 requires; update docs/name-resolution-coverage.md: {error}")
         });
+    }
+}
+
+/// `$unit ::` is a `package_scope` (§A.1.9, §3.12.1): a type is named
+/// through it, as is the base of an `extends` clause and the class of a
+/// method declared outside it (§8.24). The resolver reads each form. Both
+/// references read the type, Icarus Verilog 13.0 reads the base and
+/// Verilator 5.054 refuses it at syntax, `syntax error, unexpected
+/// IDENTIFIER, expecting ';'`, and neither reads the external method: the
+/// standard decides (§8.24, A.1.4, A.2.2.2).
+#[test]
+fn unit_scope_forms_match_the_references() {
+    let programs: [(&str, &str); 3] = [
+        (
+            "type",
+            concat!(
+                "typedef logic T;\n",
+                "module top;\n",
+                "  $unit::T x = 1;\n",
+                "  wire $unit::T w = 2;\n",
+                "  initial $display(x, w, $unit::T'(3));\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "base",
+            concat!(
+                "class G; int p = 1; endclass\n",
+                "class D extends $unit::G; endclass\n",
+                "module top; D d; initial begin d = new; $display(d.p); end endmodule\n",
+            ),
+        ),
+        (
+            "method",
+            concat!(
+                "class G;\n",
+                "  int p = 1;\n",
+                "  extern function int f(int i);\n",
+                "endclass\n",
+                "function int $unit::G::f(int i); return i + p; endfunction\n",
+                "module top; initial begin automatic G h = new; $display(h.f(1)); end endmodule\n",
+            ),
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "unit-scope");
+    for (index, (name, program)) in programs.iter().enumerate() {
+        let ours = ours(program);
+        assert_eq!(
+            ours.as_ref().unwrap(),
+            &Vec::<String>::new(),
+            "case {index} ({name}): {ours:?}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in references() {
+            let verdict = match simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            let expected: &[&str] = match (simulator, *name) {
+                ("iverilog", "type") | ("iverilog", "base") | ("verilator", "type") => &[],
+                ("verilator", "base") => {
+                    &["syntax error, unexpected IDENTIFIER, expecting ';'"][..]
+                }
+                ("iverilog", "method") => &["External methods are not yet supported"][..],
+                _ => &["Extern declaration's scope is not a defined class"][..],
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "case {index} ({name}): {simulator} {version} {verdict:?}"
+            );
+        }
     }
 }
 
