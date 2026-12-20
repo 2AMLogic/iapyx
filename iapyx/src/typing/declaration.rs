@@ -682,7 +682,7 @@ impl Evaluator<'_> {
     }
 
     /// One dimension after a declared name (§7.4.2, §7.5, §7.8, §7.10).
-    fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
+    pub(crate) fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
         // Read as Verilog-2005, the range of a memory after its name is a
         // `SELECT` node, and is fixed (IEEE 1364-2005 §3.10).
         if dimension.kind() == SyntaxKind::SELECT {

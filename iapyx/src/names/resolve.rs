@@ -23,8 +23,8 @@ use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
-    self, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings, InBind,
-    PendingTarget, PendingType, Placed, TypeName, TypeRef,
+    self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
+    InBind, PendingTarget, PendingType, Placed, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -1447,6 +1447,24 @@ fn only_argument(list: &SyntaxNode) -> Option<SyntaxNode> {
     }
 }
 
+/// An array method's `with (expression)` binds an iterator (§7.12). Its
+/// optional single identifier declares the iterator in place of `item`.
+fn array_iterator(filter: &SyntaxNode, arguments: Option<&SyntaxNode>) -> Option<String> {
+    filter.child_node(EXPR)?;
+    let Some(list) = arguments.filter(|list| list.child_node(ARG).is_some()) else {
+        return Some("item".to_owned());
+    };
+    let argument = only_argument(list)?;
+    let expression = only_child(&argument)?;
+    let path = only_child(&expression)?;
+    let name = only_child(&path)?;
+    let token = name.first_token()?;
+    (path.kind() == PATH_EXPR
+        && name.kind() == PATH_NAME
+        && matches!(token.kind(), IDENT | ESCAPED_IDENT))
+    .then(|| path::identifier_text(token.text()).to_owned())
+}
+
 /// A call written `name with (...)`: the selection of a bin that is the
 /// name of the item the bin belongs to, with its filter (IEEE 1800
 /// §19.5.1.1, §19.6.1.2). Returns where the name is written, the name, and
@@ -2851,9 +2869,10 @@ impl Builder {
                             file,
                             &pending.node,
                             pending
-                                .class_type
+                                .data_type
                                 .as_ref()
-                                .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
+                                .and_then(DataType::class_type)
+                                .and_then(|class| class.syntax().child_node(PARAM_VALUE_ASSIGNMENT))
                                 .as_ref(),
                             symbol,
                         ) {
@@ -2882,7 +2901,7 @@ impl Builder {
                                 self.named_types.insert(
                                     declared,
                                     TypeRef {
-                                        unpacked_rank: 0,
+                                        shape: Default::default(),
                                         name: TypeName::Symbol(symbol),
                                         arguments: Vec::new(),
                                     },
@@ -2898,7 +2917,11 @@ impl Builder {
                             self.named_types.insert(
                                 declared,
                                 TypeRef {
-                                    unpacked_rank: 0,
+                                    shape: pending
+                                        .data_type
+                                        .as_ref()
+                                        .map(ArrayShape::of_type)
+                                        .unwrap_or_default(),
                                     name: TypeName::Symbol(symbol),
                                     arguments: qualified.clone(),
                                 },
@@ -6432,7 +6455,7 @@ impl Builder {
     /// `make().x`, `u.f(1).g()` and `make().x.y`. The first of them is read
     /// in the type of the value the call returns (§13.4.1) and each one
     /// after it in the type of the member before it, as a member of a value
-    /// is. Indexing an unpacked result consumes one dimension per index.
+    /// is. Each element index consumes an unpacked or packed dimension.
     /// The parser nests each member within the one after it, so the chain
     /// is collected whole and read from the call outward without one stack
     /// frame per link. If the call names no function of the design, the
@@ -6493,6 +6516,8 @@ impl Builder {
                 .iter()
                 .filter(|part| part.kind() == SELECT && !is_range(part))
                 .count();
+            let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
+            let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
             if let Some(name) = rest.iter().find(|part| part.kind() == PATH_NAME) {
                 steps.push(ResultStep {
                     segment: Segment {
@@ -6505,16 +6530,24 @@ impl Builder {
                     },
                     written: std::mem::take(&mut suffix),
                     receiver_indices: std::mem::take(&mut receiver_indices),
-                    call: rest
-                        .iter()
-                        .any(|part| matches!(part.kind(), ARG_LIST | WITH_CLAUSE)),
-                    arguments: rest.iter().find(|part| part.kind() == ARG_LIST).cloned(),
+                    call: arguments.is_some() || filter.is_some(),
+                    arguments: arguments.cloned(),
                 });
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
+            let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
             for part in rest {
-                self.walk(scope, file, &part);
+                match (part.kind(), &iterator) {
+                    (ARG_LIST, Some(_)) => {} // The explicit iterator is a declaration.
+                    (WITH_CLAUSE, Some(name)) => {
+                        self.array_iterators
+                            .push((file, part.text_range(), name.clone()));
+                        self.walk(scope, file, &part);
+                        self.array_iterators.pop();
+                    }
+                    _ => self.walk(scope, file, &part),
+                }
             }
         }
         if self.in_generic_class(scope) {
@@ -8328,7 +8361,7 @@ impl Builder {
                 let reference = self
                     .check_type_value(scope, file, &argument)
                     .unwrap_or(TypeRef {
-                        unpacked_rank: 0,
+                        shape: Default::default(),
                         name: TypeName::Unknown,
                         arguments: Vec::new(),
                     });
@@ -8384,7 +8417,7 @@ impl Builder {
                         arguments.push((
                             parameter,
                             ClassArgument::Type(TypeRef {
-                                unpacked_rank: 0,
+                                shape: Default::default(),
                                 name: TypeName::Symbol(parameter),
                                 arguments: Vec::new(),
                             }),
@@ -8415,7 +8448,7 @@ impl Builder {
             SymbolKind::Element(element) => *element,
             _ => {
                 return Some(TypeRef {
-                    unpacked_rank: 0,
+                    shape: Default::default(),
                     name: TypeName::Symbol(symbol),
                     arguments: Vec::new(),
                 });
@@ -8454,7 +8487,7 @@ impl Builder {
             arguments.extend(self.enclosing_class_arguments(element));
         }
         Some(TypeRef {
-            unpacked_rank: 0,
+            shape: Default::default(),
             name: TypeName::Symbol(symbol),
             arguments,
         })
@@ -8475,7 +8508,9 @@ impl Builder {
         let Some(actual) = self.type_actual(file, argument) else {
             return data_type.map(|node| self.inline_type(scope, file, node));
         };
-        let class_type = data_type.and_then(|data_type| data_type.child_node(CLASS_TYPE));
+        let class_type = data_type
+            .as_ref()
+            .and_then(|data_type| data_type.child_node(CLASS_TYPE));
         let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
         let reference = self.checked_type(reference);
         let target = reference.target;
@@ -8485,14 +8520,18 @@ impl Builder {
         let assignment = class_type
             .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
             .or_else(|| parsed.segments.last()?.assignment.clone());
-        self.argument_type(
+        let mut ty = self.argument_type(
             scope,
             file,
             &actual,
             assignment.as_ref(),
             target?,
             scope_arguments,
-        )
+        )?;
+        if let Some(node) = data_type {
+            ty.shape.packed_rank = node.child_nodes(DIMENSION).count();
+        }
+        Some(ty)
     }
 
     /// The type supplied by a named argument that resolved to a type,
@@ -8564,7 +8603,10 @@ impl Builder {
             }
         };
         TypeRef {
-            unpacked_rank: 0,
+            shape: ArrayShape {
+                packed_rank: node.child_nodes(DIMENSION).count(),
+                ..Default::default()
+            },
             name: TypeName::Inline {
                 scope,
                 node,
@@ -8824,7 +8866,15 @@ impl Builder {
         });
         let at = node.text_range().start;
         let bound = head.and_then(|head| {
-            if self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item" {
+            if self
+                .array_iterators
+                .iter()
+                .rev()
+                .any(|(source, range, name)| {
+                    *source == file && range.contains(at) && *name == head.text
+                })
+                || (self.item_in.is_some_and(|range| range.contains(at)) && head.text == "item")
+            {
                 return Some(Target::Builtin);
             }
             let (range, cross) = self.crossed_in?;
@@ -9373,7 +9423,7 @@ impl Builder {
                                     (
                                         read_in.scope,
                                         TypeRef {
-                                            unpacked_rank: 0,
+                                            shape: Default::default(),
                                             name: TypeName::Symbol(symbol),
                                             arguments: scope_arguments.clone(),
                                         },
@@ -11688,7 +11738,7 @@ impl Builder {
             Cursor::Symbol(id) | Cursor::Member(id) => match self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
                     let ty = TypeRef {
-                        unpacked_rank: 0,
+                        shape: Default::default(),
                         name: TypeName::Symbol(id),
                         arguments: Vec::new(),
                     };
@@ -12871,7 +12921,7 @@ impl Builder {
             TypeName::Symbol(named) => named,
             TypeName::Inline { members, .. } => {
                 return TypeRef {
-                    unpacked_rank: reference.unpacked_rank,
+                    shape: reference.shape.clone(),
                     name: reference.name.clone(),
                     arguments: self.inline_bindings(members, &reference.arguments, enclosing),
                 };
@@ -12884,9 +12934,11 @@ impl Builder {
                 let Some(own) = self.named_types.get(&named) else {
                     return reference.clone();
                 };
-                let mut ty =
-                    self.substituted(own, scoped.as_deref().unwrap_or(enclosing), depth + 1);
-                ty.unpacked_rank += self.hierarchy_rank(named);
+                let enclosing = scoped.as_deref().unwrap_or(enclosing);
+                let mut ty = self.substituted(own, enclosing, depth + 1);
+                ty.shape
+                    .unpacked
+                    .extend(self.typedef_dimensions(named, enclosing));
                 ty
             }
             SymbolKind::TypeParam { .. } => {
@@ -12914,12 +12966,16 @@ impl Builder {
                 }
             }
             _ => TypeRef {
-                unpacked_rank: 0,
+                shape: Default::default(),
                 name: TypeName::Symbol(named),
                 arguments: self.substituted_bindings(&reference.arguments, enclosing, depth + 1),
             },
         };
-        substituted.unpacked_rank += reference.unpacked_rank;
+        substituted.shape.packed_rank += reference.shape.packed_rank;
+        substituted
+            .shape
+            .unpacked
+            .extend(reference.shape.unpacked.iter().cloned());
         substituted
     }
 
@@ -13039,20 +13095,9 @@ impl Builder {
         None
     }
 
-    /// The unpacked dimensions of a value, including those of its substituted type.
-    fn declared_unpacked_rank(
-        &self,
-        symbol: SymbolId,
-        bindings: &[(SymbolId, ClassArgument)],
-    ) -> usize {
-        self.hierarchy_rank(symbol)
-            + self.named_types.get(&symbol).map_or(0, |reference| {
-                self.substituted(reference, bindings, 0).unpacked_rank
-            })
-    }
-
     /// Resolve a value member, or return the scope searched for diagnostics.
-    /// An unpacked array has only built-in methods and no declaration scope.
+    /// Unpacked array methods take precedence over element lookup. A packed
+    /// array exposes aggregate fields only after indexing down to the element.
     fn value_member(
         &self,
         handle: SymbolId,
@@ -13064,10 +13109,19 @@ impl Builder {
     ) -> Result<Cursor, Option<ScopeId>> {
         let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
         let array_call = call && (array_method || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
-        if self.declared_unpacked_rank(handle, bindings) > receiver_indices {
+        let shape = self
+            .named_types
+            .get(&handle)
+            .map(|reference| self.substituted(reference, bindings, 0).shape)
+            .unwrap_or_default();
+        let unpacked = self.hierarchy_rank(handle) + shape.unpacked.len();
+        if receiver_indices < unpacked {
             return (array_method || array_call)
                 .then_some(Cursor::Builtin)
                 .ok_or(None);
+        }
+        if shape.packed_rank > 0 && receiver_indices - unpacked != shape.packed_rank {
+            return Err(None);
         }
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Covergroup) {
             if let Some(cursor) = self.built_in_cursor(Some(ScopeKind::Covergroup), call, name) {

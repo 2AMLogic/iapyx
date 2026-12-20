@@ -3,12 +3,12 @@
 //! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId,
+    lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId,
     ResultReceiver, ResultTail, ScopeId, ScopeKind, SymbolId, SymbolKind, SyntaxNode, TextRange,
     TypeName, TypeRef, Use,
 };
-use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
-use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
+use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
+use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::SyntaxKind::*;
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -519,7 +519,7 @@ impl Builder {
                 Some((
                     element.scope,
                     TypeRef {
-                        unpacked_rank: 0,
+                        shape: Default::default(),
                         name: TypeName::Symbol(symbol),
                         arguments: element.base_arguments.clone(),
                     },
@@ -542,7 +542,7 @@ impl Builder {
                 (
                     declaration.scope,
                     TypeRef {
-                        unpacked_rank: 0,
+                        shape: Default::default(),
                         name: TypeName::Symbol(symbol),
                         arguments: Vec::new(),
                     },
@@ -702,11 +702,26 @@ impl Builder {
                 continue;
             };
             let arg = match value {
-                Binding::Type(ty) => ClassArgument::Type(TypeRef {
-                    unpacked_rank: 0,
-                    name: TypeName::Resolved(Box::new(ty)),
-                    arguments: Vec::new(),
-                }),
+                Binding::Type(ty) => {
+                    let mut unpacked = Vec::new();
+                    let mut element = &ty;
+                    while let DataType::Array(array) = element {
+                        unpacked.extend(array.dims.iter().cloned().map(Some));
+                        element = &array.element;
+                    }
+                    unpacked.reverse();
+                    ClassArgument::Type(TypeRef {
+                        shape: ArrayShape {
+                            packed_rank: match element {
+                                DataType::PackedArray(array) => array.dims.len(),
+                                _ => element.packed_dims().len(),
+                            },
+                            unpacked,
+                        },
+                        name: TypeName::Resolved(Box::new(ty)),
+                        arguments: Vec::new(),
+                    })
+                }
                 value => ClassArgument::Constant(value),
             };
             bindings.push((symbol, arg));
@@ -894,6 +909,8 @@ impl Builder {
         match (left, right) {
             (ClassArgument::Constant(a), ClassArgument::Constant(b)) => a.value() != b.value(),
             (ClassArgument::Type(a), ClassArgument::Type(b)) => match (&a.name, &b.name) {
+                (TypeName::Unknown, _) | (_, TypeName::Unknown) => false,
+                _ if a.shape.different_unpacked(&b.shape) => true,
                 (TypeName::Symbol(x), TypeName::Symbol(y)) => {
                     let (SymbolKind::Element(class), SymbolKind::Element(_)) =
                         (&self.symbols[*x].kind, &self.symbols[*y].kind)
@@ -930,16 +947,41 @@ impl Builder {
                     matches!(self.symbols[*id].kind, SymbolKind::Element(_))
                         && self.concrete_type(a).is_some()
                 }
-                _ => false,
             },
             _ => false,
         }
     }
 
+    /// Evaluate a typedef's unpacked dimensions where the typedef was declared.
+    pub(super) fn typedef_dimensions(
+        &self,
+        symbol: SymbolId,
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> Vec<Option<ArrayDimension>> {
+        let reader = ArgumentScope {
+            builder: self,
+            scope: self.symbols[symbol].scope,
+            enclosing,
+            depth: 0,
+            constants: &RefCell::new(BTreeMap::new()),
+        };
+        self.dimensions_of(symbol)
+            .iter()
+            .rev()
+            .map(|node| {
+                let mut diagnostics = Diagnostics::new();
+                let dimension = Evaluator::new(&reader, &mut diagnostics).array_dimension(node);
+                dimension.filter(|_| diagnostics.is_empty())
+            })
+            .collect()
+    }
+
     fn concrete_type(&self, reference: &TypeRef) -> Option<DataType> {
         let (scope, node) = match &reference.name {
             TypeName::Inline { scope, node, .. } => (scope, node),
-            TypeName::Resolved(ty) => return Some((**ty).clone()),
+            TypeName::Resolved(ty) => {
+                return Some(ty.array().map_or(ty.as_ref(), |a| a.base_element()).clone())
+            }
             _ => return None,
         };
         let reader = ArgumentScope {
@@ -951,11 +993,8 @@ impl Builder {
         };
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::new(&reader, &mut diagnostics);
-        let ty = if let Some(typedef) = TypedefDecl::cast(node.clone()) {
-            evaluator.typedef(&typedef)?.1
-        } else {
-            evaluator.type_in(node)?
-        };
+        // The substituted shape already holds dimensions after a typedef name.
+        let ty = evaluator.type_in(node)?;
         (diagnostics.is_empty() && !matches!(ty, DataType::Error | DataType::Named(_)))
             .then_some(ty)
     }

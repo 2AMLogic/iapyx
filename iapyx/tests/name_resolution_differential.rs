@@ -7933,6 +7933,38 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "packed_result_requires_an_index",
+            concat!(
+                "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+                "function Pair make(); return '0; endfunction\n",
+                "module top; initial $display(make().x); endmodule\n",
+            ),
+            &["Member selection of non-struct/union object"],
+            &["has no member `x`"],
+        ),
+        (
+            "indexed_packed_result_has_an_element_field",
+            concat!(
+                "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+                "function Pair make(); return '0; endfunction\n",
+                "class H; Pair pair; endclass function H makeh(); endfunction\n",
+                "module top; initial $display(make()[0].x, makeh().pair[0].x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "local_member_across_array_specializations",
+            concat!(
+                "class Item; endclass typedef Item Q[$]; typedef Item A[2];\n",
+                "class G #(type T = Item); local int hidden; function G#(A) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(Q) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
             "partially_indexed_result_has_no_element_field",
             concat!(
                 "class Item; int x; endclass\n",
@@ -7994,8 +8026,8 @@ fn members_after_a_call_agree_with_verilator() {
                 "function cg makec(); endfunction\n",
                 "module top; Q filtered; initial begin\n",
                 "  $display(makea().num, makea().num());\n",
-                "  filtered = makeq().find with (1);\n",
-                "  filtered = makeq().find() with (1);\n",
+                "  filtered = makeq().find with (item > 0);\n",
+                "  filtered = makeq().find(n) with (n > 0);\n",
                 "  makec().sample; makec().sample();\n",
                 "end endmodule\n",
             ),

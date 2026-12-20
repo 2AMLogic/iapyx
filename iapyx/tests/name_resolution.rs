@@ -18091,6 +18091,32 @@ fn call_result_array_fields_require_a_fully_indexed_element() {
 }
 
 #[test]
+fn call_result_packed_array_fields_require_an_element_index() {
+    let head = concat!(
+        "typedef struct packed { int x; } S; typedef S [1:0] Pair;\n",
+        "function Pair make(); endfunction\n",
+        "class Holder; Pair pair; S [1:0] direct; endclass function Holder makeh(); endfunction\n",
+        "typedef Pair Grid[2]; function Grid makeg(); endfunction\n",
+    );
+    for array in ["make()", "makeh().pair", "makeh().direct", "makeg()[0]"] {
+        let program = format!("{head}module top; initial $display({array}.x); endmodule\n");
+        one_error_at(&program, 5, "x)", &["has no member `x`".into()]);
+        let program = format!("{head}module top; initial $display({array}[0].x); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let members = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "x"),
+            Target::Member(design.symbols_of(members)["x"])
+        );
+
+        let bit = program.replace("[0].x", "[0][0].x");
+        one_error_at(&bit, 5, "x)", &["has no member `x`".into()]);
+    }
+}
+
+#[test]
 fn call_result_array_of_enums_exposes_enum_methods_only_on_an_element() {
     let head = concat!(
         "typedef enum {RED, BLUE} Color; typedef Color Colors[$];\n",
@@ -18273,6 +18299,61 @@ fn call_result_visibility_compares_the_returned_specialization() {
             one_error_at(&program, 3, "s;", &["different specialization".into()]);
         }
     }
+}
+
+#[test]
+fn call_result_local_access_compares_array_type_arguments() {
+    for (caller, returned, allowed) in [
+        ("Item", "Item", true),
+        ("Q", "Q", true),
+        ("Q", "Alias", true),
+        ("Fixed", "Same", true),
+        ("Item", "Q", false),
+        ("Q", "Fixed", false),
+        ("Fixed", "Longer", false),
+    ] {
+        let program = format!(
+            concat!(
+                "class Item; endclass\n",
+                "typedef Item Q[$]; typedef Q Alias; typedef Item Fixed[2];\n",
+                "typedef Item Same[0:1]; typedef Item Longer[3];\n",
+                "class G #(type T = Item); local int hidden; function G#({}) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#({}) g; endmodule\n",
+            ),
+            returned, caller
+        );
+        if allowed {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_binds_its_iterator() {
+    let head = "typedef int Q[$]; function Q makeq(Q q); return q; endfunction\nmodule top; Q q; int limit;\n";
+    for (method, iterator) in [("find", "item"), ("find()", "item"), ("find(n)", "n")] {
+        let program =
+            format!("{head}  initial q = makeq(q).{method} with ({iterator} > limit); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, iterator), Target::Builtin);
+        assert_eq!(
+            target(&design, "limit"),
+            Target::Symbol(symbol_of(&design, "top", "limit"))
+        );
+        let missing = program.replace("> limit", "> missing");
+        one_error_at(
+            &missing,
+            3,
+            "missing",
+            &["`missing` is not declared".into()],
+        );
+    }
+    let out_of_scope = format!("{head}  initial begin q = makeq(q).find(n) with (n > 0);\n    $display(n); end endmodule\n");
+    one_error_at(&out_of_scope, 4, "n)", &["`n` is not declared".into()]);
 }
 
 #[test]

@@ -27,6 +27,7 @@ use super::{
     SourceFile, SymbolId, TextRange,
 };
 use crate::elab::plan;
+use crate::typing::ArrayDimension;
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -52,9 +53,34 @@ pub(super) struct PendingType {
     /// Every name declared with that type.
     pub symbols: Vec<SymbolId>,
     pub interface_candidate: bool,
-    /// The `class_type` the name is written in, with its parameter
-    /// assignment, when the type is one (IEEE 1800 §8.25).
-    pub class_type: Option<SyntaxNode>,
+    /// The written type, including its packed dimensions and class arguments.
+    pub data_type: Option<DataType>,
+}
+
+/// Dimensions surrounding the element type, retained across typedef substitution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ArrayShape {
+    pub packed_rank: usize,
+    /// Innermost first. A dimension of unknown extent still requires an index.
+    pub unpacked: Vec<Option<ArrayDimension>>,
+}
+
+impl ArrayShape {
+    pub(super) fn different_unpacked(&self, other: &Self) -> bool {
+        self.unpacked.len() != other.unpacked.len()
+            || self
+                .unpacked
+                .iter()
+                .zip(&other.unpacked)
+                .any(|(a, b)| matches!((a, b), (Some(a), Some(b)) if !a.matches_dimension(b)))
+    }
+
+    pub(super) fn of_type(ty: &DataType) -> Self {
+        Self {
+            packed_rank: ty.packed_dimensions().count(),
+            unpacked: Vec::new(),
+        }
+    }
 }
 
 /// A type as a declaration writes it (IEEE 1800 §8.25): the class, the
@@ -62,8 +88,7 @@ pub(super) struct PendingType {
 /// parameter assignment, the bindings of its type and value parameters.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TypeRef {
-    /// Unpacked dimensions retained when substituting a typedef or type parameter.
-    pub unpacked_rank: usize,
+    pub shape: ArrayShape,
     pub name: TypeName,
     /// Actual parameters, including those of an enclosing class.
     pub arguments: ClassBindings,
@@ -355,6 +380,8 @@ pub(crate) struct Builder {
     /// The range of the expression of a `with` filter of a coverpoint bin,
     /// in which `item` is the candidate value (IEEE 1800 §19.5.1.1).
     pub(super) item_in: Option<TextRange>,
+    /// Lexically nested iterator names of array method predicates (§7.12).
+    pub(super) array_iterators: Vec<(FileId, TextRange, String)>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -464,6 +491,7 @@ impl Builder {
             config_lens: None,
             checker_scope: None,
             item_in: None,
+            array_iterators: Vec::new(),
             crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
@@ -1113,10 +1141,7 @@ impl Builder {
                 node,
                 symbols,
                 interface_candidate,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         }
     }
@@ -1575,11 +1600,7 @@ impl Builder {
                 node: named,
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: node
-                    .child_node(DATA_TYPE)
-                    .and_then(DataType::cast)
-                    .and_then(|ty| ty.class_type())
-                    .map(|class| class.syntax().clone()),
+                data_type: node.child_node(DATA_TYPE).and_then(DataType::cast),
             });
         }
     }
@@ -1734,11 +1755,25 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols,
                 interface_candidate: false,
-                class_type: ty.class_type().map(|class| class.syntax().clone()),
+                data_type: Some(ty),
             });
         } else if let Some(members) = self.inline_members(scope, file, Some(first), &ty) {
             for symbol in symbols {
                 self.symbols[symbol].members = Some(members);
+                if ty.packed_dimensions().next().is_some() {
+                    self.named_types.insert(
+                        symbol,
+                        TypeRef {
+                            shape: ArrayShape::of_type(&ty),
+                            name: TypeName::Inline {
+                                scope,
+                                node: ty.syntax().clone(),
+                                members: Some(members),
+                            },
+                            arguments: Vec::new(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -1762,10 +1797,7 @@ impl Builder {
                 node: named.syntax().clone(),
                 symbols: vec![symbol],
                 interface_candidate: false,
-                class_type: data_type
-                    .as_ref()
-                    .and_then(DataType::class_type)
-                    .map(|class| class.syntax().clone()),
+                data_type,
             });
         } else if !typedef.is_forward() {
             let members = data_type
@@ -1774,7 +1806,10 @@ impl Builder {
             self.named_types.insert(
                 symbol,
                 TypeRef {
-                    unpacked_rank: 0,
+                    shape: data_type
+                        .as_ref()
+                        .map(ArrayShape::of_type)
+                        .unwrap_or_default(),
                     name: TypeName::Inline {
                         scope,
                         node: typedef.syntax().clone(),
@@ -1983,7 +2018,7 @@ impl Builder {
                     self.named_types.insert(
                         symbol,
                         TypeRef {
-                            unpacked_rank: 0,
+                            shape: ArrayShape::of_type(&ty),
                             name: TypeName::Inline {
                                 scope,
                                 node,
