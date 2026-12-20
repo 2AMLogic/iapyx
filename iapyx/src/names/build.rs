@@ -325,7 +325,7 @@ pub(crate) struct Builder {
     /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
     /// the kind of subprogram it is, to give its body to the prototype the
     /// class declares.
-    pub(super) out_of_block: Vec<(ScopeId, FileId, SyntaxNode, ScopeKind)>,
+    pub(super) out_of_block: BTreeMap<ScopeId, Vec<(FileId, SyntaxNode, ScopeKind)>>,
     /// The scope of each method whose body is written outside its class,
     /// and that body with its file.
     pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId, ScopeId)>,
@@ -452,7 +452,7 @@ impl Builder {
             plan: None,
             instance_scopes: Vec::new(),
             wildcard_uses: None,
-            out_of_block: Vec::new(),
+            out_of_block: BTreeMap::new(),
             out_of_block_bodies: BTreeMap::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
@@ -490,7 +490,6 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
-        builder.resolve_out_of_block();
         builder.index_scopes();
         builder
     }
@@ -1951,7 +1950,10 @@ impl Builder {
         // declared here: its scope is the class, which declares the
         // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
-            self.out_of_block.push((scope, file, node.clone(), kind));
+            self.out_of_block
+                .entry(scope)
+                .or_default()
+                .push((file, node.clone(), kind));
             return None;
         }
         let name = path::identifier(&name_node)?;
