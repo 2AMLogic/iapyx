@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T05:30:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-20T09:13:21Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,19 +49,16 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#518**: Retire the elaborator evaluator: the conditional expression (#481)
+- **#517**: Retire the elaborator evaluator: unary and binary operators (#481)
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481)
-- **#523**: Retire the elaborator evaluator: $bits, $clog2 and the array query functions (#481)
-- **#582**: A function input is accepted as the width of a size cast
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#546**: feat(elab): read casts and $signed through the typing evaluator
-- **#578**: feat(elab): bind a select in a non-ANSI header port to the selected bits
-- **#583**: refactor(elab): read $bits, $clog2 and array queries through typing
-- **#584**: fix(typing): reject a function input as the width of a size cast
+- **#586**: feat(names): read a member written after the argument list of a call
+- **#587**: feat(elab): bind a concatenation in a non-ANSI header port
+- **#594**: feat: find a key of an associative array and iterate one with foreach
 
 ## Approved (Awaiting Merge)
 
@@ -77,11 +74,9 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#518**: Retire the elaborator evaluator: the conditional expression (#481) *(curated)*
+- **#517**: Retire the elaborator evaluator: unary and binary operators (#481) *(curated)*
 - **#520**: Retire the elaborator evaluator: casts, $signed and $unsigned (#481) *(curated)*
-- **#523**: Retire the elaborator evaluator: $bits, $clog2 and the array query functions (#481) *(curated)*
 - **#571**: syntax: read $unit:: before a type and in the class scope of an external method *(curated)*
-- **#582**: A function input is accepted as the width of a size cast *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -104,11 +99,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 4 |
-| PRs awaiting review | 4 |
+| In Progress (`loom:building`) | 8 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 8 |
+| Curated | 6 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
