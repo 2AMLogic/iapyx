@@ -12,6 +12,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #590**: refactor: read constant operators through the typing evaluator
+- **PR #614**: feat: read a foreach over a nested associative array
+- **PR #616**: test(names): route inline Verilator lints through one helper
+- **PR #611**: feat(names): report a member read after a range select
+- **PR #609**: feat(elab): bind packed string literals to instance arrays
+- **PR #612**: fix: drop lifetime keyword from call-result return type diagnostic
+- **PR #606**: feat: assign to a slice of a queue in a constant function
+- **Issue #517** (closed): Retire the elaborator evaluator: unary and binary operators (#481)
+- **Issue #615** (closed): Name-resolution differential: route inline Verilator lint calls through the existing helper
+- **Issue #2** (closed): Epic: Project foundation — CI gates, licence gate and pinned reference simulators
+- **Issue #607** (closed): A function's lifetime keyword is rendered as part of its return type in the call-result diagnostic
 - **PR #597**: feat(elab): bind the ports and terminals of an instance array by bit
 - **PR #586**: feat(names): read a member written after the argument list of a call
 - **PR #604**: feat: read a foreach over nested dynamic array and queue dimensions
