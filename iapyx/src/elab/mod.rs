@@ -12,6 +12,7 @@
 //! objects before reading connections and processes. Locations refer back
 //! to the parsed units through [`Loc`](crate::design::Loc).
 
+mod array;
 pub mod decl;
 pub mod expr;
 pub mod items;
@@ -1136,6 +1137,7 @@ impl Elaborator<'_> {
                         site.expect("gate instance"),
                         &scope.name,
                         kind,
+                        scope.element,
                     );
                 }
                 return;

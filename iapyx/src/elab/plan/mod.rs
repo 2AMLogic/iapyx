@@ -132,6 +132,22 @@ pub struct Specparam {
     pub(super) declared: Declared,
 }
 
+/// The element of an instance array a scope is (IEEE 1364-2005 clause 7,
+/// §12.1; IEEE 1800 §23.3.3, §28.3.6): how many elements the array has and
+/// which one this is, counted from the left bound of the range as written.
+/// A port or a terminal of each element takes the bits its actual gives it:
+/// all of them when the actual is as wide as the port, else the part that
+/// is the element's share of an actual as wide as the whole array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrayElement {
+    /// The elements of the array.
+    pub count: usize,
+    /// The element's position from the left bound of the range as written:
+    /// 0 for the element of the left bound, which takes the most
+    /// significant bits.
+    pub ordinal: usize,
+}
+
 /// One scope of the hierarchy: a root, an instance, a gate or a generate
 /// block.
 #[derive(Clone, Debug)]
@@ -140,6 +156,9 @@ pub struct Scope {
     pub name: String,
     segment: ScopeSegment,
     pub kind: ScopeKind,
+    /// The element of an instance array the scope is; `None` for a root, a
+    /// gate or an instance that is not one, and for a generate block.
+    pub element: Option<ArrayElement>,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     /// Controls in this scope whose active generate blocks could not be determined.

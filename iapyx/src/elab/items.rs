@@ -7,6 +7,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
+use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
@@ -198,7 +199,10 @@ impl Elaborator<'_> {
         });
     }
 
-    /// Lowers an instance's connections in the scope that instantiates it.
+    /// Lowers an instance's connections in the scope that instantiates it:
+    /// each as written, whole. An element of an instance array takes its
+    /// share of each once its own ports are declared
+    /// ([`Self::split_array_ports`]).
     pub(super) fn instance_inputs(
         &mut self,
         ctx: Ctx,
@@ -207,19 +211,6 @@ impl Elaborator<'_> {
         instantiation: &ast::Instantiation,
     ) -> (Vec<Connection>, Vec<Override>) {
         let instance = ast::Instance::from_syntax(node.clone());
-        if let Some(array) = instance.array() {
-            if instance
-                .connections()
-                .is_some_and(|list| list.connections().any(|c| !c.is_empty()))
-            {
-                self.unsupported(
-                    Section::InstanceArrays,
-                    self.loc(&array),
-                    "port binding for an instance array",
-                );
-                return (Vec::new(), self.overrides(ctx, instantiation));
-            }
-        }
         let connections = if self.design().def(def).kind == DefKind::Udp {
             self.terminals(ctx, &instance)
         } else {
@@ -434,10 +425,6 @@ impl Elaborator<'_> {
     /// Bind in the child scope once its formal types include the instance's
     /// parameter values. Connection expressions already refer to parent objects.
     pub(super) fn bind_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
-        // Several slots can bind one formal. Publish their bindings only
-        // after comparing the ultimate storage owners of all valid actuals.
-        let mut owners = HashMap::new();
-        let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
             if let Some(written) = self.port_selects.get(&(def, index)).cloned() {
                 match written {
@@ -451,14 +438,23 @@ impl Elaborator<'_> {
                         self.bind_concatenated_port(ctx, index, port, &references, bindable);
                     }
                 }
+            }
+        }
+        self.split_array_ports(ctx, def, ports);
+        // Several slots can bind one formal. Publish their bindings only
+        // after comparing the ultimate storage owners of all valid actuals.
+        let mut owners = HashMap::new();
+        let mut slots = Vec::new();
+        for (index, port) in ports.iter().enumerate() {
+            if self.port_selects.contains_key(&(def, index)) {
                 continue;
             }
             if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {
                 continue;
             }
             let instance = self.design().instance(ctx.instance);
-            // Roots have no parent connections. Instance arrays whose
-            // connections were reported as unsupported have no slots either.
+            // Roots have no parent connections, and a port whose actual was
+            // reported has none.
             let Some(connection) = instance.connections.get(index) else {
                 continue;
             };
@@ -569,6 +565,8 @@ impl Elaborator<'_> {
 
     /// A gate or switch instantiation: an instance of the gate type and a
     /// process that evaluates it, per instance (IEEE 1364-2005 clause 7).
+    /// An element of a gate array takes its share of each terminal, a bit
+    /// of an actual as wide as the array (IEEE 1800 §28.3.6).
     pub(super) fn lower_gate(
         &mut self,
         ctx: Ctx,
@@ -576,6 +574,7 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         name: &str,
         kind: GateKind,
+        element: Option<super::plan::ArrayElement>,
     ) {
         let instance = ast::Instance::from_syntax(node.clone());
         let drive = self.drive_strength(inst.syntax());
@@ -587,27 +586,6 @@ impl Elaborator<'_> {
             return;
         };
         let loc = self.name_loc(node);
-        if let Some(array) = instance.array() {
-            self.unsupported(
-                Section::InstanceArrays,
-                self.loc(&array),
-                "terminal binding for a gate array",
-            );
-            self.builder.add_instance(Instance {
-                def,
-                name: name.to_owned(),
-                parent: Some(ctx.instance),
-                parent_scope: Some(ctx.scope),
-                children: Vec::new(),
-                scope: None,
-                processes: Vec::new(),
-                connections: Vec::new(),
-                params: Vec::new(),
-                time_scale: None,
-                loc,
-            });
-            return;
-        }
         let (fewest, most) = kind.terminals();
         let outputs = kind.outputs().0;
         let Some(list) = instance.connections() else {
@@ -664,6 +642,7 @@ impl Elaborator<'_> {
                 loc,
             });
         }
+        let terminals = self.gate_terminals(terminals, element);
         let gate = self.builder.add_instance(Instance {
             def,
             name: name.to_owned(),
@@ -687,6 +666,59 @@ impl Elaborator<'_> {
             scope: ctx.scope,
             loc,
         });
+    }
+
+    /// The terminals of one gate of a gate array: each takes its share of
+    /// the terminal as written. A terminal of another width is an error of
+    /// the design, and the gate takes none of it.
+    fn gate_terminals(
+        &mut self,
+        terminals: Vec<Connection>,
+        element: Option<super::plan::ArrayElement>,
+    ) -> Vec<Connection> {
+        let Some(element) = element else {
+            return terminals;
+        };
+        terminals
+            .into_iter()
+            .map(|terminal| {
+                let Some(actual) = terminal.expr else {
+                    return terminal;
+                };
+                let loc = terminal.loc;
+                let share = self.array_share(actual, 1, element, loc);
+                match share {
+                    array::Share::Whole => terminal,
+                    array::Share::Part(part) => Connection {
+                        expr: Some(part),
+                        ..terminal
+                    },
+                    array::Share::Unread(what) => {
+                        self.unsupported(Section::InstanceArrays, loc, &what);
+                        Connection {
+                            expr: None,
+                            ..terminal
+                        }
+                    }
+                    array::Share::Mismatch(found) => {
+                        let text = self.design().expr_text(actual);
+                        self.error(
+                            Code::Connection,
+                            loc,
+                            format!(
+                                "a terminal of a gate array of {} gates takes `1` bit, to each gate, or `{}` bits, split between them, and `{text}` has {found}",
+                                element.count,
+                                whole(1, element),
+                            ),
+                        );
+                        Connection {
+                            expr: None,
+                            ..terminal
+                        }
+                    }
+                }
+            })
+            .collect()
     }
 
     // ---- strengths and delays -------------------------------------------

@@ -1,0 +1,409 @@
+//! The ports and the terminals of an instance array (IEEE 1364-2005 clause
+//! 7, §12.1; IEEE 1800 §23.3.3, §28.3.6). An actual is as wide as the port,
+//! and every element takes it whole, or as wide as the port times the
+//! elements, and each takes its share: the element of the left bound as
+//! written takes the most significant bits. An actual of another width is
+//! an error.
+
+use iapyx_value::{Sign, Vec4};
+
+use super::plan::{self, ArrayElement};
+use super::{Ctx, DefId, Elaborator};
+use crate::design::{
+    BinaryOp, Code, Const, Dim, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Port, Section,
+    Select, UnaryOp,
+};
+use crate::elab::decl::constant_of;
+
+/// What an element of an instance array connects to a port of `width` bits.
+#[derive(Debug)]
+pub(super) enum Share {
+    /// The actual as written: every element takes it whole.
+    Whole,
+    /// The element's share of an actual as wide as the whole array.
+    Part(ExprId),
+    /// The bits the actual holds are not read; the port is left unconnected.
+    Unread(String),
+    /// The actual is as wide neither as the port nor as the whole array: an
+    /// error of the design, and the port is left unconnected. The bits the
+    /// actual holds.
+    Mismatch(u64),
+}
+
+/// The bits an actual as wide as the port times the elements of an
+/// instance array holds.
+pub(super) fn whole(width: u64, element: ArrayElement) -> u64 {
+    width.saturating_mul(element.count as u64)
+}
+
+impl Elaborator<'_> {
+    /// The share of `actual` the `element` of an instance array takes for a
+    /// port of `width` bits.
+    pub(super) fn array_share(
+        &mut self,
+        actual: ExprId,
+        width: u64,
+        element: ArrayElement,
+        loc: Loc,
+    ) -> Share {
+        if matches!(
+            self.design().expr(actual).kind,
+            ExprKind::Const(Const::Fill(_))
+        ) {
+            // An unbased literal is as wide as the port it is given to, so
+            // every element takes it whole (IEEE 1800 §5.7.1).
+            return Share::Whole;
+        }
+        let Some(found) = self.connection_width(actual) else {
+            return self.unread(actual);
+        };
+        if found == width {
+            return Share::Whole;
+        }
+        if found != whole(width, element) || element.ordinal >= element.count {
+            return Share::Mismatch(found);
+        }
+        // The element of the left bound as written is the first, and takes
+        // the most significant bits of the actual.
+        let low = width * (element.count - 1 - element.ordinal) as u64;
+        match self.array_part(actual, low, width, loc) {
+            Some(part) => Share::Part(part),
+            None => self.unread(actual),
+        }
+    }
+
+    /// An actual whose bits elaboration does not read.
+    fn unread(&self, actual: ExprId) -> Share {
+        let text = self.design().expr_text(actual);
+        Share::Unread(format!(
+            "an actual of an instance array of another kind, `{text}`"
+        ))
+    }
+
+    /// The bits an actual holds, counted from its least significant bit;
+    /// `None` for an expression whose width elaboration does not read.
+    fn connection_width(&self, expr: ExprId) -> Option<u64> {
+        let design = self.design();
+        match &design.expr(expr).kind {
+            ExprKind::Const(Const::Int { value, .. }) => Some(u64::from(value.width())),
+            ExprKind::Ref(object) => {
+                let ty = design.r#type(design.object(*object).ty);
+                (!ty.is_error() && ty.unpacked.is_empty())
+                    .then_some(ty.width())
+                    .flatten()
+            }
+            ExprKind::Select { select, .. } => match select {
+                Select::Bit(_) => Some(1),
+                Select::Part { left, right } => {
+                    let left = self.design_constant(*left)?;
+                    let right = self.design_constant(*right)?;
+                    Some(u64::try_from(left.abs_diff(right) + 1).ok()?)
+                }
+                Select::Up { width, .. } | Select::Down { width, .. } => {
+                    u64::try_from(self.design_constant(*width)?).ok()
+                }
+            },
+            ExprKind::Concat(parts) => parts.iter().try_fold(0u64, |width, part| {
+                width.checked_add(self.connection_width(*part)?)
+            }),
+            ExprKind::Replicate { count, parts } => {
+                let count = u64::try_from(self.design_constant(*count)?).ok()?;
+                let one = parts.iter().try_fold(0u64, |width, part| {
+                    width.checked_add(self.connection_width(*part)?)
+                })?;
+                count.checked_mul(one)
+            }
+            _ => None,
+        }
+    }
+
+    /// An expression of the design that is a known integer: a literal, a
+    /// parameter, a sign and the arithmetic on them.
+    fn design_constant(&self, expr: ExprId) -> Option<i128> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Const(Const::Int { value, signed }) => plan::Value::Int(
+                value.clone(),
+                if *signed {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                },
+            )
+            .to_i128(),
+            ExprKind::Ref(object) => constant_of(self.design(), *object)?.value.to_i128(),
+            ExprKind::Unary { op, operand } => {
+                let value = self.design_constant(*operand)?;
+                match op {
+                    UnaryOp::Plus => Some(value),
+                    UnaryOp::Minus => value.checked_neg(),
+                    _ => None,
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (left, right) = (self.design_constant(*lhs)?, self.design_constant(*rhs)?);
+                match op {
+                    BinaryOp::Add => left.checked_add(right),
+                    BinaryOp::Sub => left.checked_sub(right),
+                    BinaryOp::Mul => left.checked_mul(right),
+                    BinaryOp::Div => left.checked_div(right),
+                    BinaryOp::Rem => left.checked_rem(right),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The `width` bits of `actual` from `low` above its least significant
+    /// bit, as Verilog writes them; `None` for an actual whose bits
+    /// elaboration does not read.
+    fn array_part(&mut self, actual: ExprId, low: u64, width: u64, loc: Loc) -> Option<ExprId> {
+        match self.design().expr(actual).kind.clone() {
+            ExprKind::Ref(object) => self.vector_part(object, actual, low, width, loc),
+            ExprKind::Select { base, select } => {
+                // A select of a name: the share is a select of the same name.
+                let ExprKind::Ref(object) = self.design().expr(base).kind else {
+                    return None;
+                };
+                let (select_low, _) = self.select_offset(object, &select)?;
+                self.vector_part(object, base, select_low + low, width, loc)
+            }
+            ExprKind::Concat(parts) => self.parts_share(&parts, low, width, loc),
+            ExprKind::Replicate { parts, .. } => {
+                let one = parts.iter().try_fold(0u64, |width, part| {
+                    width.checked_add(self.connection_width(*part)?)
+                })?;
+                if one == 0 {
+                    return None;
+                }
+                // The replicas the share reaches, each a copy of the parts.
+                let mut found = Vec::new();
+                for replica in low / one..=(low + width - 1) / one {
+                    let offset = replica * one;
+                    let from = low.max(offset);
+                    let to = (low + width).min(offset + one);
+                    found.push(self.parts_share(&parts, from - offset, to - from, loc)?);
+                }
+                self.concatenation(found, loc)
+            }
+            ExprKind::Const(Const::Int { value, .. }) => {
+                let mut bits = Vec::with_capacity(usize::try_from(width).ok()?);
+                for index in low..low + width {
+                    bits.push(value.bit(u32::try_from(index).ok()?));
+                }
+                let value = Vec4::from_bits(&bits);
+                Some(self.builder.add_expr(Expr {
+                    kind: ExprKind::Const(Const::Int {
+                        value,
+                        signed: false,
+                    }),
+                    loc,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `width` bits of a concatenation of `parts`, the last of them the
+    /// least significant, from `low` above its least significant bit.
+    fn parts_share(&mut self, parts: &[ExprId], low: u64, width: u64, loc: Loc) -> Option<ExprId> {
+        let mut offset = 0u64;
+        let mut found = Vec::new();
+        for part in parts.iter().rev() {
+            let end = offset.checked_add(self.connection_width(*part)?)?;
+            let from = low.max(offset);
+            let to = (low + width).min(end);
+            if from < to {
+                found.push(self.array_part(*part, from - offset, to - from, loc)?);
+            }
+            offset = end;
+            if offset >= low + width {
+                break;
+            }
+        }
+        self.concatenation(found, loc)
+    }
+
+    /// The parts, the least significant first, as one concatenation.
+    fn concatenation(&mut self, mut found: Vec<ExprId>, loc: Loc) -> Option<ExprId> {
+        match found.as_slice() {
+            [] => None,
+            [one] => Some(*one),
+            _ => {
+                found.reverse();
+                Some(self.builder.add_expr(Expr {
+                    kind: ExprKind::Concat(found.into_boxed_slice()),
+                    loc,
+                }))
+            }
+        }
+    }
+
+    /// Where a select of `object` starts, in bits above the object's least
+    /// significant bit, and how many it takes; `None` for a select whose
+    /// operands are not known integers or an object of several packed
+    /// dimensions or of an unpacked array.
+    fn select_offset(&self, object: ObjectId, select: &Select) -> Option<(u64, u64)> {
+        let range = self.bit_range(object)?;
+        // The least significant bit is the smaller of the two bounds,
+        // whichever of them is written on the left.
+        let lsb = i128::from(*range.range().start());
+        // Where a declared index stands above the least significant bit.
+        let above = |index: i128| -> u64 { u64::try_from(index - lsb).unwrap_or(u64::MAX) };
+        match select {
+            Select::Bit(index) => Some((above(self.design_constant(*index)?), 1)),
+            Select::Part { left, right } => {
+                let (left, right) = (
+                    above(self.design_constant(*left)?),
+                    above(self.design_constant(*right)?),
+                );
+                Some((left.min(right), left.abs_diff(right) + 1))
+            }
+            Select::Up { base, width } | Select::Down { base, width } => {
+                let (base, width) = (self.design_constant(*base)?, self.design_constant(*width)?);
+                let width = u64::try_from(width).ok().filter(|width| *width > 0)?;
+                let far = if matches!(select, Select::Up { .. }) {
+                    base.checked_add(i128::from(width - 1))?
+                } else {
+                    base.checked_sub(i128::from(width - 1))?
+                };
+                let (near, far) = (above(base), above(far));
+                Some((near.min(far), width))
+            }
+        }
+    }
+
+    /// The range the declaration gives the bits of `object`: its packed
+    /// range, or the bits of an atom type, or the one bit of a scalar.
+    /// `None` for an object of several packed dimensions, of an unpacked
+    /// array, or of a type that holds no bits.
+    fn bit_range(&self, object: ObjectId) -> Option<Dim> {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        if ty.is_error() || !ty.unpacked.is_empty() || ty.packed.len() > 1 {
+            return None;
+        }
+        let bits = ty.width()?;
+        ty.packed.first().copied().or_else(|| match ty.element {
+            Element::Logic | Element::Bit => Some(Dim::new(0, 0)),
+            _ => Some(Dim::new(i64::try_from(bits - 1).ok()?, 0)),
+        })
+    }
+
+    /// The `width` bits of the net or the variable `object`, written as
+    /// `base`, from `low` above its least significant bit: a select of the
+    /// name, as the declaration gives its indices.
+    fn vector_part(
+        &mut self,
+        object: ObjectId,
+        base: ExprId,
+        low: u64,
+        width: u64,
+        loc: Loc,
+    ) -> Option<ExprId> {
+        let range = self.bit_range(object)?;
+        let bits = self
+            .design()
+            .r#type(self.design().object(object).ty)
+            .width()?;
+        if low == 0 && width == bits {
+            return Some(base);
+        }
+        if width == 0 || low.checked_add(width)? > bits {
+            return None;
+        }
+        // Where a bit above the least significant one stands in the
+        // declaration: the smaller bound is the least significant bit.
+        let index = |above: u64| -> i64 {
+            let above = i64::try_from(above).unwrap_or(i64::MAX);
+            range.range().start().saturating_add(above)
+        };
+        let select = if width == 1 {
+            Select::Bit(self.index_expr(index(low), loc))
+        } else {
+            Select::Part {
+                left: self.index_expr(index(low + width - 1), loc),
+                right: self.index_expr(index(low), loc),
+            }
+        };
+        Some(self.builder.add_expr(Expr {
+            kind: ExprKind::Select { base, select },
+            loc,
+        }))
+    }
+
+    /// An index of a select as a constant expression.
+    fn index_expr(&mut self, value: i64, loc: Loc) -> ExprId {
+        let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Const(Const::int(value as u64, width, true)),
+            loc,
+        })
+    }
+
+    /// The bits the port of an instance takes in the scope `ctx` declares:
+    /// those of its object, or of the select or the concatenation its header
+    /// binds. `None` for a port whose object is not declared or not read.
+    fn port_width(&self, ctx: Ctx, def: DefId, index: usize, port: &Port) -> Option<u64> {
+        if self.port_selects.contains_key(&(def, index)) {
+            return self
+                .design()
+                .port_select(ctx.instance, index)
+                .and_then(|select| self.connection_width(select));
+        }
+        let object = self.design().lookup(ctx.scope, port.object_name())?;
+        let ty = self.design().r#type(self.design().object(object).ty);
+        (!ty.is_error() && ty.unpacked.is_empty())
+            .then_some(ty.width())
+            .flatten()
+    }
+
+    /// Gives each element of an instance array its share of the actual of
+    /// each of its ports, once the port's select or concatenation is bound
+    /// and before a `ref` port reads its connection.
+    pub(super) fn split_array_ports(&mut self, ctx: Ctx, def: DefId, ports: &[Port]) {
+        let Some(element) = self.hierarchy.scopes[ctx.plan_scope].element else {
+            return;
+        };
+        for (index, port) in ports.iter().enumerate() {
+            let Some(connection) = self.design().instance(ctx.instance).connections.get(index)
+            else {
+                continue;
+            };
+            let Some(actual) = connection.expr else {
+                continue;
+            };
+            // A port whose bits are not read keeps its connection: the
+            // binding of the port reports it.
+            let Some(width) = self.port_width(ctx, def, index, port) else {
+                continue;
+            };
+            let loc = connection.loc;
+            match self.array_share(actual, width, element, loc) {
+                Share::Whole => {}
+                Share::Part(part) => self.builder.set_connection(ctx.instance, index, Some(part)),
+                Share::Unread(what) => {
+                    self.builder.set_connection(ctx.instance, index, None);
+                    self.unsupported(Section::InstanceArrays, loc, &what);
+                }
+                Share::Mismatch(found) => {
+                    self.builder.set_connection(ctx.instance, index, None);
+                    let text = self.design().expr_text(actual);
+                    let port = if port.name.is_empty() {
+                        "a port".to_owned()
+                    } else {
+                        format!("the port `{}`", port.name)
+                    };
+                    self.error(
+                        Code::Connection,
+                        loc,
+                        format!(
+                            "{port} of an instance array of {} elements takes `{width}` bits, to each element, or `{}` bits, split between them, and `{text}` has {found}",
+                            element.count,
+                            whole(width, element),
+                        ),
+                    );
+                }
+            }
+        }
+    }
+}

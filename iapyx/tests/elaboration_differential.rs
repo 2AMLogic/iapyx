@@ -100,6 +100,11 @@
 //! binds the whole object of a plain select port and refuses the alias form,
 //! and elaboration binds the bits with Icarus Verilog; an indexed part select
 //! in a port is a syntax error in both references and an error here.
+//! A twenty-fourth pins the ports and the terminals of an instance array: both
+//! references read a gate array and an array of modules, each element taking
+//! its share of an actual from the left bound as written, and elaboration
+//! binds the same bits. A twenty-fifth pins an actual of another width: both
+//! references refuse it, and elaboration reports it at the connection.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -110,7 +115,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use iapyx::design::{Code, Direction, Element, Found, ObjKind, ProcessKind, Section, Severity};
+use iapyx::design::{Code, Direction, Element, Found, ObjKind, ProcessKind, Severity};
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
@@ -1590,6 +1595,8 @@ const REJECTED: &[&str] = &[
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2+:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[7-:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
+    "module leaf(input a, output y); assign y = ~a; endmodule\nmodule top; wire [3:0] a, y; leaf u[3:0] (a[1:0], y); endmodule\n",
+    "module top; wire [3:0] y, a; buf b[3:0] (y, a[1:0]); endmodule\n",
     "module top; localparam [7:0] A = 8'h5A; localparam X = {0{A}}; endmodule\n",
     "module top; localparam [7:0] A = 8'h5A; localparam X = { {0{A}} }; endmodule\n",
     "module top; localparam [7:0] A = 8'h5A, B = 8'hA5; localparam X = { {0{A}}, {0{B}} }; endmodule\n",
@@ -1733,42 +1740,14 @@ fn lines(output: &str) -> Vec<String> {
     lines
 }
 
-fn ours(source: &str, language: Language, gate_array: bool) -> Result<Vec<String>, String> {
+fn ours(source: &str, language: Language) -> Result<Vec<String>, String> {
     let parsed = language.parse(source);
     if !parsed.is_ok() {
         return Err(format!("the parser reports: {}", parsed.render("top.sv")));
     }
     let files = vec![SourceFile::new("top.sv", parsed)];
     let elaborated = elaborate(files.clone(), None);
-    if gate_array {
-        let [diagnostic] = elaborated.diagnostics.as_slice() else {
-            return Err(format!(
-                "expected one gate array diagnostic: {}",
-                elaborated.render()
-            ));
-        };
-        if diagnostic.code != Code::Unsupported
-            || diagnostic.section != Some(Section::InstanceArrays)
-            || diagnostic
-                .loc
-                .and_then(|loc| elaborated.design.position(loc))
-                .is_none()
-            || elaborated.design.is_complete()
-            || !matches!(
-                elaborated.design.find("top.g1[0]"),
-                Some(Found::Instance(_))
-            )
-            || !matches!(
-                elaborated.design.find("top.g1[1]"),
-                Some(Found::Instance(_))
-            )
-        {
-            return Err(format!(
-                "gate array hierarchy or diagnostic is missing: {}",
-                elaborated.render()
-            ));
-        }
-    } else if elaborated.has_errors() {
+    if elaborated.has_errors() {
         return Err(format!("elaboration reports: {}", elaborated.render()));
     }
     let mut lines = probe::lines(files, None)?;
@@ -1944,7 +1923,7 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
             }
         ));
         fs::write(&source, program).expect("the source");
-        let ours = ours(program, *language, *name == "gates");
+        let ours = ours(program, *language);
         eprintln!("case {index} ({name}): {ours:?}");
         for (simulator, _path, version) in &references {
             if let Some((skipped, reason)) =
@@ -1984,7 +1963,7 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     for (index, program) in REJECTED.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
-        match ours(program, Language::SystemVerilog, false) {
+        match ours(program, Language::SystemVerilog) {
             Err(error) if !error.starts_with("the parser") => {}
             Err(error) => failures.push(format!(
                 "rejected case {index}: iapyx reports a parse error: {error}"
@@ -2164,7 +2143,7 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
     for (index, (name, program, reason)) in ICARUS_SYNTAX.iter().enumerate() {
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
-        match ours(program, Language::Verilog2005, false) {
+        match ours(program, Language::Verilog2005) {
             Err(error) if error.starts_with("the parser") => {}
             Err(error) => failures.push(format!(
                 "syntax case {index} ({name}): iapyx reports an elaboration error: {error}"
@@ -2254,7 +2233,7 @@ fn an_earlier_specparam_supplies_a_cast_width() {
         );
         fs::write(&source, &program).expect("the source");
         assert_eq!(
-            ours(&program, Language::SystemVerilog, false).unwrap(),
+            ours(&program, Language::SystemVerilog).unwrap(),
             ["top X=11"],
             "{width}"
         );
@@ -2315,7 +2294,7 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         let source = work.path().join(format!("case{index}.sv"));
         let model = work.path().join(format!("case{index}.vvp"));
         fs::write(&source, program).expect("the source");
-        let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        let Err(error) = ours(program, Language::SystemVerilog) else {
             panic!("iapyx accepted a program that reads a specparam in a parameter");
         };
         for at in at.iter() {
@@ -2373,7 +2352,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     let source = work.path().join("case0.sv");
     let model = work.path().join("case0.vvp");
     fs::write(&source, reference_program).expect("the source");
-    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+    let Err(error) = ours(program, Language::SystemVerilog) else {
         panic!("iapyx accepted a real control bit of `$countbits`");
     };
     assert!(
@@ -2463,7 +2442,7 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
             let model = work.path().join(format!("case{index}.vvp"));
             index += 1;
             fs::write(&source, &program).expect("the source");
-            match ours(&program, Language::SystemVerilog, false) {
+            match ours(&program, Language::SystemVerilog) {
                 Err(error) if error.contains(&ours_at) => {}
                 Err(error) => failures.push(format!(
                     "{call} in {form}: iapyx reports otherwise: {error}"
@@ -2534,10 +2513,7 @@ endmodule"#;
     let expected = ["top X=-3 Y=3 A=-1 B=-3 C=-3 D=-3 \
          K=-170141183460469231731687303715884105728 \
          H=170141183460469231731687303715884105728"];
-    assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
-        expected
-    );
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), expected);
     let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
@@ -2587,10 +2563,7 @@ endmodule"#;
     let expected = ["top.a.many N=3", "top.b.few N=1", "top.c.few N=0"];
     for (i, spelling) in ["S.len()", "S.len"].iter().enumerate() {
         let program = program.replace("S.len()", spelling);
-        assert_eq!(
-            ours(&program, Language::SystemVerilog, false).unwrap(),
-            expected
-        );
+        assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
         fs::write(&source, &program).unwrap();
         for (tool, _, version) in &references {
             if *tool == "iverilog" {
@@ -2637,10 +2610,7 @@ fn string_methods_in_parameter_initializers_match_verilator() {
   initial $display("%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", mul, mll, mxl, mug, g0, g11, g12, gn, ge, c1, c2, c3, i1, i2);
 endmodule"#;
     let expected = ["top 12 12 5 69 72 100 0 0 0 44 -32 32 0 44"];
-    assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
-        expected
-    );
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), expected);
     for (tool, _, version) in &references {
         fs::write(&source, program).unwrap();
         if *tool == "iverilog" {
@@ -2680,10 +2650,7 @@ fn a_byte_read_from_a_string_by_index_is_signed_here_and_unsigned_in_verilator()
   initial $display("%m B=%0d I=%0d T=%0d N=%0d", B, I, T, N);
 endmodule"#;
     let expected = ["top B=-1 I=-1 T=4095 N=1"];
-    assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
-        expected
-    );
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), expected);
     let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
@@ -2732,7 +2699,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
     let source = work.path().join("case0.sv");
     let model = work.path().join("case0.vvp");
     fs::write(&source, program).expect("the source");
-    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+    let Err(error) = ours(program, Language::SystemVerilog) else {
         panic!("iapyx accepted an indexed part select whose width is negative");
     };
     assert!(
@@ -2781,10 +2748,7 @@ fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
     let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
 
-    assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
-        ["top 1"]
-    );
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), ["top 1"]);
     for (simulator, _path, version) in &references {
         match *simulator {
             "iverilog" => assert_eq!(
@@ -2894,7 +2858,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
             }
         ));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, language, false) {
+        match ours(&program, language) {
             Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE}")) => {}
             Err(error) => failures.push(format!(
                 "generate-block specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
@@ -3050,7 +3014,7 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
         let program = marked.replace('@', "");
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, Language::SystemVerilog, false) {
+        match ours(&program, Language::SystemVerilog) {
             Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE} {kind}:")) => {}
             Err(error) => failures.push(format!(
                 "interface or program specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
@@ -3451,7 +3415,7 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
             program.remove(found);
             from = found;
         }
-        let result = ours(&program, *language, false);
+        let result = ours(&program, *language);
         match mine {
             Ours::Read => {
                 if let Err(error) = result {
@@ -3554,7 +3518,7 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
         "  initial $display(\"%m A=%0d\", A);\n",
         "endmodule\n",
     );
-    let error = ours(program, Language::SystemVerilog, false).unwrap_err();
+    let error = ours(program, Language::SystemVerilog).unwrap_err();
     assert!(
         error.contains("top.sv:2:15: error: `D` is used before its specparam declaration"),
         "{error}"
@@ -3598,7 +3562,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
     let model = work.path().join("case0.vvp");
     fs::write(&source, &reference_program).expect("the source");
     assert_eq!(
-        ours(program, Language::SystemVerilog, false).unwrap(),
+        ours(program, Language::SystemVerilog).unwrap(),
         ["top A=2 B=3 C=-3"]
     );
     for (simulator, _path, version) in &references {
@@ -3655,7 +3619,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
     let source = work.path().join("case0.sv");
     let model = work.path().join("case0.vvp");
     fs::write(&source, &reference_program).expect("the source");
-    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+    let Err(error) = ours(program, Language::SystemVerilog) else {
         panic!("iapyx accepted a `string` parameter given to `$signed`");
     };
     assert!(
@@ -3718,7 +3682,7 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
     )];
     for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
         assert_eq!(
-            ours(program, Language::SystemVerilog, false).unwrap(),
+            ours(program, Language::SystemVerilog).unwrap(),
             [*ours_expected],
             "case {index}"
         );
@@ -4285,10 +4249,7 @@ fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
         endmodule"#
         );
         fs::write(&source, &program).unwrap();
-        assert_eq!(
-            ours(&program, Language::SystemVerilog, false).unwrap(),
-            [expected]
-        );
+        assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), [expected]);
         for (simulator, _, _) in &references {
             if *simulator == "iverilog" {
                 let output = run_iverilog(&source, work.path(), 0).unwrap();
@@ -4323,7 +4284,7 @@ fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
                 );
                 fs::write(&source, &program).unwrap();
                 assert_eq!(
-                    ours(&program, Language::SystemVerilog, false).unwrap(),
+                    ours(&program, Language::SystemVerilog).unwrap(),
                     ["top.matched"],
                     "{program}"
                 );
@@ -4473,7 +4434,7 @@ fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_refere
             }
         ));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, language, false) {
+        match ours(&program, language) {
             Err(error)
                 if error.contains(&format!(
                 "top.sv:{line}:{column}: error: {clause} of a loop generate construct takes one \
@@ -4571,7 +4532,7 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
             }
         ));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, language, false) {
+        match ours(&program, language) {
             Err(error)
                 if error.contains(&format!(
                     "top.sv:{line}:{column}: error: expected `case`, found `{keyword}`"
@@ -4838,7 +4799,7 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     for (index, (name, program, language, expected)) in accepted.iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
-        let ours = ours(program, *language, false);
+        let ours = ours(program, *language);
         if let Err(error) = &ours {
             panic!("{name}: iapyx: {error}");
         }
@@ -4974,7 +4935,7 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     for (index, (name, program)) in refused.iter().enumerate() {
         let source = work.path().join(format!("refused{index}.sv"));
         fs::write(&source, program).expect("the source");
-        match ours(program, Language::SystemVerilog, false) {
+        match ours(program, Language::SystemVerilog) {
             Err(error) if !error.starts_with("the parser") => {}
             Err(error) => panic!("{name}: iapyx reports a parse error: {error}"),
             Ok(lines) => panic!("{name}: iapyx accepted the program: {lines:?}"),
@@ -5156,7 +5117,7 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         "endmodule\n",
     );
     assert_eq!(
-        ours(array, Language::SystemVerilog, false).unwrap(),
+        ours(array, Language::SystemVerilog).unwrap(),
         ["top.blk A=1"]
     );
     let source = work.path().join("array.sv");
@@ -5192,10 +5153,7 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         "  end\n",
         "endmodule\n",
     );
-    assert_eq!(
-        ours(later, Language::Verilog2005, false).unwrap(),
-        ["top.b C=5"]
-    );
+    assert_eq!(ours(later, Language::Verilog2005).unwrap(), ["top.b C=5"]);
     let source = work.path().join("later.v");
     fs::write(&source, later).expect("the source");
     for (simulator, _path, version) in &references {
@@ -5238,10 +5196,7 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         elaborated.diagnostics[0].message,
         "a declaration in a block without a name requires SystemVerilog"
     );
-    assert_eq!(
-        ours(unnamed, Language::SystemVerilog, false).unwrap(),
-        ["top N=3"]
-    );
+    assert_eq!(ours(unnamed, Language::SystemVerilog).unwrap(), ["top N=3"]);
     let source = work.path().join("unnamed.v");
     fs::write(&source, unnamed).expect("the source");
     for (simulator, _path, version) in &references {
@@ -5301,7 +5256,7 @@ fn explicitly_typed_block_parameters_querying_their_own_width() {
                 end
             endmodule"#
         );
-        let error = ours(&program, Language::SystemVerilog, false).unwrap_err();
+        let error = ours(&program, Language::SystemVerilog).unwrap_err();
         assert!(
             error.contains("`N` is defined in terms of itself"),
             "{error}"
@@ -5354,13 +5309,13 @@ fn forward_references_to_block_parameters_have_recorded_reference_disagreements(
         "  end\n",
         "endmodule\n",
     );
-    let error = ours(forward, Language::SystemVerilog, false).unwrap_err();
+    let error = ours(forward, Language::SystemVerilog).unwrap_err();
     assert!(
         error.contains("`B` is not a name this scope knows"),
         "{error}"
     );
     assert_eq!(
-        ours(shadow, Language::SystemVerilog, false).unwrap(),
+        ours(shadow, Language::SystemVerilog).unwrap(),
         ["top.blk C=5"]
     );
     let forward_source = work.path().join("forward.sv");
@@ -5427,11 +5382,11 @@ fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segmen
         "endmodule\n",
     );
     assert_eq!(
-        ours(shadowing, Language::SystemVerilog, false).unwrap(),
+        ours(shadowing, Language::SystemVerilog).unwrap(),
         ["top.b 8"]
     );
     assert_eq!(
-        ours(unnamed, Language::SystemVerilog, false).unwrap(),
+        ours(unnamed, Language::SystemVerilog).unwrap(),
         ["top", "top.b"]
     );
     let parsed = Language::SystemVerilog.parse(unnamed);
@@ -5503,7 +5458,7 @@ fn procedural_block_ranges_follow_the_reference_position() {
         endmodule"#
         );
         assert_eq!(
-            ours(&program, Language::SystemVerilog, false).unwrap(),
+            ours(&program, Language::SystemVerilog).unwrap(),
             [expected[0]]
         );
         let source = work.path().join(format!("range{index}.sv"));
@@ -5589,7 +5544,7 @@ fn prefix_block_labels_and_display_order_match_the_recorded_references() {
     {
         let program = format!("module top; {body} endmodule");
         assert_eq!(
-            ours(&program, Language::SystemVerilog, false).unwrap(),
+            ours(&program, Language::SystemVerilog).unwrap(),
             expected.lines().collect::<Vec<_>>()
         );
         let source = work.path().join(format!("block{index}.sv"));
@@ -5834,7 +5789,7 @@ fn a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject
         let (program, line, column, name) = unmark(marked);
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, language, false) {
+        match ours(&program, language) {
             Err(error)
                 if error.contains(&format!(
                     "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
@@ -5971,7 +5926,7 @@ fn hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_referenc
     ];
     for (index, (marked, icarus, verilator)) in programs.into_iter().enumerate() {
         let (program, line, column, name) = unmark(marked);
-        match ours(&program, Language::SystemVerilog, false) {
+        match ours(&program, Language::SystemVerilog) {
             Err(error)
                 if error.contains(&format!(
                     "top.sv:{line}:{column}: error: `{name}` {HIERARCHY_RULE}"
@@ -6867,7 +6822,7 @@ fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
         );
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, Language::SystemVerilog, false) {
+        match ours(&program, Language::SystemVerilog) {
             Err(error) if error.contains(&format!("error: {rule}")) => {}
             Err(error) => failures.push(format!(
                 "port select case {index}: iapyx reports otherwise than the rule: {error}"
@@ -7102,7 +7057,7 @@ fn a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is
         let program = format!("{module} module top; wire [1:0] r; leaf u(r); endmodule\n");
         let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
-        match ours(&program, Language::SystemVerilog, false) {
+        match ours(&program, Language::SystemVerilog) {
             Err(error) if error.contains(&format!("error: {ours_reported}")) => {}
             Err(error) => failures.push(format!(
                 "concatenation port case {index}: iapyx reports otherwise than the rule: {error}"
@@ -7146,4 +7101,182 @@ fn a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// What an instance connects to each of its ports, as Verilog writes it,
+/// or that it connects nothing.
+fn connections_of(found: &iapyx::elab::Elaborated, path: &str) -> Vec<String> {
+    let design = &found.design;
+    design
+        .instance(instance_of(found, path))
+        .connections
+        .iter()
+        .map(|connection| {
+            connection
+                .expr
+                .map_or_else(|| "<unconnected>".to_owned(), |expr| design.expr_text(expr))
+        })
+        .collect()
+}
+
+/// An actual of an instance array is as wide as the port, and every element
+/// takes it whole, or as wide as the port times the elements, and each takes
+/// its share from the left bound as written, whatever the bounds of the
+/// array and the declared range of the actual (IEEE 1364-2005 clause 7,
+/// §12.1; IEEE 1800 §23.3.3, §28.3.6). Icarus Verilog 13.0 and Verilator
+/// 5.054 read a gate array and an array of modules so. What they print is
+/// pinned beside the connections elaboration gives each element, which are
+/// the bits the printed values go through. Measured on 2026-12-20.
+#[test]
+fn instance_arrays_bind_their_bits_as_the_references_bind_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-arrays");
+    let program = r#"module inv(input a, output y); assign y = ~a; endmodule
+module pair(input [1:0] b, output [1:0] z); assign z = ~b; endmodule
+module top;
+  reg [3:0] a, b;
+  reg en;
+  wire [3:0] y1, y2, y3, y5, y7;
+  wire [0:3] y4;
+  wire [4:1] y6;
+  wire [7:0] z;
+  buf  b1[3:0] (y1, a);
+  and  a1[3:0] (y2, a, {b[0], b[1], b[2], b[3]});
+  not  n1[0:3] (y3, a);
+  buf  b2[0:3] (y4, a);
+  buf  b3[4:1] (y6, a);
+  buf  b4[3:0] (y5, en);
+  inv  m1[0:3] (.a({a[0], a[1], a[2], a[3]}), .y(y7));
+  pair p[3:0] (.b({b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3]}), .z(z));
+  initial begin
+    a = 4'b1010; b = 4'b0110; en = 1;
+    #1 $display("%m y1=%b y2=%b y3=%b y4=%b y5=%b y6=%b y7=%b z=%b", y1, y2, y3, y4, y5, y6, y7, z);
+  end
+endmodule"#;
+    let parsed = Language::Verilog2005.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // `top y1=1010 y2=0010 y3=0101 y4=1010 y5=1111 y6=1010 y7=1010
+    // z=10011010`: the element of the left bound as written takes the most
+    // significant bit of each actual, and the most significant bit of
+    // `[0:3] y4` is `y4[3]`.
+    assert_eq!(connections_of(&found, "top.b1[3]"), ["y1[3]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.b1[0]"), ["y1[0]", "a[0]"]);
+    assert_eq!(
+        connections_of(&found, "top.a1[3]"),
+        ["y2[3]", "a[3]", "b[0]"]
+    );
+    assert_eq!(
+        connections_of(&found, "top.a1[0]"),
+        ["y2[0]", "a[0]", "b[3]"]
+    );
+    assert_eq!(connections_of(&found, "top.n1[0]"), ["y3[3]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.n1[3]"), ["y3[0]", "a[0]"]);
+    assert_eq!(connections_of(&found, "top.b2[0]"), ["y4[3]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.b3[4]"), ["y6[4]", "a[3]"]);
+    assert_eq!(connections_of(&found, "top.b3[1]"), ["y6[1]", "a[0]"]);
+    assert_eq!(connections_of(&found, "top.b4[2]"), ["y5[2]", "en"]);
+    assert_eq!(connections_of(&found, "top.m1[0]"), ["a[0]", "y7[3]"]);
+    assert_eq!(connections_of(&found, "top.m1[3]"), ["a[3]", "y7[0]"]);
+    assert_eq!(
+        connections_of(&found, "top.p[3]"),
+        ["{b[0], b[1]}", "z[7:6]"]
+    );
+    assert_eq!(
+        connections_of(&found, "top.p[1]"),
+        ["{a[0], a[1]}", "z[3:2]"]
+    );
+    assert_eq!(
+        connections_of(&found, "top.p[0]"),
+        ["{a[2], a[3]}", "z[1:0]"]
+    );
+
+    let source = work.path().join("case0.v");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&source, work.path(), 0),
+            _ => run_verilator(&source, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} reads an instance array: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["top y1=1010 y2=0010 y3=0101 y4=1010 y5=1111 y6=1010 y7=1010 z=10011010"],
+            "{simulator} {version} binds an instance array otherwise; make the record in \
+             docs/elaboration-coverage.md again"
+        );
+    }
+}
+
+/// An actual of an instance array is as wide as the port, or as the port
+/// times the elements, and nothing else. Icarus Verilog 13.0 and Verilator
+/// 5.054 each refuse another width, at the port of an array of modules and
+/// at the terminal of a gate array, and elaboration reports the connection
+/// once and leaves the port or the terminal unconnected. Measured on
+/// 2026-12-20; Verilator names the clauses it reads, IEEE 1800-2023 §23.3.3
+/// and §28.3.6.
+#[test]
+fn an_actual_of_an_instance_array_of_another_width_is_rejected_as_the_references_reject_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "instance-array-width");
+    let cases: [(&str, &str, &str, &str); 2] = [
+        (
+            "module leaf(input a, output y); assign y = ~a; endmodule\n\
+             module top; wire [3:0] a, y; leaf u[3:0] (a[1:0], y); endmodule\n",
+            "the port `a` of an instance array of 4 elements takes `1` bits, to each element, \
+             or `4` bits, split between them, and `a[1:0]` has 2",
+            "Port expression width 2 does not match expected width 4 or 1.",
+            "Input port connection 'a' as part of a module instance array requires 1 or 4 bits, \
+             but connection's SEL generates 2 bits. (IEEE 1800-2023 23.3.3)",
+        ),
+        (
+            "module top; wire [3:0] y, a; buf b[3:0] (y, a[1:0]); endmodule\n",
+            "a terminal of a gate array of 4 gates takes `1` bit, to each gate, or `4` bits, \
+             split between them, and `a[1:0]` has 2",
+            "Expression width 2 does not match width 4 of logic gate array port 2.",
+            "Gate primitive connection expects 4 bits or 1 bit on the gate port, but the \
+             connection generates 2 bits (IEEE 1800-2023 28.3.6)",
+        ),
+    ];
+    for (index, (program, ours, icarus, verilator)) in cases.iter().enumerate() {
+        let parsed = Language::Verilog2005.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        let errors: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect();
+        assert_eq!(errors, [*ours], "{}", found.render());
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags: &[&str] = if *simulator == "iverilog" {
+                &["-g2012", "-s", "top"]
+            } else {
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let refused = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            assert!(
+                !accepted && printed.contains(refused),
+                "{simulator} {version} reads an actual of another width otherwise; make the \
+                 record in docs/elaboration-coverage.md again: {printed}"
+            );
+        }
+    }
 }

@@ -286,6 +286,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two and `tranif` three, `pullup` and `pulldown` one or more. Icarus
   Verilog gives these verdicts; Verilator stops at the syntax, and does
   not read `cmos` or the `tran` switches at all.
+- **Instance arrays.** A gate array and an array of module instances
+  record one instance per element (IEEE 1364-2005 clause 7, §12.1). A
+  terminal of a gate and a port of a module take an actual as wide as the
+  port, to every element whole, or as wide as the port times the elements,
+  split between them: the element of the left bound as written takes the
+  most significant bits, whichever bound is the larger and whichever way
+  the actual is declared, be it a name, a select of a name, a
+  concatenation, a replication or an integer literal (IEEE 1800 §23.3.3,
+  §28.3.6, numbered as Verilator 5.054 cites them). The width of a port is
+  the one its instance gives it, so an override reaches it. An actual of
+  another width is an error at the connection, reported once for the
+  array, and the port or the terminal is left unconnected: Icarus Verilog
+  13.0 refuses it with `Port expression width 2 does not match expected
+  width 4 or 1.` and Verilator 5.054 with `requires 1 or 4 bits`. An
+  operator expression or a call as the actual is read by both references
+  and reported here as not elaborated yet: the bits a process expression
+  holds are not known until it is typed. An array of several dimensions is
+  a syntax error read as Verilog-2005, as Icarus Verilog 13.0 refuses it
+  under `-g2005`, and is reported as not supported read as IEEE 1800.
 - **Type parameters.** A type parameter's value is a data type (IEEE 1800
   §6.20.3): the default of its declaration, a data type written in an
   override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another
