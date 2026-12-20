@@ -8950,6 +8950,304 @@ fn an_ansi_output_initializer_lowers_to_a_variable_initialization() {
     assert_eq!(found.design.stmt_text(body), "q = 1;");
 }
 
+/// An `input`, an `inout` and an `output` net declared in the body of a
+/// module whose header lists names take names alone, so an initializer of one
+/// is an error at the initializer, in a port left unconnected as in one an
+/// instance connects (IEEE 1364-2005 A.2.1.2; IEEE 1800-2017 A.2.1.2). The
+/// verdicts are Icarus Verilog 13.0's on 2026-12-19; Verilator 5.054 reads
+/// the input and the output nets as defaults it drives, and refuses the inout.
+#[test]
+fn a_non_ansi_port_initializer_is_an_error_at_the_initializer() {
+    let input = |name: &str| {
+        format!(
+            "the non-ANSI `input` port `{name}` takes no initializer \
+             (IEEE 1364-2005 A.2.1.2; IEEE 1800 A.2.1.2)"
+        )
+    };
+    let output = |name: &str| {
+        format!(
+            "the non-ANSI `output` port `{name}` is a net and takes no initializer: \
+             only an output variable takes one (IEEE 1364-2005 A.2.1.2)"
+        )
+    };
+    let cases = [
+        (
+            concat!(
+                "module m(a, y);\n",
+                "  input wire [3:0] a = 4'h6;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:22: {}", input("a"))],
+        ),
+        (
+            concat!("module m(a);\n", "  input a = 1'b0;\n", "endmodule\n"),
+            vec![format!("2:11: {}", input("a"))],
+        ),
+        (
+            concat!(
+                "module m(a, b, y);\n",
+                "  input wire [3:0] a = 4'h6, b = 4'h5;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![
+                format!("2:22: {}", input("a")),
+                format!("2:32: {}", input("b")),
+            ],
+        ),
+        (
+            concat!(
+                "module m(a, b, y);\n",
+                "  input wire [3:0] a, b = 4'h5;\n",
+                "  output wire [3:0] y;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:25: {}", input("b"))],
+        ),
+        (
+            concat!(
+                "module m(y);\n",
+                "  output wire [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            vec![format!("2:23: {}", output("y"))],
+        ),
+        (
+            concat!("module m(y);\n", "  output y = 1'b0;\n", "endmodule\n"),
+            vec![format!("2:12: {}", output("y"))],
+        ),
+        (
+            concat!(
+                "module m(y);\n",
+                "  output [3:0] y = 4'h6;\n",
+                "endmodule\n"
+            ),
+            vec![format!("2:18: {}", output("y"))],
+        ),
+        (
+            concat!("module m(y);\n", "  inout wire y = 1'b0;\n", "endmodule\n",),
+            vec![
+                "2:16: the non-ANSI `inout` port `y` takes no initializer (IEEE 1364-2005 A.2.1.2)"
+                    .to_owned(),
+            ],
+        ),
+    ];
+    for (text, wanted) in &cases {
+        for (found, file) in [(plain(text), "top.v"), (systemverilog(text), "top.sv")] {
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors,
+                wanted
+                    .iter()
+                    .map(|problem| format!("{file}:{problem}"))
+                    .collect::<Vec<_>>(),
+                "{text} read as {file}: {}",
+                found.render()
+            );
+        }
+    }
+    for (text, wanted) in [
+        (
+            concat!(
+                "module m(y);\n",
+                "  output wire logic [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            format!("top.sv:2:29: {}", output("y")),
+        ),
+        (
+            concat!(
+                "module m(a);\n",
+                "  input logic [3:0] a = 4'h6;\n",
+                "endmodule\n",
+            ),
+            format!("top.sv:2:23: {}", input("a")),
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert!(
+            problems(&found, Severity::Error).contains(&wanted),
+            "{text}: {wanted:?} is not in {:?}",
+            problems(&found, Severity::Error)
+        );
+    }
+    // A name the port list does not hold is reported there, and its
+    // initializer with it; the port nothing declares is reported as well.
+    let found = plain(concat!(
+        "module m(x);\n",
+        "  input a = 1'b0;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:2:9: `a` is not in the port list of the module".to_owned(),
+            "top.v:1:10: the port `x` has no input, output or inout declaration".to_owned(),
+            format!("top.v:2:11: {}", input("a")),
+        ]
+    );
+    // The port is initialized in the module, so the error stands once,
+    // whether an instance connects the port or leaves it out.
+    let found = plain(concat!(
+        "module leaf(a, y);\n",
+        "  input wire [3:0] a = 4'h6;\n",
+        "  output wire [3:0] y;\n",
+        "  assign y = a;\n",
+        "endmodule\n",
+        "module top; wire [3:0] z, q; leaf u(, z), v(4'h3, q); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:2:22: {}", input("a"))]
+    );
+}
+
+/// An output variable declared in the body of a module whose header lists
+/// names takes an initializer, the declaration assignment of a variable
+/// (IEEE 1364-2005 A.2.1.2): it initializes the port of each instance, as the
+/// initializer of an output declared in a header does. Icarus Verilog 13.0 and
+/// Verilator 5.054 each read `output reg [3:0] y = 4'h6;` on 2026-12-19,
+/// printing `z=0110`; Icarus Verilog 13.0 reads `output integer y = 6;` too.
+#[test]
+fn a_non_ansi_output_variable_initializer_initializes_the_port() {
+    let found = plain(concat!(
+        "module m(y);\n",
+        "  output reg [3:0] y = 4'h6;\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let (kind, body) = procedural(&found, "m", 0);
+    assert_eq!(
+        (kind, found.design.stmt_text(body)),
+        (Construct::VariableInit, "y = 4'd6;".to_owned())
+    );
+    // An output with an explicit data type is a variable (IEEE 1800 §23.2.2.3).
+    for (text, statement) in [
+        (
+            concat!(
+                "module m(y);\n",
+                "  output logic [3:0] y = 4'h6;\n",
+                "endmodule\n",
+            ),
+            "y = 4'd6;",
+        ),
+        (
+            concat!("module m(y);\n", "  output integer y = 6;\n", "endmodule\n"),
+            "y = 6;",
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert!(!found.has_errors(), "{text}: {}", found.render());
+        let (kind, body) = procedural(&found, "m", 0);
+        assert_eq!(
+            (kind, found.design.stmt_text(body)),
+            (Construct::VariableInit, statement.to_owned()),
+            "{text}"
+        );
+    }
+    // Each instance initializes its own port, and a declaration without an
+    // initializer adds no process.
+    let found = plain(concat!(
+        "module leaf(y);\n",
+        "  output reg [3:0] y = 4'h6;\n",
+        "endmodule\n",
+        "module bare(y);\n",
+        "  output reg [3:0] y;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire [3:0] p, q, r;\n",
+        "  leaf a(p), b(q);\n",
+        "  bare c(r);\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for path in ["top.a", "top.b"] {
+        let processes: Vec<_> = found.design.processes_of(instance(&found, path)).collect();
+        assert_eq!(processes.len(), 1, "{path}");
+        let ProcessKind::Procedural { construct, body } = found.design.process(processes[0]).kind
+        else {
+            panic!("{path} holds no variable initialization");
+        };
+        assert_eq!(
+            (construct, found.design.stmt_text(body)),
+            (Construct::VariableInit, "y = 4'd6;".to_owned())
+        );
+    }
+    assert!(
+        found
+            .design
+            .processes_of(instance(&found, "top.c"))
+            .next()
+            .is_none(),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn a_non_ansi_output_variable_initializer_requires_a_constant_in_verilog_2005() {
+    let source = concat!(
+        "module leaf(a, y, q);\n",
+        "  parameter P = 1'b1;\n",
+        "  input wire a;\n",
+        "  output reg y = a, q = P;\n",
+        "endmodule\n",
+        "module top; wire z, w; leaf u(1'b1, z, w); endmodule\n",
+    );
+    let verilog = plain(source);
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        [
+            "top.v:4:18: `a` is a variable: a constant expression may only read parameters, \
+          localparams, specparams, genvars and the members of enums"
+        ]
+    );
+    let sv = systemverilog(source);
+    assert!(!sv.has_errors(), "{}", sv.render());
+    for (found, expected) in [
+        (&verilog, &["q = P;"][..]),
+        (&sv, &["y = a;", "q = P;"][..]),
+    ] {
+        assert_eq!(
+            found.design.processes_of(instance(found, "top.u")).count(),
+            expected.len()
+        );
+        for (index, &statement) in expected.iter().enumerate() {
+            let (kind, body) = procedural(found, "top.u", index);
+            assert_eq!(kind, Construct::VariableInit);
+            assert_eq!(found.design.stmt_text(body), statement);
+        }
+    }
+}
+
+#[test]
+fn a_non_ansi_output_initializer_can_read_an_earlier_specparam_in_verilog_2005() {
+    for rhs in ["D", "D + 1", "1 ? D : 0", "{D{1'b1}}"] {
+        let source = format!(
+            "module leaf(y); specparam D = 5; output reg [3:0] y = {rhs}; endmodule\n\
+             module top; wire [3:0] z; leaf u(z); endmodule"
+        );
+        let found = plain(&source);
+        assert!(!found.has_errors(), "{source}\n{}", found.render());
+        let (kind, body) = procedural(&found, "top.u", 0);
+        assert_eq!(kind, Construct::VariableInit);
+        let mut objects = Vec::new();
+        references(&found, body, &mut objects);
+        assert_eq!(
+            objects,
+            [object(&found, "top.u.y"), object(&found, "top.u.D")],
+            "{rhs}"
+        );
+    }
+
+    let forward = plain("module m(y); output reg y = D; specparam D = 1; endmodule");
+    assert_eq!(
+        problems(&forward, Severity::Error),
+        ["top.v:1:29: `D` is used before its specparam declaration"]
+    );
+}
+
 #[test]
 fn a_single_pull_strength_is_kept() {
     let found = plain("module m(inout a, inout b); pullup (strong1) u(a); pullup v(b); endmodule");
