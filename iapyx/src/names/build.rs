@@ -239,6 +239,7 @@ pub(super) struct BoundName {
 #[derive(Clone, Copy)]
 pub(super) struct MemberQualifiers {
     pub is_static: bool,
+    pub is_rand: bool,
     pub visibility: Option<&'static str>,
 }
 
@@ -254,6 +255,7 @@ impl MemberQualifiers {
         Self {
             visibility,
             is_static: has_static_qualifier(declaration),
+            is_rand: VarDecl::cast(declaration.clone()).is_some_and(|var| var.is_rand()),
         }
     }
 }
@@ -699,6 +701,27 @@ impl Builder {
             array: false,
         });
         names.insert(name.to_owned(), id);
+        // Declare an inline associative key in its lexical scope along with
+        // the array. Hierarchical uses may be walked before this declaration.
+        let declaration = self.symbols[id].node.clone();
+        for key in declaration
+            .child_nodes(UNPACKED_DIMENSION)
+            .filter_map(|dim| dim.child_node(DATA_TYPE).and_then(DataType::cast))
+        {
+            let members = self.inline_members(scope, file, None, &key);
+            let node = key.syntax().clone();
+            let location = resolve::source_loc(file, &node);
+            let ty = TypeRef {
+                shape: ArrayShape::of_type(scope, &key),
+                name: TypeName::Inline {
+                    scope,
+                    node,
+                    members,
+                },
+                arguments: Vec::new(),
+            };
+            self.class_type_uses.insert(location, (scope, ty));
+        }
         Some(id)
     }
 

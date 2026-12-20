@@ -18710,3 +18710,128 @@ fn call_result_class_random_state_methods_resolve_to_builtins() {
         &["has no member `no_such_method`".into()],
     );
 }
+
+#[test]
+fn nested_array_predicates_bind_each_receivers_element() {
+    let declarations = concat!(
+        "typedef struct packed { int x; } A; typedef A As[$];\n",
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; Bs b;\n",
+    );
+    for (outer, u, inner, v) in [
+        ("find", "item", "sum", "item"),
+        ("find(u)", "u", "sum(v)", "v"),
+    ] {
+        let program = format!("{declarations}  initial q = make(a).{outer} with ((b.{inner} with ({v}.y) + {u}.x) > 0); endmodule\n");
+        let design = resolve(&program);
+        clean(&design);
+        for (ty, iterator, field) in [("A", u, "x"), ("B", v, "y")] {
+            let ty = design.symbols_of(design.unit())[ty];
+            let fields = design.symbol(ty).members.unwrap();
+            assert_eq!(
+                target(&design, &format!("{iterator}.{field}")),
+                Target::Member(design.symbols_of(fields)[field])
+            );
+        }
+        one_error_at(
+            &program.replace(&format!("{v}.y"), &format!("{v}.x")),
+            5,
+            "x)",
+            &["has no member `x`".into()],
+        );
+    }
+    // A named outer iterator remains visible inside the inner predicate,
+    // including when it supplies the inner array.
+    let nested = concat!(
+        "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+        "class A; int x; Bs values; endclass typedef A As[$];\n",
+        "function automatic As make(As a); return a; endfunction\n",
+        "module top; As a, q; initial q = make(a).find(u) with (u.values.sum(v) with (v.y + u.x) > 0); endmodule\n",
+    );
+    let design = resolve(nested);
+    clean(&design);
+    assert_eq!(
+        target(&design, "u.x"),
+        Target::Member(symbol_of(&design, "A", "x"))
+    );
+    let b = design.symbols_of(design.unit())["B"];
+    let fields = design.symbol(b).members.unwrap();
+    assert_eq!(
+        target(&design, "v.y"),
+        Target::Member(design.symbols_of(fields)["y"])
+    );
+}
+
+#[test]
+fn inline_associative_index_fields_bind_to_their_declaration() {
+    for kind in ["struct", "union"] {
+        let key = format!("{kind} packed {{ int x; }}");
+        for (declaration, receiver) in [
+            (format!("typedef int M[{key}];"), "make(m)"),
+            (format!("class M; int a[{key}]; endclass"), "make(m).a"),
+        ] {
+            for (method, name) in [("find", "item"), ("find(k)", "k")] {
+                let program = format!(
+                    "{declaration}\n\
+                     function automatic M make(M m); return m; endfunction\n\
+                     module top; M m; int q[$];\n  initial q = {receiver}.{method} with ({name}.index.x > 0); endmodule\n"
+                );
+                let design = resolve(&program);
+                clean(&design);
+                let Target::Member(field) = target(&design, &format!("{name}.index.x")) else {
+                    panic!("expected a declared key field");
+                };
+                let field = design.symbol(field);
+                assert_eq!(field.name, "x");
+                assert_eq!(
+                    field.node.text_range().start.as_usize(),
+                    program.find("x;").unwrap()
+                );
+                one_error_at(
+                    &program.replace(".index.x", ".index.missing"),
+                    4,
+                    "missing",
+                    &["has no member `missing`".into()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn returned_class_randomization_methods_check_the_receiver() {
+    let header = concat!(
+        "class C; rand int x, arr[2]; randc bit y; int plain; constraint con { x > 0; } endclass\n",
+        "function automatic C make(C c); return c; endfunction\n",
+        "module top; C c; int r; initial begin\n",
+    );
+    for (statement, method) in [
+        ("if (make(c).randomize) r = 1;", "randomize"),
+        ("r = make(c).randomize();", "randomize"),
+        ("make(c).constraint_mode(0);", "constraint_mode"),
+        ("make(c).con.constraint_mode(0);", "constraint_mode"),
+        ("r = make(c).con.constraint_mode();", "constraint_mode"),
+        ("make(c).rand_mode(0);", "rand_mode"),
+        ("make(c).x.rand_mode(0);", "rand_mode"),
+        ("r = make(c).y.rand_mode();", "rand_mode"),
+        ("make(c).arr.rand_mode(0);", "rand_mode"),
+    ] {
+        let design = resolve(&format!("{header}  {statement} end endmodule"));
+        clean(&design);
+        assert_eq!(target(&design, method), Target::Builtin);
+    }
+    for (receiver, method) in [
+        ("make(c)", "no_such_method"),
+        ("make(c).plain", "rand_mode"),
+        ("make(c).x", "constraint_mode"),
+        ("make(c).con", "rand_mode"),
+    ] {
+        one_error_at(
+            &format!("{header}  r = {receiver}.{method}(); end endmodule"),
+            4,
+            method,
+            &[format!("has no member `{method}`")],
+        );
+    }
+}

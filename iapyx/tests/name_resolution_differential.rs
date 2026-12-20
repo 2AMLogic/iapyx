@@ -8023,6 +8023,67 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "nested_array_predicates",
+            concat!(
+                "typedef struct packed { int x; } A; typedef A As[$];\n",
+                "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+                "function automatic As make(As a); return a; endfunction\n",
+                "module top; As a, q; Bs b; initial begin\n",
+                "  q = make(a).find with ((item.x + b.sum with (item.y)) > 0);\n",
+                "  q = make(a).find(u) with ((u.x + b.sum(v) with (v.y)) > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "wrong_field_of_inner_iterator",
+            concat!(
+                "typedef struct packed { int x; } A; typedef A As[$];\n",
+                "typedef struct packed { int y; } B; typedef B Bs[$];\n",
+                "function automatic As make(As a); return a; endfunction\n",
+                "module top; As a, q; Bs b; initial q = make(a).find with ((item.x + b.sum with (item.x)) > 0); endmodule\n",
+            ),
+            &["Member 'x' not found in structure"],
+            &["has no member `x`"],
+        ),
+        (
+            "inline_associative_key_field",
+            concat!(
+                "typedef int M[struct packed { int x; }]; function automatic M make(M m); return m; endfunction\n",
+                "class H; int a[union packed { int y; }]; endclass function automatic H holder(H h); return h; endfunction\n",
+                "module top; M m; H h; int q[$]; initial begin\n",
+                "  q = make(m).find with (item.index.x > 0);\n",
+                "  q = holder(h).a.find(k) with (k.index.y > 0);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "missing_inline_associative_key_field",
+            concat!(
+                "typedef int M[struct packed { int x; }]; function automatic M make(M m); return m; endfunction\n",
+                "module top; M m; int q[$]; initial q = make(m).find with (item.index.missing > 0); endmodule\n",
+            ),
+            &["Member 'missing' not found in structure"],
+            &["has no member `missing`"],
+        ),
+        (
+            "randomization_methods_of_returned_objects",
+            concat!(
+                "class C; rand int x; constraint con { x > 0; } endclass\n",
+                "function automatic C make(C c); return c; endfunction\n",
+                "module top; C c; int r; initial begin\n",
+                "  if (make(c).randomize) r = 1; r = make(c).randomize();\n",
+                "  make(c).constraint_mode(0); make(c).con.constraint_mode(0);\n",
+                "  make(c).x.rand_mode(0); r = make(c).x.rand_mode();\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
             "locator_index_field",
             concat!(
                 "typedef struct packed { int x; } Key; typedef int Map[Key];\n",

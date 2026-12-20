@@ -69,7 +69,7 @@ impl Use {
 }
 
 /// The full span distinguishes a queried type from a qualifier starting at the same name.
-fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc {
+pub(super) fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc {
     let range = node.text_range();
     crate::design::Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }
@@ -107,9 +107,7 @@ const PARAMETERLESS_STRING_METHODS: &[&str] = &[
     "len", "toupper", "tolower", "atoi", "atohex", "atooct", "atobin", "atoreal",
 ];
 
-/// The array methods that take no argument. Their parentheses may be
-/// omitted (IEEE 1800 A.8.2: `method_call_body` and `array_manipulation_call`
-/// both make the argument list optional), as for the string methods above.
+/// Array methods callable without an argument list or predicate (A.8.2).
 const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "size",
     "num",
@@ -117,9 +115,13 @@ const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "pop_front",
     "pop_back",
     "shuffle",
+    "reverse",
+];
+
+/// Array manipulation methods callable with or without an iterator expression (§7.12).
+const OPTIONAL_PREDICATE_METHODS: &[&str] = &[
     "sort",
     "rsort",
-    "reverse",
     "sum",
     "product",
     "and",
@@ -131,22 +133,26 @@ const PARAMETERLESS_ARRAY_METHODS: &[&str] = &[
     "max",
 ];
 
-/// The coverage methods of Table 19-5 that take no argument, and so can be
-/// written without parentheses.
-const PARAMETERLESS_COVERAGE_METHODS: &[&str] =
-    &["get_coverage", "get_inst_coverage", "start", "stop"];
-
-/// Array methods taking arguments or a `with` clause (§7.12).
-const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
-    "insert",
-    "push_front",
-    "push_back",
+/// Array locators that require an iterator expression (§7.12.1).
+const PREDICATE_LOCATORS: &[&str] = &[
     "find",
     "find_index",
     "find_first",
     "find_first_index",
     "find_last",
     "find_last_index",
+];
+
+/// The coverage methods of Table 19-5 that take no argument, and so can be
+/// written without parentheses.
+const PARAMETERLESS_COVERAGE_METHODS: &[&str] =
+    &["get_coverage", "get_inst_coverage", "start", "stop"];
+
+/// Other array methods that take arguments (§7.9, §7.10).
+const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
+    "insert",
+    "push_front",
+    "push_back",
     "exists",
     // Traversal methods of an associative array (§7.9), which the array
     // answers before an element field of the same name.
@@ -158,20 +164,8 @@ const ARRAY_METHODS_WITH_ARGUMENTS: &[&str] = &[
 
 /// Other methods recognized by name when called.
 const BUILTIN_METHODS: &[&str] = &[
-    "randomize",
-    "srandom",
-    "itoa",
-    "hextoa",
-    "octtoa",
-    "bintoa",
-    "realtoa",
-    "strlen",
-    "puts",
-    "getc",
-    "putc",
-    "substr",
-    "compare",
-    "icompare",
+    "srandom", "itoa", "hextoa", "octtoa", "bintoa", "realtoa", "strlen", "puts", "getc", "putc",
+    "substr", "compare", "icompare",
 ];
 
 /// A path supplied as an operand or connection, possibly in parentheses.
@@ -326,6 +320,8 @@ enum Cursor {
 pub(super) enum PathUse {
     Value,
     Call,
+    /// Keep the declaration and bindings of the array supplying a predicate.
+    ArrayMethod,
     /// An operand or array dimension that may name either a type or a value.
     TypeQuery,
     /// An interface actual that may supply an array (to an array port or
@@ -835,7 +831,7 @@ struct Resolved {
     target: Option<Target>,
     instance: Option<InstanceId>,
     sites: Vec<Site>,
-    /// For a call, keep the selected declaration and its receiver bindings at each site.
+    /// The callee of a function or task, or the array supplying an iterator, at each site.
     calls: Vec<ResultReceiver>,
     /// For the actual of an interface port, the first name the path
     /// resolves through that is an arrayed instance or a generate block
@@ -1498,6 +1494,21 @@ fn array_iterator(filter: &SyntaxNode, arguments: Option<&SyntaxNode>) -> Option
         && name.kind() == PATH_NAME
         && matches!(token.kind(), IDENT | ESCAPED_IDENT))
     .then(|| path::identifier_text(token.text()).to_owned())
+}
+
+/// A dotted array manipulation call with an iterator expression (§7.12).
+fn array_method_predicate(call: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode, String)> {
+    let filter = call.child_node(WITH_CLAUSE)?;
+    let receiver = call.child_node(PATH_EXPR)?;
+    let path = path::parse(&receiver);
+    let method = path.segments.last()?.text.as_str();
+    if path.links.last() != Some(&Link::Member)
+        || !(PREDICATE_LOCATORS.contains(&method) || OPTIONAL_PREDICATE_METHODS.contains(&method))
+    {
+        return None;
+    }
+    let iterator = array_iterator(&filter, call.child_node(ARG_LIST).as_ref())?;
+    Some((receiver, filter, iterator))
 }
 
 /// A call written `name with (...)`: the selection of a bin that is the
@@ -5189,7 +5200,7 @@ impl Builder {
         in_parent: &[SyntaxNode],
     ) {
         if !in_parent.contains(written) {
-            self.reference_path(scope, file, written.clone(), callee);
+            self.reference_path(scope, file, written.clone(), callee, None);
             return;
         }
         let parsed = path::parse(written);
@@ -5199,7 +5210,7 @@ impl Builder {
             file,
             written,
             |this, read_in| {
-                let (target, _) = this.reference_path(read_in, file, written.clone(), callee);
+                let (target, _) = this.reference_path(read_in, file, written.clone(), callee, None);
                 let Some(found) = target.filter(|_| !callee) else {
                     return;
                 };
@@ -6328,7 +6339,7 @@ impl Builder {
     ) {
         match child.kind() {
             PATH_EXPR => {
-                self.reference(scope, file, child, false);
+                self.reference(scope, file, child, false, None);
             }
             // A member or a method read after the argument list of a call
             // (IEEE 1800 A.8.1), read in the type the call returns.
@@ -6445,10 +6456,16 @@ impl Builder {
             }
             return Vec::new();
         }
+        if let Some((path, filter, iterator)) = array_method_predicate(call) {
+            // The argument declares the iterator. Its fields come from the
+            // receiver. Other names in the predicate are lexical to the caller.
+            self.reference(scope, file, path, true, Some((filter, iterator)));
+            return Vec::new();
+        }
         let mut receivers = Vec::new();
         for inner in call.children() {
             if inner.kind() == PATH_EXPR {
-                receivers = self.reference(scope, file, inner, true);
+                receivers = self.reference(scope, file, inner, true, None);
             } else {
                 if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                     let callee = call.child_node(PATH_EXPR);
@@ -6595,6 +6612,26 @@ impl Builder {
         }
     }
 
+    fn walk_array_predicate(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        filter: SyntaxNode,
+        name: String,
+        receivers: Vec<ResultReceiver>,
+        dimension: usize,
+    ) {
+        self.array_iterators.push(ArrayIterator {
+            file,
+            range: filter.text_range(),
+            name,
+            receivers,
+            dimension,
+        });
+        self.walk(scope, file, &filter);
+        self.array_iterators.pop();
+    }
+
     /// Advance every instance or specialization through the same source
     /// selections. Record one reference per name, preserving its site order.
     fn read_result_steps(
@@ -6615,15 +6652,14 @@ impl Builder {
             text.push_str(&step.written);
             let name = &step.segment.node;
             if let Some((filter, iterator)) = &step.filter {
-                self.array_iterators.push(ArrayIterator {
+                self.walk_array_predicate(
+                    scope,
                     file,
-                    range: filter.text_range(),
-                    name: iterator.clone(),
-                    receivers: receivers.clone(),
-                    dimension: step.receiver_indices,
-                });
-                self.walk(scope, file, filter);
-                self.array_iterators.pop();
+                    filter.clone(),
+                    iterator.clone(),
+                    receivers.clone(),
+                    step.receiver_indices,
+                );
             }
             // The wildcard pass needs only lexical uses in the receiver,
             // arguments, selects and iterator predicate.
@@ -8909,11 +8945,12 @@ impl Builder {
         file: FileId,
         node: SyntaxNode,
         is_call: bool,
+        predicate: Option<(SyntaxNode, String)>,
     ) -> Vec<ResultReceiver> {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
-        let (_, calls) = self.reference_path(scope, file, node.clone(), is_call);
+        let (_, calls) = self.reference_path(scope, file, node.clone(), is_call, predicate);
         // The specialization check reads type actuals. The ordinary walk
         // reads value actuals and any nested expressions in the caller.
         for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
@@ -8929,11 +8966,17 @@ impl Builder {
         file: FileId,
         node: SyntaxNode,
         is_call: bool,
+        mut predicate: Option<(SyntaxNode, String)>,
     ) -> (Option<Target>, Vec<ResultReceiver>) {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return (None, Vec::new());
         }
         let parsed = path::parse(&node);
+        if self.wildcard_uses.is_some() {
+            if let Some((filter, iterator)) = predicate.take() {
+                self.walk_array_predicate(scope, file, filter, iterator, Vec::new(), 0);
+            }
+        }
         // `item` in the `with` filter of a coverpoint's bin is the
         // candidate value, which no scope declares (§19.5.1.1); in the
         // filter of a cross's bin, a coverpoint the cross lists stands for
@@ -8990,7 +9033,11 @@ impl Builder {
                         call: is_call && index + 1 == parsed.segments.len(),
                         written: format!(".{}", segment.text),
                         arguments: None,
-                        filter: None,
+                        filter: if index + 1 == parsed.segments.len() {
+                            predicate.take()
+                        } else {
+                            None
+                        },
                     });
                 }
                 let tail = ResultTail {
@@ -9044,7 +9091,9 @@ impl Builder {
             }
             return (None, Vec::new());
         }
-        let usage = if is_call {
+        let usage = if predicate.is_some() {
+            PathUse::ArrayMethod
+        } else if is_call {
             PathUse::Call
         } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
             *usage
@@ -9075,6 +9124,17 @@ impl Builder {
             instance,
             sites,
         });
+        if let Some((filter, iterator)) = predicate {
+            let dimension = parsed.segments.iter().rev().nth(1).map_or(0, |receiver| {
+                receiver
+                    .selects
+                    .iter()
+                    .filter(|select| !is_range(select))
+                    .count()
+            });
+            self.walk_array_predicate(scope, file, filter, iterator, calls, dimension);
+            return (target, Vec::new());
+        }
         (target, calls)
     }
 
@@ -9420,6 +9480,7 @@ impl Builder {
         read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
+        let mut array_receiver = None;
         // What the type parameters of the type of the value a member is
         // read through denote (§8.25); nothing for the first name, whose
         // declared type is read as written.
@@ -9517,7 +9578,26 @@ impl Builder {
                 }
             }
             let link = parsed.links[index - 1];
-            let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
+            let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod)
+                && index == parsed.segments.len() - 1;
+            if call && usage == PathUse::ArrayMethod {
+                // The predicate reads elements of the object before the method.
+                // Keep its bindings before the final lookup advances the cursor.
+                let qualifier = self.in_generic_class(read_in.scope).then(|| HandlePath {
+                    arguments: if handles.is_empty() {
+                        bindings.clone()
+                    } else {
+                        handle_arguments.clone()
+                    },
+                    handles: handles.clone(),
+                });
+                array_receiver = Some(ResultReceiver {
+                    value: Some(current.clone()),
+                    bindings: bindings.clone(),
+                    qualifier,
+                    ..ResultReceiver::default()
+                });
+            }
             let stepped = match link {
                 Link::Scope => {
                     self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
@@ -9706,7 +9786,7 @@ impl Builder {
                     ..ResultReceiver::callee(id, bindings)
                 }]
             }
-            _ => Vec::new(),
+            _ => array_receiver.into_iter().collect(),
         };
         Resolved {
             target,
@@ -13247,9 +13327,11 @@ impl Builder {
     }
 
     fn dimension_key(&self, symbol: SymbolId, node: &SyntaxNode) -> Option<&TypeRef> {
-        let path = dimension_path(node)?;
+        let key = node
+            .child_node(DATA_TYPE)
+            .or_else(|| dimension_path(node))?;
         self.class_type_uses
-            .get(&source_loc(self.symbols[symbol].file, &path))
+            .get(&source_loc(self.symbols[symbol].file, &key))
             .map(|(_, key)| key)
     }
 
@@ -13303,8 +13385,22 @@ impl Builder {
         receiver_indices: usize,
     ) -> Result<Cursor, Option<ScopeId>> {
         let members = ty.scope;
-        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name);
-        let array_call = call && (array_method || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
+        // The mode belongs to the random property, including a whole array.
+        if name == "rand_mode"
+            && receiver_indices <= ty.unpacked_rank
+            && ty
+                .declaration
+                .and_then(|id| self.member_qualifiers.get(&id))
+                .is_some_and(|q| q.is_rand)
+        {
+            return Ok(Cursor::Builtin);
+        }
+        let array_method = PARAMETERLESS_ARRAY_METHODS.contains(&name)
+            || OPTIONAL_PREDICATE_METHODS.contains(&name);
+        let array_call = call
+            && (array_method
+                || PREDICATE_LOCATORS.contains(&name)
+                || ARRAY_METHODS_WITH_ARGUMENTS.contains(&name));
         if receiver_indices < ty.unpacked_rank {
             return (array_method || array_call)
                 .then_some(Cursor::Builtin)
@@ -13341,7 +13437,15 @@ impl Builder {
             return Ok(cursor);
         }
         if members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Class)
-            && (name == "get_randstate" || (call && name == "set_randstate"))
+            && (matches!(name, "get_randstate" | "randomize")
+                || (call && matches!(name, "set_randstate" | "rand_mode" | "constraint_mode")))
+        {
+            return Ok(Cursor::Builtin);
+        }
+        if name == "constraint_mode"
+            && ty
+                .declaration
+                .is_some_and(|id| self.symbols[id].kind == SymbolKind::Constraint)
         {
             return Ok(Cursor::Builtin);
         }

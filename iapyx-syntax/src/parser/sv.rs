@@ -480,6 +480,7 @@ impl<'s> Parser<'s> {
                     }
                 }
                 STAR => self.bump(),
+                KW_struct | KW_union | KW_enum => self.sv_data_type(),
                 kind if kind.is_data_type_keyword()
                     && !matches!(self.nth(1), EQ | COLON | APOSTROPHE) =>
                 {
