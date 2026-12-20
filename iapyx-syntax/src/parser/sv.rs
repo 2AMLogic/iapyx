@@ -1053,30 +1053,18 @@ impl<'s> Parser<'s> {
     pub(super) fn function_return_type(&mut self) {
         if self.at(KW_void) {
             self.bump();
-        } else if self.at_scoped_method_name() {
-            // `function C::new();`: the scoped name is the method's, and
-            // the return type is implicit (§8.7, §8.24).
+        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope() {
+            // A named return type (including its dimensions) must be followed
+            // by the method name. With an implicit return, the path here is
+            // the method name itself, as in `function $unit::C::f();`.
+            if self.after_named_type().is_some_and(|(end, _)| {
+                matches!(self.nth(end), IDENT | ESCAPED_IDENT | SYSTEM_IDENT)
+            }) {
+                self.sv_data_type();
+            }
         } else {
             self.sv_data_type_or_implicit();
         }
-    }
-
-    /// Whether `C::name` or `C::new` stands here and ends at the `(` or
-    /// `;` of the method's header: the name of a method declared outside
-    /// its class, not a scoped type.
-    fn at_scoped_method_name(&self) -> bool {
-        if !(self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at_unit_scope()) || self.nth(1) != COLON2
-        {
-            return false;
-        }
-        let mut n = 1;
-        while self.nth(n) == COLON2 {
-            if !matches!(self.nth(n + 1), IDENT | ESCAPED_IDENT | KW_new) {
-                return false;
-            }
-            n += 2;
-        }
-        matches!(self.nth(n), LPAREN | SEMI)
     }
 
     /// One port of a task or function (§A.2.3 `tf_port_item`):

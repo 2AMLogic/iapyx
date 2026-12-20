@@ -3550,6 +3550,25 @@ fn unit_scope_qualifies_the_class_of_a_method_declared_outside_it() {
 }
 
 #[test]
+fn unit_scoped_method_name_follows_the_complete_return_type() {
+    for return_type in ["T", "$unit::T", "T [7:0]", "C#(1)", "C#(1)::T [7:0]", ""] {
+        let source = format!("function {return_type} $unit::G::f(); return 1; endfunction");
+        let parsed = ok(&source);
+        let function = node(&parsed, FUNCTION_DECL);
+        let ty = function.child_node(DATA_TYPE);
+        assert_eq!(
+            ty.as_ref().map(SyntaxNode::text),
+            (!return_type.is_empty()).then_some(return_type),
+            "{source}"
+        );
+        let name = function.child_node(NAME).unwrap();
+        let path = ast::PathExpr::cast(name.child_node(PATH_EXPR).unwrap()).unwrap();
+        assert_eq!(path.segments().collect::<Vec<_>>(), ["$unit", "G", "f"]);
+    }
+    assert!(!parse_systemverilog("function T $other::G::f(); endfunction").is_ok());
+}
+
+#[test]
 fn assertions_properties_and_sequences() {
     // §A.6.15, §16.
     let parsed = ok(concat!(
