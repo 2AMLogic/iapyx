@@ -9979,6 +9979,259 @@ fn a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it
     }
 }
 
+// A class is named through a scope in a declaration outside the class (IEEE
+// 1800 §8.24, §26.2, A.1.4, A.2.2.2): through the class that declares it,
+// `function int C::D::m()` inside `C`, or through its package, `function int
+// pk::G::f()`. The name is read where the declaration is, and the
+// declaration is in the scope of the class that declares the method.
+#[test]
+fn a_method_declared_outside_its_class_is_named_through_its_package() {
+    let design = resolve(concat!(
+        "package pk;\n",
+        "  localparam int k = 3;\n",
+        "  class G;\n",
+        "    int p = 1;\n",
+        "    extern function int f(int i, int j = 2);\n",
+        "  endclass\n",
+        "  function int pk::G::f(int i, int j = 2);\n",
+        "    int l = 1;\n",
+        "    return i + j + l + p + k;\n",
+        "  endfunction\n",
+        "  class Outer;\n",
+        "    class Inner;\n",
+        "      extern function int m();\n",
+        "    endclass\n",
+        "    function int pk::Outer::Inner::m();\n",
+        "      begin : b end\n",
+        "      return 7;\n",
+        "    endfunction\n",
+        "  endclass\n",
+        "endpackage\n",
+        "module top; initial begin automatic pk::G h = new; $display(h.f(1)); end endmodule",
+    ));
+    clean(&design);
+    let names = design.symbols_of(design.element_by_id(element(&design, "pk")).scope);
+    let SymbolKind::Element(g) = design.symbol(names["G"]).kind else {
+        panic!("`G` is not a class");
+    };
+    let g = design.element_by_id(g);
+    let g_names = design.symbols_of(g.scope);
+    let f = design.symbol(g_names["f"]).members.unwrap();
+    let locals = design.symbols_of(f);
+    for (name, declared) in [
+        ("p", g_names["p"]),
+        ("k", names["k"]),
+        ("l", locals["l"]),
+        ("i", locals["i"]),
+        ("j", locals["j"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    // The name of the class through its package is a reference to the class.
+    assert_eq!(
+        reference(&design, "pk::G::f").target,
+        Some(Target::Symbol(names["G"]))
+    );
+    // A nested class is named through its package and the class that
+    // declares it, in the scope of that class; its body is the prototype's.
+    let SymbolKind::Element(outer) = design.symbol(names["Outer"]).kind else {
+        panic!("`Outer` is not a class");
+    };
+    let outer = design.element_by_id(outer);
+    let outer_names = design.symbols_of(outer.scope);
+    assert_eq!(
+        reference(&design, "pk::Outer::Inner::m").target,
+        Some(Target::Symbol(outer_names["Inner"]))
+    );
+    let SymbolKind::Element(inner) = design.symbol(outer_names["Inner"]).kind else {
+        panic!("`Inner` is not a class");
+    };
+    let inner = design.element_by_id(inner);
+    let m = design
+        .symbol(design.symbols_of(inner.scope)["m"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(m));
+    assert_eq!(inner.scopes, [inner.scope, m, block]);
+    // The same through the class that declares the nested class, with no
+    // package: the body is the prototype's, and its names are read in the
+    // nested class.
+    let design = resolve(concat!(
+        "class C;\n",
+        "  static int q = 1;\n",
+        "  class D;\n",
+        "    int r = 2;\n",
+        "    extern function int m();\n",
+        "  endclass\n",
+        "  function int C::D::m(); return q + r; endfunction\n",
+        "endclass\n",
+        "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule",
+    ));
+    clean(&design);
+    let c = design.symbols_of(body(&design, "C"));
+    let SymbolKind::Element(d) = design.symbol(c["D"]).kind else {
+        panic!("`D` is not a class");
+    };
+    let d_names = design.symbols_of(design.element_by_id(d).scope);
+    assert_eq!(
+        reference(&design, "C::D::m").target,
+        Some(Target::Symbol(c["D"]))
+    );
+    assert_eq!(target(&design, "r"), Target::Symbol(d_names["r"]));
+    assert_eq!(target(&design, "q"), Target::Symbol(c["q"]));
+    // Inside the outer class, the declaration follows the nested class.
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  function int C::D::m(); return 1; endfunction\n",
+            "  class D; extern function int m(); endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "C::D::m",
+        &["`C::D::m` is declared before the class `D`: \
+             a declaration outside the class shall follow the class declaration (C::D::m)"
+            .to_owned()],
+    );
+    // Outside the package, in a module or in another package, the
+    // declaration is in another scope than the class.
+    let class = "package pk; class G; extern function int f(); endclass endpackage\n";
+    for where_ in [
+        "function int pk::G::f(); return 1; endfunction\n",
+        "module m; function int pk::G::f(); return 1; endfunction endmodule\n",
+        "package q; function int pk::G::f(); return 1; endfunction endpackage\n",
+    ] {
+        one_error_at(
+            &format!("{class}{where_}"),
+            2,
+            "pk::G::f",
+            &[
+                "`pk::G::f` is declared in another scope than the class `G`: \
+                 a declaration outside the class shall be in the scope of the class \
+                 (pk::G::f)"
+                    .to_owned(),
+            ],
+        );
+    }
+    // A nested class named through its package, at the level of the package.
+    one_error_at(
+        concat!(
+            "package pk; class Outer; class Inner; extern function int m(); endclass endclass\n",
+            "function int pk::Outer::Inner::m(); return 1; endfunction endpackage\n",
+        ),
+        2,
+        "pk::Outer::Inner::m",
+        &[
+            "`pk::Outer::Inner::m` is declared in another scope than the class `Inner`: \
+             a declaration outside the class shall be in the scope of the class \
+             (pk::Outer::Inner::m)"
+                .to_owned(),
+        ],
+    );
+    // The package declares no class of that name: a name it does not
+    // declare, a typedef and a function.
+    for (members, name) in [
+        ("", "Nope"),
+        ("typedef int T;", "T"),
+        ("function int h(); return 1; endfunction", "h"),
+    ] {
+        let program = format!(
+            "package pk;\n{members}\nendpackage\nfunction int pk::{name}::f(); return 1; endfunction\n"
+        );
+        one_error_at(
+            &program,
+            4,
+            "pk::",
+            &[format!(
+                "`pk::{name}::f` names `{name}`, which the package `pk` does not declare as a class: \
+                 a declaration outside the class names the class that declares the method \
+                 (pk::{name}::f)"
+            )],
+        );
+    }
+    // A class missing from the outer class is reported in that class.
+    one_error_at(
+        concat!(
+            "package pk; class Outer; endclass\n",
+            "function int pk::Outer::Nope::f(); return 1; endfunction endpackage\n",
+        ),
+        2,
+        "pk::Outer::Nope::f",
+        &[
+            "`pk::Outer::Nope::f` names `Nope`, which the class `Outer` does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             (pk::Outer::Nope::f)"
+                .to_owned(),
+        ],
+    );
+    // A package alone names no class, and a name that is no package names
+    // none either.
+    one_error_at(
+        "package pk; endpackage\nfunction int pk::f(); return 1; endfunction\n",
+        2,
+        "pk::f",
+        &["`pk::f` names `pk`, which is a package, not a class: \
+             a declaration outside the class names the class that declares the method (pk::f)"
+            .to_owned()],
+    );
+    one_error_at(
+        "class G; extern function int f(); endclass\nfunction int nope::G::f(); return 1; endfunction\n",
+        2,
+        "nope::G::f",
+        &[
+            "`nope::G::f` names `nope`, which the scope does not declare as a class: \
+             a declaration outside the class names the class that declares the method \
+             (nope::G::f)"
+                .to_owned(),
+        ],
+    );
+    // The declaration is checked as one that names the class by its name:
+    // against the prototype, its position and its duplicates.
+    for (class_member, outside, message) in [
+        (
+            "extern function int f();",
+            "function int pk::G::none(); return 1; endfunction",
+            "`pk::G` declares no method `none` for the declaration outside the class to give a body (pk::G::none)",
+        ),
+        (
+            "extern function int f();",
+            "task pk::G::f(); endtask",
+            "the prototype of `f` in `pk::G` is a function and `pk::G::f` a task; the declaration outside the class shall match the prototype (pk::G::f)",
+        ),
+        (
+            "extern function int f();",
+            "function int G::f(); return 1; endfunction function int pk::G::f(); return 2; endfunction",
+            "`pk::G::f` is declared outside the class again: the first declaration is at 2:1 (pk::G::f)",
+        ),
+    ] {
+        let program = format!("package pk; class G; {class_member} endclass\n{outside} endpackage\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:2:{}: error: {message}",
+                outside.rfind("pk::").unwrap() + 1
+            )],
+        );
+    }
+    one_error_at(
+        concat!(
+            "package pk;\n",
+            "function int pk::G::f(); return 1; endfunction\n",
+            "class G; extern function int f(); endclass endpackage\n",
+        ),
+        2,
+        "pk::G::f",
+        &["`pk::G::f` is declared before the class `G`: \
+             a declaration outside the class shall follow the class declaration (pk::G::f)"
+            .to_owned()],
+    );
+}
+
 // A nested class has no handle to an instance of its outer class: a bare
 // name of a non-static property of the outer class is an error, and a
 // static property or a property through a handle is not (IEEE 1800 §8.23).

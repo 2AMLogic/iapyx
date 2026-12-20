@@ -1736,11 +1736,14 @@ impl Builder {
     /// shall match the prototype, and shall be the only one for the method.
     /// A method of a nested class is defined in the scope that declares the
     /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
-    /// §8.24); `C::D::m` after both classes is outside that scope. Each name
-    /// before the last is a class declared in the class before it. The type
-    /// before the name of the method is read in the scope of the declaration,
-    /// and the arguments and the body in the class. Each rule the
-    /// declaration breaks is reported at the declaration.
+    /// §8.24); `C::D::m` after both classes is outside that scope. The class
+    /// is named where the declaration is: through the class that declares
+    /// it, `C::D::m` inside `C`, or through its package, `pk::G::m`, which
+    /// is in the scope of the class only where it is written in the package.
+    /// Each name before the last is a class declared in the class before it.
+    /// The type before the name of the method is read in the scope of the
+    /// declaration, and the arguments and the body in the class. Each rule
+    /// the declaration breaks is reported at the declaration.
     pub(super) fn resolve_out_of_block(&mut self) {
         for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
             let Some(name) = node.child_node(NAME) else {
@@ -1757,48 +1760,84 @@ impl Builder {
             }
             // A qualifier can be missing on a recovery path; the syntax
             // diagnostic stands for it.
-            let Some((last, [first, nested @ ..])) = parsed.segments.split_last() else {
+            let Some((last, [first, rest @ ..])) = parsed.segments.split_last() else {
                 continue;
             };
             let classes = &parsed.segments[..parsed.segments.len() - 1];
             let written = parsed.text();
             let at = path.text_range();
-            let outer = &first.text;
             let method = &last.text;
-            let declared = self.scopes[scope].symbols.get(outer).copied();
-            let Some(outer_element) = class_named(&self.tables(), declared) else {
-                let elsewhere = self
-                    .elements
-                    .iter()
-                    .any(|element| element.kind == ElementKind::Class && &element.name == outer);
-                let rule = if elsewhere {
+            // The first name is read where the declaration is (§8.24). It
+            // names the class, or the package the class is named in,
+            // `pk::G::m` (A.1.4, A.2.2.2).
+            let found = lookup(&self.tables(), scope, &first.text, None)
+                .ok()
+                .map(|(symbol, _)| symbol);
+            let package = match found.map(|symbol| &self.symbols[symbol].kind) {
+                Some(SymbolKind::Element(element)) => {
+                    (self.elements[*element].kind == ElementKind::Package).then_some(*element)
+                }
+                _ => None,
+            };
+            let (outer, nested, declared): (&Segment, &[Segment], Option<SymbolId>) = if let Some(
+                package,
+            ) = package
+            {
+                let Some((outer, nested)) = rest.split_first() else {
+                    self.error(
+                            file,
+                            at,
+                            format!(
+                                "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the method ({written})",
+                                first.text
+                            ),
+                        );
+                    continue;
+                };
+                (
+                    outer,
+                    nested,
+                    exported(&self.tables(), package, &outer.text),
+                )
+            } else {
+                (first, rest, found)
+            };
+            // The class, with the scope it is declared in, which a
+            // declaration of its own methods shall be in (§8.24).
+            let Some((declared, outer_element)) = declared.and_then(|symbol| {
+                class_named(&self.tables(), Some(symbol)).map(|element| (symbol, element))
+            }) else {
+                let elsewhere = self.elements.iter().any(|element| {
+                    element.kind == ElementKind::Class && element.name == outer.text
+                });
+                let rule = if elsewhere && package.is_none() {
                     "a declaration outside the class shall be in the scope of the class"
                 } else {
                     "a declaration outside the class names the class that declares the method"
                 };
-                let what = if elsewhere {
-                    format!("is declared in another scope than the class `{outer}`")
+                let what = if let Some(package) = package {
+                    format!(
+                        "names `{}`, which the package `{}` does not declare as a class",
+                        outer.text, self.elements[package].name
+                    )
+                } else if elsewhere {
+                    format!(
+                        "is declared in another scope than the class `{}`",
+                        outer.text
+                    )
                 } else {
-                    format!("names `{outer}`, which the scope does not declare as a class")
+                    format!(
+                        "names `{}`, which the scope does not declare as a class",
+                        outer.text
+                    )
                 };
                 self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
                 continue;
             };
-            let outer_file = self.elements[outer_element].file;
-            let outer_end = self.elements[outer_element].node.text_range().end;
-            if (outer_file, outer_end) > (file, node.text_range().start) {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` is declared before the class `{outer}`: a declaration outside the class shall follow the class declaration ({written})"
-                    ),
-                );
-                continue;
-            }
+            let declared_in = self.symbols[declared].scope;
             let mut element = outer_element;
             let mut owner = None;
-            let mut class_symbol = declared;
+            let mut class_symbol = Some(declared);
             let mut missing = None;
             for class in nested {
                 let found = self.tables().class_member(element, &class.text);
@@ -1824,20 +1863,49 @@ impl Builder {
                 );
                 continue;
             }
+            // The declaration follows the class that declares the method: a
+            // nested class is defined inside the class that declares it,
+            // after its own `endclass`. The diagnostic names the first class
+            // of the name the declaration precedes.
+            let start = node.text_range().start;
+            let follows = |class: ElementId| {
+                (
+                    self.elements[class].file,
+                    self.elements[class].node.text_range().start,
+                ) <= (file, start)
+            };
+            let class_file = self.elements[element].file;
+            let class_end = self.elements[element].node.text_range().end;
+            if (class_file, class_end) > (file, start) {
+                let before = if follows(outer_element) {
+                    element
+                } else {
+                    outer_element
+                };
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared before the class `{}`: a declaration outside the class shall follow the class declaration ({written})",
+                        self.elements[before].name
+                    ),
+                );
+                continue;
+            }
             // The class is defined in the scope that declares it (§8.24): for
-            // `C::D::m`, the scope of the class `C`, as `D::m` there.
-            if let Some(owner) = owner {
-                if self.elements[owner].scope != scope {
-                    let last_class = &classes[classes.len() - 1].text;
-                    self.error(
-                        file,
-                        at,
-                        format!(
-                            "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
-                        ),
-                    );
-                    continue;
-                }
+            // `C::D::m`, the scope of the class `C`, as `D::m` there; for
+            // `pk::G::m`, the package `pk`.
+            let scope_of_class = owner.map_or(declared_in, |owner| self.elements[owner].scope);
+            if scope_of_class != scope {
+                let last_class = &classes[classes.len() - 1].text;
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
+                    ),
+                );
+                continue;
             }
             let class = classes
                 .iter()
