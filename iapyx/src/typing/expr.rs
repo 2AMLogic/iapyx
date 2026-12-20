@@ -905,7 +905,7 @@ impl Evaluator<'_> {
                 }
             };
             let size = match number.size() {
-                Some(text) => match text.parse::<u32>() {
+                Some(text) => match text.replace('_', "").parse::<u32>() {
                     Ok(size) => Some(size),
                     Err(_) => {
                         return self

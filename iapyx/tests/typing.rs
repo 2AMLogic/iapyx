@@ -194,6 +194,34 @@ fn unsized_based_literals_are_unsigned_and_at_least_32_bits() {
     assert_eq!(typed(&scope, "'d5"), DataType::vector(32, Sign::Unsigned));
     assert_eq!(typed(&scope, "'sd5"), DataType::vector(32, Sign::Signed));
     assert_eq!(eval(&scope, "'h1_0000_0000").to_i128(), Some(1 << 32));
+    // IEEE 1800-2017 §5.7.1 specifies a minimum of 32 bits for an
+    // unsized based number. Both pinned references keep these magnitudes.
+    for (literal, width, value) in [
+        ("'d4294967295", 32, 4_294_967_295),
+        ("'d4294967296", 33, 4_294_967_296),
+        ("'d4_294_967_297", 33, 4_294_967_297),
+        ("'d8589934593", 34, 8_589_934_593),
+        ("'d18446744073709551615", 64, i128::from(u64::MAX)),
+    ] {
+        assert_eq!(
+            typed(&scope, literal),
+            DataType::vector(width, Sign::Unsigned),
+            "{literal}"
+        );
+        assert_eq!(
+            eval(&scope, literal),
+            Value::int(value, width, Sign::Unsigned),
+            "{literal}"
+        );
+    }
+    assert_eq!(
+        typed(&scope, "'sd4294967296"),
+        DataType::vector(33, Sign::Signed)
+    );
+    assert_eq!(
+        eval(&scope, "'sd4294967296"),
+        Value::int(-4_294_967_296, 33, Sign::Signed)
+    );
 }
 
 /// A sized based literal is padded on the left, with zeros or with the `x`
@@ -220,6 +248,10 @@ fn sized_based_literals_pad_and_truncate() {
         "32'bzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
     );
     assert_eq!(eval(&scope, "8'd300").to_u128(), Some(44));
+    assert_eq!(
+        eval(&scope, "32'd4294967296"),
+        Value::int(0, 32, Sign::Unsigned)
+    );
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         typed_diags(&scope, "0'd1", &mut diagnostics),

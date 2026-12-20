@@ -297,6 +297,14 @@ fn systemverilog_cases() -> Vec<Case> {
         "byte_t'(u12)",
         "nib_t'(u12)",
         "const'(u8)",
+        // Unsized based decimals keep every magnitude bit, with a minimum
+        // width of 32 (IEEE 1800-2017 §5.7.1).
+        "'d4294967295",
+        "'d4294967296",
+        "'d4_294_967_297",
+        "'d8589934593",
+        "'d18446744073709551615",
+        "32'd4294967296",
         "'1",
         "'0",
         "'x",
