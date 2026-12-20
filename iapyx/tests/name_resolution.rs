@@ -3339,10 +3339,23 @@ fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() 
             ("[int]", "num"),
             ("[2]", "reverse"),
         ] {
+            // `reverse` returns void (§7.12.2), so it is a statement; the
+            // others return a value and are read in an expression.
+            let used = |uses: &str| {
+                if method == "reverse" {
+                    format!("initial begin {uses} end")
+                } else {
+                    format!("initial $display({uses});")
+                }
+            };
+            let call = |suffix: &str| format!("v.{method}{suffix}");
             for suffix in ["", "()"] {
-                let program = format!(
-                    "{head}module top; {element} v{shape}; initial $display(v.{method}{suffix}); endmodule\n"
-                );
+                let body = used(&if method == "reverse" {
+                    format!("{};", call(suffix))
+                } else {
+                    call(suffix)
+                });
+                let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
                 let design = resolve(&program);
                 clean(&design);
                 assert_eq!(
@@ -3352,9 +3365,13 @@ fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() 
                 );
             }
             // Both spellings of one method, written together, resolve alike.
-            let program = format!(
-                "{head}module top; {element} v{shape}; initial $display(v.{method}, v.{method}()); endmodule\n"
-            );
+            let both = if method == "reverse" {
+                format!("v.{method}; v.{method}();")
+            } else {
+                format!("v.{method}, v.{method}()")
+            };
+            let body = used(&both);
+            let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
             let design = resolve(&program);
             clean(&design);
             for index in 0..2 {

@@ -233,8 +233,12 @@
 //!
 //! The programs with a parameterless array method written on an array
 //! variable whose element type has members (IEEE 1800 A.8.2, §7.12) have
-//! Verilator 5.054 for their one reference where the element is a class,
-//! Icarus Verilog 13.0 reading no class. Verilator reads the method as the
+//! Verilator 5.054 for their one automated reference where the element is
+//! a class: Icarus Verilog 13.0 reads no queue and no dynamic array of a
+//! class, no associative array whose index type is written as a type, and
+//! on a fixed array reads `reverse` as a task of the element class, so
+//! `docs/name-resolution-coverage.md` records those verdicts from manual
+//! probes and no test compares them. Verilator reads the method as the
 //! array's on a queue, a dynamic array, an associative array and a fixed
 //! array of classes, through a typedef of the array, and before a member of
 //! an element named like the method, and refuses a name that is neither;
@@ -8517,7 +8521,10 @@ fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) 
 
 /// A parameterless array method written on an array variable of classes
 /// with or without parentheses (IEEE 1800 A.8.2) has Verilator 5.054 for
-/// its one reference, Icarus Verilog 13.0 reading no class. Verilator
+/// its one automated reference; the Icarus Verilog 13.0 verdicts on these
+/// shapes (a queue, a dynamic array or an associative array of classes
+/// refused, a fixed array reading `reverse` as a task of the element class)
+/// are manual probes in `docs/name-resolution-coverage.md`. Verilator
 /// reads the method as the array's on a queue, a dynamic array, an
 /// associative array and a fixed array, through a typedef of the array and
 /// before a member of an element named like the method; it reads a member
@@ -8561,7 +8568,7 @@ fn array_methods_of_class_arrays_agree_with_verilator() {
                 "fixed_array_of_classes",
                 concat!(
                     "class C; int x; endclass\n",
-                    "module top; C f[2]; initial $display(f.reverse, f.reverse()); endmodule\n",
+                    "module top; C f[2]; initial begin f.reverse; f.reverse(); end endmodule\n",
                 ),
                 &[],
                 &[],
@@ -8571,7 +8578,7 @@ fn array_methods_of_class_arrays_agree_with_verilator() {
                 concat!(
                     "class C; int x; endclass\n",
                     "typedef C Q[$]; typedef C A[2];\n",
-                    "module top; Q q; A a; initial $display(q.size, q.size(), a.reverse, a.reverse()); endmodule\n",
+                    "module top; Q q; A a; initial begin $display(q.size, q.size()); a.reverse; a.reverse(); end endmodule\n",
                 ),
                 &[],
                 &[],
@@ -8686,7 +8693,7 @@ fn array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees() {
             name: "fixed_array_of_packed_structs",
             program: concat!(
                 "typedef struct packed { int x; } S;\n",
-                "module top; S f[2]; initial $display(f.sum, f.sum(), f.reverse, f.reverse()); endmodule\n",
+                "module top; S f[2]; initial begin $display(f.sum, f.sum()); f.reverse; f.reverse(); end endmodule\n",
             ),
             verilator: "",
             iverilog: not_a_member,

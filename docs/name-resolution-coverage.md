@@ -138,9 +138,10 @@ struct.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
-| `C q[$]; q.size` and `q.size()`, `C` a class | Accept | Reads no class | Accept |
-| `C d[]; d.size`, `C a[int]; a.num` and `C f[2]; f.reverse`, each with and without parentheses | Accept | Reads no class | Accept |
-| `Item q[$]; q.size`, `Item` declaring `local int size` | Accept | Reads no class | Accept; `q[0].size` is reported as `local` (§8.18), as Verilator reports it |
+| `C q[$]; q.size` and `q.size()`, `C` a class | Accept | Reject, `Queue of type ... is not yet supported` | Accept |
+| `C d[]; d.size`, `C a[int]; a.num`, each with and without parentheses | Accept | Reject, `Dynamic array of type ... is not yet supported`; `Type names are not valid expressions here` for the associative array | Accept |
+| `C f[2]; f.reverse;` and `f.reverse();`, as statements (§7.12.2: the method returns `void`) | Accept | Reject, `Can't find task reverse in class C`: it reads the method as the element class's | Accept |
+| `Item q[$]; q.size`, `Item` declaring `local int size` | Accept | Reject, `Queue of type ... is not yet supported` | Accept; `q[0].size` is reported as `local` (§8.18), as Verilator reports it |
 | `S q[$]; q.size` and `S d[]; d.size`, `S` a packed struct | Accept | Reject, `Queue of type ... is not yet supported` and `Dynamic array of type ... is not yet supported` | Accept |
 | `S a[int]; a.num` | Accept | Reject, `Type names are not valid expressions here`: it reads no associative array whose index type is written as a type | Accept |
 | `S f[2]; f.sum` and `f.reverse`, each with and without parentheses | Accept | Reject, `Member sum is not a member of struct type` | Accept |
