@@ -510,7 +510,13 @@ impl Evaluator<'_> {
             .descendants()
             .any(|node| node.kind() == SyntaxKind::FOREACH_STMT)
         {
-            self.check_body_types(function, FrameMode::CheckForeach)
+            // The header pass reads declarations that execution may skip, so it
+            // spends a budget of its own and leaves the execution count as it
+            // was: a call that finished within `max_steps` still does.
+            let executed = self.spendings.steps.replace(0);
+            let parameters = self.check_body_types(function, FrameMode::CheckForeach);
+            self.spendings.steps.set(executed);
+            parameters
         } else {
             Ok(ResolvedParameters::new())
         };

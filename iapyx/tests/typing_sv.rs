@@ -16773,6 +16773,85 @@ fn foreach_header_check_reuses_local_parameters_within_the_statement_budget() {
     }
 }
 
+#[test]
+fn foreach_header_check_keeps_the_execution_statement_budget() {
+    // The header pass reads declarations the call may never execute. It
+    // shall not charge the budget that execution alone met before.
+    const HELPER: &str = "function automatic int size_of_row();
+             int v = 0;
+             repeat (10) v++;
+             return v;
+         endfunction";
+    for (name, body, max_steps) in [
+        (
+            "array dimension called directly",
+            "int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "block-local array dimension",
+            "begin int row[size_of_row()]; int count = 0; foreach (row[i]) count++; return count; end",
+            45,
+        ),
+        (
+            "typedef dimension",
+            "typedef int row_t[size_of_row()]; row_t row; int count = 0; \
+             foreach (row[i]) count++; return count;",
+            44,
+        ),
+        (
+            "untaken local parameter",
+            "int row[10]; int count = 0; if (0) begin localparam int N = size_of_row(); end \
+             foreach (row[i]) count++; return count;",
+            23,
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{HELPER} function automatic int f(); {body} endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{name} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{name}: {:?}", diagnostics.all());
+    }
+
+    // Input port and return widths are typed by the header pass as well.
+    let scope = scope_of_sv(&format!(
+        "{HELPER} function automatic int f(input bit [size_of_row()-1:0] w);
+             int row[10]; int count = 0; foreach (row[i]) count++; return count;
+         endfunction"
+    ));
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_steps: 44,
+            ..Options::default()
+        },
+    );
+    let value = evaluator.evaluate(&expr_sv("f(0)"), None);
+    assert_eq!(
+        value.and_then(|value| value.to_i128()),
+        Some(10),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
 /// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
 /// write at the index just past a queue's last element appends, and one past
