@@ -511,6 +511,12 @@ impl Evaluator<'_> {
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(value) = self
+            .standalone_operands
+            .and_then(|scope| scope.read_leaf(node, want))
+        {
+            return value;
+        }
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx, want),
             Some(ExprKind::Path(path)) if path.is_system() => {
@@ -861,10 +867,40 @@ impl Evaluator<'_> {
 
     fn number(&mut self, number: &ast::Number, ctx: Context, want: bool) -> Evaluated {
         let node = number.syntax();
-        if node
+        let unbased = node
             .first_token()
-            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
-        {
+            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED);
+        if let Some(read) = self.literal_reader {
+            let target = if unbased {
+                ctx.width
+                    .map(|width| DataType::vector(width.max(1), Sign::Unsigned))
+            } else {
+                None
+            };
+            return match read(&SyntaxElement::Node(node.clone()), target.as_ref()) {
+                Some(value @ Value::Int(..)) if unbased => Evaluated {
+                    state: OperandState::Literal,
+                    ..Evaluated::new(DataType::logic(), Some(value))
+                },
+                Some(Value::Int(bits, sign)) => {
+                    let width = bits.width();
+                    Evaluated {
+                        state: OperandState::Literal,
+                        ..self.integral(bits, width, sign, ctx)
+                    }
+                }
+                Some(value @ Value::Real(_)) => {
+                    let ty = if number.is_time_literal() {
+                        DataType::realtime()
+                    } else {
+                        DataType::real()
+                    };
+                    Evaluated::new(ty, Some(value))
+                }
+                _ => Self::poison(),
+            };
+        }
+        if unbased {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
@@ -981,6 +1017,16 @@ impl Evaluator<'_> {
     /// and the one NUL character, eight bits of zero, for a literal of zero
     /// characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
+        if let Some(read) = self.literal_reader {
+            return match read(&SyntaxElement::Token(token.clone()), None) {
+                Some(Value::Int(bits, sign)) => {
+                    let width = bits.width();
+                    self.integral(bits, width, sign, ctx)
+                }
+                Some(value @ Value::Str(_)) => Evaluated::new(DataType::String, Some(value)),
+                _ => Self::poison(),
+            };
+        }
         let read = iapyx_syntax::string::unescape(token.text());
         if let Some(report) = self.on_undefined_escape {
             for escape in read.undefined {

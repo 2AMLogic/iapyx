@@ -285,11 +285,30 @@ pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     bool,
 ) -> Evaluated;
 
+/// An operand prepared by a standalone caller. A caller's callback runs
+/// once, but arithmetic around it still takes the width of the enclosing cast.
+pub(crate) struct PreparedOperand<'a> {
+    pub ty: DataType,
+    pub read: Box<dyn FnOnce(Option<u32>) -> Evaluated + 'a>,
+}
+
+pub(crate) trait StandaloneOperands {
+    fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<PreparedOperand<'_>>;
+
+    /// A self-determined leaf encountered inside a construct that typing evaluates.
+    fn read_leaf(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
+}
+
+/// A standalone caller's literal reader, including its scope's time scale.
+pub(crate) type LiteralReader<'a> = &'a dyn Fn(&SyntaxElement, Option<&DataType>) -> Option<Value>;
+
 /// Operations a standalone elaboration scope provides without a function declaration.
 pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
+    /// The caller checked this operand and its children in their original scope.
+    fn checked_operand(&self, range: TextRange) -> bool;
     /// Read a time literal in the caller's scale of time.
     fn time_literal(&self, node: &SyntaxNode) -> Option<f64>;
     /// Validate a callback at the expression site without executing its body.
@@ -323,6 +342,8 @@ pub struct Evaluator<'a> {
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
+    pub(crate) literal_reader: Option<LiteralReader<'a>>,
+    pub(crate) standalone_operands: Option<&'a dyn StandaloneOperands>,
     /// Set only while the body of a constant function is read: it removes
     /// and gives the element of a `pop_front` or `pop_back` of a queue a
     /// variable of the function holds, written as an operand of a larger
@@ -367,6 +388,8 @@ impl<'a> Evaluator<'a> {
             diags,
             lookup_site: None,
             on_undefined_escape: None,
+            literal_reader: None,
+            standalone_operands: None,
             pops: None,
             iterator: None,
             spendings: Rc::new(Spendings::default()),
@@ -555,6 +578,8 @@ impl<'a> Evaluator<'a> {
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
+            literal_reader: None,
+            standalone_operands: None,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
             iterator: None,
@@ -576,11 +601,24 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
+        let literal_reader = self.literal_reader;
+        let standalone_operands = self.standalone_operands;
         let mut inner = self.in_scope(self.constant_scope);
+        inner.literal_reader = literal_reader;
+        inner.standalone_operands = standalone_operands;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner
+    }
+
+    pub(super) fn prepared_operand(
+        &self,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Option<PreparedOperand<'a>> {
+        let operands: &'a dyn StandaloneOperands = self.standalone_operands?;
+        operands.prepare(node, want)
     }
 
     pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {

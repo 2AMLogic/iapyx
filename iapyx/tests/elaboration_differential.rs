@@ -718,7 +718,9 @@ module inner #(parameter V = 0); initial $display("%m V=%0d", V); endmodule
 module top;
   localparam [7:0] A = 8'hAB;
   localparam signed [7:0] S = -8'sd5;
-  localparam W = 4;
+  localparam [255:0] W = 4;
+  function automatic int width_of_nibble(); return 4; endfunction
+  localparam BY_BITS = $bits(4'b0)'(A), BY_FUNCTION = width_of_nibble()'(A);
   localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);
   localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), MINUS = 4'(-3);
   localparam FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx), TEXT = 16'("AB"), TEXT_LOW = 8'("ABC");
@@ -744,6 +746,7 @@ module top;
   end
   initial $display("%m NARROW=%0d SIGNED_NARROW=%0d WIDE=%0d SIGNED_WIDE=%0d", NARROW, SIGNED_NARROW, WIDE, SIGNED_WIDE);
   initial $display("%m BY_NAME=%0d PARENTHESIZED=%0d NESTED=%0d MINUS=%0d", BY_NAME, PARENTHESIZED, NESTED, MINUS);
+  initial $display("%m BY_BITS=%0d BY_FUNCTION=%0d WIDTHS=%0d/%0d/%0d", BY_BITS, BY_FUNCTION, $bits(BY_NAME), $bits(BY_BITS), $bits(BY_FUNCTION));
   initial $display("%m FILLED=%0d ZERO=%0d UNKNOWN=%0d TEXT=%0d TEXT_LOW=%0d", FILLED, ZERO, UNKNOWN, TEXT, TEXT_LOW);
   initial $display("%m CONCAT=%0d SHIFT=%0d ARITHMETIC=%0d", CONCAT, SHIFT, ARITHMETIC);
   initial $display("%m SUM=%0d CARRY=%0d PRODUCT=%0d SIGNED_SUM=%0d SIGNED_DIFFERENCE=%0d", SUM, CARRY, PRODUCT, SIGNED_SUM, SIGNED_DIFFERENCE);
@@ -2514,6 +2517,55 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A signing cast keeps the state its operand contributes to an enclosing
+/// operator (IEEE 1800-2017 §6.24.1, §11.3.4). iapyx retains its computed
+/// state rule for known literals inside operators, matching Verilator 5.054
+/// for this probe. Icarus Verilog 13.0 reads the out-of-range bits as x.
+#[test]
+fn signing_casts_contribute_one_operand_state_in_both_scopes() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "signing-cast-state");
+    let program = r#"module top;
+  localparam bit [7:0] A = 8'h5a;
+  localparam P = !(signed'(A + 8'd0)), U = !(unsigned'(A + 8'd0));
+  localparam Q = {P,P}, V = {U,U};
+  function automatic logic signed_fn();
+    localparam P = !(signed'(A + 8'd0));
+    localparam Q = {P,P};
+    return Q[9];
+  endfunction
+  function automatic logic unsigned_fn();
+    localparam U = !(unsigned'(A + 8'd0));
+    localparam V = {U,U};
+    return V[9];
+  endfunction
+  localparam logic [(Q[9] === 1'b0 ? 2 : 1):0] module_signed = '0;
+  localparam logic [(signed_fn() === 1'b0 ? 2 : 1):0] function_signed = '0;
+  localparam logic [(V[9] === 1'b0 ? 2 : 1):0] module_unsigned = '0;
+  localparam logic [(unsigned_fn() === 1'b0 ? 2 : 1):0] function_unsigned = '0;
+  initial $display("%m %0d %0d %0d %0d", $bits(module_signed), $bits(function_signed),
+                   $bits(module_unsigned), $bits(function_unsigned));
+endmodule"#;
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top 3 3 3 3"]
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        let (printed, expected) = if *simulator == "iverilog" {
+            (run_iverilog(&source, work.path(), 0), "top 2 2 2 2")
+        } else {
+            (run_verilator(&source, work.path(), 0), "top 3 3 3 3")
+        };
+        assert_eq!(
+            lines(&printed.unwrap()),
+            [expected],
+            "{simulator} {version}: signing cast state differs from the recorded reading"
+        );
+    }
+}
+
 /// A size cast of a real rounds the real and gives the low `N` bits of the
 /// integer, extended with ones above bit 127 for a negative value, as below
 /// it (IEEE 1364-2005 §4.8.2; IEEE 1800 §6.24.1). Icarus Verilog 13.0
@@ -3633,11 +3685,64 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
     }
 }
 
+/// Static casts use the target's assignment conversion (IEEE 1800-2017
+/// §6.24.1). A real is neither assignment- nor cast-compatible with string
+/// (§6.16, §6.22.4). Icarus Verilog rejects the cast, while Verilator
+/// interprets the bytes of the binary64 representation as characters.
+#[test]
+fn a_real_to_string_cast_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "real-string-cast");
+    let program = concat!(
+        "module top;\n",
+        "  localparam real R = 2.5;\n",
+        "  localparam string S = string'(R);\n",
+        "  localparam int L = S.len(), B0 = S.getc(0), B1 = S.getc(1), B2 = S.getc(2);\n",
+        "endmodule\n",
+    );
+    let reference_program = program.replace(
+        "endmodule",
+        "  $info(\"L=%0d B0=%0d B1=%0d B2=%0d\", L, B0, B1, B2);\nendmodule",
+    );
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, &reference_program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a real cast to string");
+    };
+    assert!(
+        error.contains("the operand of a cast to `string` shall be an integral value or a string, and this is real"),
+        "{error}"
+    );
+    for (simulator, _, version) in &references {
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (&["-g2012", "-s", "top"], false, "cast"),
+            _ => (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+                true,
+                "L=2 B0=64 B1=4 B2=0",
+            ),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            accepted == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
 /// `$signed` and `$unsigned` take an integral argument (IEEE 1364-2005
 /// §5.5.2; IEEE 1800-2017 §11.7), and a parameter of the `string` type is
 /// none. Icarus Verilog 13.0 refuses the call and Verilator 5.054 reads 0,
 /// which is the disagreement `elaboration-coverage.md` records. Elaboration
-/// refuses it at the argument.
+/// refuses it at the call, as the typing layer's evaluator reads it for it.
 #[test]
 fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it() {
     let references = references();
@@ -3660,7 +3765,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
     };
     assert!(
         error.contains(
-            "top.sv:3:26: error: `$signed` requires an integral argument, and this is a string"
+            "top.sv:3:18: error: `$signed` needs an integral argument, and this is a string"
         ),
         "{error}"
     );
