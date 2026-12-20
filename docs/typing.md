@@ -400,9 +400,10 @@ refer to one of them. A loop variable that hides the name of the receiver
 is an error at that variable. The header's named dimensions and unsupported
 nested forms are checked from the declared array type, including in untaken
 statements and calls.
-Repeated calls in one evaluation reuse the checked headers and local parameters
-of the same function declaration. Constant functions run while checking those
-headers share a second statement budget of the same size as the execution budget.
+Repeated calls in one evaluation reuse the checks for foreach headers and call
+arguments, along with local parameters of the same function declaration.
+Constant functions run during these declaration checks share a second statement
+budget of the same size as the execution budget.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
@@ -419,7 +420,7 @@ gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
 error, and its type is `void`, as the cast `void'(expression)` is.
-A call of a function is a statement of a constant function too, written
+In SystemVerilog a constant function can call a function as a statement, written
 `f(x);`, `void'(f(x));` or `f;` (IEEE 1800-2017 §13.4, A.6.10):
 `Frame::call_statement` runs it as a call read for a value runs and does
 without the value it gives. A function declared `void` is called this way

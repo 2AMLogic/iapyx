@@ -2445,7 +2445,7 @@ errors are checked against the standard by the rule tests in
 
 ### A call as a statement and a pattern as an argument of a call
 
-A call of a function is a statement of a constant function when it is
+In SystemVerilog a constant function can call a function as a statement,
 written `f(x);`, `void'(f(x));` or, for a function that takes no argument
 it does not omit, `f;` (IEEE 1800-2017 §13.4, A.6.10). The function runs as
 a call read for a value runs, and the value it gives is done without; a
@@ -2468,6 +2468,11 @@ function may not make, before.
 | `n('{1, 2, 3})` for `input int a[]` and `q('{1, 2})` for `input int q[$]` | reads the elements, three and two | does not parse it | reads the elements, three and two |
 | a pattern as the default value of an omitted argument, `input int a[2] = '{3, 4}` | `34` | not measured | `34` |
 | a pattern as an argument of a method, `q.push_back('{5, 6})` for `int q[$][2]` | not measured | not measured | the queue holds `{5, 6}` |
+
+In Verilog-2005, `g(x);` is a task enable. When `g` names a function,
+iapyx reports the call at the statement. Icarus Verilog 13.0 also rejects
+this fixture with `-g2005` and accepts it with an ignored-return warning
+under `-g2012`.
 
 The grammar of a subroutine call statement admits a void cast before a
 function call (A.6.10) without asking what the function returns, so this

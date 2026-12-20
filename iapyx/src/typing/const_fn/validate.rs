@@ -170,26 +170,38 @@ pub(super) fn skipped_operand(
 pub(super) fn typed_call_tree(
     node: &SyntaxNode,
     site: &dyn Resolver,
+    active: Option<&str>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
-    for call in std::iter::once(node.clone())
-        .chain(node.descendants())
-        .filter_map(ast::Call::cast)
-    {
-        let Some(callee) = call.callee() else {
-            continue;
+    for node in std::iter::once(node.clone()).chain(node.descendants()) {
+        let (function, args, at) = match node.kind() {
+            CALL => {
+                let call = ast::Call::from_syntax(node);
+                let Some(callee) = call.callee() else {
+                    continue;
+                };
+                let segments: Vec<_> = callee.segments().collect();
+                let names: Vec<_> = segments.iter().map(String::as_str).collect();
+                let Some(function) = site.function(&names) else {
+                    continue;
+                };
+                (
+                    function,
+                    super::Evaluator::arguments(&call),
+                    call.syntax().clone(),
+                )
+            }
+            TASK_ENABLE => {
+                let Some((function, path)) = function_called_by_name(&node, &[], site) else {
+                    continue;
+                };
+                (function, Vec::new(), path)
+            }
+            _ => continue,
         };
-        let segments: Vec<_> = callee.segments().collect();
-        let names: Vec<_> = segments.iter().map(String::as_str).collect();
-        if let Some(function) = site.function(&names) {
-            let args = super::Evaluator::arguments(&call);
-            record_call(
-                function,
-                &args,
-                call.syntax(),
-                Access::Names,
-                Some(&mut calls),
-            )?;
+        // The executing function has already checked its own body.
+        if active.is_none() || function.name() != active {
+            record_call(function, &args, &at, Access::Names, Some(&mut calls))?;
         }
     }
     referenced_bodies(calls, site, None)
@@ -712,6 +724,9 @@ fn function_called_by_name(
     locals: &[(String, Local)],
     scope: &dyn Resolver,
 ) -> Option<(ast::FunctionDecl, SyntaxNode)> {
+    if !node.language().is_systemverilog() {
+        return None;
+    }
     let path = node.child_node(PATH_EXPR)?;
     let name = path.child_text(PATH_NAME)?;
     if path.child_nodes(PATH_NAME).nth(1).is_some() || path.child_node(SELECT).is_some() {

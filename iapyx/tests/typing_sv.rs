@@ -13114,6 +13114,108 @@ fn a_call_of_a_function_is_a_statement_of_a_constant_function() {
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
 }
 
+#[test]
+fn function_call_statements_require_systemverilog() {
+    let source = "module m;
+        function integer g(input integer x); g = x + 1; endfunction
+        function integer f(input integer x); begin g(x); f = x; end endfunction
+        localparam integer R = f(7); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parse = language.parse(source);
+        assert!(parse.is_ok(), "{}", parse.render("m.v"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let result = scope.get("R").and_then(Binding::value);
+        if language.is_systemverilog() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(result.and_then(Value::to_i128), Some(7));
+        } else {
+            assert!(result.is_none());
+            let [error] = diagnostics.errors() else {
+                panic!("{diagnostics:?}");
+            };
+            assert!(error
+                .message
+                .contains("a call of `g` in a constant function"));
+            assert_eq!(
+                &source[error.range.start.as_usize()..error.range.end.as_usize()],
+                "g(x);"
+            );
+        }
+    }
+}
+
+fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {diagnostics:?}");
+    };
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
+    );
+    assert!(error.message.contains(message), "{source}: {error:?}");
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        at
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+}
+
+#[test]
+fn untaken_call_statements_check_the_callee_body_without_running_it() {
+    for call in ["sink;", "sink();"] {
+        let source = format!(
+            "module m;
+            function automatic int sink(); return absent; endfunction
+            function automatic int f(input int c); if (c) {call} return 7; endfunction
+            localparam int R = f(0); endmodule"
+        );
+        assert_call_diagnostic(&source, "absent", "`absent` is not a name this scope knows");
+        let scope = scope_of_sv(&format!(
+            "function automatic int sink(); return sink(); endfunction
+             function automatic int f(input int c); if (c) {call} return 7; endfunction
+             localparam int R = f(0);"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(7));
+    }
+}
+
+#[test]
+fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
+    for (decl, stmt) in [
+        ("int", "void'(sink('{1}));"),
+        ("int", "if (sink('{1}) + 1) return 8;"),
+        ("localparam int", "if (0) sink('{1});"),
+        ("localparam int", "repeat (0) void'(sink('{1}));"),
+        (
+            "localparam int",
+            "if (0) begin int local_value; return local_value + sink('{1}); end",
+        ),
+    ] {
+        let source = format!(
+            "module m;
+            function automatic int sink(input int a[2]); return a[0]; endfunction
+            function automatic int f(); {stmt} return 7; endfunction
+            {decl} R = f(); endmodule"
+        );
+        assert_call_diagnostic(
+            &source,
+            "'{1}",
+            "the assignment pattern has 1 value, and `int $ [0:1]` has 2 elements",
+        );
+    }
+}
+
 /// What a call of a function as a statement of a constant function reports,
 /// and where (IEEE 1800-2017 §13.4, A.6.10): a task and a system task are
 /// not called from a constant function, the arguments are checked as those
