@@ -1137,6 +1137,18 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
 }
 
 #[test]
+fn decimal_probes_preserve_the_packed_bytes_of_string_literals() {
+    let program = r#"module top;
+        localparam A = "A\000B";
+        initial $display("%m literal=%0d parens=%0d parameter=%0d", "A\000B", ("A\000B"), A);
+    endmodule"#;
+    assert_eq!(
+        block_probe(program).unwrap(),
+        ["top literal=4259906 parens=4259906 parameter=4259906"]
+    );
+}
+
+#[test]
 fn display_probes_report_undefined_escapes_in_formats_and_arguments() {
     for arguments in [r#""%m\q""#, r#""%m %0d", "\q""#, r#""%m %0d", ("\q")"#] {
         let program = format!("module top; initial $display({arguments}); endmodule");

@@ -456,12 +456,11 @@ impl Probe<'_> {
         read.bytes
     }
 
-    /// The value of an argument: a string literal is the string it writes,
-    /// read by the typing layer's evaluator; any other expression is a
-    /// constant expression.
+    /// A `%0d` argument has its own type, so a string literal supplies the
+    /// packed value of its bytes (IEEE 1800-2017 §5.9).
     fn value(&mut self, call: &SyntaxNode, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return self.evaluate_literal(call, Some(token), Some(&DataType::String));
+            return self.evaluate_literal(call, Some(token), None);
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);
