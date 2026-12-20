@@ -4360,6 +4360,7 @@ fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
         ("$unsigned(A + 8'd0)", "[9]", "x"),
         ("A ? B : A", "[9]", "0"),
         ("Y ? A : (A / 8'd0)", "[9]", "0"),
+        ("Y ? A + 8'd0 : B", "[9]", "0"),
         ("A == B", "[2]", "0"),
         ("$bits(X)", "[40]", "0"),
         ("8'h5A", "[9]", "x"),
@@ -5555,9 +5556,12 @@ fn a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand() {
             "module top; real r; localparam int B = $bits(r); endmodule\n",
             "top.sv:1:46: `$bits` requires a fixed-size bit-stream type at elaboration",
         ),
+        // In a range bound the subtraction is the typing evaluator's read,
+        // so the query inside it is too, and takes that layer's words.
         (
             "module top; real r; wire [$bits(r)-1:0] w; endmodule\n",
-            "top.sv:1:33: `$bits` requires a fixed-size bit-stream type at elaboration",
+            "top.sv:1:33: `$bits` requires a fixed-size bit-stream type at elaboration, and this is \
+             a real",
         ),
         (
             "module top; shortreal r; localparam int B = $bits(r); endmodule\n",
@@ -13007,32 +13011,86 @@ fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
     }
 }
 
-/// An integral value becomes a real by its bits, an `x` or a `z` bit of it
-/// reading 0 and the others kept, wherever a constant expression makes it
-/// one: in a real operator, in a real conditional, and as the argument of
-/// a system function. Icarus Verilog 13.0 and Verilator 5.054 read it so.
-#[test]
-fn an_integral_value_becomes_a_real_by_its_known_bits() {
-    let found = systemverilog(concat!(
-        "module top;\n",
-        "  localparam [7:0] U = 8'hx1, V = 8'hx;\n",
-        "  localparam real A = 8'hx1 + 0.5, B = 1.5 * U, C = U / 2.0, D = V - 0.25;\n",
-        "  localparam real E = 1 ? U : 2.0, F = 0 ? 2.0 : U, G = 8'h1x < 2.0;\n",
-        "endmodule\n",
-    ));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, expected) in [
-        ("A", 1.5),
-        ("B", 1.5),
-        ("C", 0.5),
-        ("D", -0.25),
-        ("E", 1.0),
-        ("F", 1.0),
-        ("G", 0.0),
-    ] {
-        let value = real_parameter(&found, name);
-        assert_eq!(value, expected, "top.{name}");
-    }
+/// An unsigned vector of `width` bits, as the typing layer holds it.
+fn unsigned(width: u32, value: u128) -> iapyx::typing::Value {
+    iapyx::typing::Value::Int(Vec4::from_u128(width, value), iapyx::typing::Sign::Unsigned)
+}
+
+/// A real, as the typing layer holds it.
+fn real_value(value: f64) -> iapyx::typing::Value {
+    iapyx::typing::Value::Real(value)
+}
+
+/// An operator row of the two evaluators, with the value the typing
+/// evaluator reads and elaboration reads through it (#517): the rows the
+/// measurement of #511 found differing, and the rows #513, #524, #553 and
+/// #518 settled. `!` reads the truth of a real, a NaN included (IEEE
+/// 1364-2005 Table 5-22; IEEE 1800-2017 §11.4.9, Table 11-21); a string
+/// literal is the packed constant of its characters (§5.9), and `!` of a
+/// nonempty string parameter is 0 (§11.4.9, Table 11-21); an integral
+/// operand with an unknown bit reads as a real by its known bits, an `x` or
+/// a `z` reading 0 (IEEE 1364-2005 §4.8.2), in a real operator and in a real
+/// conditional, where only the arm a known condition selects is evaluated
+/// (IEEE 1800-2017 §11.4.11); a NaN compares as IEEE 754 reads it; and an
+/// unsized decimal is 32 signed bits (IEEE 1364-2005 Table 5-22), so the
+/// product of two beyond 32 bits is 0 in 32 signed bits. An unknown bit
+/// propagates through an operator, as `7 / 0` gives `x` and `8'hzz` keeps
+/// its `z` bits.
+fn operator_rows() -> Vec<(&'static str, iapyx::typing::Value)> {
+    vec![
+        ("!R", unsigned(1, 0)),
+        ("!NAN", unsigned(1, 0)),
+        ("!INF", unsigned(1, 0)),
+        ("!(R - R)", unsigned(1, 1)),
+        ("-R", real_value(-2.5)),
+        ("!S", unsigned(1, 0)),
+        ("-\"abc\"", unsigned(24, 0x9e9d9d)),
+        ("!\"abc\"", unsigned(1, 0)),
+        // With an unsized decimal the sum is 32 bits wide (IEEE 1364-2005
+        // Table 5-22).
+        ("\"a\" + 1", unsigned(32, 98)),
+        ("-8'h61", unsigned(8, 0x9f)),
+        ("~\"a\"", unsigned(8, 0x9e)),
+        ("\"a\" * 2", unsigned(32, 0xc2)),
+        ("!\"\"", unsigned(1, 1)),
+        (
+            "\"a\" ? 1 : 2",
+            iapyx::typing::Value::Int(Vec4::from_u128(32, 1), iapyx::typing::Sign::Signed),
+        ),
+        ("8'hx1 + 0.5", real_value(1.5)),
+        ("1.5 * 8'hx1", real_value(1.5)),
+        ("8'hx1 / 2.0", real_value(0.5)),
+        ("8'hx - 0.25", real_value(-0.25)),
+        ("1 ? 8'hx1 : 2.0", real_value(1.0)),
+        ("0 ? 2.0 : 8'hx1", real_value(1.0)),
+        ("8'h1x < 2.0", unsigned(1, 0)),
+        ("X + 0.0", real_value(2.0)),
+        ("NAN == NAN", unsigned(1, 0)),
+        ("NAN != NAN", unsigned(1, 1)),
+        ("NAN < 1.0", unsigned(1, 0)),
+        ("NAN > 1.0", unsigned(1, 0)),
+        (
+            "4294967296 * 4294967296",
+            iapyx::typing::Value::Int(Vec4::from_u128(32, 0), iapyx::typing::Sign::Signed),
+        ),
+        (
+            "8'hx + 1",
+            iapyx::typing::Value::Int(Vec4::filled(32, Bit::X), iapyx::typing::Sign::Unsigned),
+        ),
+        (
+            "7 / 0",
+            iapyx::typing::Value::Int(Vec4::filled(32, Bit::X), iapyx::typing::Sign::Signed),
+        ),
+        (
+            "8'hzz",
+            iapyx::typing::Value::Int(Vec4::filled(8, Bit::Z), iapyx::typing::Sign::Unsigned),
+        ),
+        ("1'b1 ? 4'h5 : 4'hx", unsigned(4, 5)),
+        (
+            "1'bx ? 4'h5 : 4'hA",
+            iapyx::typing::Value::Int(Vec4::filled(4, Bit::X), iapyx::typing::Sign::Unsigned),
+        ),
+    ]
 }
 
 /// The real a parameter holds, for a test of the functions that give one.
@@ -14730,54 +14788,45 @@ fn array_queries_of_empty_strings_use_the_packed_string_width() {
 
 /// A relational comparison of two strings is a form both references read,
 /// and read differently: Icarus Verilog 13.0 compares the characters as
-/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives. The
-/// elaborator's own evaluator has yet to read it: a parameter initializer
-/// that writes it is reported as not elaborated yet, and not as an error of
-/// the design. In a constant function, which the typing evaluator runs, it
-/// is read as §6.16 gives it.
+/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives, Table
+/// 6-9 permitting two strings or a string and a string literal. The
+/// standard decides, and the operator is the typing evaluator's reading
+/// wherever elaboration reads a constant (#517): a parameter initializer
+/// and a constant function give one value, and a prefix is less.
 #[test]
-fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_function() {
-    for (source, text, message) in [
-        (
-            "module top;\n  localparam string S = \"ab\";\n  localparam T = S < \"b\";\nendmodule",
-            "S < \"b\"",
-            "an incomplete binary expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
-        (
-            "module top;\n  localparam string S = \"ab\";\n  localparam string U = \"ho\";\n  localparam T = S < U;\nendmodule",
-            "S < U",
-            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
-        ),
-    ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render())
-        };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
-        assert_eq!(
-            diagnostic.section,
-            Some(Section::Typing),
-            "{}",
-            found.render()
-        );
-        assert_eq!(diagnostic.message, message, "{}", found.render());
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some(text),
-            "{}",
-            found.render()
-        );
-    }
-
-    // In a constant function the comparison is read in the order of the
-    // strings: a prefix is less.
+fn a_relation_of_two_strings_is_read_in_an_initializer_and_in_a_constant_function() {
     let found = systemverilog(
-        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
+        "module top;\n  localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
-    assert_eq!(top_parameter(&found, "N"), Some(Const::int(1, 32, true)));
+    // The comparison gives one bit; a function of `int` widens it.
+    for name in ["T", "V"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 1, false)),
+            "{name}"
+        );
+    }
+    for name in ["N", "K"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(1, 32, true)),
+            "{name}"
+        );
+    }
     assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
-    assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
+    // The typing layer reads each the same way.
+    let scope = typing::scope_of_sv(
+        "localparam string S = \"ab\", U = \"ho\";\n  localparam T = S < \"b\", V = S < U;\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\n",
+    );
+    for name in ["T", "V", "N", "K"] {
+        assert_eq!(
+            typing::eval_sv(&scope, name).to_i128(),
+            Some(1),
+            "{name} in the typing layer"
+        );
+    }
+    assert_eq!(typing::eval_sv(&scope, "M").to_i128(), Some(0));
 }
 
 #[test]
@@ -16138,7 +16187,9 @@ fn a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select() {
 }
 
 /// A data type a range reads and this stage does not is reported as a
-/// constant expression it cannot read, and the report ends there.
+/// constant expression it cannot read, and the report ends there. The query
+/// stands in a subtraction, which the typing evaluator reads whole, so the
+/// query is its reading and takes its words (IEEE 1800-2017 §20.6.2).
 #[test]
 fn an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into() {
     let found = systemverilog(concat!(
@@ -16148,10 +16199,10 @@ fn an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into() {
         "  end\n",
         "endmodule\n",
     ));
-    let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 1, "{}", found.render());
-    assert!(
-        errors[0].starts_with("top.sv:3:16: a type parameter whose data type is a struct"),
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:16: `$bits` requires a fixed-size bit-stream type at elaboration, and this is \
+          a chandle"],
         "{}",
         found.render()
     );
@@ -18072,7 +18123,7 @@ const EVALUATOR_PROBE_DECLARATIONS: &str = "parameter P = 8; localparam [7:0] V 
  localparam real R = 2.5; localparam string S = \"abc\"; localparam int A[4] = '{1, 2, 3, 4}; \
  parameter type T = logic [3:0]; wire [7:0] w; localparam bit [3:0] B = 4'b1010; \
  localparam X = 4'bx010; localparam signed [7:0] N = -8'sd3; \
- localparam real NAN = $sqrt(-1.0);";
+ localparam real NAN = $sqrt(-1.0); localparam real INF = 1e308 * 10.0;";
 
 /// The constant functions a probe may call, declared in the module only
 /// when the probe calls them: a function no constant expression calls is
@@ -18321,10 +18372,11 @@ fn read_on_its_own(
 
 /// The same `expression`, returned by a constant function, gives the value
 /// the parameter does (IEEE 1800-2017 §13.4.3): the typing layer's evaluator
-/// reads the select over the elaboration scope for the parameter and runs
-/// the function with it, and the typing layer's own scope reads both the
-/// same. The function returns its value in the 32 bits of its type, the
-/// parameter's value extended as the parameter's own type extends it.
+/// reads the expression over the elaboration scope for the parameter and
+/// runs the function with it, and the typing layer's own scope reads both
+/// the same. The function returns the value in as many bits as the
+/// parameter's value has, so that an operator's operands keep the width they
+/// have on their own (IEEE 1800-2017 §11.8.2), and a real as it is.
 fn a_constant_function_gives_the_parameter_s_value(
     family: &str,
     declarations: &str,
@@ -18333,9 +18385,21 @@ fn a_constant_function_gives_the_parameter_s_value(
 ) {
     use iapyx::typing::{Binding, Value};
 
+    let (returns, extended) = match parameter {
+        Value::Int(value, _) => (
+            format!("[{}:0]", value.width() - 1),
+            Const::Int {
+                value: value.clone(),
+                signed: false,
+            },
+        ),
+        Value::Real(real) => ("real".to_owned(), Const::Real(*real)),
+        _ => panic!("{family}: `{expression}` is neither an integral nor a real value"),
+    };
     let body = format!(
-        "{declarations}\nfunction automatic [31:0] pick(); pick = {expression}; endfunction\n\
-         localparam PROBE = {expression};\nlocalparam VIA = pick();"
+        "{declarations}{}\nfunction automatic {returns} pick(); pick = {expression}; endfunction\n\
+         localparam PROBE = {expression};\nlocalparam VIA = pick();",
+        called_functions(expression)
     );
     let found = systemverilog(&format!("module top;\n  {body}\nendmodule\n"));
     assert!(
@@ -18343,13 +18407,6 @@ fn a_constant_function_gives_the_parameter_s_value(
         "{family}: `{expression}` in a constant function: {}",
         found.render()
     );
-    let Value::Int(value, sign) = parameter else {
-        panic!("{family}: `{expression}` is not an integral value")
-    };
-    let extended = Const::Int {
-        value: value.resized(32, *sign),
-        signed: false,
-    };
     let via = top_parameter(&found, "VIA").unwrap_or_else(|| {
         panic!("{family}: `{expression}` gave no value through a constant function")
     });
@@ -18444,7 +18501,13 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
             ],
         ),
         ("string index", &["S[1]", "S['1]", "S[-1]", "S[X]"]),
-        ("unary operators", &["-P", "^X", "~-N", "&B", "!X", "!B"]),
+        (
+            "unary operators",
+            &[
+                "-P", "^X", "~-N", "&B", "!X", "!B", "+V", "|V", "~&X", "~|X", "~^X", "^~B", "-N",
+                "!V", "~-V",
+            ],
+        ),
         (
             "binary operators",
             &[
@@ -18457,6 +18520,42 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "X <-> X",
                 "P % 0",
                 "2 ** 128",
+                "V >> 1",
+                "N >> 1",
+                "8'sd100 << 1",
+                "8'sd100 <<< 1",
+                "8'sd100 >>> 1",
+                "V * 2",
+                "V / 3",
+                "V & N",
+                "V | N",
+                "V ^ N",
+                "V ~^ N",
+                "V == N",
+                "V != N",
+                "V === 8'ha5",
+                "V !== 8'ha5",
+                "V <= N",
+                "V > N",
+                "V < N",
+                "V >= N",
+                "V && P",
+                "V || P",
+                "P -> V",
+                "P <-> V",
+                "S.len() + P",
+                "f(P) + N",
+                "rfun(1.0) + R",
+                "R * R",
+                "R / R",
+                "R - 2.5",
+                "R < 3.0",
+                "R == 2.5",
+                "R != 2.5",
+                "R >= 2.5",
+                "R <= 2.5",
+                "R > 2.5",
+                "R == 2.5 && 1",
             ],
         ),
         (
@@ -18563,7 +18662,7 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 expression,
             );
             read_on_its_own(family, &scope, expression, &value);
-            if *family == "selects" {
+            if matches!(*family, "selects" | "unary operators" | "binary operators") {
                 a_constant_function_gives_the_parameter_s_value(
                     family,
                     EVALUATOR_PROBE_DECLARATIONS,
@@ -18572,6 +18671,145 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 );
             }
         }
+    }
+
+    // A unary and a binary operator are the typing evaluator's reading
+    // wherever elaboration reads a constant (#517), with the operands and
+    // the width the context gives them. Each row the measurement of #511
+    // found the two evaluators reading differently gives the standard's
+    // value, in a parameter initializer and in a constant function alike:
+    // `!` of a real is 0 and of a zero real 1, a NaN and an infinity
+    // included (IEEE 1364-2005 Table 5-22; IEEE 1800-2017 §11.4.9, Table
+    // 11-21); a string literal is the packed constant of its characters
+    // (§5.9); and `!` of a nonempty string parameter is 0 (§11.4.9, Table
+    // 11-21). The rows #524, #553 and #513 settled stay: an integral operand
+    // with an unknown bit reads as a real by its known bits (IEEE 1364-2005
+    // §4.8.2), a NaN compares as IEEE 754 reads it, and an unsized decimal
+    // is 32 signed bits (IEEE 1364-2005 Table 5-22).
+    for (expression, expected) in operator_rows() {
+        let (value, _) = one_parameter(
+            "operators",
+            EVALUATOR_PROBE_DECLARATIONS,
+            "localparam",
+            expression,
+        );
+        assert_eq!(value, expected, "`{expression}` as a parameter");
+        a_constant_function_gives_the_parameter_s_value(
+            "operators",
+            EVALUATOR_PROBE_DECLARATIONS,
+            expression,
+            &expected,
+        );
+    }
+
+    // The width and the signedness of the parameter's declaration are the
+    // context of the operator's operands: the operands are taken to that
+    // width before the operator runs, and an unbased literal fills it (IEEE
+    // 1800-2017 §11.8.2, §11.6.2, Table 11-21; §5.7.1). Elaboration reads the
+    // initializer in that width through the typing evaluator, and the typing
+    // layer converts its own value to the declaration.
+    for (declared, expression, expected) in [
+        ("localparam [15:0]", "V + V", Const::int(0x14a, 16, false)),
+        (
+            "localparam [8:0]",
+            "8'd255 + 8'd1",
+            Const::int(256, 9, false),
+        ),
+        ("localparam [15:0]", "N + N", Const::int(0xfffa, 16, false)),
+        (
+            "localparam signed [15:0]",
+            "N + N",
+            Const::int(0xfffa, 16, true),
+        ),
+        ("localparam [15:0]", "~V", Const::int(0xff5a, 16, false)),
+        ("localparam [15:0]", "V - '1", Const::int(0xa6, 16, false)),
+        ("localparam [15:0]", "'1 + V", Const::int(0xa4, 16, false)),
+        ("localparam [15:0]", "V << 8", Const::int(0xa500, 16, false)),
+        // Signed operands extend by their sign: `8'sh9c` is -100.
+        (
+            "localparam [15:0]",
+            "8'sh9c + 8'sh9c",
+            Const::int(0xff38, 16, false),
+        ),
+        (
+            "localparam [15:0]",
+            "8'sd100 + 8'sd100",
+            Const::int(0xc8, 16, false),
+        ),
+        ("localparam [3:0]", "V + V", Const::int(0xa, 4, false)),
+        (
+            "localparam [15:0]",
+            "P ? V : 8'h0f",
+            Const::int(0xa5, 16, false),
+        ),
+    ] {
+        let (value, _) = one_parameter(
+            "context",
+            EVALUATOR_PROBE_DECLARATIONS,
+            declared,
+            expression,
+        );
+        assert_eq!(
+            typed_constant(&expected),
+            value,
+            "`{declared} PROBE = {expression}`"
+        );
+    }
+
+    // A parameter with no written type takes the state of its type from the
+    // operator (IEEE 1800-2017 §6.11.2, §6.20.2): two-state when the
+    // operands give a two-state type to the operator, as a known number
+    // literal does inside one and not as the operand of a signing cast,
+    // which reads the state a concatenation would (§5.7, §11.4.12, §11.3.4),
+    // and four-state for an operand of a four-state type. Both layers give
+    // the parameter the same element.
+    for (expression, bit) in [
+        ("B + B", true),
+        ("B & B", true),
+        ("~B", true),
+        ("&B", true),
+        ("B == 8'd0", true),
+        ("B + 8'd0", false),
+        ("$signed(B + 8'd0)", false),
+        ("{B + 8'd0, B}", true),
+        ("V + 8'd0", false),
+        ("B + V", false),
+        ("B / 0", false),
+        ("B + B[1]", true),
+    ] {
+        let (value, scope) = one_parameter(
+            "state",
+            EVALUATOR_PROBE_DECLARATIONS,
+            "localparam",
+            expression,
+        );
+        let Value::Int(bits, _) = &value else {
+            panic!("`{expression}` is not an integral value")
+        };
+        assert_eq!(
+            bits.is_two_state(),
+            !expression.contains("/ 0"),
+            "`{expression}`"
+        );
+        let Binding::Value { ty, .. } = scope.get("PROBE").unwrap() else {
+            panic!("`{expression}` names nothing in the typing layer")
+        };
+        assert_eq!(ty.is_two_state(), bit, "`{expression}` in the typing layer");
+        let found = systemverilog(&format!(
+            "module top;\n  {EVALUATOR_PROBE_DECLARATIONS}  localparam PROBE = {expression};\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "`{expression}`: {}",
+            found.render()
+        );
+        let probe = found.design.object(object(&found, "top.PROBE"));
+        let element = found.design.r#type(probe.ty).element;
+        assert_eq!(
+            !element.is_four_state(),
+            bit,
+            "`{expression}` elaborated: {element:?}"
+        );
     }
 
     for (index, byte) in STRING_INDEXES {
@@ -18729,6 +18967,74 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "`{expression}` {place}, typed"
             );
         }
+    }
+}
+
+/// The step of a loop generate construct is a compound assignment, and its
+/// operation is the typing evaluator's reading of the operator over the loop
+/// index and the step value (IEEE 1800-2017 §27.4, §10.7), as the operator
+/// reads the operands: each in its own type, an arithmetic, a bitwise or a
+/// shift operator. A plain assignment reads its value as a constant
+/// expression, `i++` and `i--` step by one, and a step that gives no integer
+/// is reported at the step.
+#[test]
+fn generate_loop_steps_read_their_compound_assignment_through_the_typing_layer() {
+    for (header, iterations) in [
+        ("i = 0; i < 10; i += 2", vec![0, 2, 4, 6, 8]),
+        ("i = 0; i < 4; i++", vec![0, 1, 2, 3]),
+        ("i = 4; i > 0; i--", vec![4, 3, 2, 1]),
+        ("i = 0; i < 10; i = i + 3", vec![0, 3, 6, 9]),
+        (
+            "i = 100; i > 0; i -= 7",
+            vec![100, 93, 86, 79, 72, 65, 58, 51, 44, 37, 30, 23, 16, 9, 2],
+        ),
+        ("i = 1; i < 10; i *= 2", vec![1, 2, 4, 8]),
+        ("i = 64; i > 0; i /= 3", vec![64, 21, 7, 2]),
+        ("i = 100; i > 20; i %= 30", vec![100]),
+        ("i = 1; i < 10; i <<= 2", vec![1, 4]),
+        ("i = 64; i > 0; i >>= 2", vec![64, 16, 4, 1]),
+        ("i = -64; i < -1; i >>>= 2", vec![-64, -16, -4]),
+        ("i = 6; i <= 6; i |= 1", vec![6]),
+        ("i = 7; i > 3; i &= 3", vec![7]),
+        ("i = 5; i != 0; i &= i - 1", vec![5, 4]),
+        ("i = 1; i < 5; i ^= 6", vec![1]),
+        ("i = 0; i < 6; i += 8'd3 & 3", vec![0, 3]),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  for (genvar {header}) begin : g\n    wire w;\n  end\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{header}: {}", found.render());
+        for iteration in -1..12 {
+            let path = format!("top.g[{iteration}]");
+            assert_eq!(
+                found.design.find(&path).is_some(),
+                iterations.contains(&iteration),
+                "{header}: {path}"
+            );
+        }
+    }
+    // A step that gives no integer is reported at the step, after the first
+    // iteration, and the loop generates no second one.
+    for (step, message) in [
+        (
+            "i += 1.5",
+            "the step of the loop generate construct is not a constant integer",
+        ),
+        (
+            "i += S",
+            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not \
+             elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam string S = \"a\";\n  \
+             for (genvar i = 0; i < 4; {step}) begin : g\n    wire w;\n  end\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{step}: {}", found.render());
+        assert!(errors[0].contains(message), "{step}: {errors:?}");
+        assert!(found.design.find("top.g[0]").is_some(), "{step}");
+        assert!(found.design.find("top.g[1]").is_none(), "{step}");
     }
 }
 

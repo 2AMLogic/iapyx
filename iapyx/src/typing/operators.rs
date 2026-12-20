@@ -9,6 +9,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, OperandState, SELF,
 };
@@ -1048,7 +1049,10 @@ impl Evaluator<'_> {
             true_type.sign().unwrap_or_default(),
             false_type.sign().unwrap_or_default(),
         );
-        let vector = result_vector(width, own_sign, [&true_type, &false_type]);
+        // The type is the one a read without a value gives (above): the
+        // wider branch, of a two-state element when the condition and each
+        // branch give a two-state type to the operator they stand in.
+        let vector = type_of_branches(&true_type, &false_type, typed_two_state);
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
@@ -1642,4 +1646,47 @@ pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
         SyntaxKind::ARROW => "->",
         _ => "<->",
     }
+}
+
+/// The operation of the step of a loop generate (IEEE 1800-2017 §27.4),
+/// `i += 1` or `i <<= 2`, over two integral or real values: as
+/// [`Evaluator::arithmetic`] and [`Evaluator::shift`] read the operands of
+/// the operator, each in its own type, with the result in the width of the
+/// wider one and the signedness of both (Table 11-21), converted to no
+/// type. `None` for a value of another kind, and after a diagnostic at
+/// `range`.
+pub(crate) fn compound_step(
+    diags: &mut Diagnostics,
+    kind: SyntaxKind,
+    lhs: &Value,
+    rhs: &Value,
+    range: TextRange,
+) -> Option<Value> {
+    let scope = crate::typing::MapScope::new();
+    let mut evaluator = Evaluator::new(&scope, diags);
+    let scalar = |value: &Value| match value {
+        Value::Int(bits, sign) => Some(DataType::vector(bits.width(), *sign)),
+        Value::Real(_) => Some(DataType::real()),
+        _ => None,
+    };
+    let (Some(first), Some(second)) = (scalar(lhs), scalar(rhs)) else {
+        return evaluator
+            .error(
+                range,
+                format!("`{}` needs integral or real operands", operator_name(kind)),
+            )
+            .value;
+    };
+    let (lhs, rhs) = (
+        Operand::Value(&first, Some(lhs), range),
+        Operand::Value(&second, Some(rhs), range),
+    );
+    match class_of(kind) {
+        Some(Class::Arithmetic | Class::Bitwise) => {
+            evaluator.arithmetic(kind, lhs, rhs, SELF, true)
+        }
+        Some(Class::Shift) => evaluator.shift(kind, lhs, rhs, SELF, true),
+        _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
+    }
+    .value
 }

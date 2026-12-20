@@ -552,6 +552,17 @@ impl Constants for ScopeConstants<'_> {
             .read
     }
 
+    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> TypedExpression {
+        // The plan's reports are dropped here, as its `report_range` drops
+        // them: the caller asks only for a value, as a range bound does.
+        let read =
+            self.typed(|site| super::operator_resolved(self.design, self.scope, node, read, site));
+        TypedExpression {
+            value: read.value,
+            two_state: read.two_state,
+        }
+    }
+
     fn evaluate_literal(
         &mut self,
         node: &SyntaxNode,
@@ -718,6 +729,18 @@ impl Constants for Probe<'_> {
                 .map(|diagnostic| diagnostic.message),
         );
         result.read
+    }
+
+    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> TypedExpression {
+        let result =
+            self.typed(|site| super::operator_resolved(self.design, self.scope, node, read, site));
+        for diagnostic in result.diagnostics {
+            self.errors.push(diagnostic.message);
+        }
+        TypedExpression {
+            value: result.value,
+            two_state: result.two_state,
+        }
     }
 
     fn evaluate_literal(

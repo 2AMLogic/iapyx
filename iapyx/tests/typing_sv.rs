@@ -14357,6 +14357,132 @@ fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     }
 }
 
+/// `!` reads the truth of any operand a condition may read (IEEE 1364-2005
+/// Table 5-22; IEEE 1800-2017 §11.4.9, Table 11-21): of a real it is 0
+/// unless the real is zero, a NaN and an infinity included (#553); of a
+/// string it is 0 unless the string is empty (§6.16, Table 6-9). A string
+/// literal is the packed constant of its characters (§5.9), an integral
+/// operand of `-` and `~`, and beside an unsized decimal a sum is 32 bits
+/// wide (IEEE 1364-2005 Table 5-22). A bitwise or a shift operator needs
+/// integral operands (IEEE 1800-2017 §11.4.5, §11.4.10, Table 11-21), and
+/// `-` and `~` read no string. Elaboration reads the unary and the binary
+/// operators through this evaluator wherever it reads a constant (#517), so
+/// a parameter initializer gives the same values.
+#[test]
+fn logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5, NAN = $sqrt(-1.0), INF = 1e308 * 10.0; \
+         localparam string S = \"abc\", E = \"\";",
+    );
+    for (expression, expected) in [
+        ("!R", "1'b0"),
+        ("!NAN", "1'b0"),
+        ("!INF", "1'b0"),
+        ("!(R - R)", "1'b1"),
+        ("!(R * 0.0)", "1'b1"),
+        ("!S", "1'b0"),
+        ("!E", "1'b1"),
+        ("!\"abc\"", "1'b0"),
+        ("!\"\"", "1'b1"),
+        ("!\"abc\" && 1", "1'b0"),
+        ("!\"\" || 0", "1'b1"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("-R", -2.5),
+        ("+R", 2.5),
+        ("-INF", f64::NEG_INFINITY),
+        ("!R + 0.0", 0.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).as_real(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(eval_sv(&scope, "NAN - NAN")
+        .as_real()
+        .is_some_and(f64::is_nan));
+    let unsigned =
+        |width: u32, value: u128| Value::Int(Vec4::from_u128(width, value), Sign::Unsigned);
+    assert_eq!(eval_sv(&scope, "-\"abc\""), unsigned(24, 0x9e9d9d));
+    assert_eq!(eval_sv(&scope, "~\"a\""), unsigned(8, 0x9e));
+    assert_eq!(eval_sv(&scope, "\"a\" + 1"), unsigned(32, 98));
+    assert_eq!(eval_sv(&scope, "\"a\" + 8'd1"), unsigned(8, 98));
+    assert_eq!(
+        eval_sv(&scope, "\"a\" < \"b\""),
+        Value::from_bit(iapyx_value::Bit::One)
+    );
+    assert_eq!(
+        typed_sv(&scope, "\"a\" + 8'd1"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(7, 0)])
+    );
+    for expression in ["~R", "&R", "R & 1.0", "R << 1", "~S", "-S", "S & \"a\""] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        assert!(!diagnostics.is_empty(), "{expression}");
+    }
+}
+
+/// A conditional gives one type whether or not a value is read (IEEE
+/// 1800-2017 §11.4.11): the wider branch, of a two-state element when the
+/// condition and each branch give a two-state type to the operator they
+/// stand in (§6.11.2, §11.3.4), as a known number literal does inside an
+/// operator (§5.7), and not when a branch is of a four-state type. The arm
+/// a known condition selects is evaluated and the other is typed and not
+/// run, so an unknown bit only the other would produce is not seen.
+/// `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+/// holds the type a parameter takes from the value the read gives.
+#[test]
+fn a_conditional_gives_one_type_with_and_without_a_value() {
+    let scope = scope_of_sv(
+        "localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 8'd0; \
+         localparam bit Y = 1'b1; localparam logic [7:0] C = 8'h5a, X = 8'hx0;",
+    );
+    let eight = |element| vector(element, Sign::Unsigned, &[Range::new(7, 0)]);
+    for expression in [
+        "Y ? A : (A / ZERO)",
+        "Y ? A : (A / 8'd0)",
+        "Y ? A + 8'd0 : B",
+        "Y ? (A / ZERO) & ZERO : B",
+        "A ? B : A",
+        "Y ? ~A : -B",
+        "Y ? (A == B) : (A & B)",
+        "Y ? 8'h5a : A",
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Bit),
+            "{expression}"
+        );
+    }
+    for expression in ["Y ? A : C", "Y ? A + C : B", "Y ? X : A", "Y ? A : 8'hx5"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            eight(ElementType::Logic),
+            "{expression}"
+        );
+    }
+    // Only the selected arm is evaluated: the other may be a division by
+    // zero that would give `x`.
+    assert_eq!(
+        eval_sv(&scope, "Y ? A : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+    assert_eq!(
+        eval_sv(&scope, "Y ? A + 8'd0 : (A / ZERO)").to_string(),
+        "8'b01011010"
+    );
+}
+
 #[test]
 fn calls_bind_actuals_to_formals_in_both_typing_modes() {
     let scope = scope_of_sv(

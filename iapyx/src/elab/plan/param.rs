@@ -811,8 +811,8 @@ fn evaluate_value(
             // and a value with an unknown bit gives it a four-state type,
             // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
             let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
-                let (value, state) = eval::eval_with_state(cx, node);
-                (value, Some(state.of_two_state_type()))
+                let (value, of_type) = eval::eval_with_state(cx, node);
+                (value, Some(of_type))
             } else {
                 (eval::eval_with_width(cx, node, width), None)
             };

@@ -2,9 +2,13 @@
 //! of a range bound and of a generate condition (IEEE 1364-2005 §12.2.2,
 //! §12.4; IEEE 1800 §6.20.2, §27.3, §27.4).
 //!
-//! Context-determined integral operands use the enclosing expression's width
-//! and signedness (IEEE 1800 §11.8.2). Self-determined operands, including
-//! concatenation elements and shift counts, keep their own type.
+//! A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800-2017 §11.4.2
+//! to §11.4.10) is not read here: the scope has the typing layer's evaluator
+//! read the whole operator over the elaboration scope
+//! ([`Constants::operated`]), with each operand in it, in the width the
+//! context gives it (§11.8.2, Table 11-21). That layer gives the operands
+//! their widths and signedness, and the operator its value and the state
+//! type of its result.
 //!
 //! What a name means is the typing layer's reading of it, in the scope the
 //! expression is written in ([`Constants::name`]): a parameter, a loop
@@ -24,29 +28,29 @@
 //! reads `0` outside the vector when every operand is two-state, where a
 //! four-state vector reads `x` (§11.5.1, §6.11.2).
 //!
-//! An operator over two-state operands is two-state, and so is a number
-//! literal inside it when its value holds no unknown bit (§5.7). An unknown
-//! bit produced by an evaluation makes the expression four-state; a
-//! conditional is read by the typing layer through [`Constants::conditional`],
-//! which evaluates only the selected branch when the condition is known
-//! (§11.4.11). The state of the
-//! type of an expression is read for the type a parameter with no written
-//! type takes from its value (§6.20.2).
+//! The state of the type of an expression, two-state or four-state, is the
+//! typing layer's reading of it (§6.11.2, §11.3.4, §5.7): an operator over
+//! two-state operands is two-state, and so is a number literal inside it
+//! when its value holds no unknown bit. A conditional is read by the typing
+//! layer through [`Constants::conditional`], which evaluates only the
+//! selected branch when the condition is known (§11.4.11). The state is read
+//! for the type a parameter with no written type takes from its value
+//! (§6.20.2).
 //!
 //! A constant system function is read with the definition the typing layer
 //! gives it (`crate::typing::system`): the array query functions, `$bits`
 //! and `$clog2`. The mathematical functions, integer/real conversions,
 //! bit-vector queries and `$countbits` are read by the typing layer's
 //! evaluator itself through [`Constants::typed_expression`], in the scope
-//! of the call. An integral value becomes a real by its known bits, with
-//! an `x` or a `z` bit reading 0.
+//! of the call. An integral value becomes a real by its known bits, as the
+//! typing layer converts it, with an `x` or a `z` bit reading 0.
 //!
 //! A number, string or unbased literal is read by the typing layer's
 //! `Evaluator` over the scope the expression is written in (IEEE 1364-2005
 //! §2.5, §2.6; IEEE 1800-2017 §5.7, §5.8, §5.9), which the scope answers
 //! for through [`Constants::evaluate_literal`]: elaboration reads no literal itself.
 //! An unbased literal takes the width of the context it is evaluated in,
-//! and is read there again, at that width (§5.7.1).
+//! and is read there, at that width (§5.7.1).
 //!
 //! The index of a string, `S[i]`, is not read here: the scope has the
 //! typing layer's `Evaluator` read it whole ([`Constants::string_index`]),
@@ -69,10 +73,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, Expr, UnaryExpr};
+use iapyx_syntax::ast::{Arg, AstNode, Expr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
-use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
@@ -314,6 +318,69 @@ impl ConditionalRead {
     }
 }
 
+/// What a scope reads of a unary or a binary operator for the evaluator.
+#[derive(Clone, Copy, Debug)]
+pub enum OperatorRead {
+    /// Its type and its state as an operand, with no operand evaluated: the
+    /// operator stands in a branch a known condition leaves (IEEE 1800-2017
+    /// §11.4.11). The bodies of the functions it references are checked here.
+    Type,
+    /// Its value in a context of `width` bits, `None` for the width of its
+    /// own operands (§11.8.2, Table 11-21); the operator keeps its own
+    /// signedness (§11.6.3).
+    Value { width: Option<u32> },
+}
+
+impl OperatorRead {
+    pub(super) fn evaluate(self, evaluator: &mut Evaluator<'_>, node: &SyntaxNode) -> Evaluated {
+        match self {
+            Self::Type => {
+                evaluator.with_elaboration_constant(|evaluator| evaluator.type_of_untaken(node))
+            }
+            Self::Value { width } => evaluator.with_elaboration_constant(|evaluator| {
+                // The value pass reaches each operand of the operator.
+                evaluator.reaching_each_operand(|evaluator| {
+                    evaluator.eval(
+                        node,
+                        EvaluationContext {
+                            width,
+                            sign: None,
+                            ..SELF
+                        },
+                        true,
+                    )
+                })
+            }),
+        }
+    }
+}
+
+/// A read through the typing layer's evaluator over a scope that supplies
+/// its names and its constant functions through [`Constants`].
+#[derive(Clone, Copy, Debug)]
+enum TypedRead {
+    Conditional(ConditionalRead),
+    Operator(OperatorRead),
+}
+
+impl TypedRead {
+    /// A read that runs nothing and may be repeated with values: a scope
+    /// with no type hook gives a call's type only by running it.
+    fn repeats_with_values(self) -> bool {
+        matches!(
+            self,
+            Self::Conditional(ConditionalRead::Type { check_calls: false })
+        )
+    }
+
+    fn evaluate(self, evaluator: &mut Evaluator<'_>, node: &SyntaxNode) -> Evaluated {
+        match self {
+            Self::Conditional(read) => read.evaluate(evaluator, node),
+            Self::Operator(read) => read.evaluate(evaluator, node),
+        }
+    }
+}
+
 /// A delegated constant expression's value and the state type of its result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedExpression {
@@ -359,79 +426,50 @@ pub trait Constants {
     /// selects is evaluated and the other is typed, not run. The default
     /// adapts a caller-provided constant scope to the typing resolver.
     fn conditional(&mut self, node: &SyntaxNode, read: ConditionalRead) -> Conditional {
-        let mut diagnostics = Diagnostics::new();
-        // Both arms are typed before the value pass. Report each written
-        // escape there once, including when a call requires a second read.
-        let escapes = RefCell::new(std::collections::BTreeMap::new());
-        let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
-            let start = range.start + escape.offset.into();
-            escapes.borrow_mut().insert(start, (range.end, escape));
-        };
-        let on_escape =
-            matches!(read, ConditionalRead::Type { .. }).then_some(&report as &dyn Fn(_, _));
-        let pending;
-        let evaluated = {
-            let calls = conditional_memo(self, node);
-            let resolver = ConstantResolver::new(&mut *self, node, calls);
-            let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-            evaluator.on_undefined_escape = on_escape;
-            evaluator.constant_operands = Some(&resolver);
-            let mut evaluated = read.evaluate(&mut evaluator, node);
-            if !resolver.pending.borrow().is_empty() {
-                if matches!(read, ConditionalRead::Type { check_calls: false }) {
-                    // A scope with no type hook gives a call's type only by
-                    // running it: read again with values, so the call the
-                    // selected arm reads runs once (the value pass finds its
-                    // result) and a skipped call is typed, not run.
-                    resolver.pending.borrow_mut().clear();
-                    let mut again = Diagnostics::new();
-                    let mut second = Evaluator::new(&resolver, &mut again);
-                    second.on_undefined_escape = on_escape;
-                    second.constant_operands = Some(&resolver);
-                    evaluated =
-                        second.with_elaboration_constant(|second| second.eval(node, SELF, true));
-                    drop(second);
-                    diagnostics = again;
-                } else {
-                    evaluated = Evaluated::error();
-                }
-            }
-            pending = resolver.pending.take();
-            evaluated
-        };
-        for (start, (end, escape)) in escapes.into_inner() {
-            let mut literal = node.clone();
-            while let Some(inner) = literal
-                .children()
-                .find(|child| child.text_range().contains(start))
-            {
-                literal = inner;
-            }
-            self.undefined_escape(&literal, TextRange::new(start, end), escape.message());
-        }
-        report_pending(self, pending);
-        for diagnostic in diagnostics
-            .errors()
-            .iter()
-            .chain(diagnostics.unsupported_constructs())
-        {
-            self.report_range(diagnostic.range, diagnostic.message.clone());
-        }
+        let (evaluated, reported) = read_typed(self, node, TypedRead::Conditional(read));
         let operand_two_state = evaluated.operand_two_state();
-        let value = if diagnostics.has_errors() {
-            None
-        } else {
-            evaluated.value.map(|value| {
-                super::hierarchy::const_fn::value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+        let ty = evaluated.ty;
+        let value = (!reported)
+            .then_some(evaluated.value)
+            .flatten()
+            .map(|value| {
+                super::hierarchy::const_fn::value_of(&ty, value).unwrap_or_else(|what| {
                     self.unsupported(node, what);
                     Value::Error
                 })
-            })
-        };
+            });
         Conditional {
-            ty: evaluated.ty,
+            ty,
             value,
             operand_two_state,
+        }
+    }
+
+    /// Reads the unary or the binary operator `node` through the typing
+    /// layer's evaluator (IEEE 1364-2005 §5.1; IEEE 1800-2017 §11.4.2 to
+    /// §11.4.10) with the names of this scope: each operand of it, and the
+    /// width, the signedness, the value and the state type of its result.
+    /// The default adapts a caller-provided constant scope to the typing
+    /// resolver.
+    fn operated(&mut self, node: &SyntaxNode, read: OperatorRead) -> TypedExpression {
+        let (evaluated, reported) = read_typed(self, node, TypedRead::Operator(read));
+        let ty = evaluated.ty;
+        let read_value = match read {
+            OperatorRead::Type => Typed::initial(&ty),
+            OperatorRead::Value { .. } => evaluated.value,
+        };
+        let value = (!reported && ty != DataType::Error)
+            .then_some(read_value)
+            .flatten()
+            .map(|value| {
+                super::hierarchy::const_fn::value_of(&ty, value).unwrap_or_else(|what| {
+                    self.unsupported(node, what);
+                    Value::Error
+                })
+            });
+        TypedExpression {
+            value: value.unwrap_or(Value::Error),
+            two_state: ty.is_integral() && ty.is_two_state(),
         }
     }
 
@@ -697,6 +735,82 @@ pub trait Constants {
     }
 }
 
+/// A read of `node` through the typing layer's evaluator over the scope's
+/// standalone adapter ([`ConstantResolver`]), as the default of
+/// [`Constants::conditional`] and of [`Constants::operated`] reads one. An
+/// escape a string literal writes that neither standard defines is reported
+/// once an occurrence. A call whose return type the scope has no hook to
+/// read is reported at the call, unless the read types only and may be
+/// repeated with values. Gives the read and whether it reported an error.
+fn read_typed<C: Constants + ?Sized>(
+    scope: &mut C,
+    node: &SyntaxNode,
+    read: TypedRead,
+) -> (Evaluated, bool) {
+    let mut diagnostics = Diagnostics::new();
+    // An operand is typed before it is evaluated, and a call may need a
+    // second read. Report each written escape once an occurrence, at its
+    // position.
+    let escapes = RefCell::new(std::collections::BTreeMap::new());
+    let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
+        let start = range.start + escape.offset.into();
+        escapes
+            .borrow_mut()
+            .entry(start)
+            .or_insert_with(|| (range.end, escape));
+    };
+    let on_escape = Some(&report as &dyn Fn(_, _));
+    let pending;
+    let evaluated = {
+        let resolver = ConstantResolver::new(&mut *scope, node, CallMemo::default());
+        let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
+        evaluator.on_undefined_escape = on_escape;
+        evaluator.constant_operands = Some(&resolver);
+        let mut evaluated = read.evaluate(&mut evaluator, node);
+        if !resolver.pending.borrow().is_empty() {
+            if read.repeats_with_values() {
+                // A scope with no type hook gives a call's type only by
+                // running it: read again with values, so the call the
+                // selected arm reads runs once (the value pass finds its
+                // result) and a skipped call is typed, not run.
+                resolver.pending.borrow_mut().clear();
+                let mut again = Diagnostics::new();
+                let mut second = Evaluator::new(&resolver, &mut again);
+                second.on_undefined_escape = on_escape;
+                second.constant_operands = Some(&resolver);
+                evaluated =
+                    second.with_elaboration_constant(|second| second.eval(node, SELF, true));
+                drop(second);
+                diagnostics = again;
+            } else {
+                evaluated = Evaluated::error();
+            }
+        }
+        pending = resolver.pending.take();
+        evaluated
+    };
+    for (start, (end, escape)) in escapes.into_inner() {
+        let mut literal = node.clone();
+        while let Some(inner) = literal
+            .children()
+            .find(|child| child.text_range().contains(start))
+        {
+            literal = inner;
+        }
+        scope.undefined_escape(&literal, TextRange::new(start, end), escape.message());
+    }
+    report_pending(scope, pending);
+    for diagnostic in diagnostics
+        .errors()
+        .iter()
+        .chain(diagnostics.unsupported_constructs())
+    {
+        scope.report_range(diagnostic.range, diagnostic.message.clone());
+    }
+    let reported = diagnostics.has_errors();
+    (evaluated, reported)
+}
+
 /// Value operands inherit the demand of their enclosing expression. A width,
 /// range or replication count still needs a value to determine the type.
 struct Preparation<'a, C> {
@@ -717,14 +831,6 @@ impl<'a, C: Constants> Preparation<'a, C> {
             scope: self.scope,
             want_value: self.want_value && selected,
         }
-    }
-
-    /// The value of `node` read on its own, in a context of `width` bits
-    /// where it is given one: an unbased literal takes that width (IEEE
-    /// 1800-2017 §5.7.1).
-    fn operand_in(&mut self, node: &SyntaxNode, width: Option<u32>) -> Value {
-        let (prepared, _) = prepare(self, node);
-        prepared.evaluate(width, self.scope)
     }
 
     /// Read a self-determined number-function argument through the caller's
@@ -751,8 +857,9 @@ impl<'a, C: Constants> Preparation<'a, C> {
         }
     }
 
+    /// The value of `node` read on its own.
     fn operand(&mut self, node: &SyntaxNode) -> Value {
-        self.operand_in(node, None)
+        prepare(self, node).0
     }
 }
 
@@ -767,37 +874,30 @@ pub(super) fn eval_condition(
     cx: &mut impl Constants,
     node: &SyntaxNode,
 ) -> Result<Option<bool>, TextRange> {
-    eval_condition_typed(&mut Preparation::value(cx), node).map(|(truth, _)| truth)
-}
-
-/// [`eval_condition`], with the state of the condition's expression.
-fn eval_condition_typed(
-    cx: &mut Preparation<'_, impl Constants>,
-    node: &SyntaxNode,
-) -> Result<(Option<bool>, State), TextRange> {
-    let prepared = prepare(cx, node);
-    let (value, state) = eval_typed(cx.scope, prepared);
+    let value = prepare(&mut Preparation::value(cx), node).0;
     match value {
-        Value::Type(_) => cx.scope.report(
+        Value::Type(_) => cx.report(
             node,
             "a type parameter cannot be used as a condition".to_owned(),
         ),
-        Value::Array { .. } => cx.scope.report(
+        Value::Array { .. } => cx.report(
             node,
             "an unpacked array cannot be used as a condition".to_owned(),
         ),
         Value::Error => {}
-        value => return Ok((value.truth(), state)),
+        value => return Ok(value.truth()),
     }
     Err(node.text_range())
 }
 
 /// The value of a constant expression in the width of the type written for
-/// the parameter it initializes, or of the element of a pattern it gives. A
-/// concatenation is then read in the type of that width, as the typing
-/// layer converts an assignment to it (IEEE 1800-2017 §6.20.2), so a string
-/// it cannot take is an error; any other expression is read on its own and
-/// resized.
+/// the parameter it initializes, or of the element of a pattern it gives.
+/// An integral value is at least that wide, and an operand the width is
+/// context for, an unbased literal, an operator or a conditional, is read
+/// in it (IEEE 1800-2017 §5.7.1, §11.8.2). A concatenation is then read in
+/// the type of that width, as the typing layer converts an assignment to it
+/// (§6.20.2), so a string it cannot take is an error; any other expression
+/// is read on its own and widened.
 pub(super) fn eval_with_width(
     cx: &mut impl Constants,
     node: &SyntaxNode,
@@ -808,26 +908,27 @@ pub(super) fn eval_with_width(
         let target = width.map(|width| crate::typing::DataType::vector(width, Sign::Unsigned));
         return cx.concatenated(&inner, target.as_ref(), true).value;
     }
+    let value = prepare_in(&mut Preparation::value(cx), node, width).0;
+    in_width(value, width)
+}
+
+/// An integral value in at least `width` bits, extended by its own sign
+/// (IEEE 1800-2017 §11.6.2); any other value as it is.
+fn in_width(value: Value, width: Option<u32>) -> Value {
+    match (value, width) {
+        (Value::Int(bits, sign), Some(width)) if bits.width() < width => {
+            Value::Int(bits.resized(width, sign), sign)
+        }
+        (value, _) => value,
+    }
+}
+
+/// The value of a constant expression read on its own, and whether a
+/// two-state type gives the expression (IEEE 1800-2017 §6.11.2): what a
+/// parameter with no written type reads of its value (IEEE 1364-2005 §3.11;
+/// IEEE 1800-2017 §6.20.2).
+pub(super) fn eval_with_state(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     prepare(&mut Preparation::value(cx), node)
-        .0
-        .evaluate(width, cx)
-}
-
-/// The value of a constant expression, with the state of its expression
-/// once it is evaluated: an unknown bit the evaluation produces, even one a
-/// later operator masks, is seen in `known`.
-fn eval_typed(cx: &mut impl Constants, (prepared, state): (Prepared, State)) -> (Value, State) {
-    let mut known = state.known;
-    let value = prepared.evaluate_with_state(None, &mut known, cx);
-    (value, State { known, ..state })
-}
-
-/// The value of a constant expression read on its own, with the state of
-/// its expression: what a parameter with no written type reads of its
-/// value (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2).
-pub(super) fn eval_with_state(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, State) {
-    let prepared = prepare(&mut Preparation::value(cx), node);
-    eval_typed(cx, prepared)
 }
 
 /// The value of a literal, or an error once its scope reports the diagnostic.
@@ -871,11 +972,6 @@ fn string_value(cx: &mut impl Constants, node: &SyntaxNode, value: Value) -> Val
     param::to_string(cx, value, node, "a string literal")
 }
 
-/// Whether an integral value holds no `x` or `z`.
-fn known(value: &Value) -> bool {
-    matches!(value, Value::Int(bits, _) if bits.is_two_state())
-}
-
 /// The node an expression stands for: through the `EXPR` a parser may wrap
 /// it in and through its parentheses.
 pub(super) fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
@@ -889,292 +985,44 @@ pub(super) fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
     node
 }
 
-/// What is read of the state type of an expression, as the typing layer
-/// reads it (IEEE 1800-2017 §6.11.2, §11.3.4, §5.7). An expression is
-/// two-state where it stands as an operand of an operator when `operand`
-/// and `known` both hold, and the type of it is two-state when `of_type`
-/// and `known` both hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct State {
-    /// A two-state type gives the expression's type: a name, a select of a
-    /// constant, a concatenation, a cast to a data type or a call has the
-    /// type it declares, an operator over operands of two-state types has a
-    /// two-state type, and a number literal is of a four-state type
-    /// whatever its digits (§5.7).
-    of_type: bool,
-    /// The expression gives a two-state type to the operator it stands in:
-    /// as `of_type`, and a number literal inside an operator also when its
-    /// value holds no unknown bit, where one read as an operand of a
-    /// concatenation is four-state.
-    operand: bool,
-    /// Evaluation has produced no unknown bit in the expression, even one
-    /// a later operator masks. The branch of a conditional that a known
-    /// condition leaves is not evaluated (§11.4.11) and produces none.
-    known: bool,
+/// Reads `node` on its own: its value, and whether a two-state type gives
+/// the expression (IEEE 1800-2017 §6.11.2).
+fn prepare(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
+    prepare_in(cx, node, None)
 }
 
-impl State {
-    /// Nothing two-state is read of the expression: an error, a construct
-    /// elaboration does not read, a real or a string.
-    const FOUR_STATE: Self = Self {
-        of_type: false,
-        operand: false,
-        known: false,
-    };
-
-    /// The state of a name, of a select of one, of a concatenation, of a
-    /// cast to a data type or of a call: the state of its type, with the
-    /// unknown bits of its value seen.
-    fn of_type(two_state: bool, value: &Value) -> Self {
-        Self {
-            of_type: two_state,
-            operand: two_state,
-            known: known(value),
-        }
-    }
-
-    /// The state of a number literal, whose type is four-state whatever its
-    /// digits (§5.7): inside an operator it is two-state when its value
-    /// holds no unknown bit, and read as an operand of a concatenation never.
-    fn literal(known: bool, concat_operand: bool) -> Self {
-        Self {
-            of_type: false,
-            operand: !concat_operand && known,
-            known,
-        }
-    }
-
-    /// The state of an expression whose type has a two-state element when
-    /// each operand is two-state as an operand, whether or not a number
-    /// literal is among the operands' own operands: a flag, a comparison, a
-    /// logical operator or a reduction.
-    fn of_operands(self) -> Self {
-        Self {
-            of_type: self.operand,
-            ..self
-        }
-    }
-
-    /// The state of an expression over two operands, each of its three
-    /// readings held by both operands.
-    fn both(self, other: Self) -> Self {
-        Self {
-            of_type: self.of_type && other.of_type,
-            operand: self.operand && other.operand,
-            known: self.known && other.known,
-        }
-    }
-
-    /// Whether a two-state type gives the expression's type.
-    pub(super) fn of_two_state_type(self) -> bool {
-        self.of_type
-    }
-}
-
-/// The operands of an integral expression are prepared once so the result type
-/// can flow back down through them before any width-dependent operation runs.
-enum Prepared {
-    Value(Value),
-    Integral(Integral),
-}
-
-struct Integral {
-    width: u32,
-    sign: Sign,
-    kind: IntegralKind,
-}
-
-enum IntegralKind {
-    Bits(Vec4),
-    /// An unbased literal, read at the width it is evaluated in (IEEE
-    /// 1800-2017 §5.7.1).
-    Unbased(SyntaxNode),
-    Unary(SyntaxKind, Box<Integral>),
-    Binary(SyntaxKind, Box<(Integral, Integral)>),
-    ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
-    /// A conditional expression, which the scope reads through the typing
-    /// layer's evaluator when the expression is evaluated.
-    Conditional(SyntaxNode, CallMemo),
-}
-
-impl Prepared {
-    fn evaluate(self, width: Option<u32>, cx: &mut impl Constants) -> Value {
-        self.evaluate_with_state(width, &mut false, cx)
-    }
-
-    fn evaluate_with_state(
-        self,
-        width: Option<u32>,
-        two_state: &mut bool,
-        cx: &mut impl Constants,
-    ) -> Value {
-        match self.into_integral() {
-            Ok(value) => {
-                let width = value.width.max(width.unwrap_or(0));
-                let sign = value.sign;
-                match value.bits(width, sign, two_state, cx) {
-                    Some(bits) => Value::Int(bits, sign),
-                    None => {
-                        *two_state = false;
-                        Value::Error
-                    }
-                }
-            }
-            Err(value) => {
-                *two_state = false;
-                value
-            }
-        }
-    }
-
-    fn into_integral(self) -> Result<Integral, Value> {
-        let (bits, sign) = match self {
-            Self::Integral(integral) => return Ok(integral),
-            Self::Value(Value::Int(bits, sign)) => (bits, sign),
-            Self::Value(other) => return Err(other),
-        };
-        Ok(Integral {
-            width: bits.width(),
-            sign,
-            kind: IntegralKind::Bits(bits),
-        })
-    }
-}
-
-impl Integral {
-    /// Track unknowns at the width each subexpression is evaluated at,
-    /// including those masked before the final result. `None` when a
-    /// conditional under it failed and was reported: no operator over a
-    /// failed read gives a value, as no four-state data stands for one.
-    fn bits(
-        self,
-        width: u32,
-        sign: Sign,
-        two_state: &mut bool,
-        cx: &mut impl Constants,
-    ) -> Option<Vec4> {
-        let bits = match self.kind {
-            IntegralKind::Bits(bits) => bits.resized(width, sign),
-            IntegralKind::Unbased(node) => {
-                match cx.evaluate_literal(
-                    &node,
-                    None,
-                    Some(&DataType::vector(width, Sign::Unsigned)),
-                ) {
-                    Some(Value::Int(bits, _)) => bits,
-                    // The literal was read where it was prepared, so only a
-                    // width typing refuses stands here.
-                    _ => Vec4::unknown(width),
-                }
-            }
-            IntegralKind::Unary(op, operand) => {
-                let bits = operand.bits(width, sign, two_state, cx)?;
-                match op {
-                    PLUS => bits,
-                    DASH => bits.neg(width, sign),
-                    TILDE => bits.not(width, sign),
-                    _ => unreachable!("context-determined unary operator"),
-                }
-            }
-            IntegralKind::Binary(op, operands) => {
-                let (lhs, rhs) = *operands;
-                integral_binary(
-                    op,
-                    &lhs.bits(width, sign, two_state, cx)?,
-                    &rhs.bits(width, sign, two_state, cx)?,
-                    width,
-                    sign,
-                    sign,
-                )
-                .expect("context-determined integral binary operator")
-                .0
-            }
-            IntegralKind::ShiftOrPower(op, lhs, rhs) => {
-                let rhs_sign = rhs.sign;
-                let rhs_width = rhs.width;
-                integral_binary(
-                    op,
-                    &lhs.bits(width, sign, two_state, cx)?,
-                    &rhs.bits(rhs_width, rhs_sign, two_state, cx)?,
-                    width,
-                    sign,
-                    rhs_sign,
-                )
-                .expect("shift or power")
-                .0
-            }
-            // The arms are read in the width and the signedness of the
-            // expression the conditional stands in, its context-determined
-            // operands (IEEE 1800-2017 §11.8.2, Table 11-21), and only the
-            // arm a known condition selects is evaluated (§11.4.11).
-            IntegralKind::Conditional(node, calls) => {
-                let Conditional {
-                    value: Some(Value::Int(bits, _)),
-                    operand_two_state,
-                    ..
-                } = read_conditional(
-                    cx,
-                    &node,
-                    ConditionalRead::Value {
-                        width: Some(width),
-                        sign: Some(sign),
-                    },
-                    &calls,
-                )
-                else {
-                    *two_state = false;
-                    return None;
-                };
-                // An unknown bit produced under the arms stays seen under
-                // the expression even when an operator in them masks it.
-                *two_state = *two_state && operand_two_state;
-                bits
-            }
-        };
-        *two_state = *two_state && bits.is_two_state();
-        Some(bits)
-    }
-}
-
-/// Prepares the operands of `node`, with the state of its expression.
-fn prepare(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    prepare_expr(cx, node, false)
-}
-
-/// Parentheses and min:typ:max preserve the context of the selected
-/// expression. Operators prepare their own operands in expression context.
-/// `concat_operand` reads a number literal as an operand of a
-/// concatenation, of a four-state type (§5.7, §11.4.12): a signing cast
-/// reads the state its operand would give one.
-fn prepare_expr(
+/// Reads `node` in a context of `width` bits where it has one: an unbased
+/// literal takes that width (IEEE 1800-2017 §5.7.1), as do the operands of
+/// an operator and the arms of a conditional (§11.8.2), each read by the
+/// typing layer's evaluator in it. Parentheses and min:typ:max preserve the
+/// context of the expression they hold.
+fn prepare_in(
     cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
-    concat_operand: bool,
-) -> (Prepared, State) {
-    let (value, state) = match node.kind() {
+    width: Option<u32>,
+) -> (Value, bool) {
+    match node.kind() {
         EXPR => match node
             .children_with_tokens()
             .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
         {
-            Some(SyntaxElement::Node(inner)) => return prepare_expr(cx, &inner, concat_operand),
+            Some(SyntaxElement::Node(inner)) => prepare_in(cx, &inner, width),
             // A string literal is an unsigned constant of eight bits a
-            // character, a four-state operand (§2.6.1; §5.9).
+            // character, of a four-state type (IEEE 1364-2005 §2.6.1; IEEE
+            // 1800-2017 §5.9).
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                return (
-                    Prepared::Value(read_literal(cx.scope, node, Some(&token))),
-                    State::FOUR_STATE,
-                );
+                (read_literal(cx.scope, node, Some(&token)), false)
             }
             Some(_) => (
                 unsupported(cx.scope, node, "a lone token in a constant expression"),
-                State::FOUR_STATE,
+                false,
             ),
-            None => (Value::Error, State::FOUR_STATE),
+            None => (Value::Error, false),
         },
         PAREN_EXPR | MIN_TYP_MAX => {
             match node.children().nth(usize::from(node.kind() == MIN_TYP_MAX)) {
-                Some(inner) => return prepare_expr(cx, &inner, concat_operand),
-                None => (Value::Error, State::FOUR_STATE),
+                Some(inner) => prepare_in(cx, &inner, width),
+                None => (Value::Error, false),
             }
         }
         NUMBER
@@ -1182,47 +1030,34 @@ fn prepare_expr(
                 .first_token()
                 .is_some_and(|token| token.kind() == UNBASED) =>
         {
-            // One bit by itself, and as wide as its context when it has
-            // one (IEEE 1800-2017 §5.7.1): read here for the state of its
-            // value, and at the width of its context where it is evaluated.
-            let read = read_literal(cx.scope, node, None);
-            if matches!(read, Value::Error) {
-                return (Prepared::Value(Value::Error), State::FOUR_STATE);
-            }
-            return (
-                Prepared::Integral(Integral {
-                    width: 1,
-                    sign: Sign::Unsigned,
-                    kind: IntegralKind::Unbased(node.clone()),
-                }),
-                State::literal(known(&read), concat_operand),
-            );
+            // One bit by itself, and as wide as its context when it has one
+            // (IEEE 1800-2017 §5.7.1).
+            let target = width.map(|width| DataType::vector(width, Sign::Unsigned));
+            (
+                cx.scope
+                    .evaluate_literal(node, None, target.as_ref())
+                    .unwrap_or(Value::Error),
+                false,
+            )
         }
-        NUMBER => {
-            let value = read_literal(cx.scope, node, None);
-            let known = known(&value);
-            (value, State::literal(known, concat_operand))
-        }
-        UNARY_EXPR => return unary(cx, node),
-        BINARY_EXPR => return binary_expr(cx, node),
-        CONDITIONAL_EXPR => return conditional(cx, node),
+        NUMBER => (read_literal(cx.scope, node, None), false),
+        UNARY_EXPR | BINARY_EXPR => read_operator(cx, node, width),
+        CONDITIONAL_EXPR => conditional(cx, node, width),
         _ => eval_leaf(cx, node),
-    };
-    (Prepared::Value(value), state)
+    }
 }
 
 /// A leaf of an expression. A name is read here; a concatenation, a
 /// replication and the select after them by the typing layer through the
 /// scope (IEEE 1800-2017 §11.4.12), with the state of the type that layer
 /// gives them.
-fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     match node.kind() {
         PATH_EXPR => name(cx, node),
         CONCAT | REPLICATION => {
             let Concatenated { value, two_state } =
                 cx.scope.concatenated(node, None, cx.want_value);
-            let state = State::of_type(two_state, &value);
-            (value, state)
+            (value, two_state)
         }
         _ => unread_leaf(cx, node),
     }
@@ -1230,8 +1065,8 @@ fn eval_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Va
 
 /// A leaf the evaluator reads by its value: a call and a cast come with the
 /// state of the type they give, and a construct of a later stage or an error
-/// counts as four-state.
-fn unread_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+/// is of no two-state type.
+fn unread_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     match node.kind() {
         CALL => call(cx, node),
         INSIDE_EXPR => unread(cx.scope, node, "an `inside` expression"),
@@ -1248,23 +1083,19 @@ fn unread_leaf(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
             unread(cx.scope, node, "an assertion or a constraint expression")
         }
         MACRO_ITEM => unread(cx.scope, node, "a text macro"),
-        ERROR => (Value::Error, State::FOUR_STATE),
+        ERROR => (Value::Error, false),
         _ => unread(cx.scope, node, "this expression"),
     }
 }
 
-/// A construct elaboration reports where it stands, of no state read.
-fn unread(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> (Value, State) {
-    (unsupported(cx, node, what), State::FOUR_STATE)
+/// A construct elaboration reports where it stands, of no two-state type.
+fn unread(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> (Value, bool) {
+    (unsupported(cx, node, what), false)
 }
 
 fn unsupported(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value {
     cx.unsupported(node, what);
     Value::Error
-}
-
-fn bit(bit: Bit) -> Value {
-    Value::Int(Vec4::from_bits(&[bit]), Sign::Unsigned)
 }
 
 /// The methods of a string a constant expression reads through the typing
@@ -1290,11 +1121,11 @@ fn joined_name(
     node: &SyntaxNode,
     names: &[SyntaxNode],
     call: Option<&iapyx_syntax::ast::Call>,
-) -> (Value, State) {
+) -> (Value, bool) {
     if let Some(message) =
         crate::typing::scope::hierarchical_name_error(node, |name| !cx.scope.has_value_name(name))
     {
-        return (invalid(cx.scope, node, &message), State::FOUR_STATE);
+        return (invalid(cx.scope, node, &message), false);
     }
     if let [_, name] = names {
         let method = name
@@ -1319,11 +1150,11 @@ fn joined_name(
                 .map(|constant| constant.value)
             {
                 Some(Value::Str(_)) => {}
-                None | Some(Value::Error) => return (Value::Error, State::FOUR_STATE),
+                None | Some(Value::Error) => return (Value::Error, false),
                 Some(_) => {
                     return (
                         invalid(cx.scope, node, &format!("`{method}` requires a string")),
-                        State::FOUR_STATE,
+                        false,
                     );
                 }
             }
@@ -1351,8 +1182,7 @@ fn joined_name(
                 value, two_state, ..
             }) = cx.scope.string_method(read, cx.want_value)
             {
-                let state = State::of_type(two_state.unwrap_or(false), &value);
-                return (value, state);
+                return (value, two_state.unwrap_or(false));
             }
         }
     }
@@ -1376,7 +1206,7 @@ fn joined_name(
             &format!("a name qualified with a scope (`{text}`)"),
         )
     };
-    (value, State::FOUR_STATE)
+    (value, false)
 }
 
 /// A name, with the selects after it: a simple identifier in the scope the
@@ -1385,14 +1215,14 @@ fn joined_name(
 /// layer's evaluator ([`Constants::selection`]). A system name is the
 /// typing layer's to reject; a path of several names follows
 /// [`joined_name`].
-fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     if node
         .first_token()
         .is_some_and(|token| token.kind() == SYSTEM_IDENT)
     {
         // A system task or a system function no constant expression reads.
         cx.scope.name(node, None);
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     }
     let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if names.len() != 1 {
@@ -1403,22 +1233,20 @@ fn name(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         value, two_state, ..
     }) = cx.scope.name(node, before.as_ref())
     else {
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     };
     let mut selects = node.child_nodes(SELECT);
     let Some(select) = selects.next() else {
-        let state = State::of_type(two_state, &value);
-        return (value, state);
+        return (value, two_state);
     };
     match &value {
-        Value::Error => (Value::Error, State::FOUR_STATE),
+        Value::Error => (Value::Error, false),
         // A character of a string is a two-state byte.
         Value::Str(_) if selects.next().is_none() => {
             let Called {
                 value, two_state, ..
             } = cx.scope.string_index(node, cx.want_value);
-            let state = State::of_type(two_state.unwrap_or(false), &value);
-            (value, state)
+            (value, two_state.unwrap_or(false))
         }
         _ => read_select(cx, &select, node),
     }
@@ -1431,13 +1259,12 @@ fn read_select(
     cx: &mut Preparation<'_, impl Constants>,
     at: &SyntaxNode,
     path: &SyntaxNode,
-) -> (Value, State) {
+) -> (Value, bool) {
     let (value, two_state) = cx.scope.selection(at, path, cx.want_value);
     if matches!(value, Value::Error) {
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     }
-    let state = State::of_type(two_state, &value);
-    (value, state)
+    (value, two_state)
 }
 
 /// Reports an error of the design at `node`.
@@ -1446,369 +1273,68 @@ fn invalid(cx: &mut impl Constants, node: &SyntaxNode, message: &str) -> Value {
     Value::Error
 }
 
-/// A unary operator gives its operand's type to the result, so the result is
-/// two-state when the operand is. A reduction or a logical negation is a
-/// flag, of a two-state type when the operand is two-state and no unknown
-/// bit was produced in it.
-fn unary(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    let unary = UnaryExpr::from_syntax(node.clone());
-    if let (Some(op), Some(operand)) = (operator(node), unary.operand()) {
-        let (operand, state) = prepare(cx, &operand);
-        if matches!(op, PLUS | DASH | TILDE) {
-            match operand.into_integral() {
-                Ok(operand) => {
-                    return (
-                        Prepared::Integral(Integral {
-                            width: operand.width,
-                            sign: operand.sign,
-                            kind: IntegralKind::Unary(op, Box::new(operand)),
-                        }),
-                        state,
-                    );
-                }
-                Err(value) => {
-                    return (
-                        Prepared::Value(unary_value(cx.scope, node, op, value)),
-                        State::FOUR_STATE,
-                    )
-                }
-            }
-        }
-        let mut known = state.known;
-        let operand = operand.evaluate_with_state(None, &mut known, cx.scope);
-        return (
-            Prepared::Value(unary_value(cx.scope, node, op, operand)),
-            State {
-                known,
-                ..state.of_operands()
-            },
-        );
-    }
-    (Prepared::Value(Value::Error), State::FOUR_STATE)
-}
-
-fn unary_value(
-    cx: &mut impl Constants,
+/// A unary or a binary operator (IEEE 1364-2005 §5.1; IEEE 1800-2017 §11.4.2
+/// to §11.4.10), read whole by the typing layer's evaluator over the scope:
+/// each operand of it, the width and the signedness of the result, and its
+/// value in the width the context gives it (§11.8.2, Table 11-21), as a
+/// reduction, a comparison, a logical operator and an implication give one
+/// bit. The operator is two-state when a two-state type gives it (§6.11.2,
+/// §11.3.4).
+fn read_operator(
+    cx: &mut Preparation<'_, impl Constants>,
     node: &SyntaxNode,
-    op: SyntaxKind,
-    operand: Value,
-) -> Value {
-    match operand {
-        Value::Error => Value::Error,
-        Value::Real(real) => match op {
-            PLUS => Value::Real(real),
-            DASH => Value::Real(-real),
-            _ => unsupported(cx, node, "this operator on a real operand"),
-        },
-        Value::Str(_) => unsupported(cx, node, "this operator on a string"),
-        Value::Int(bits, _) => match op {
-            BANG => bit(bits.logical_not()),
-            AMP => bit(bits.reduce_and()),
-            TILDE_AMP => bit(bits.reduce_nand()),
-            PIPE => bit(bits.reduce_or()),
-            TILDE_PIPE => bit(bits.reduce_nor()),
-            CARET => bit(bits.reduce_xor()),
-            TILDE_CARET | CARET_TILDE => bit(bits.reduce_xnor()),
-            _ => unsupported(cx, node, "this unary operator"),
-        },
-        // An array or a type parameter.
-        Value::Type(_) | Value::Array { .. } => {
-            unsupported(cx, node, "this operator on an array or a type parameter")
-        }
-    }
-}
-
-fn operator(node: &SyntaxNode) -> Option<SyntaxKind> {
-    node.children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .find(|token| !token.is_trivia())
-        .map(|token| token.kind())
-}
-
-/// `a -> b` and `a <-> b`, one bit (IEEE 1800 §11.4.7).
-fn implication(a: &Vec4, b: &Vec4, equivalent: bool) -> Bit {
-    let one_bit = |bit: Bit| Vec4::from_bits(&[bit]);
-    if !equivalent {
-        return one_bit(a.logical_not()).logical_or(b);
-    }
-    let both = one_bit(a.logical_and(b));
-    let neither = one_bit(one_bit(a.logical_or(b)).logical_not());
-    both.logical_or(&neither)
-}
-
-/// A binary operator gives a two-state type to its result when each operand
-/// has one; a comparison, a logical operator and an implication are flags,
-/// of a two-state type when each operand is two-state as an operand.
-fn binary_expr(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    let binary = BinaryExpr::from_syntax(node.clone());
-    let (Some(op), Some(lhs), Some(rhs)) = (operator(node), binary.lhs(), binary.rhs()) else {
-        return (
-            Prepared::Value(unsupported(
-                cx.scope,
-                node,
-                "an incomplete binary expression",
-            )),
-            State::FOUR_STATE,
-        );
-    };
-    let (lhs, lhs_state) = prepare(cx, &lhs);
-    let (rhs, rhs_state) = prepare(cx, &rhs);
-    let mut state = lhs_state.both(rhs_state);
-    let prepared = binary_operands(cx.scope, node, op, lhs, rhs, &mut state);
-    (prepared, state)
-}
-
-fn binary_operands(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    op: SyntaxKind,
-    lhs: Prepared,
-    rhs: Prepared,
-    state: &mut State,
-) -> Prepared {
-    let ordinary = matches!(
-        op,
-        PLUS | DASH | STAR | SLASH | PERCENT | AMP | PIPE | CARET | TILDE_CARET | CARET_TILDE
-    );
-    let lhs_determined = matches!(op, POW | SHL | ASHL | SHR | ASHR);
-    let comparison = matches!(op, EQ2 | NE | EQ3 | NE3 | LT | LE | GT | GE);
-    if ordinary || lhs_determined || comparison {
-        match (lhs.into_integral(), rhs.into_integral()) {
-            (Ok(lhs), Ok(rhs)) if lhs_determined => Prepared::Integral(Integral {
-                width: lhs.width,
-                sign: lhs.sign,
-                kind: IntegralKind::ShiftOrPower(op, Box::new(lhs), Box::new(rhs)),
-            }),
-            (Ok(lhs), Ok(rhs)) => {
-                let width = width::binary(lhs.width, rhs.width);
-                let sign = expression_sign([lhs.sign, rhs.sign]);
-                if comparison {
-                    let lhs = lhs.bits(width, sign, &mut state.known, cx);
-                    let rhs = rhs.bits(width, sign, &mut state.known, cx);
-                    let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
-                        *state = State::FOUR_STATE;
-                        return Prepared::Value(Value::Error);
-                    };
-                    let (lhs, rhs) = (Value::Int(lhs, sign), Value::Int(rhs, sign));
-                    *state = state.of_operands();
-                    return Prepared::Value(binary_value(cx, node, op, lhs, rhs));
-                }
-                Prepared::Integral(Integral {
-                    width,
-                    sign,
-                    kind: IntegralKind::Binary(op, Box::new((lhs, rhs))),
-                })
-            }
-            (lhs, rhs) => {
-                // At least one operand is non-integral.
-                *state = State::FOUR_STATE;
-                let lhs = to_value(lhs, cx);
-                let rhs = to_value(rhs, cx);
-                Prepared::Value(binary_value(cx, node, op, lhs, rhs))
-            }
-        }
+    width: Option<u32>,
+) -> (Value, bool) {
+    let read = if cx.want_value {
+        OperatorRead::Value { width }
     } else {
-        let lhs = lhs.evaluate_with_state(None, &mut state.known, cx);
-        let rhs = rhs.evaluate_with_state(None, &mut state.known, cx);
-        let value = binary_value(cx, node, op, lhs, rhs);
-        *state = state.of_operands();
-        Prepared::Value(value)
-    }
-}
-
-/// An operand a binary operator does not read as integral: its value,
-/// evaluated on its own.
-fn to_value(operand: Result<Integral, Value>, cx: &mut impl Constants) -> Value {
-    match operand {
-        Ok(integral) => Prepared::Integral(integral).evaluate(None, cx),
-        Err(value) => value,
-    }
-}
-
-pub(super) fn compound_assignment(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    op: SyntaxKind,
-    lhs: Value,
-    rhs: Value,
-) -> Value {
-    let Some(op) = op.compound_assignment_operator() else {
-        return unsupported(cx, node, "this loop generate step");
+        OperatorRead::Type
     };
-    binary_value(cx, node, op, lhs, rhs)
-}
-
-fn binary_value(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    op: SyntaxKind,
-    lhs: Value,
-    rhs: Value,
-) -> Value {
-    if matches!(lhs, Value::Error) || matches!(rhs, Value::Error) {
-        return Value::Error;
-    }
-    if lhs.is_aggregate() || rhs.is_aggregate() {
-        return unsupported(
-            cx,
-            node,
-            "an array or a type parameter as an operand of this operator",
-        );
-    }
-    if matches!(lhs, Value::Str(_)) || matches!(rhs, Value::Str(_)) {
-        return unsupported(cx, node, "a string operand of this operator");
-    }
-    if matches!(lhs, Value::Real(_)) || matches!(rhs, Value::Real(_)) {
-        let a = real_of(&lhs).unwrap_or(0.0);
-        let b = real_of(&rhs).unwrap_or(0.0);
-        return match op {
-            PLUS => Value::Real(a + b),
-            DASH => Value::Real(a - b),
-            STAR => Value::Real(a * b),
-            SLASH => Value::Real(a / b),
-            PERCENT => Value::Real(a % b),
-            POW => Value::Real(a.powf(b)),
-            EQ2 => real_comparison(a == b),
-            NE => real_comparison(a != b),
-            LT => real_comparison(a < b),
-            LE => real_comparison(a <= b),
-            GT => real_comparison(a > b),
-            GE => real_comparison(a >= b),
-            AND2 => real_comparison(a != 0.0 && b != 0.0),
-            OR2 => real_comparison(a != 0.0 || b != 0.0),
-            ARROW => real_comparison(a == 0.0 || b != 0.0),
-            EQUIV => real_comparison((a == 0.0) == (b == 0.0)),
-            _ => unsupported(cx, node, "this operator on real operands"),
-        };
-    }
-    let (Value::Int(a, a_sign), Value::Int(b, b_sign)) = (&lhs, &rhs) else {
-        return Value::Error;
-    };
-    let sign = expression_sign([*a_sign, *b_sign]);
-    let w = width::binary(a.width(), b.width());
-    match op {
-        EQ2 => bit(a.eq(b, sign)),
-        NE => bit(a.ne(b, sign)),
-        EQ3 => bit(a.case_eq(b, sign)),
-        NE3 => bit(a.case_ne(b, sign)),
-        LT => bit(a.lt(b, sign)),
-        LE => bit(a.le(b, sign)),
-        GT => bit(a.gt(b, sign)),
-        GE => bit(a.ge(b, sign)),
-        AND2 => bit(a.logical_and(b)),
-        OR2 => bit(a.logical_or(b)),
-        ARROW => bit(implication(a, b, false)),
-        EQUIV => bit(implication(a, b, true)),
-        POW | SHL | ASHL | SHR | ASHR => integral_binary(op, a, b, a.width(), *a_sign, *b_sign)
-            .map_or(Value::Error, |(bits, sign)| Value::Int(bits, sign)),
-        _ => integral_binary(op, a, b, w, sign, sign).map_or_else(
-            || unsupported(cx, node, "this binary operator"),
-            |(bits, sign)| Value::Int(bits, sign),
-        ),
-    }
-}
-
-fn integral_binary(
-    op: SyntaxKind,
-    a: &Vec4,
-    b: &Vec4,
-    width: u32,
-    sign: Sign,
-    rhs_sign: Sign,
-) -> Option<(Vec4, Sign)> {
-    let bits = match op {
-        PLUS => a.add(b, width, sign),
-        DASH => a.sub(b, width, sign),
-        STAR => a.mul(b, width, sign),
-        SLASH => a.div(b, width, sign),
-        PERCENT => a.rem(b, width, sign),
-        POW => a.pow(b, width, sign, rhs_sign),
-        AMP => a.and(b, width, sign),
-        PIPE => a.or(b, width, sign),
-        CARET => a.xor(b, width, sign),
-        TILDE_CARET | CARET_TILDE => a.xnor(b, width, sign),
-        SHL | ASHL => a.shl(b, width, sign),
-        SHR => a.shr(b, width, sign),
-        ASHR => a.shr_arithmetic(b, width, sign),
-        _ => return None,
-    };
-    Some((bits, sign))
-}
-
-fn real_comparison(truth: bool) -> Value {
-    bit(if truth { Bit::One } else { Bit::Zero })
+    let TypedExpression { value, two_state } = cx.scope.operated(node, read);
+    (value, two_state)
 }
 
 /// `c ? a : b` (IEEE 1364-2005 §5.1.9; IEEE 1800-2017 §11.4.11) is read by
 /// the typing layer's evaluator, as a call of a constant function is: the
 /// arm a known condition selects is evaluated and the other is typed and
 /// not run, so an unknown bit only the evaluation of the other would produce
-/// is not seen (§11.4.11). An integral conditional stands as an operand of
-/// the expression around it like a name does: its arms are evaluated when
-/// that expression is, in its width and its signedness, the
-/// context-determined operands of the conditional (§11.8.2, Table 11-21).
-/// A real, a string or an aggregate is read when the value is asked for.
-fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    let calls = CallMemo::default();
-    let Conditional {
-        ty,
-        operand_two_state,
-        ..
-    } = read_conditional(
-        cx.scope,
-        node,
-        ConditionalRead::Type {
-            check_calls: !cx.want_value,
-        },
-        &calls,
-    );
-    let state = State {
-        of_type: ty.is_integral() && ty.is_two_state(),
-        operand: operand_two_state,
-        known: true,
+/// is not seen (§11.4.11). Its integral arms are read in the width the
+/// context gives the conditional, with the signedness of both (§11.8.2,
+/// Table 11-21); a real, a string or an aggregate is read when the value is
+/// asked for.
+fn conditional(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+    width: Option<u32>,
+) -> (Value, bool) {
+    let read = if cx.want_value {
+        ConditionalRead::Value { width, sign: None }
+    } else {
+        // An arm a conditional does not take is typed and not run, so the
+        // typing layer does not look at the calls it holds (§11.4.11).
+        ConditionalRead::Type { check_calls: true }
     };
+    let Conditional { ty, value, .. } = cx.scope.conditional(node, read);
     if ty == DataType::Error {
-        return (Prepared::Value(Value::Error), state);
+        return (Value::Error, false);
     }
-    if !cx.want_value {
-        // Shape-only operands, including those nested in an array query,
-        // need the type's dimensions without running either branch.
-        let value = crate::typing::Value::initial(&ty)
+    let value = match value {
+        Some(value) => value,
+        // The initial value of its type: the arm a known condition leaves.
+        None => crate::typing::Value::initial(&ty)
             .and_then(|value| super::hierarchy::const_fn::value_of(&ty, value).ok())
-            .unwrap_or(Value::Error);
-        return (Prepared::Value(value), state);
-    }
-    let (Some(width), Some(sign)) = (ty.bit_width(), ty.sign()) else {
-        let value = read_conditional(
-            cx.scope,
-            node,
-            ConditionalRead::Value {
-                width: None,
-                sign: None,
-            },
-            &calls,
-        )
-        .value
-        .unwrap_or(Value::Error);
-        return (Prepared::Value(value), state);
+            .unwrap_or(Value::Error),
     };
-    (
-        Prepared::Integral(Integral {
-            width,
-            sign,
-            kind: IntegralKind::Conditional(node.clone(), calls),
-        }),
-        state,
-    )
+    (value, ty.is_integral() && ty.is_two_state())
 }
 
 /// A cast (IEEE 1800-2017 §6.24.1), with the state of the type it casts to:
 /// two-state for `bit`, `byte`, `shortint`, `int` and `longint` and for a
 /// type parameter of a two-state type, four-state for the other integer
-/// types. A cast to `signed` or `unsigned` keeps the state its operand
-/// would give a concatenation, so a bare number literal is four-state
-/// whatever its digits (§5.7).
-fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+/// types. A cast to `signed` or `unsigned` keeps the type its operand would
+/// give a concatenation, so a bare number literal is four-state whatever its
+/// digits (§5.7).
+fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     let cast = iapyx_syntax::ast::CastExpr::from_syntax(node.clone());
     let mut elements = cast
         .syntax()
@@ -1829,7 +1355,7 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         SyntaxElement::Node(paren) if paren.kind() == PAREN_EXPR => paren.children().next(),
         _ => None,
     }) else {
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     };
     let type_name = type_text.trim();
     // A type parameter's name casts to its type (IEEE 1800 §6.24.1).
@@ -1860,50 +1386,44 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     let size = match size {
         Some(size) => match cast_width(cx.scope, &size) {
             Some(width) => Some(width),
-            None => return (Value::Error, State::FOUR_STATE),
+            None => return (Value::Error, false),
         },
         None => None,
     };
-    let (operand, operand_state) = prepare_expr(cx, &inner, true);
+    // The operand is read in the width of the type it is cast to, where the
+    // type has one: a named type, an integer type keyword or the size of a
+    // size cast.
+    let width = width.or(size);
+    let (value, operand_of_type) = prepare_in(cx, &inner, width);
+    let value = in_width(value, width);
     if let Some(ty) = named {
         // Convert a literal to the named type just as in a parameter assignment.
-        let value = operand.evaluate(width, cx.scope);
         let resolved = param::ResolvedType::cast_type(cx.scope, node, &ty);
         let value = param::convert(cx.scope, value, &resolved, node);
-        return (value.clone(), State::of_type(resolved.two_state(), &value));
+        return (value, resolved.two_state());
     }
     // A size cast has the signedness of its operand and, as the typing
     // layer reads it, a four-state type.
     if let Some(width) = size {
-        let value = size_cast(cx.scope, &inner, operand, width);
-        return (value.clone(), State::of_type(false, &value));
+        let value = size_cast(cx.scope, &inner, value, width);
+        return (value, false);
     }
-    // A signing cast keeps the type and the state of its operand. A string
-    // literal stands as the string it writes to a type cast (IEEE 1800
-    // §6.24.2).
-    let signing = matches!(type_name, "signed" | "unsigned");
-    let mut signed_state = operand_state;
-    let operand = match literal_token(&inner) {
-        Some(_) => {
-            let read = operand.evaluate(None, cx.scope);
-            Prepared::Value(string_value(cx.scope, &inner, read))
-        }
-        None => operand,
-    };
-    let value = operand.evaluate_with_state(width, &mut signed_state.known, cx.scope);
-    let signed_state = State {
-        operand: signed_state.operand && signing,
-        ..signed_state
+    // A signing cast keeps the type of its operand. A string literal stands
+    // as the string it writes to a type cast (IEEE 1800 §6.24.2).
+    let value = if literal_token(&inner).is_some() {
+        string_value(cx.scope, &inner, value)
+    } else {
+        value
     };
     match (type_name, value, integer) {
-        (_, Value::Error, _) => (Value::Error, State::FOUR_STATE),
-        ("signed", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Signed), signed_state),
-        ("unsigned", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Unsigned), signed_state),
+        (_, Value::Error, _) => (Value::Error, false),
+        ("signed", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Signed), operand_of_type),
+        ("unsigned", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Unsigned), operand_of_type),
         // An integer type keyword coerces a number: resized, and rounded
         // when it is real (IEEE 1364-2005 §4.8.2, §5.4.1).
         (_, value @ (Value::Int(_, _) | Value::Real(_)), Some(integer)) => {
             let value = param::convert(cx.scope, value, &integer, node);
-            (value.clone(), State::of_type(integer.two_state(), &value))
+            (value, integer.two_state())
         }
         // A cast to `real` reads its operand as a real parameter does: an
         // integral value by its known bits, a real as it is, and a string
@@ -1925,13 +1445,13 @@ fn cast(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
                 },
                 Value::Real,
             ),
-            State::FOUR_STATE,
+            false,
         ),
         ("string", value, _) => (
             param::to_string(cx.scope, value, node, "a string cast"),
-            State::FOUR_STATE,
+            false,
         ),
-        _ => (unsupported(cx.scope, node, "this cast"), State::FOUR_STATE),
+        _ => (unsupported(cx.scope, node, "this cast"), false),
     }
 }
 
@@ -1993,18 +1513,16 @@ fn cast_width(cx: &mut impl Constants, size: &SyntaxNode) -> Option<u32> {
 }
 
 /// `N'(x)`: the `N` bits of `x`, with the signedness of `x` (IEEE 1800
-/// §6.24.1). `x` is read as the right side of an assignment to `N` bits is
-/// (IEEE 1364-2005 §5.5.2): at least `N` bits wide, and never narrower
-/// than its own width. The result takes its low `N` bits. A real is
-/// rounded to the nearest integer, away from zero at a half, and is
-/// signed (IEEE 1364-2005 §4.8.2). A string literal is its bytes as an
-/// unsigned value (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
-fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Prepared, width: u32) -> Value {
+/// §6.24.1). `x` is read in the width `N` gives it, as the right side of an
+/// assignment to `N` bits is read (IEEE 1364-2005 §5.5.2): at least `N` bits
+/// wide, and never narrower than its own width. The result takes its low
+/// `N` bits. A real is rounded to the nearest integer, away from zero at a
+/// half, and is signed (IEEE 1364-2005 §4.8.2). A string literal is its
+/// bytes as an unsigned value (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
+fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Value, width: u32) -> Value {
     match operand {
-        Prepared::Value(Value::Real(real)) => {
-            Value::Int(Vec4::from_real(width, real, false), Sign::Signed)
-        }
-        Prepared::Value(value @ (Value::Str(_) | Value::Type(_) | Value::Array { .. })) => invalid(
+        Value::Real(real) => Value::Int(Vec4::from_real(width, real, false), Sign::Signed),
+        value @ (Value::Str(_) | Value::Type(_) | Value::Array { .. }) => invalid(
             cx,
             inner,
             &format!(
@@ -2012,10 +1530,8 @@ fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Prepared, wid
                 kind(&value)
             ),
         ),
-        operand => match operand.evaluate(Some(width), cx) {
-            Value::Int(bits, sign) => Value::Int(bits.resized(width, sign), sign),
-            value => value,
-        },
+        Value::Int(bits, sign) => Value::Int(bits.resized(width, sign), sign),
+        Value::Error => Value::Error,
     }
 }
 
@@ -2051,11 +1567,10 @@ fn sign_function(
     callee: &iapyx_syntax::ast::PathExpr,
     call: &iapyx_syntax::ast::Call,
     name: &str,
-) -> (Value, State) {
+) -> (Value, bool) {
     let mut argument_type_is_two_state = false;
     let value = sign_value(cx, callee, call, name, &mut argument_type_is_two_state);
-    let state = State::of_type(argument_type_is_two_state, &value);
-    (value, state)
+    (value, argument_type_is_two_state)
 }
 
 fn sign_value(
@@ -2123,9 +1638,8 @@ fn sign_value(
     };
     let (at, value) = match expression.node() {
         Some(node) => {
-            let prepared = prepare_expr(cx, node, true);
-            let (value, state) = eval_typed(cx.scope, prepared);
-            *argument_type_is_two_state = state.of_type;
+            let (value, of_type) = prepare_in(cx, node, None);
+            *argument_type_is_two_state = of_type;
             (node.clone(), value)
         }
         None => match string_literal(&expression) {
@@ -2164,13 +1678,13 @@ fn sign_value(
 /// a call of a constant function the state of the function's return type
 /// when the scope read it. A result that holds an unknown bit counts as
 /// four-state, as any operand does.
-fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, State) {
+fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, bool) {
     let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
     let Some(callee) = call.callee() else {
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     };
     let Some(name) = callee.name() else {
-        return (Value::Error, State::FOUR_STATE);
+        return (Value::Error, false);
     };
     if !callee.is_system() {
         let names: Vec<_> = callee.syntax().child_nodes(PATH_NAME).collect();
@@ -2184,10 +1698,7 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
         } else {
             read_call_type(cx.scope, node, &call, name)
         };
-        return (
-            value.clone(),
-            State::of_type(two_state.unwrap_or(false), &value),
-        );
+        return (value.clone(), two_state.unwrap_or(false));
     }
     if matches!(name, "$signed" | "$unsigned") {
         return sign_function(cx, &callee, &call, name);
@@ -2197,75 +1708,26 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     let bare = &name[1..];
     if math_arguments(bare).is_some() || is_integer_real_conversion(bare) {
         if let Some(read) = cx.scope.typed_expression(node, None, cx.want_value) {
-            let state = State::of_type(read.two_state, &read.value);
-            return (read.value, state);
+            return (read.value, read.two_state);
         }
         let Called {
             value, two_state, ..
         } = cx.scope.system_function(node, &call, name, cx.want_value);
-        return (
-            value.clone(),
-            State::of_type(two_state.unwrap_or(false), &value),
-        );
+        return (value.clone(), two_state.unwrap_or(false));
     }
     let value = system_call(cx, node, &call, &callee, name);
     let two_state = name
         .strip_prefix('$')
         .and_then(crate::typing::system::constant_result_type)
         .is_some_and(|ty| ty.is_two_state());
-    (value.clone(), State::of_type(two_state, &value))
+    (value.clone(), two_state)
 }
 
-/// The values a standalone scope supplied for one conditional expression.
+/// The values a standalone scope supplied for the calls of one expression,
 type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
 
-/// Carry a memo across the two trait calls for one prepared conditional.
-/// The default implementation takes the memo before invoking any scope hooks,
-/// so a reentrant evaluation has its own memo. A direct trait call also owns
-/// its own memo, and a scope overriding the trait method need not use it.
-struct ConditionalMemo {
-    scope: *const (),
-    node: SyntaxNode,
-    calls: CallMemo,
-}
-
 thread_local! {
-    static NEXT_CALL_MEMO: RefCell<Option<ConditionalMemo>> = const { RefCell::new(None) };
     static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
-}
-
-fn read_conditional(
-    scope: &mut impl Constants,
-    node: &SyntaxNode,
-    read: ConditionalRead,
-    calls: &CallMemo,
-) -> Conditional {
-    struct Restore(Option<ConditionalMemo>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            NEXT_CALL_MEMO.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let memo = ConditionalMemo {
-        scope: std::ptr::from_ref(scope).cast(),
-        node: node.clone(),
-        calls: Rc::clone(calls),
-    };
-    let _restore = Restore(NEXT_CALL_MEMO.with(|slot| slot.replace(Some(memo))));
-    scope.conditional(node, read)
-}
-
-fn conditional_memo(scope: &(impl Constants + ?Sized), node: &SyntaxNode) -> CallMemo {
-    NEXT_CALL_MEMO.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|memo| {
-            memo.scope == std::ptr::from_ref(scope).cast() && memo.node == *node
-        }) {
-            slot.take().unwrap().calls
-        } else {
-            CallMemo::default()
-        }
-    })
 }
 
 /// Probe the return type without reporting a missing type hook. Preserve the
@@ -2715,29 +2177,21 @@ fn argument_value(
     }
 }
 
-/// The real an integral value reads as where a constant expression makes
-/// it one: by its sign, an `x` or a `z` bit of it reading 0, as Icarus
-/// Verilog 13.0 and Verilator 5.054 read it (`8'hx1 + 0.5` is 1.5). A real
-/// parameter and a cast to `real` read an integral value the same way.
-fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
-    if bits.is_two_state() {
-        crate::typing::value::real_of_bits(bits, sign)
-    } else {
-        crate::typing::value::real_of_bits(&crate::typing::value::collapse_unknown(bits), sign)
-    }
-}
-
 /// The real a value reads as where a constant expression makes it one: an
-/// integral value as [`real_of_bits`] reads it, as a real operator and a
-/// real conditional do; a real as it is; and a string by its bytes, the
-/// unsigned constant it stands for (IEEE 1364-2005 §2.6.1), rounded once
-/// from the whole magnitude. A real parameter and a cast to `real` use
-/// this same conversion. `None` for a value that is no number.
+/// integral value by its known bits, as the typing layer converts it, with
+/// an `x` or a `z` reading 0 (IEEE 1364-2005 §4.8.2), as Icarus Verilog 13.0
+/// and Verilator 5.054 read `8'hx1 + 0.5` as 1.5; a real as it is; and a
+/// string by its bytes, the unsigned constant it stands for (IEEE 1364-2005
+/// §2.6.1). A real parameter and a cast to `real` use this conversion, and
+/// a real generate-case comparison. `None` for a value that is no number.
 pub(super) fn real_of(value: &Value) -> Option<f64> {
     match value {
-        Value::Int(bits, sign) => Some(real_of_bits(bits, *sign)),
+        Value::Int(bits, sign) => Typed::Int(bits.clone(), *sign).as_real(),
         Value::Real(real) => Some(*real),
-        Value::Str(bytes) => Some(real_of_bits(&string_bits(bytes), Sign::Unsigned)),
+        Value::Str(bytes) => Some(crate::typing::value::real_of_bits(
+            &string_bits(bytes),
+            Sign::Unsigned,
+        )),
         Value::Type(_) | Value::Array { .. } | Value::Error => None,
     }
 }

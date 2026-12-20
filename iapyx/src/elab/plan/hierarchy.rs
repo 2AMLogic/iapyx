@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Called, Constant, Constants, TypedExpression};
+use super::eval::{self, Called, Constant, Constants, OperatorRead, TypedExpression};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -370,6 +370,56 @@ struct Context<'a> {
     in_specparam: bool,
 }
 
+/// The value the loop index takes after the step `lhs op rhs` of a loop
+/// generate construct (IEEE 1800-2017 §27.4), a compound assignment: the
+/// operation of the compound operator over the two values, read by the
+/// typing layer's evaluator as it reads the operands of the operator, each
+/// in its own type. An array, a type parameter or a string as an operand is
+/// not read. `Value::Error` after a report, or for an operand already
+/// reported.
+fn compound_step(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    operator: iapyx_syntax::SyntaxKind,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    if matches!(lhs, Value::Error) || matches!(rhs, Value::Error) {
+        return Value::Error;
+    }
+    let what = match (&lhs, &rhs) {
+        (Value::Type(_) | Value::Array { .. }, _) | (_, Value::Type(_) | Value::Array { .. }) => {
+            "an array or a type parameter as an operand of this operator"
+        }
+        (Value::Str(_), _) | (_, Value::Str(_)) => "a string operand of this operator",
+        _ => "",
+    };
+    if !what.is_empty() {
+        cx.unsupported(node, what);
+        return Value::Error;
+    }
+    let (Some(operator), Some(lhs), Some(rhs)) = (
+        operator.compound_assignment_operator(),
+        const_fn::typed_value(&lhs),
+        const_fn::typed_value(&rhs),
+    ) else {
+        cx.unsupported(node, "this loop generate step");
+        return Value::Error;
+    };
+    let mut diagnostics = crate::typing::Diagnostics::new();
+    let next =
+        crate::typing::compound_step(&mut diagnostics, operator, &lhs, &rhs, node.text_range());
+    for diagnostic in diagnostics.all() {
+        cx.report_range(diagnostic.range, diagnostic.message.clone());
+    }
+    match next {
+        Some(crate::typing::Value::Int(bits, sign)) => Value::Int(bits, sign),
+        // A real gives no integer index; the step is reported as not constant.
+        Some(crate::typing::Value::Real(real)) => Value::Real(real),
+        _ => Value::Error,
+    }
+}
+
 impl Constants for Context<'_> {
     fn name(&mut self, path: &SyntaxNode, before: Option<&SyntaxNode>) -> Option<Constant> {
         const_fn::name(self, path, before).constant()
@@ -409,6 +459,10 @@ impl Constants for Context<'_> {
 
     fn conditional(&mut self, node: &SyntaxNode, read: eval::ConditionalRead) -> eval::Conditional {
         const_fn::conditional(self, node, read)
+    }
+
+    fn operated(&mut self, node: &SyntaxNode, read: OperatorRead) -> TypedExpression {
+        const_fn::operator(self, node, read)
     }
 
     fn constant_function_type(
@@ -1704,7 +1758,7 @@ impl Builder {
                 };
                 let value = step_value.map(|value| eval::eval(&mut cx, value));
                 let value = match value {
-                    Some(value) if operator != EQ => eval::compound_assignment(
+                    Some(value) if operator != EQ => compound_step(
                         &mut cx,
                         step.syntax(),
                         operator,
@@ -1713,9 +1767,8 @@ impl Builder {
                     ),
                     Some(value) => value,
                     None => {
-                        self.report(
-                            step.syntax(),
-                            file,
+                        cx.report_range(
+                            step.syntax().text_range(),
                             "a loop generate step without a value".to_owned(),
                         );
                         return None;

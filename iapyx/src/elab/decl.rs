@@ -1611,6 +1611,26 @@ impl eval::Constants for RangeConstants<'_, '_> {
         result.read
     }
 
+    fn operated(&mut self, node: &SyntaxNode, read: eval::OperatorRead) -> eval::TypedExpression {
+        let result = self.typed(|site| {
+            super::plan::operator_resolved(
+                self.elaborator.hierarchy,
+                self.ctx.plan_scope,
+                node,
+                read,
+                site,
+            )
+        });
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::TypedExpression {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
     fn string_index(&mut self, node: &SyntaxNode, want_value: bool) -> eval::Called {
         let result = super::plan::string_index_resolved(
             self.elaborator.hierarchy,

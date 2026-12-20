@@ -438,6 +438,20 @@ impl<'a> Evaluator<'a> {
         evaluated
     }
 
+    /// Reads with a value pass that reaches each operand of what it reads,
+    /// as an operator's does: a standalone elaboration scope may then supply
+    /// the type of a call the read reaches by running it, as it does for a
+    /// conditional's selected arm (IEEE 1800-2017 §11.4.11).
+    pub(crate) fn reaching_each_operand(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Evaluated,
+    ) -> Evaluated {
+        let saved = std::mem::replace(&mut self.call_value_for_type, true);
+        let evaluated = read(self);
+        self.call_value_for_type = saved;
+        evaluated
+    }
+
     /// Types `expr` as the right-hand side of an assignment to `target`
     /// without asking for a value: an initializer of a variable or a net is
     /// not a constant expression, so only its type is checked. An assignment

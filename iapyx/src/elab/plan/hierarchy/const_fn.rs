@@ -21,7 +21,7 @@ use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::Sign;
 
-use super::eval::{Conditional, ConditionalRead};
+use super::eval::{Conditional, ConditionalRead, OperatorRead};
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
@@ -1401,6 +1401,97 @@ fn read_conditional(
             value,
             operand_two_state,
         },
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
+
+/// A unary or a binary operator read through the typing layer's evaluator
+/// in the scopes being built, its diagnostics and the declarations it
+/// checked recorded in the builder.
+pub(super) fn operator(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    read: OperatorRead,
+) -> super::TypedExpression {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        site_declaration: &|_| None,
+        reference: None,
+        allow_specparam_values: cx.in_specparam,
+        read_at: Some(node),
+    };
+    let result = read_operator(scopes, cx.scope, node, read);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    super::TypedExpression {
+        value: result.value,
+        two_state: result.two_state,
+    }
+}
+
+/// [`operator`] in a finished plan, where the operator stands in `site`.
+pub(in crate::elab) fn operator_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    read: OperatorRead,
+    site: Site<'_>,
+) -> ExpressionResult {
+    read_operator(Scopes::resolved(plan, &site), scope, node, read)
+}
+
+/// A unary or a binary operator, `node`, read whole by the typing layer's
+/// evaluator over the scope `id` (IEEE 1364-2005 §5.1; IEEE 1800-2017 §11.4.2
+/// to §11.4.10), with the resolver over the elaboration scope: each operand
+/// of it, in the context `read` asks for. Its value, whether a two-state type
+/// gives the operator, its diagnostics and the declarations it checked.
+fn read_operator(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    read: OperatorRead,
+) -> ExpressionResult {
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let evaluation = Evaluation::default();
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+        read.evaluate(evaluator, node)
+    });
+    let mut reported = reports(file, &evaluation, &diagnostics);
+    let ty = evaluated.ty;
+    let read_value = match read {
+        // An operator no value is asked for gives the initial value of its type.
+        OperatorRead::Type => Typed::initial(&ty),
+        OperatorRead::Value { .. } => evaluated.value,
+    };
+    // A value beside a report stands for nothing: its diagnostic says why.
+    let value = if ty == DataType::Error || diagnostics.has_errors() {
+        Value::Error
+    } else {
+        match read_value.map(|value| value_of(&ty, value)) {
+            Some(Ok(value)) => value,
+            Some(Err(what)) => {
+                reported.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        location,
+                        format!("not supported yet in a constant expression: {what}"),
+                    )
+                    .in_section(Section::Typing),
+                );
+                Value::Error
+            }
+            None => Value::Error,
+        }
+    };
+    ExpressionResult {
+        value,
+        two_state: ty.is_integral() && ty.is_two_state(),
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
