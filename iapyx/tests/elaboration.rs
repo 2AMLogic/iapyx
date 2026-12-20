@@ -3687,15 +3687,11 @@ fn a_conditional_gives_one_value_in_a_parameter_and_in_a_constant_function() {
     }
 }
 
-/// When an ambiguous predicate leaves both string arms possible, the
-/// conditional keeps their common value after assignment conversion. IEEE
-/// 1800-2017 §11.4.11 combines the arms of an ambiguous condition bit by
-/// bit, a rule a value of the string type has no bits for, so the standard
-/// gives the common string and no result for two different strings (§6.16):
-/// a parameter and a constant function read alike, and the conditional
-/// stays unsupported where the arms differ.
+/// A parameter initializer and a constant function both apply the string
+/// rule of IEEE 1800-2017 §11.4.11 and Table 7-1. The bare packed integral
+/// arms exercise iapyx's extension alongside explicitly cast string arms.
 #[test]
-fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values() {
+fn an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string() {
     const DECLARATIONS: &str = r#"localparam logic X = 1'bx, Z = 1'bz;
         localparam string S = "ab", SAME = "ab", OTHER = "cd", PREFIX = "a";
         localparam [7:0] V = 8'hA5;"#;
@@ -3704,6 +3700,7 @@ fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values
             "S : S",
             "S : SAME",
             "S : \"ab\"",
+            "string'(32'h00006162) : S",
             "16'h6162 : S",
             "S : 16'h6162",
             // A byte that is 0 gives no character, so these agree as strings
@@ -3731,6 +3728,7 @@ fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values
         for arms in [
             "S : OTHER",
             "S : PREFIX",
+            "S : string'(66)",
             "S : 16'h6364",
             "S : 66",
             "66 : S",
@@ -3739,24 +3737,21 @@ fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values
             let found = systemverilog(&format!(
                 "module top; {DECLARATIONS}
                     localparam string T = {predicate} ? {arms};
-                    function automatic bit f(); return ({predicate} ? {arms}) == S; endfunction
-                    localparam U = f();
+                    function automatic int f();
+                        string result;
+                        result = {predicate} ? {arms};
+                        return result.len();
+                    endfunction
+                    localparam N = f();
                   endmodule"
             ));
-            assert_eq!(
-                found.diagnostics.len(),
-                2,
+            assert!(
+                found.diagnostics.is_empty(),
                 "{predicate} ? {arms}: {}",
                 found.render()
             );
-            for diagnostic in &found.diagnostics {
-                assert_eq!(diagnostic.code, Code::Unsupported);
-                assert!(diagnostic
-                    .message
-                    .contains("branches differ under an ambiguous condition"));
-            }
-            assert_eq!(top_parameter(&found, "T"), None);
-            assert_eq!(top_parameter(&found, "U"), None);
+            assert_eq!(top_parameter(&found, "T"), Some(Const::Str(Vec::new())));
+            assert_eq!(top_parameter(&found, "N"), Some(Const::int(0, 32, true)));
         }
     }
 }
