@@ -2312,7 +2312,7 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         selected: bool,
     ) -> Evaluated {
         let mut scope = self.scope.borrow_mut();
-        let mut run = |scope: &mut C| {
+        let run = |scope: &mut C| {
             let key = (call.syntax().text_range(), name.to_string());
             match CALL_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
                 Some(called) => called,
@@ -2324,7 +2324,7 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
             }
         };
         let called = if want {
-            run(&mut **scope)
+            run(&mut scope)
         } else {
             TYPE_HOOK_MISSING.with(|missing| missing.set(false));
             let called = scope.constant_function_type(call.syntax(), call, name);
@@ -2333,7 +2333,7 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
             } else if selected {
                 // No hook gives the return type: the call the selected arm
                 // reads runs once, and its value pass finds the result.
-                run(&mut **scope)
+                run(&mut scope)
             } else {
                 self.pending
                     .borrow_mut()
