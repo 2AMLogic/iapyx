@@ -267,8 +267,16 @@ pub struct Port {
     pub name: String,
     /// The local object name, such as `sig` in `.EXT(sig)` or `bus` in
     /// `bus[1]` (IEEE 1364-2005 §12.3.2). An explicit ANSI port whose
-    /// binding is unread has an empty object name.
+    /// binding is unread has an empty object name, and so has a port of a
+    /// non-ANSI header whose concatenation elaboration reported and does
+    /// not bind.
     pub object: Option<String>,
+    /// The objects a concatenation in the header binds the port to, one
+    /// per reference and in order: `b` and `c` for `.CX({b, c})` or
+    /// `{b, c}` (IEEE 1364-2005 §12.3.2). Empty for every other port. Such
+    /// a port binds a concatenation of its members, which
+    /// [`Design::port_select`] gives for each instance.
+    pub members: Vec<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
     pub loc: Loc,
@@ -276,11 +284,26 @@ pub struct Port {
 
 impl Port {
     /// The name of the object the port binds: its own, or the one its
-    /// header names apart from it. Empty for a slot with no local binding.
+    /// header names apart from it. Empty for a slot with no local binding
+    /// and for a port bound to a concatenation, whose objects
+    /// [`Self::objects`] names.
     /// For a selected port, [`Design::port_select`] gives the part of the
     /// object bound in each instance.
     pub fn object_name(&self) -> &str {
+        if !self.members.is_empty() {
+            return "";
+        }
         self.object.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The local object names in header order. A concatenation yields its
+    /// members and a blank slot yields no names.
+    pub fn objects(&self) -> impl Iterator<Item = &str> {
+        let single = self.object_name();
+        (!single.is_empty())
+            .then_some(single)
+            .into_iter()
+            .chain(self.members.iter().map(String::as_str))
     }
 }
 
@@ -506,10 +529,10 @@ pub struct Design {
     names: HashMap<(ScopeId, Box<str>), ObjectId>,
     /// Bound ref port declarations, each mapped to the ultimate variable.
     ref_bindings: HashMap<ObjectId, ObjectId>,
-    /// The select of each port a non-ANSI header binds to part of its
-    /// object, `bus[1]` (IEEE 1364-2005 §12.3.2), by instance and by the
-    /// index of the port in the ports of its definition: the select as an
-    /// lvalue in the scope of the instance.
+    /// What each port a non-ANSI header binds to part of its object,
+    /// `bus[1]`, or to a concatenation of its objects, `{b, c}` (IEEE
+    /// 1364-2005 §12.3.2), by instance and by the index of the port in the
+    /// ports of its definition: an lvalue in the scope of the instance.
     port_selects: HashMap<(InstanceId, u32), ExprId>,
 }
 
@@ -653,8 +676,9 @@ impl Builder {
         }
     }
 
-    /// Gives a port of one instance the part of its object the header's
-    /// select binds (IEEE 1364-2005 §12.3.2).
+    /// Gives a port of one instance what the header binds it to besides
+    /// the whole of one object: the select of part of it, or a
+    /// concatenation of its objects (IEEE 1364-2005 §12.3.2).
     pub fn bind_port_select(&mut self, instance: InstanceId, port: usize, select: ExprId) {
         self.design
             .port_selects
@@ -734,11 +758,12 @@ impl Design {
         }
     }
 
-    /// The bits of its object a port of the definition binds in this
-    /// instance, when a select in a non-ANSI header binds the port to part
-    /// of it, `bus[1]` or `bus[3:0]` (IEEE 1364-2005 §12.3.2): the select
-    /// as an lvalue in the scope of the instance, read with the parameters
-    /// of the instance. `None` for a port that binds the whole object
+    /// What a port of the definition binds in this instance when a
+    /// non-ANSI header does not bind it to the whole of one object: the
+    /// select of part of one, `bus[1]` or `bus[3:0]`, or the concatenation
+    /// of its references, `{b, c[1]}` (IEEE 1364-2005 §12.3.2), as an
+    /// lvalue in the scope of the instance, read with the parameters of
+    /// the instance. `None` for a port that binds the whole object
     /// `Port::object_name` names.
     pub fn port_select(&self, instance: InstanceId, port: usize) -> Option<ExprId> {
         self.port_selects.get(&(instance, port as u32)).copied()

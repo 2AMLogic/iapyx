@@ -7009,3 +7009,246 @@ fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A concatenation of references in a port of a non-ANSI header, `{b[1], c}`
+/// in the list or `.DATA({d, e})` in the parentheses of a port, binds the
+/// port to the concatenation of its references (IEEE 1364-2005 §12.3.2), as
+/// Icarus Verilog 13.0 reads it: the port is as wide as its references, a
+/// port of the list has no name and connects by position alone, and a port
+/// named in the header connects by that name, by position and with `.*`.
+/// Verilator refuses each form with `Unsupported: complex ports`, so no
+/// reference compares values with elaboration; what Icarus Verilog prints
+/// is pinned beside the concatenations elaboration binds, which are those
+/// the printed values go through.
+#[test]
+fn a_concatenation_in_a_port_of_the_header_binds_its_references_as_icarus_binds_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-concatenation");
+    let program = r#"module leaf({b[1], c}, .DATA({d, e}), .OUT({y, z}), k);
+  input [1:0] b, c, d, e;
+  output reg [1:0] y;
+  output wire z;
+  input k;
+  wire [2:0] first = {b[1], c};
+  wire [3:0] data = {d, e};
+  always @* y = data[3:2] ^ {k, k};
+  assign z = first[0] ^ |c;
+  initial #1 $display("%m first=%b data=%b y=%b z=%b", first, data, y, z);
+endmodule
+
+module bundle(.CX({p[1], q}), .Y(r));
+  input [1:0] p, q;
+  output reg [2:0] r;
+  wire [2:0] cx = {p[1], q};
+  always @* r = cx | {3{p[0]}};
+endmodule
+
+module top;
+  reg [1:0] x, w;
+  reg k;
+  wire [1:0] outy;
+  wire outz;
+  reg [1:0] CX;
+  wire [2:0] Y;
+  leaf u(x, w, {outy, outz}, k);
+  leaf named(.DATA(w), .OUT({outy, outz}), .k(k));
+  bundle star(.Y(Y), .*);
+  initial begin
+    x = 2'b01; w = 2'b10; k = 1; CX = 2'b01;
+    #2 $display("%m out=%b%b Y=%b", outy, outz, Y);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // `top.u first=001 data=0010 y=11 z=0` is `x` through `{b[1], c}` and
+    // `w` through `{d, e}`; `top out=11x` is `{y, z}` of each instance on
+    // `{outy, outz}`; `top Y=xx1` is `CX` through `{p[1], q}`.
+    let bound = |path: &str| -> Vec<Option<String>> {
+        let design = &found.design;
+        let instance = instance_of(&found, path);
+        (0..design.def(design.instance(instance).def).ports.len())
+            .map(|index| {
+                design
+                    .port_select(instance, index)
+                    .map(|expr| design.expr_text(expr))
+            })
+            .collect()
+    };
+    let bound_leaf = [
+        Some("{b[1], c}".to_owned()),
+        Some("{d, e}".to_owned()),
+        Some("{y, z}".to_owned()),
+        None,
+    ];
+    assert_eq!(bound("top.u"), bound_leaf);
+    assert_eq!(bound("top.named"), bound_leaf);
+    assert_eq!(bound("top.star"), [Some("{p[1], q}".to_owned()), None]);
+    let connected = |path: &str| -> Vec<Option<String>> {
+        found
+            .design
+            .instance(instance_of(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+            .collect()
+    };
+    assert_eq!(
+        connected("top.u"),
+        [
+            Some("x".to_owned()),
+            Some("w".to_owned()),
+            Some("{outy, outz}".to_owned()),
+            Some("k".to_owned()),
+        ]
+    );
+    assert_eq!(
+        connected("top.named"),
+        [
+            None,
+            Some("w".to_owned()),
+            Some("{outy, outz}".to_owned()),
+            Some("k".to_owned()),
+        ]
+    );
+    assert_eq!(
+        connected("top.star"),
+        [Some("CX".to_owned()), Some("Y".to_owned())]
+    );
+
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 0).unwrap_or_else(|error| {
+                panic!("Icarus Verilog {version} reads the concatenations: {error}")
+            });
+            assert_eq!(
+                lines(&printed),
+                [
+                    "top out=11x Y=xx1",
+                    "top.named first=zzz data=0010 y=11 z=x",
+                    "top.u first=001 data=0010 y=11 z=0",
+                ],
+                "Icarus Verilog {version} binds a concatenation in a port of the header \
+                 otherwise; make the record in docs/elaboration-coverage.md again"
+            );
+        } else {
+            let refused = run_verilator(&source, work.path(), 0)
+                .expect_err("Verilator refuses a concatenation in a port of the header");
+            assert!(
+                refused.contains("Unsupported: complex ports"),
+                "Verilator {version} reads the form otherwise; make the record in \
+                 docs/elaboration-coverage.md again: {refused}"
+            );
+        }
+    }
+}
+
+/// A reference of a concatenation port that nothing declares a direction, and
+/// a member of the concatenation that is not a port reference, are refused
+/// where they stand, as Icarus Verilog 13.0 refuses each (IEEE 1364-2005
+/// A.1.4 `port_reference`). A concatenation whose references are declared
+/// with different directions Icarus Verilog reads, each reference with its
+/// own; elaboration reports the port as not elaborated yet, and Verilator
+/// refuses every form with `Unsupported: complex ports`.
+#[test]
+fn a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is_reported() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-concatenation-refused");
+    // The module, what elaboration reports, and what Icarus Verilog 13.0
+    // prints: `None` when it reads the module.
+    // Verilator refuses the alias form as complex ports, and a port of the
+    // list as a declaration that is not in the port list.
+    const COMPLEX: &str = "Unsupported: complex ports";
+    const NOT_LISTED: &str = "does not appear in port list";
+    let programs = [
+        (
+            "module leaf(.CX({b, c})); input [1:0] b; endmodule",
+            "the port reference `c` of the concatenation port `CX` has no input, output or inout declaration",
+            Some("is not declared within module"),
+            COMPLEX,
+        ),
+        (
+            "module leaf(.CX({b, c})); input [1:0] b; wire [1:0] c; endmodule",
+            "the port reference `c` of the concatenation port `CX` has no input, output or inout declaration",
+            Some("has no direction declaration"),
+            COMPLEX,
+        ),
+        (
+            "module leaf({b, c}); input [1:0] b; endmodule",
+            "the port reference `c` of the concatenation port `{b, c}` has no input, output or inout declaration",
+            Some("is not declared within module"),
+            NOT_LISTED,
+        ),
+        (
+            "module leaf(.CX({b, 1'b0})); input [1:0] b; endmodule",
+            "a port reference must be a simple name with an optional bit or part select",
+            Some("syntax error"),
+            COMPLEX,
+        ),
+        (
+            "module leaf(.CX({b, {c, d}})); input [1:0] b, c, d; endmodule",
+            "a port reference must be a simple name with an optional bit or part select",
+            Some("syntax error"),
+            COMPLEX,
+        ),
+        (
+            "module leaf(.CX({b, c})); input [1:0] b; output [1:0] c; endmodule",
+            "the concatenation port `CX` whose references are declared with different directions",
+            None,
+            COMPLEX,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (module, ours_reported, icarus, verilator)) in programs.into_iter().enumerate() {
+        let program = format!("{module} module top; wire [1:0] r; leaf u(r); endmodule\n");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error) if error.contains(&format!("error: {ours_reported}")) => {}
+            Err(error) => failures.push(format!(
+                "concatenation port case {index}: iapyx reports otherwise than the rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "concatenation port case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _, version) in &references {
+            // Icarus Verilog reads the module when `icarus` is `None` and
+            // refuses it with that text otherwise; Verilator refuses each.
+            let (flags, read, wanted): (&[&str], bool, &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    icarus.is_none(),
+                    icarus.unwrap_or(""),
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    false,
+                    verilator,
+                ),
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let refused = !accepted && printed.contains(wanted);
+            if accepted != read || (!read && !refused) {
+                failures.push(format!(
+                    "concatenation port case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records; make the record again: \
+                     {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
