@@ -228,9 +228,24 @@ give an `int`. If evaluating the key of `exists` changes the array, the
 lookup reads its current entries using the receiver selectors already
 evaluated. A constant function calls `delete` as a
 statement or as `void'( ... )`, and `Frame::delete_entries` removes the
-entry its key names or every entry and gives their bits back. `first`,
-`last`, `next` and `prev`, which write their argument, a `foreach` and an
-assignment pattern are reported as unsupported where they are written.
+entry its key names or every entry and gives their bits back. An
+assignment pattern for one is reported as unsupported where it is written.
+
+The methods that find a key, `first`, `last`, `next` and `prev`, and a
+`foreach` over the array take the keys in the order of the index type (IEEE
+1800-2017 §7.8, §12.7.5): `key_before`, `sorted_keys` and `iterated_key` in
+[`methods.rs`](../iapyx/src/typing/methods.rs) order two strings by their
+characters and two integral values by their size with the signedness of
+the index type, and find the smallest key, the largest, the smallest one
+greater than a value and the largest one smaller than it. `Frame::iterator_operand`
+in [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) writes the key into the
+variable that is the argument of the call, as an assignment writes the
+left-hand side, and the call gives whether one was found; the argument is
+read in the index type first, as the argument of `exists` is.
+`Frame::foreach_keys` binds a loop variable of the index type to each key
+the array holds when the loop starts, in that order. For the wildcard
+index type the keys have no one type to order them by, and the four
+methods and the loop are reported as unsupported where they are written.
 
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
@@ -374,11 +389,12 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a keyed pattern for a
 dynamic array or a queue, a pattern for an associative array), `first`,
-`last`, `next` and `prev` of an associative array, `new` as an
-operand of an expression or as an argument of a call, a slice of a queue on the
-left-hand side of an assignment, a `foreach`
-over an associative array or over a dynamic array or a queue nested in
-another dimension, a `case ... matches` statement in a constant function,
+`last`, `next` and `prev` of an associative array with the wildcard index
+type, `new` as an operand of an expression or as an argument of a call, a
+slice of a queue on the left-hand side of an assignment, a `foreach` over
+an associative array with the wildcard index type or nested in another
+dimension, or over a dynamic array or a queue nested in another dimension,
+a `case ... matches` statement in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 
