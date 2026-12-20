@@ -233,6 +233,10 @@ fn walk(
                 continue;
             }
         };
+        if matches!(site, WalkSite::Expression(Some(reader)) if reader.checked_operand(node.text_range()))
+        {
+            continue;
+        }
         let message = match node.kind() {
             DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY => {
                 Some("a timing control in a constant function")

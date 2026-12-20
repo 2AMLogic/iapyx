@@ -3534,7 +3534,9 @@ impl CastExpr {
         self.0.children().next()
     }
 
-    /// The expression cast.
+    /// The expression cast: the parenthesized expression after the
+    /// apostrophe, which is not the first one when the size is itself in
+    /// parentheses, `(W + 1)'(x)`.
     pub fn expression(&self) -> Option<SyntaxNode> {
         self.0
             .children_with_tokens()
