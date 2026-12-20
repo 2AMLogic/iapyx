@@ -299,7 +299,8 @@ in the first dimension the loop variables name and in a later one alike:
 [`const_fn.rs`](../iapyx/src/typing/const_fn.rs) counts the elements of a
 dynamic array or a queue in a later dimension each time the loop over it
 starts, at the element the loop variables before it select, and keeps that
-bound while the loop runs (§12.7.5).
+bound while the loop runs (§12.7.5). A fixed-size dimension maps its declared
+index to its position from the left bound before selecting that element.
 The array query functions read the outermost dimension of either as
 `[0:size-1]` (§20.7). `Evaluator::array_query` in
 [`system.rs`](../iapyx/src/typing/system.rs) reads the argument's value for
@@ -365,6 +366,8 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+The header's named dimensions and unsupported nested forms are checked from
+the declared array type, including in untaken statements and calls.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the

@@ -551,6 +551,31 @@ pub const NESTED_ROWS: &str = r#"localparam int A[][] = '{'{1, 2}, '{3}};
              foreach (a[i, j]) s += a[i][j];
              return 1000 * n + s;
            endfunction
+           function automatic int fixed_offset();
+             int a[4:5][]; int n = 0;
+             a[4] = new[1]; a[5] = new[2];
+             foreach (a[i, j]) n = 10 * n + i + 1;
+             return n;
+           endfunction
+           function automatic int fixed_negative();
+             int q[-2:-1][$]; int n = 0;
+             q[-2] = '{1}; q[-1] = '{2, 3};
+             foreach (q[i, j]) n = 10 * n + i + 3;
+             return n;
+           endfunction
+           function automatic int fixed_descending();
+             int a[1:0][]; int n = 0;
+             a[1] = new[1]; a[0] = new[2];
+             foreach (a[i, j]) n = 10 * n + i + 1;
+             return n;
+           endfunction
+           function automatic int fixed_middle();
+             int a[][3:2][]; int n = 0;
+             a = new[2];
+             a[0][3] = new[1]; a[0][2] = new[2]; a[1][3] = new[3];
+             foreach (a[i, j, k]) n = 10 * n + i * 3 + j - 1;
+             return n;
+           endfunction
            function automatic int queue_rows();
              int q[$][$]; int t[$]; int n = 0; int s = 0;
              t = '{1, 2}; q.push_back(t);

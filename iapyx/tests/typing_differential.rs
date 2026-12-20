@@ -6276,7 +6276,10 @@ fn associative_array_iterators_match_verilator_at_runtime() {
 /// `return`. Verilator 5.050 reads the same function bodies at run time. A
 /// loop whose body changes the size of the array it iterates has results
 /// the standard leaves undefined (§12.7.5), and Verilator reads it
-/// otherwise: that loop is in `tests/typing_sv.rs` alone.
+/// otherwise: that loop is in `tests/typing_sv.rs` alone. The rule tests
+/// also check fixed dimensions with bounds [4:5], [-2:-1] and [3:2] in
+/// nested positions. Verilator 5.050 gave incorrect visit counts for
+/// `fixed_offset` and `fixed_middle`, and crashed running `fixed_negative`.
 #[test]
 fn foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime() {
     if !have_reference("verilator", "compare a foreach over a nested dynamic array") {
@@ -6291,6 +6294,7 @@ fn foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime() {
         "passes()",
         "written()",
         "fixed_outer()",
+        "fixed_descending()",
         "queue_rows()",
         "fixed_queue()",
         "dyn_queue()",

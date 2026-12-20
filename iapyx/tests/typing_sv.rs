@@ -16622,6 +16622,10 @@ fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
         ("passes()", 6),
         ("written()", 3084),
         ("fixed_outer()", 6084),
+        ("fixed_offset()", 566),
+        ("fixed_negative()", 122),
+        ("fixed_descending()", 211),
+        ("fixed_middle()", 211555),
         ("queue_rows()", 5034),
         ("fixed_queue()", 406),
         ("dyn_queue()", 534),
@@ -16653,18 +16657,79 @@ fn a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension() {
     ));
     assert!(found.contains("`missing`"), "{found}");
     assert_eq!(at, "missing");
-    // More loop variables than the array has dimensions, the bits of its
-    // element included, is an error at the first with none, as over any
-    // other array.
+}
+
+#[test]
+fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
+    // The header must be valid even when the loop or the whole call is
+    // untaken. Report the first excess variable or the nested variable
+    // whose enclosing dimension is skipped, where it is written.
+    for (declaration, header, message, expected_at) in [
+        (
+            "int d[2][];",
+            "d[i, j, k, l]",
+            "`d` has 3, and this one names 4 loop variables",
+            "l",
+        ),
+        (
+            "int d[2][];",
+            "d[, j]",
+            "nested after an empty loop variable",
+            "j",
+        ),
+        (
+            "int q[2][3][$];",
+            "q[i, , k]",
+            "nested after an empty loop variable",
+            "k",
+        ),
+        (
+            "int a[2][string];",
+            "a[i, j]",
+            "nested in another dimension",
+            "j",
+        ),
+        (
+            "int a[*];",
+            "a[i]",
+            "associative array with the index type `*`",
+            "i",
+        ),
+    ] {
+        for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
+            let (found, at) = one_diagnostic(&format!(
+                "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
+                 return 0; endfunction localparam int R = {call};"
+            ));
+            assert!(found.contains(message), "{found}");
+            assert_eq!(at, expected_at);
+        }
+    }
+
+    // A block declaration's type is visible in the header even if the
+    // block never runs.
     let (found, at) = one_diagnostic(
-        "function automatic int extra(); int d[2][]; foreach (d[i, j, k, l]) return 1; \
-         return 0; endfunction localparam int R = extra();",
+        "function automatic int bad(); if (0) begin int d[2][]; \
+         foreach (d[, j]) return 1; end return 0; endfunction localparam int R = bad();",
     );
     assert!(
-        found.contains("`d` has 3, and this one names 4 loop variables"),
+        found.contains("nested after an empty loop variable"),
         "{found}"
     );
-    assert_eq!(at, "l");
+    assert_eq!(at, "j");
+
+    // A valid header in an untaken block needs only the selected array's
+    // type. Even an index with no constant value may select that type.
+    let scope = scope_of_sv(
+        "int index; function automatic int valid(); if (0) begin int d[2][4:5][]; \
+         foreach (d[index][j, k]) return j + k; end return 9; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "valid()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(9)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
 }
 
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
