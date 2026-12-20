@@ -13094,8 +13094,7 @@ impl Builder {
         let named = reference.symbol()?;
         match &self.symbols[named].kind {
             SymbolKind::Element(element) if self.elements[*element].kind == ElementKind::Class => {
-                let mut bindings: ClassBindings =
-                    self.substituted_bindings(&reference.arguments, enclosing, depth);
+                let mut bindings = self.named_type_bindings(named, reference, enclosing, depth);
                 // What a derived class gives its base's type parameters
                 // is read against what it is itself specialized with, so
                 // an inherited member's type is read in the base's
@@ -13251,7 +13250,7 @@ impl Builder {
             _ => TypeRef {
                 shape: Default::default(),
                 name: TypeName::Symbol(named),
-                arguments: self.substituted_bindings(&reference.arguments, enclosing, depth + 1),
+                arguments: self.named_type_bindings(named, reference, enclosing, depth + 1),
             },
         };
         substituted
@@ -13263,6 +13262,24 @@ impl Builder {
             .unpacked
             .extend(reference.shape.unpacked.iter().cloned());
         substituted
+    }
+
+    /// Preserve a module-local class's declaration environment when a named
+    /// type is selected directly or forwarded as a type parameter's actual.
+    fn named_type_bindings(
+        &self,
+        named: SymbolId,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+        depth: usize,
+    ) -> ClassBindings {
+        let mut bindings = self.substituted_bindings(&reference.arguments, enclosing, depth);
+        if let SymbolKind::Element(class) = self.symbols[named].kind {
+            if self.elements[class].kind == ElementKind::Class {
+                self.capture_outer_class_bindings(class, &mut bindings, enclosing);
+            }
+        }
+        bindings
     }
 
     /// Look up a possible correction without recording a wildcard import for

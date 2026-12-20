@@ -18278,6 +18278,82 @@ fn call_result_of_a_class_method_uses_the_enclosing_module_instances() {
 }
 
 #[test]
+fn call_result_chain_uses_the_enclosing_module_instances_type_argument() {
+    let source = concat!(
+        "typedef struct packed { int x; } Item;\n",
+        "typedef struct packed { int y; } Other;\n",
+        "class Wrapper #(type R = int); R r; function R get(); return r; endfunction endclass\n",
+        "module box #(parameter type T = int) ();\n",
+        "  class Reader;\n",
+        "    T v;\n",
+        "    function T get(); return v; endfunction\n",
+        "  endclass\n",
+        "  Reader r;\n",
+        "  Wrapper#(Reader) w;\n",
+        "  function automatic Reader make(); return r; endfunction\n",
+        "  function automatic Wrapper#(Reader) wrap(); return w; endfunction\n",
+        "  initial begin r = new; $display(make().get().x, make().get.x, make().v.x); end\n",
+        "  initial $display(wrap().get().v.x);\n",
+        "endmodule\n",
+    );
+    let program = format!(
+        "{source}module top; box#(Item) b(); initial $display(b.make().get().x); endmodule"
+    );
+    let design = resolve(&program);
+    clean(&design);
+    let item = design.symbols_of(design.unit())["Item"];
+    let fields = design.symbol(item).members.unwrap();
+    let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+    for chain in [
+        "make().get().x",
+        "make().get.x",
+        "make().v.x",
+        "b.make().get().x",
+        "wrap().get().v.x",
+    ] {
+        assert_eq!(after_call(&program, &design, chain), field, "{chain}");
+    }
+
+    let source = source.replace("type T = int", "type T = Item");
+    for instances in [
+        "box good(); box#(Other) bad();",
+        "box#(Other) bad(); box good();",
+    ] {
+        let design = resolve(&format!("{source}module top; {instances} endmodule"));
+        assert_eq!(design.diagnostics().len(), 4, "{}", design.render());
+        let item = design.symbols_of(design.unit())["Item"];
+        let fields = design.symbol(item).members.unwrap();
+        let field = Some(Target::Member(design.symbols_of(fields)["x"]));
+        let good = instance_at(&design, "top.good");
+        let bad = instance_at(&design, "top.bad");
+        let members: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "x")
+            .collect();
+        assert_eq!(members.len(), 4);
+        for member in members {
+            assert_eq!(member.sites.len(), 2);
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == good && site.target == field));
+            assert!(member
+                .sites
+                .iter()
+                .any(|site| site.instance == bad && site.target.is_none()));
+            let problem = design
+                .diagnostics()
+                .iter()
+                .find(|problem| problem.range == member.node.text_range())
+                .expect("the missing field is diagnosed at the selection");
+            assert!(problem.message.contains("has no member `x`"));
+            assert!(problem.message.contains("in the instance `top.bad`"));
+        }
+    }
+}
+
+#[test]
 fn call_result_chain_continues_in_each_used_specialization() {
     let program = concat!(
         "class Leaf; int last; endclass\n",

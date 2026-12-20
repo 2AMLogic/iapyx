@@ -932,24 +932,34 @@ impl Builder {
         given: &[(SymbolId, ClassArgument)],
         enclosing: &[(SymbolId, ClassArgument)],
     ) -> ClassBindings {
+        let mut bindings = Vec::new();
+        self.capture_outer_class_bindings(class, &mut bindings, given.iter().chain(enclosing));
         let classes: Vec<_> = self.lexical_classes(self.elements[class].scope).collect();
-        // Retain parameters captured by a class declared inside a module.
-        let outer = classes
-            .last()
-            .and_then(|&outer| self.scopes[self.elements[outer].scope].parent);
-        let mut bindings: ClassBindings = enclosing
-            .iter()
-            .filter(|(id, _)| {
-                std::iter::successors(outer, |&scope| self.scopes[scope].parent)
-                    .any(|scope| scope == self.symbols[*id].scope)
-            })
-            .cloned()
-            .collect();
         for &declared in classes.iter().rev() {
             self.bind_parameters(declared, given, enclosing, &mut bindings);
         }
         self.bind_class_bases(class, &mut bindings, 0, true);
         bindings
+    }
+
+    /// Parameters captured by a class declared inside a module or generate
+    /// block. The class's own parameters and those of its bases are read
+    /// from the selected class type.
+    pub(super) fn capture_outer_class_bindings<'a>(
+        &self,
+        class: ElementId,
+        bindings: &mut ClassBindings,
+        enclosing: impl IntoIterator<Item = &'a (SymbolId, ClassArgument)>,
+    ) {
+        let outer = self.scope_outside_classes(self.elements[class].scope);
+        for (id, argument) in enclosing {
+            if std::iter::successors(Some(outer), |&scope| self.scopes[scope].parent)
+                .any(|scope| scope == self.symbols[*id].scope)
+                && !bindings.iter().any(|(bound, _)| bound == id)
+            {
+                bindings.push((*id, argument.clone()));
+            }
+        }
     }
 
     /// An override is read at its use. An omitted parameter takes the

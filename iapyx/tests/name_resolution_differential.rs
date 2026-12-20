@@ -7883,6 +7883,37 @@ fn members_after_a_call_agree_with_verilator() {
             &["has no member `x` (get().x) in the instance `top.bad`"],
         ),
         (
+            "module_local_class_in_a_result_chain",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "class Wrapper #(type R = int); R r; function R get(); return r; endfunction endclass\n",
+                "module box #(parameter type T = int) ();\n",
+                "  class Reader; T v; function T get(); return v; endfunction endclass\n",
+                "  Reader r; function automatic Reader make(); return r; endfunction\n",
+                "  Wrapper#(Reader) w; function automatic Wrapper#(Reader) wrap(); return w; endfunction\n",
+                "  initial begin r = new; $display(make().get().x, make().get.x, make().v.x); end\n",
+                "  initial $display(wrap().get().v.x);\n",
+                "endmodule\n",
+                "module top; box#(Item) b(); initial $display(b.make().get().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "module_local_class_in_a_result_chain_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item) ();\n",
+                "  class Reader; T v; function T get(); return v; endfunction endclass\n",
+                "  Reader r; function automatic Reader make(); return r; endfunction\n",
+                "  initial begin r = new; $display(make().get().x); end\n",
+                "endmodule\n",
+                "module top; box good(); box#(Other) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (make().get().x) in the instance `top.bad`"],
+        ),
+        (
             "a_field_of_a_struct_returned",
             concat!(
                 "typedef struct packed {int a; int b;} S;\n",
