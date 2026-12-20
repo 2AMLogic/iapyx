@@ -8010,6 +8010,31 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
         (
+            "locator_index_and_package_qualifier",
+            concat!(
+                "package n; parameter int limit = 0; endpackage\n",
+                "typedef struct { int x; } S; typedef S Q[$];\n",
+                "function automatic Q make(Q q); return q; endfunction\n",
+                "module top; Q q; initial begin\n",
+                "  q = make(q).find with (item.index > 0);\n",
+                "  q = make(q).find(n) with (n.index > 0 && n.x > n::limit);\n",
+                "end endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "local_member_across_named_associative_key_types",
+            concat!(
+                "typedef int I; typedef string J; typedef int A[I]; typedef int B[J];\n",
+                "class G #(type T = int); local int hidden; function G#(A) other(); endfunction\n",
+                "  function int f(); return other().hidden; endfunction endclass\n",
+                "module top; G#(B) g; endmodule\n",
+            ),
+            &["'hidden' is hidden as 'local'"],
+            &["different specialization"],
+        ),
+        (
             "unknown_locator_iterator_member",
             concat!(
                 "typedef struct { int x; } S; typedef S Q[$];\n",

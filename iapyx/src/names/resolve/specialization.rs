@@ -7,7 +7,7 @@ use super::{
     ResultReceiver, ResultTail, ScopeId, ScopeKind, SymbolId, SymbolKind, SyntaxNode, TextRange,
     TypeName, TypeRef, Use,
 };
-use crate::names::build::PackedDimension;
+use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
@@ -33,6 +33,35 @@ fn resolved_packed_dimensions(mut ty: &DataType) -> Vec<PackedDimension> {
         .rev()
         .map(PackedDimension::Known)
         .collect()
+}
+
+impl TypeRef {
+    fn resolved(ty: DataType) -> Self {
+        let mut unpacked = Vec::new();
+        let mut element = &ty;
+        while let DataType::Array(array) = element {
+            unpacked.extend(array.dims.iter().cloned().map(UnpackedDimension::from));
+            element = &array.element;
+        }
+        unpacked.reverse();
+        Self {
+            shape: ArrayShape {
+                packed: resolved_packed_dimensions(element),
+                unpacked,
+            },
+            name: TypeName::Resolved(Box::new(ty)),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+impl From<ArrayDimension> for UnpackedDimension {
+    fn from(dimension: ArrayDimension) -> Self {
+        match dimension {
+            ArrayDimension::Associative(key) => Self::IndexType(TypeRef::resolved(*key)),
+            other => Self::Evaluated(other),
+        }
+    }
 }
 
 /// Declarations whose types select a member, starting at the first handle's qualifier.
@@ -719,23 +748,7 @@ impl Builder {
                 continue;
             };
             let arg = match value {
-                Binding::Type(ty) => {
-                    let mut unpacked = Vec::new();
-                    let mut element = &ty;
-                    while let DataType::Array(array) = element {
-                        unpacked.extend(array.dims.iter().cloned().map(Some));
-                        element = &array.element;
-                    }
-                    unpacked.reverse();
-                    ClassArgument::Type(TypeRef {
-                        shape: ArrayShape {
-                            packed: resolved_packed_dimensions(element),
-                            unpacked,
-                        },
-                        name: TypeName::Resolved(Box::new(ty)),
-                        arguments: Vec::new(),
-                    })
-                }
+                Binding::Type(ty) => ClassArgument::Type(TypeRef::resolved(ty)),
                 value => ClassArgument::Constant(value),
             };
             bindings.push((symbol, arg));
@@ -922,52 +935,81 @@ impl Builder {
         }
         match (left, right) {
             (ClassArgument::Constant(a), ClassArgument::Constant(b)) => a.value() != b.value(),
-            (ClassArgument::Type(a), ClassArgument::Type(b)) => match (&a.name, &b.name) {
-                (TypeName::Unknown, _) | (_, TypeName::Unknown) => false,
-                _ if a.shape.different_unpacked(&b.shape) => true,
-                (TypeName::Symbol(x), TypeName::Symbol(y)) => {
-                    let (SymbolKind::Element(class), SymbolKind::Element(_)) =
-                        (&self.symbols[*x].kind, &self.symbols[*y].kind)
-                    else {
-                        return false;
-                    };
-                    if x != y {
-                        return true;
-                    }
-                    let left = self.specialization_bindings(*class, &a.arguments, &[]);
-                    let right = self.specialization_bindings(*class, &b.arguments, &[]);
-                    self.different_specializations(*class, &left, &right, depth)
-                }
-                (
-                    TypeName::Inline { .. } | TypeName::Resolved(_),
-                    TypeName::Inline { .. } | TypeName::Resolved(_),
-                ) => {
-                    let (Some(left), Some(right)) = (self.concrete_type(a), self.concrete_type(b))
-                    else {
-                        return false;
-                    };
-                    // The evaluator creates a fresh enum or struct for every
-                    // read. An alias of the same declaration keeps its identity.
-                    if matches!(
-                        left,
-                        DataType::Enum(_) | DataType::Struct(_) | DataType::PackedArray(_)
-                    ) && a.name == b.name
-                    {
-                        return left != right;
-                    }
-                    !left.matches_type(&right)
-                }
-                (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_)) => {
-                    matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                        && self.concrete_type(b).is_some()
-                }
-                (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id)) => {
-                    matches!(self.symbols[*id].kind, SymbolKind::Element(_))
-                        && self.concrete_type(a).is_some()
-                }
-            },
+            (ClassArgument::Type(a), ClassArgument::Type(b)) => self.different_types(a, b, depth),
             _ => false,
         }
+    }
+
+    fn different_types(&self, a: &TypeRef, b: &TypeRef, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match (&a.name, &b.name) {
+            (TypeName::Unknown, _) | (_, TypeName::Unknown) => false,
+            _ if self.different_unpacked(&a.shape, &b.shape, depth) => true,
+            // Distinct enum and aggregate declarations are distinct types even
+            // when evaluating their fields would require more type information.
+            (
+                TypeName::Inline {
+                    members: Some(x), ..
+                },
+                TypeName::Inline {
+                    members: Some(y), ..
+                },
+            ) if x != y => true,
+            (TypeName::Symbol(x), TypeName::Symbol(y)) => {
+                let (SymbolKind::Element(class), SymbolKind::Element(_)) =
+                    (&self.symbols[*x].kind, &self.symbols[*y].kind)
+                else {
+                    return false;
+                };
+                if x != y {
+                    return true;
+                }
+                let left = self.specialization_bindings(*class, &a.arguments, &[]);
+                let right = self.specialization_bindings(*class, &b.arguments, &[]);
+                self.different_specializations(*class, &left, &right, depth)
+            }
+            (
+                TypeName::Inline { .. } | TypeName::Resolved(_),
+                TypeName::Inline { .. } | TypeName::Resolved(_),
+            ) => {
+                let (Some(left), Some(right)) = (self.concrete_type(a), self.concrete_type(b))
+                else {
+                    return false;
+                };
+                // The evaluator creates a fresh enum or struct for every
+                // read. An alias of the same declaration keeps its identity.
+                if matches!(
+                    left,
+                    DataType::Enum(_) | DataType::Struct(_) | DataType::PackedArray(_)
+                ) && matches!(a.name, TypeName::Inline { .. })
+                    && a.name == b.name
+                {
+                    return left != right;
+                }
+                !left.matches_type(&right)
+            }
+            (TypeName::Symbol(id), TypeName::Inline { .. } | TypeName::Resolved(_)) => {
+                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(b).is_some()
+            }
+            (TypeName::Inline { .. } | TypeName::Resolved(_), TypeName::Symbol(id)) => {
+                matches!(self.symbols[*id].kind, SymbolKind::Element(_))
+                    && self.concrete_type(a).is_some()
+            }
+        }
+    }
+
+    fn different_unpacked(&self, a: &ArrayShape, b: &ArrayShape, depth: usize) -> bool {
+        use UnpackedDimension::{Evaluated, IndexType, Unknown};
+        a.unpacked.len() != b.unpacked.len()
+            || a.unpacked.iter().zip(&b.unpacked).any(|pair| match pair {
+                (IndexType(x), IndexType(y)) => self.different_types(x, y, depth + 1),
+                (Evaluated(x), Evaluated(y)) => !x.matches_dimension(y),
+                (Unknown, _) | (_, Unknown) => false,
+                _ => true,
+            })
     }
 
     /// Evaluate a typedef's unpacked dimensions where the typedef was declared.
@@ -975,7 +1017,8 @@ impl Builder {
         &self,
         symbol: SymbolId,
         enclosing: &[(SymbolId, ClassArgument)],
-    ) -> Vec<Option<ArrayDimension>> {
+        depth: usize,
+    ) -> Vec<UnpackedDimension> {
         let reader = ArgumentScope {
             builder: self,
             scope: self.symbols[symbol].scope,
@@ -987,9 +1030,17 @@ impl Builder {
             .iter()
             .rev()
             .map(|node| {
+                if let Some((_, key)) = super::dimension_path(node).and_then(|path| {
+                    self.class_type_uses
+                        .get(&super::source_loc(self.symbols[symbol].file, &path))
+                }) {
+                    return UnpackedDimension::IndexType(self.substituted(key, enclosing, depth));
+                }
                 let mut diagnostics = Diagnostics::new();
-                let dimension = Evaluator::new(&reader, &mut diagnostics).array_dimension(node);
-                dimension.filter(|_| diagnostics.is_empty())
+                Evaluator::new(&reader, &mut diagnostics)
+                    .array_dimension(node)
+                    .filter(|_| diagnostics.is_empty())
+                    .map_or(UnpackedDimension::Unknown, UnpackedDimension::from)
             })
             .collect()
     }

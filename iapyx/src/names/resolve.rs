@@ -186,6 +186,13 @@ fn expression_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     }
 }
 
+/// A single path in an unpacked dimension can name its associative key type
+/// or a constant size. Ordinary lexical lookup distinguishes the two.
+fn dimension_path(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let size = ast::UnpackedDimension::cast(node.clone())?.size()?;
+    expression_path(&ast::expr_of(size)?)
+}
+
 /// Whether a select is a range: `a[i:j]`, `a[i+:j]` or `a[i-:j]`. It selects
 /// a slice of a dimension, which it keeps.
 fn is_range(select: &SyntaxNode) -> bool {
@@ -304,7 +311,7 @@ enum Cursor {
 pub(super) enum PathUse {
     Value,
     Call,
-    /// A system call operand that may name either a type or a value.
+    /// An operand or array dimension that may name either a type or a value.
     TypeQuery,
     /// An interface actual that may supply an array (to an array port or
     /// to an array of instances).
@@ -1837,18 +1844,7 @@ impl Builder {
         file: FileId,
         dimension: &ast::UnpackedDimension,
     ) -> bool {
-        let Some(size) = dimension.size() else {
-            return false;
-        };
-        let path = if size.kind() == PATH_EXPR {
-            Some(size)
-        } else {
-            let mut inner = size.children();
-            inner
-                .next()
-                .filter(|first| first.kind() == PATH_EXPR && inner.next().is_none())
-        };
-        let Some(path) = path else {
+        let Some(path) = dimension_path(dimension.syntax()) else {
             return false;
         };
         let parsed = path::parse(&path);
@@ -6341,6 +6337,16 @@ impl Builder {
                     queue(pending, inner, child);
                 }
             }
+            TYPEDEF_DECL => {
+                for path in child
+                    .child_nodes(UNPACKED_DIMENSION)
+                    .filter_map(|node| dimension_path(&node))
+                {
+                    self.actual_uses
+                        .insert((file, path.text_range()), PathUse::TypeQuery);
+                }
+                queue(pending, scope, child);
+            }
             MODULE_HEADER => self.walk_header(scope, file, &child),
             NET_ASSIGN if self.wildcard_uses.is_none() => {
                 self.walk_net_assignment(scope, file, &child);
@@ -8895,16 +8901,26 @@ impl Builder {
                     .is_some_and(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
         });
         let at = node.text_range().start;
-        let iterator = head.and_then(|head| {
-            self.array_iterators.iter().rev().find(|iterator| {
-                iterator.file == file && iterator.range.contains(at) && iterator.name == head.text
-            })
-        });
+        // Scope qualifiers refer to lexical declarations, even when a package
+        // or class has the same name as the locator iterator.
+        let iterator = head
+            .filter(|_| !parsed.links.contains(&Link::Scope))
+            .and_then(|head| {
+                self.array_iterators.iter().rev().find(|iterator| {
+                    iterator.file == file
+                        && iterator.range.contains(at)
+                        && iterator.name == head.text
+                })
+            });
         if let Some(iterator) = iterator {
             if self.wildcard_uses.is_some() {
                 return (None, Vec::new());
             }
-            if parsed.segments.len() > 1 {
+            // The iterator itself supplies its index (§7.12.4). A selected
+            // element or a nested field named `index` uses normal member lookup.
+            let index_query = matches!(parsed.segments.as_slice(), [head, member]
+                if head.selects.is_empty() && member.text == "index");
+            if parsed.segments.len() > 1 && !index_query {
                 let iterator = iterator.clone();
                 let mut indices = iterator.receiver_indices;
                 let mut steps = Vec::new();
@@ -13005,7 +13021,7 @@ impl Builder {
                 let mut ty = self.substituted(own, enclosing, depth + 1);
                 ty.shape
                     .unpacked
-                    .extend(self.typedef_dimensions(named, enclosing));
+                    .extend(self.typedef_dimensions(named, enclosing, depth + 1));
                 ty
             }
             SymbolKind::TypeParam { .. } => {

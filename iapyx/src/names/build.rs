@@ -63,7 +63,7 @@ pub(super) struct ArrayShape {
     /// Innermost first, including dimensions contributed by typedefs.
     pub packed: Vec<PackedDimension>,
     /// Innermost first. A dimension of unknown extent still requires an index.
-    pub unpacked: Vec<Option<ArrayDimension>>,
+    pub unpacked: Vec<UnpackedDimension>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,16 +72,16 @@ pub(super) enum PackedDimension {
     Known(Range),
 }
 
-impl ArrayShape {
-    pub(super) fn different_unpacked(&self, other: &Self) -> bool {
-        self.unpacked.len() != other.unpacked.len()
-            || self
-                .unpacked
-                .iter()
-                .zip(&other.unpacked)
-                .any(|(a, b)| matches!((a, b), (Some(a), Some(b)) if !a.matches_dimension(b)))
-    }
+/// Associative dimensions retain their key declaration across typedef
+/// substitution. Fixed, dynamic, queue and wildcard dimensions are evaluated.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum UnpackedDimension {
+    IndexType(TypeRef),
+    Evaluated(ArrayDimension),
+    Unknown,
+}
 
+impl ArrayShape {
     pub(super) fn of_type(scope: ScopeId, ty: &DataType) -> Self {
         Self::of_node(scope, ty.syntax())
     }

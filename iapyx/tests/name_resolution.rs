@@ -18527,3 +18527,83 @@ fn call_result_keeps_each_upward_callees_members() {
         assert_eq!(sites.iter().filter(|site| site.target.is_some()).count(), 1);
     }
 }
+
+#[test]
+fn call_result_locator_predicate_reads_the_iterator_index() {
+    for (element, method, iterator) in [
+        ("int", "find", "item"),
+        ("struct { int x; }", "find(n)", "n"),
+    ] {
+        let program = format!(
+            "typedef {element} E; typedef E Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).{method} with ({iterator}.index > 0); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, &format!("{iterator}.index")),
+            Target::Builtin
+        );
+        one_error_at(
+            &program.replace(".index", ".missing"),
+            3,
+            "missing",
+            &["has no member `missing`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_locator_predicate_distinguishes_scopes_from_the_iterator() {
+    for owner in [
+        "package n; parameter int x = 0; endpackage",
+        "class n; static int x; endclass",
+    ] {
+        let program = format!(
+            "{owner}\ntypedef struct {{ int x; }} S; typedef S Q[$];\nfunction automatic Q make(Q q); return q; endfunction\nmodule top; Q q; initial q = make(q).find(n) with (n.x > n::x); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let structure = design.symbols_of(design.unit())["S"];
+        let fields = design.symbol(structure).members.unwrap();
+        assert_eq!(
+            target(&design, "n.x"),
+            Target::Member(design.symbols_of(fields)["x"])
+        );
+        assert_eq!(
+            target(&design, "n::x"),
+            Target::Symbol(symbol_of(&design, "n", "x"))
+        );
+    }
+}
+
+#[test]
+fn call_result_local_access_compares_associative_key_types() {
+    for (first, second, allow) in [
+        ("int", "string", false),
+        ("int", "I", true),
+        ("int", "int", true),
+        ("enum { P }", "enum { R }", false),
+        ("enum { P }", "I", true),
+        (
+            "struct packed { int x; }",
+            "struct packed { int x; }",
+            false,
+        ),
+        ("struct packed { int x; }", "I", true),
+        (
+            "struct packed { Field x; }",
+            "struct packed { Field x; }",
+            false,
+        ),
+        ("struct packed { Field x; }", "I", true),
+    ] {
+        let program = format!(
+            "typedef int Field; typedef {first} I; typedef {second} J;\ntypedef int A[I]; typedef int B[J];\nclass G #(type T = int); local int hidden;\n  function G#(A) other(); endfunction\n  function int f(); return other().hidden; endfunction endclass\nmodule top; G#(B) g; endmodule\n"
+        );
+        if allow {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 5, "hidden", &["different specialization".into()]);
+        }
+    }
+}
