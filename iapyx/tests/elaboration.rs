@@ -8561,6 +8561,42 @@ fn a_non_ansi_output_variable_initializer_initializes_the_port() {
 }
 
 #[test]
+fn a_non_ansi_output_variable_initializer_requires_a_constant_in_verilog_2005() {
+    let source = concat!(
+        "module leaf(a, y, q);\n",
+        "  parameter P = 1'b1;\n",
+        "  input wire a;\n",
+        "  output reg y = a, q = P;\n",
+        "endmodule\n",
+        "module top; wire z, w; leaf u(1'b1, z, w); endmodule\n",
+    );
+    let verilog = plain(source);
+    assert_eq!(
+        problems(&verilog, Severity::Error),
+        [
+            "top.v:4:18: `a` is a variable: a constant expression may only read parameters, \
+          localparams, specparams, genvars and the members of enums"
+        ]
+    );
+    let sv = systemverilog(source);
+    assert!(!sv.has_errors(), "{}", sv.render());
+    for (found, expected) in [
+        (&verilog, &["q = P;"][..]),
+        (&sv, &["y = a;", "q = P;"][..]),
+    ] {
+        assert_eq!(
+            found.design.processes_of(instance(found, "top.u")).count(),
+            expected.len()
+        );
+        for (index, &statement) in expected.iter().enumerate() {
+            let (kind, body) = procedural(found, "top.u", index);
+            assert_eq!(kind, Construct::VariableInit);
+            assert_eq!(found.design.stmt_text(body), statement);
+        }
+    }
+}
+
+#[test]
 fn a_single_pull_strength_is_kept() {
     let found = plain("module m(inout a, inout b); pullup (strong1) u(a); pullup v(b); endmodule");
     assert!(found.diagnostics.is_empty(), "{}", found.render());

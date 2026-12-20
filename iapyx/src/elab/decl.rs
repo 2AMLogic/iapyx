@@ -962,7 +962,12 @@ impl Elaborator<'_> {
         }
     }
 
-    fn declaration_constant(&mut self, ctx: Ctx, expr: &SyntaxNode, code: Code) -> Value {
+    pub(super) fn declaration_constant(
+        &mut self,
+        ctx: Ctx,
+        expr: &SyntaxNode,
+        code: Code,
+    ) -> Value {
         let at = self.loc(expr);
         let mut constants = RangeConstants {
             elaborator: self,
@@ -1035,7 +1040,7 @@ impl Elaborator<'_> {
 }
 
 /// A constant expression read where the design is being lowered, in the
-/// scope of a block or of the instance: a range bound, an input port default,
+/// scope of a block or of the instance: a range bound, a port initializer,
 /// or the value of a parameter a block declares.
 struct RangeConstants<'a, 'plan> {
     elaborator: &'a mut Elaborator<'plan>,

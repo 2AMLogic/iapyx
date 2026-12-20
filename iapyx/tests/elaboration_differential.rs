@@ -5969,6 +5969,19 @@ fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
             Verilator::Prints("z=0110"),
         ),
         (
+            "a scalar output net",
+            concat!(
+                "module leaf(y);\n",
+                "  output y = 1;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Err("top.sv:2:12: error: the non-ANSI `output` port `y` is a net and takes no \
+                 initializer: only an output variable takes one (IEEE 1364-2005 A.2.1.2)"),
+            Icarus::Rejects("Incomplete port declarations cannot be initialized."),
+            Verilator::Prints("z=0001"),
+        ),
+        (
             "an inout",
             concat!(
                 "module leaf(y);\n",
@@ -5992,6 +6005,18 @@ fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
                 "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
             ),
             Ok("y = 4'd6;"),
+            Icarus::Prints("z=0110"),
+            Verilator::Prints("z=0110"),
+        ),
+        (
+            "an integer output variable",
+            concat!(
+                "module leaf(y);\n",
+                "  output integer y = 6;\n",
+                "endmodule\n",
+                "module top; wire [3:0] z; leaf u(z); initial #1 $display(\"z=%b\", z); endmodule\n",
+            ),
+            Ok("y = 6;"),
             Icarus::Prints("z=0110"),
             Verilator::Prints("z=0110"),
         ),

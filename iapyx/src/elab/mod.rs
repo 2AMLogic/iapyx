@@ -1637,31 +1637,38 @@ impl Elaborator<'_> {
     /// `elaboration-coverage.md` records.
     fn port_initializers(&mut self, ctx: Ctx, node: &SyntaxNode) {
         let decl = ast::PortDecl::from_syntax(node.clone());
-        let names: Vec<_> = decl
+        let mut initializers = decl
             .names()
             .into_iter()
-            .filter(|item| item.value().is_some())
-            .collect();
-        if names.is_empty() {
+            .filter_map(|item| Some((item.value()?, item)))
+            .peekable();
+        if initializers.peek().is_none() {
             return;
         }
         let written = decl.direction();
         let direction = written.and_then(direction_of);
         let variable = direction == Some(Direction::Output)
             && self.port_view(ctx, node, direction).net.is_none();
-        if variable {
-            self.declaration_assignments(ctx, node, true);
-            return;
-        }
-        for item in names {
-            let (Some(name), Some(value)) = (item.name(), item.value()) else {
-                continue;
-            };
-            self.error(
-                Code::Port,
-                self.initializer_loc(item.syntax(), &value),
-                port_initializer_message(direction, written, name),
-            );
+        for (value, item) in initializers {
+            if variable {
+                // Verilog-2005 requires a constant expression for an output
+                // variable's initializer (A.2.1.2, list_of_variable_port_identifiers).
+                if !node.language().is_systemverilog()
+                    && matches!(
+                        self.declaration_constant(ctx, &value, Code::Port),
+                        Value::Error
+                    )
+                {
+                    continue;
+                }
+                self.declaration_assignment(ctx, item.syntax(), &value, true);
+            } else if let Some(name) = item.name() {
+                self.error(
+                    Code::Port,
+                    self.initializer_loc(item.syntax(), &value),
+                    port_initializer_message(direction, written, name),
+                );
+            }
         }
     }
 
