@@ -3323,6 +3323,145 @@ fn a_call_of_a_builtin_method_is_not_a_name() {
     assert_eq!(target(&design, "a.size"), Target::Builtin);
 }
 
+#[test]
+fn array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays() {
+    // An array variable whose element type has members reads a parameterless
+    // array method with or without parentheses (A.8.2) on each kind of
+    // unpacked array: the unpacked dimensions of the declaration are read
+    // before a member of an element, so the method is the array's.
+    for (head, element) in [
+        ("class C; int x; endclass\n", "C"),
+        ("typedef struct packed { int x; } S;\n", "S"),
+    ] {
+        for (shape, method) in [
+            ("[$]", "size"),
+            ("[]", "size"),
+            ("[int]", "num"),
+            ("[2]", "reverse"),
+        ] {
+            // `reverse` returns void (§7.12.2), so it is a statement; the
+            // others return a value and are read in an expression.
+            let used = |uses: &str| {
+                if method == "reverse" {
+                    format!("initial begin {uses} end")
+                } else {
+                    format!("initial $display({uses});")
+                }
+            };
+            let call = |suffix: &str| format!("v.{method}{suffix}");
+            for suffix in ["", "()"] {
+                let body = used(&if method == "reverse" {
+                    format!("{};", call(suffix))
+                } else {
+                    call(suffix)
+                });
+                let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    target(&design, &format!("v.{method}")),
+                    Target::Builtin,
+                    "{program}"
+                );
+            }
+            // Both spellings of one method, written together, resolve alike.
+            let both = if method == "reverse" {
+                format!("v.{method}; v.{method}();")
+            } else {
+                format!("v.{method}, v.{method}()")
+            };
+            let body = used(&both);
+            let program = format!("{head}module top; {element} v{shape}; {body} endmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            for index in 0..2 {
+                assert_eq!(
+                    nth_reference(&design, &format!("v.{method}"), index),
+                    Some(Target::Builtin),
+                    "{program}"
+                );
+            }
+            // A member neither the array nor its element has is reported at
+            // the member, whichever way it is written.
+            for suffix in ["", "()"] {
+                let misspelled = format!("{method}m");
+                let program = format!(
+                    "{head}module top; {element} v{shape}; initial $display(v.{misspelled}{suffix}); endmodule\n"
+                );
+                one_error_at(
+                    &program,
+                    2,
+                    &misspelled,
+                    &[format!("has no member `{misspelled}`")],
+                );
+            }
+        }
+    }
+    // The unpacked dimensions a typedef writes count as well.
+    for (head, typedef, name, method) in [
+        (
+            "class C; int x; endclass\n",
+            "typedef C Q[$];\n",
+            "Q",
+            "size",
+        ),
+        (
+            "typedef struct packed { int x; } S;\n",
+            "typedef S A[2];\n",
+            "A",
+            "sum",
+        ),
+    ] {
+        for suffix in ["", "()"] {
+            let program = format!(
+                "{head}{typedef}module top; {name} v; initial $display(v.{method}{suffix}); endmodule\n"
+            );
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                target(&design, &format!("v.{method}")),
+                Target::Builtin,
+                "{program}"
+            );
+        }
+    }
+}
+
+#[test]
+fn array_methods_of_a_variable_take_precedence_over_element_members() {
+    // A queue answers `size` as its own method before a member of its
+    // element named `size` (§7.10), with or without parentheses; read
+    // through an index, the element has the member.
+    let head = concat!(
+        "class Item; int size; endclass\n",
+        "typedef struct packed { int size; } S;\n",
+        "typedef Item Q[$];\n",
+    );
+    for (declaration, name) in [("Item q[$]", "q"), ("Q t", "t"), ("S s[$]", "s")] {
+        let program = format!(
+            "{head}module top; {declaration}; initial $display({name}.size, {name}.size()); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        for index in 0..2 {
+            assert_eq!(
+                nth_reference(&design, &format!("{name}.size"), index),
+                Some(Target::Builtin),
+                "{program}"
+            );
+        }
+        let program = format!(
+            "{head}module top; {declaration}; initial $display({name}[0].size); endmodule\n"
+        );
+        let design = resolve(&program);
+        clean(&design);
+        let Target::Member(member) = target(&design, &format!("{name}[0].size")) else {
+            panic!("{program}: the element declares `size`");
+        };
+        assert_eq!(design.symbol(member).name, "size", "{program}");
+    }
+}
+
 // ---- interfaces and modports (§25.8, clause 15)
 
 #[test]
