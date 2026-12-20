@@ -227,7 +227,8 @@ impl Evaluator<'_> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_constant_reads(node, false) && self.check_untaken_expression(operand)
+        let bodies = validate::skipped_operand(node, self.scope, self.constant_operands);
+        self.check_call_bodies(bodies)
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {

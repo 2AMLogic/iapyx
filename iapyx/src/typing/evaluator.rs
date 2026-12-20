@@ -276,6 +276,9 @@ pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
+    /// A type query the caller's scope can read itself, such as `$bits` of
+    /// a variable it declares. `None` leaves the call to the evaluator.
+    fn system_call(&self, call: &ast::Call, want: bool) -> Option<Evaluated>;
     /// Validate a callback at the expression site without executing its body.
     fn check_call(&self, call: &ast::Call, name: &str) -> bool;
     /// Missing return types collected during a speculative type read.

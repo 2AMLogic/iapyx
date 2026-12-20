@@ -1808,6 +1808,25 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         Evaluated::new(ty, value)
     }
 
+    fn system_call(&self, call: &iapyx_syntax::ast::Call, want: bool) -> Option<Evaluated> {
+        let name = call.callee()?.name()?.to_owned();
+        let bare = name.strip_prefix('$')?;
+        if !(is_size_query(bare) || BitQuery::from_name(bare).is_some() || name == "$countbits") {
+            return None;
+        }
+        let read = self
+            .scope
+            .borrow_mut()
+            .typed_expression(call.syntax(), None, want)?;
+        let ty = type_of_value(&read.value, read.two_state)?;
+        let value = if want {
+            super::hierarchy::const_fn::typed_value(&read.value)
+        } else {
+            None
+        };
+        Some(Evaluated::new(ty, value))
+    }
+
     fn check_call(&self, call: &iapyx_syntax::ast::Call, name: &str) -> bool {
         if self
             .checked_calls

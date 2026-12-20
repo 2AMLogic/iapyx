@@ -131,6 +131,27 @@ pub(super) fn constant_expression(
     Ok(())
 }
 
+/// Check a constant expression's operand that is typed but not run. Its
+/// reads shall be constant, as in an evaluated one, and so shall the
+/// defaults of the calls in it, which are read in their declaration scope
+/// though no call runs (IEEE 1800-2017 §11.4.7, §13.5.3). Returns the
+/// functions it references so the caller can check their bodies.
+pub(super) fn skipped_operand(
+    node: &SyntaxNode,
+    site: &dyn Resolver,
+    operands: Option<&dyn ConstantOperands>,
+) -> Result<Vec<ast::FunctionDecl>, BodyError> {
+    let mut calls = Vec::new();
+    walk(
+        vec![Visit::Node(node.clone(), Access::Constant)],
+        Vec::new(),
+        site,
+        WalkSite::Expression(operands),
+        Some(&mut calls),
+    )?;
+    referenced_bodies(calls, site)
+}
+
 /// The expression checker has already typed this operand's arguments in
 /// their own contexts (including type queries). Start at its user functions.
 pub(super) fn typed_call_tree(

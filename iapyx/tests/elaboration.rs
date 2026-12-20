@@ -19431,6 +19431,110 @@ fn short_circuited_logical_operators_check_constant_reads() {
     }
 }
 
+/// A skipped function call still reads its defaults in the function's own
+/// scope, so a variable default is illegal whether or not the call runs
+/// (IEEE 1800-2017 §11.4.7, §13.5.3), and nothing it guards is elaborated.
+/// A default that only queries the variable's type stays legal.
+#[test]
+fn skipped_calls_check_their_default_arguments() {
+    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; logic signal; \
+             function automatic int f(input int x = signal); return x; endfunction \
+             localparam P = {left} {operator} f(); \
+             if (P == {expected}) begin : invalid leaf u(); end endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("`signal` is a variable")),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "P"), None, "{operator}");
+        assert!(found.design.find("top.invalid.u").is_none(), "{operator}");
+
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; logic signal; \
+             function automatic int f(input int x = $bits(signal)); return x; endfunction \
+             localparam P = {left} {operator} f(); \
+             if (P == {expected}) begin : valid leaf u(); end endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "P"),
+            Some(Const::int(expected, 1, false)),
+            "{operator}"
+        );
+        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
+    }
+}
+
+/// A caller whose scope reads a type query itself keeps that hook inside
+/// an operator: `$bits(signal)` of a variable only the caller declares
+/// reads the same bare, negated and added (IEEE 1800-2017 §20.6.2).
+#[test]
+fn standalone_evaluator_keeps_the_callers_type_query_inside_operators() {
+    use iapyx::elab::eval::{eval, Constants, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn typed_expression(
+            &mut self,
+            node: &SyntaxNode,
+            target: Option<&DataType>,
+            _want_value: bool,
+        ) -> Option<TypedExpression> {
+            let variables = typing::scope_of_sv("logic [7:0] signal;");
+            let mut diagnostics = Diagnostics::new();
+            let value = Evaluator::new(&variables, &mut diagnostics).evaluate(node, target);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            match value? {
+                iapyx::typing::Value::Int(bits, sign) => Some(TypedExpression {
+                    value: Value::Int(bits, sign),
+                    two_state: true,
+                }),
+                other => panic!("unexpected query: {other:?}"),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+
+    for (expression, expected) in [
+        ("$bits(signal)", 8),
+        ("-$bits(signal)", -8),
+        ("1 + $bits(signal)", 9),
+        ("$bits(signal) * 2", 16),
+        ("0 ? 1 : $bits(signal)", 8),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::int32(expected),
+            "{expression}: {:?}",
+            scope.0
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+}
+
 /// The bytes of a string cast to real have the same unsigned packed value
 /// inside an expression and in a parameter (IEEE 1364-2005 §2.6.1, §4.8.2).
 #[test]
