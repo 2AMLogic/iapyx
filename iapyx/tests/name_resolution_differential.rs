@@ -7801,6 +7801,69 @@ fn members_after_a_call_agree_with_verilator() {
             &["Cannot call a task/void-function as a function: 't'"],
             &["top.sv:2:34: error: `t()` is a call of a task, which returns no value, so it has no member `x` (t().x)"],
         ),
+        (
+            "type_parameter_of_the_method_receiver",
+            concat!(
+                "class Item; int x; endclass\n",
+                "class G #(type T = int); function T get(); endfunction endclass\n",
+                "module top; G#(Item) g; initial $display(g.get().x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_formal_is_not_a_member_of_the_result",
+            concat!(
+                "class C; function int value(int argument); return argument; endfunction endclass\n",
+                "function C make(); endfunction\n",
+                "module top; initial $display(make().value(3).argument); endmodule\n",
+            ),
+            &["BASICDTYPE 'int'"],
+            &["`value()` returns `int`, which has no member `argument`"],
+        ),
+        (
+            "a_local_property_of_a_different_specialization",
+            concat!(
+                "class C #(int N = 1); local int s; function C#(2) other(); endfunction\n",
+                "  function int f(); return other().s; endfunction endclass\n",
+                "module top; C#(1) c; endmodule\n",
+            ),
+            &["'s' is hidden as 'local'"],
+            &["this access selects a different specialization"],
+        ),
+        (
+            "unknown_covergroup_option_after_a_call",
+            concat!(
+                "covergroup cg; endgroup\n",
+                "function cg make(); endfunction\n",
+                "module top; initial $display(make().option.no_such_field); endmodule\n",
+            ),
+            &["Member 'no_such_field' not found in structure"],
+            &["`option.no_such_field` names no coverage option"],
+        ),
+        (
+            "call_with_a_value_parameter_expression",
+            concat!(
+                "class C; int x; endclass\n",
+                "class G #(int P = 1); static function C make(); endfunction endclass\n",
+                "module top; localparam N = 2; initial $display(G#(N)::make().missing); endmodule\n",
+            ),
+            &["Member 'missing' not found in class 'C'"],
+            &["`make()` returns `C`, which has no member `missing`"],
+        ),
+        (
+            "member_of_each_upward_callees_result",
+            concat!(
+                "module leaf1; function struct packed {int x;} f(); endfunction endmodule\n",
+                "module leaf2; function struct packed {int y;} f(); endfunction endmodule\n",
+                "module p1; leaf1 l(); child c(); endmodule\n",
+                "module p2; leaf2 l(); child c(); endmodule\n",
+                "module child; int z; initial z = l.f().x; endmodule\n",
+                "module top; p1 a(); p2 b(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.b.c"],
+            &["in the instance `top.b.c`"],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "member-after-call");
     let mut failures = Vec::new();

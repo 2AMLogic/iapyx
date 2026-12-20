@@ -3,8 +3,9 @@
 //! body is resolved once. Its handles can be declared later or in another file.
 
 use super::{
-    lookup, path, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId, ScopeId,
-    ScopeKind, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
+    lookup, path, Builder, Callees, ClassArgument, ClassBindings, ElementId, FileId,
+    ResultReceiver, ResultTail, ScopeId, ScopeKind, SymbolId, SymbolKind, SyntaxNode, TextRange,
+    TypeName, TypeRef, Use,
 };
 use crate::typing::{Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign, TypedefDecl};
@@ -17,9 +18,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 // Independent uses and acyclic forwarding chains do not consume this budget.
 const MAX_RECURSIVE_SPECIALIZATIONS: usize = 256;
 
+/// Declarations whose types select a member, starting at the first handle's qualifier.
+#[derive(Clone, Default)]
+pub(super) struct HandlePath {
+    pub(super) handles: Vec<SymbolId>,
+    pub(super) arguments: ClassBindings,
+}
+
 pub(super) enum MemberPrefix {
     Class(ElementId, ClassBindings),
-    Handles(Vec<SymbolId>, ClassBindings),
+    Handles(HandlePath),
 }
 
 pub(in crate::names) struct ScopedMember {
@@ -43,12 +51,15 @@ pub(in crate::names) struct DependentMember {
     pub(super) node: SyntaxNode,
     /// The value it is read through.
     pub(super) handle: SymbolId,
+    pub(super) qualifier: Option<HandlePath>,
     pub(super) name: String,
     pub(super) owner: String,
     pub(super) what: String,
     pub(super) call: bool,
     /// Named arguments must bind to the method selected by each specialization.
     pub(super) arguments: Option<SyntaxNode>,
+    /// Selections after this member, to read against each concrete target.
+    pub(super) tail: Option<ResultTail>,
     pub(super) text: String,
     /// The type parameters the declared type is read through.
     pub(super) parameters: Vec<SymbolId>,
@@ -234,13 +245,21 @@ impl Builder {
             let mut reported = BTreeSet::new();
             let mut target = None;
             let mut callees = Callees::default();
+            let mut receivers = Vec::new();
             for enclosing in self.used_specializations(member.scope, found).iter() {
-                let (selected, problem) = self.dependent_member_resolution(&member, enclosing);
-                target = target.or(selected);
-                if let Some(Target::Member(symbol)) = selected {
-                    if !callees.found.iter().any(|(id, _)| *id == symbol) {
-                        callees.found.push((symbol, Vec::new()));
-                    }
+                let (value, bindings, problem) =
+                    self.dependent_member_resolution(&member, enclosing);
+                target = target.or_else(|| value.as_ref().and_then(super::result_target));
+                if let Some(super::Cursor::Member(symbol)) = value {
+                    callees.add(symbol, None);
+                }
+                if member.tail.is_some() {
+                    receivers.push(ResultReceiver {
+                        value,
+                        bindings,
+                        enclosing: Some(enclosing.clone()),
+                        ..ResultReceiver::default()
+                    });
                 }
                 if let Some(problem) = problem {
                     reported.insert(problem);
@@ -252,6 +271,9 @@ impl Builder {
             }
             if let Some(arguments) = member.arguments {
                 self.named_arguments(member.scope, member.file, &arguments, &callees);
+            }
+            if let Some(tail) = member.tail {
+                self.read_result_steps(member.scope, member.file, receivers, tail);
             }
         }
         // A reference represents the source path once. As with other reads
@@ -290,26 +312,41 @@ impl Builder {
         &self,
         member: &DependentMember,
         enclosing: &ClassBindings,
-    ) -> (Option<Target>, Option<String>) {
+    ) -> (Option<super::Cursor>, ClassBindings, Option<String>) {
+        let selected = member
+            .qualifier
+            .as_ref()
+            .and_then(|path| self.handle_specialization(path, enclosing));
+        let receiver = selected.as_ref().unwrap_or(enclosing);
         let denoted = self
             .named_types
             .get(&member.handle)
-            .and_then(|reference| self.denoted(reference, enclosing));
+            .and_then(|reference| self.denoted(reference, receiver));
         let members = denoted.as_ref().map(|(scope, _)| *scope);
         match self.value_member(member.handle, members, &member.name, member.call) {
             Some(super::Cursor::Member(symbol)) => {
                 let (scope, given) = denoted.expect("a declared member has a member scope");
                 let given = match self.scopes[scope].element {
-                    Some(class) => self.specialization_bindings(class, &given, enclosing),
+                    Some(class) => self.specialization_bindings(class, &given, receiver),
                     None => given,
                 };
-                (
-                    Some(Target::Member(symbol)),
-                    self.hidden_member_problem(symbol, member, &given, enclosing),
-                )
+                let problem = self.specialized_visibility(
+                    symbol,
+                    member.scope,
+                    member.file,
+                    &member.node,
+                    &member.text,
+                    &given,
+                    enclosing,
+                );
+                (Some(super::Cursor::Member(symbol)), given, problem)
             }
-            Some(_) => (Some(Target::Builtin), None),
-            None => (None, Some(self.missing_member(member, enclosing, members))),
+            Some(cursor) => (Some(cursor), Vec::new(), None),
+            None => (
+                None,
+                Vec::new(),
+                Some(self.missing_member(member, receiver, members)),
+            ),
         }
     }
 
@@ -375,14 +412,18 @@ impl Builder {
         }
     }
 
-    /// What §8.18 says of the class member `symbol` read by `member`, when
+    /// What §8.18 says of the class member `symbol` read at `node`, when
     /// the class declaring it is the specialization `given` and the
     /// accessing class the specialization `enclosing`: `None` where the name
     /// may read it.
-    fn hidden_member_problem(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn specialized_visibility(
         &self,
         symbol: SymbolId,
-        member: &DependentMember,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        text: &str,
         given: &[(SymbolId, ClassArgument)],
         enclosing: &ClassBindings,
     ) -> Option<String> {
@@ -394,7 +435,7 @@ impl Builder {
             .get(&symbol)
             .and_then(|qualifiers| qualifiers.visibility)?;
         let owner = self.scopes[self.symbols[symbol].scope].element?;
-        let read_in = self.enclosing_classes(member.scope, member.file, &member.node);
+        let read_in = self.enclosing_classes(scope, file, node);
         if self.may_read(&read_in, owner, qualifier) {
             // A hidden member of a generic class is read in the accessing
             // specialization alone (§8.25).
@@ -405,11 +446,11 @@ impl Builder {
                     "`{}` is `{qualifier}` in the class `{}`, and this access selects a different specialization ({})",
                     self.symbols[symbol].name,
                     self.elements[owner].name,
-                    member.text
+                    text
                 )
             });
         }
-        Some(self.hidden_member(symbol, owner, member.scope, &member.text))
+        Some(self.hidden_member(symbol, owner, scope, text))
     }
 
     /// What §8.18 says of a `new` in the specialization `enclosing` of the
@@ -717,23 +758,29 @@ impl Builder {
             MemberPrefix::Class(class, arguments) => {
                 Some(self.specialization_bindings(*class, arguments, object))
             }
-            MemberPrefix::Handles(handles, arguments) => {
-                let mut enclosing = self.substituted_bindings(arguments, object, 0);
-                enclosing.extend_from_slice(object);
-                for handle in handles {
-                    let Some(reference) = self.named_types.get(handle) else {
-                        // An inline aggregate's fields use its declaring context.
-                        continue;
-                    };
-                    let (scope, args) = self.denoted(reference, &enclosing)?;
-                    enclosing = match self.scopes[scope].element {
-                        Some(class) => self.specialization_bindings(class, &args, &enclosing),
-                        None => args,
-                    };
-                }
-                Some(enclosing)
-            }
+            MemberPrefix::Handles(path) => self.handle_specialization(path, object),
         }
+    }
+
+    fn handle_specialization(
+        &self,
+        path: &HandlePath,
+        object: &[(SymbolId, ClassArgument)],
+    ) -> Option<ClassBindings> {
+        let mut enclosing = self.substituted_bindings(&path.arguments, object, 0);
+        enclosing.extend_from_slice(object);
+        for handle in &path.handles {
+            let Some(reference) = self.named_types.get(handle) else {
+                // An inline aggregate's fields use its declaring context.
+                continue;
+            };
+            let (scope, args) = self.denoted(reference, &enclosing)?;
+            enclosing = match self.scopes[scope].element {
+                Some(class) => self.specialization_bindings(class, &args, &enclosing),
+                None => args,
+            };
+        }
+        Some(enclosing)
     }
 
     fn specialization_bindings(

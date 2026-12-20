@@ -17786,3 +17786,156 @@ fn a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack() {
         );
     });
 }
+
+#[test]
+fn call_result_uses_the_receivers_type_arguments() {
+    let program = concat!(
+        "class Item; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(U) h; function void f(); $display(h.get().x); endfunction endclass\n",
+        "module top; G#(Item) g; Reader#(Item) r; function G#(Item) make(); endfunction\n",
+        "  initial $display(g.get().x, make().get().x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["g.get().x", "make().get().x", "h.get().x"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(symbol_of(&design, "Item", "x"))),
+            "{chain}"
+        );
+    }
+    let unused = concat!(
+        "class Item; endclass\n",
+        "class G #(type T = int); function T get(); endfunction endclass\n",
+        "class Reader #(type U = int); G#(Item) g; function int f(); return g.get().missing; endfunction endclass\n",
+        "module top; endmodule\n",
+    );
+    one_error_at(unused, 3, "missing", &["has no member `missing`".into()]);
+}
+
+#[test]
+fn call_result_chain_continues_in_each_used_specialization() {
+    let program = concat!(
+        "class Leaf; int last; endclass\n",
+        "class Item; Leaf x; endclass\n",
+        "class Other; int x; endclass\n",
+        "class G #(type T = int); function T get(); endfunction\n",
+        "  function void f(); $display(get().x.last); endfunction endclass\n",
+        "module top; G#(Item) good; G#(Other) bad; endmodule\n",
+    );
+    one_error_at(program, 5, "last", &["has no member `last`".into()]);
+    let design = resolve(program);
+    assert_eq!(
+        after_call(program, &design, "get().x.last"),
+        Some(Target::Member(symbol_of(&design, "Leaf", "last")))
+    );
+}
+
+#[test]
+fn call_result_of_a_chained_method_uses_its_return_type() {
+    for (method, problem) in [
+        (
+            "function int value(int argument); return argument; endfunction",
+            "returns `int`",
+        ),
+        (
+            "function void value(int argument); endfunction",
+            "declared `void`",
+        ),
+        ("task value(int argument); endtask", "call of a task"),
+    ] {
+        let program = format!("class C; {method} endclass\nfunction C make(); endfunction\nmodule top; initial $display(make().value(3).argument); endmodule\n");
+        one_error_at(
+            &program,
+            3,
+            "argument",
+            &[problem.into(), "has no member `argument`".into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_visibility_compares_the_returned_specialization() {
+    for value in [1, 2] {
+        let program = format!("class C #(int N = 1); local int s;\n  function C#({value}) other(); endfunction\n  function int f(); return other().s; endfunction endclass\nmodule top; C#(1) c; endmodule\n");
+        if value == 1 {
+            clean(&resolve(&program));
+        } else {
+            one_error_at(&program, 3, "s;", &["different specialization".into()]);
+        }
+    }
+}
+
+#[test]
+fn call_result_coverage_options_check_names_and_levels() {
+    let head = "covergroup cg; cp: coverpoint 1; endgroup\nfunction cg make(); endfunction\n";
+    for field in ["option.goal", "type_option.strobe", "cp.option.weight"] {
+        clean(&resolve(&format!(
+            "{head}module top; initial $display(make().{field}); endmodule"
+        )));
+    }
+    for (field, at, problem) in [
+        (
+            "option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "type_option.no_such_field",
+            "no_such_field",
+            "names no coverage option",
+        ),
+        (
+            "cp.type_option.strobe",
+            "strobe",
+            "not an option of a coverpoint",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; initial $display(make().{field}); endmodule"),
+            3,
+            at,
+            &[problem.into()],
+        );
+    }
+}
+
+#[test]
+fn call_result_of_a_parameterized_static_call_keeps_the_callee() {
+    let program = concat!(
+        "class C; int x; endclass\n",
+        "class G #(int P = 1); static function C make(); endfunction endclass\n",
+        "module top; localparam N = 2; initial $display(G#(N)::make().missing); endmodule\n",
+    );
+    one_error_at(
+        program,
+        3,
+        "missing",
+        &["`make()` returns `C`, which has no member `missing`".into()],
+    );
+}
+
+#[test]
+fn call_result_keeps_each_upward_callees_members() {
+    let source = concat!(
+        "module leaf1; function struct packed {int x;} f(); endfunction endmodule\n",
+        "module leaf2; function struct packed {int y;} f(); endfunction endmodule\n",
+        "module p1; leaf1 l(); child c(); endmodule\n",
+        "module p2; leaf2 l(); child c(); endmodule\n",
+        "module child; int z; initial z = l.f().x; endmodule\n",
+    );
+    for instances in ["p1 a(); p2 b();", "p2 b(); p1 a();"] {
+        let program = format!("{source}module top; {instances} endmodule");
+        one_error_at(
+            &program,
+            5,
+            "x;",
+            &["has no member `x`".into(), "top.b.c".into()],
+        );
+        let design = resolve(&program);
+        let sites = &reference(&design, "x").sites;
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.iter().filter(|site| site.target.is_some()).count(), 1);
+    }
+}
