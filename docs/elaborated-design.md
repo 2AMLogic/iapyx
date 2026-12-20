@@ -130,6 +130,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to the current net type, even with an explicit data type. An output
   with an explicit data type defaults to a variable. An explicit net
   kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
+  For an ANSI-style port written `input .EXT(sig)` (IEEE 1800 §23.2.2.1/2),
+  the port list keeps `EXT` and its input direction for instance connections.
+  Inside the module, a reference to `EXT` needs its own declaration.
+  Elaboration reports the unread binding at the header and marks the design
+  incomplete. A bare port following this declaration inherits its input
+  direction and default type.
   A `ref` port aliases a connected variable of equivalent type (IEEE
   1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
   IDs. Given either ID, including the `ExprKind::Ref` in a child
@@ -180,7 +186,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   extended with zeros, or with `x` or `z` when its leftmost digit is one
   of them, and truncated to its size; an unsized one is at least 32 bits;
   `?` is `z`. An unbased unsized literal keeps its fill bit for
-  context-dependent extension (IEEE 1800 §5.7.1). A string's escape
+  context-dependent extension (IEEE 1800 §5.7.1). In a constant expression
+  the typing layer's evaluator reads the literal, for the plan and for a
+  constant function: an unsized decimal is 32 signed bits whatever its
+  value (IEEE 1364-2005 §5.4.1, Table 5-22), and a time literal is a real
+  in the unit of the scale of time of its module (IEEE 1800 §5.8). A
+  string's escape
   sequences are read by one reader, `iapyx_syntax::string::unescape`,
   which the typing layer, expression elaboration, the plan's constant
   evaluation and the preprocessor's `` `elsif `` expression all use, so no
