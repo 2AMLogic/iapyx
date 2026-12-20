@@ -187,8 +187,10 @@ parameters printed with `%0d` and `$bits`. The differential test
 also compares the unsigned based decimals with both references.
 A literal in a constant expression of elaboration, a parameter initializer,
 a range bound or a generate condition, is read by the same evaluator, so
-elaboration gives these values too; what each reference prints for a
-decimal past 32 bits is in
+elaboration gives these values too; so, since #539, is the decimal a
+process expression or a net declaration assignment lowers, through the
+evaluator's reader, `decimal`. What each reference prints for a decimal
+past 32 bits, in a constant expression and in an assignment, is in
 [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 
 ### The size of a real variable

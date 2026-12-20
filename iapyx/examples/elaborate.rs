@@ -1,8 +1,9 @@
 //! Elaborates files as one design and prints each diagnostic with its
 //! file, line and column, the section of the language an unread construct
 //! belongs to, and the macro expansions around it; `--tree` then prints
-//! the design: every instance, its objects and its processes. The files
-//! are read as IEEE 1800; `--verilog` reads them as Verilog-2005.
+//! the design: every instance, its objects, the part of its object each
+//! port bound to a select binds, and its processes. The files are read as
+//! IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
 //! cargo run -p iapyx --example elaborate -- --tree src/top.sv src/leaf.sv
@@ -109,6 +110,11 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
                 .port
                 .map_or_else(String::new, |direction| format!(" {direction}"))
         );
+    }
+    for (index, _) in design.def(found.def).ports.iter().enumerate() {
+        if let Some(select) = design.port_select(id, index) {
+            let _ = writeln!(out, "  port {index} binds {}", design.expr_text(select));
+        }
     }
     for process in design.processes_of(id) {
         let process = design.process(process);

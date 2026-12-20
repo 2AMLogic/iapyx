@@ -82,6 +82,12 @@ pub(super) enum OrderedUse {
         base: ast::ClassType,
         first: bool,
     },
+    ExternalMethod {
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        kind: ScopeKind,
+    },
     Export {
         element: ElementId,
         package: ElementId,
@@ -819,7 +825,10 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
             )
     };
     let ordered = match &declaration.kind {
-        SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => true,
+        SymbolKind::Net
+        | SymbolKind::Var
+        | SymbolKind::Port { .. }
+        | SymbolKind::Imported { .. } => true,
         SymbolKind::Function | SymbolKind::Task => false,
         SymbolKind::Element(element) if t.scopes[scope].kind == ScopeKind::Unit => {
             !global(*element)
@@ -902,7 +911,8 @@ fn lookup(
             .get(name)
             .filter(|active| used.is_none_or(|used| used >= active.visible_from));
         if let Some(&symbol) = current.symbols.get(name) {
-            let explicit = current.explicit_import_sites.contains_key(name);
+            let explicit = current.explicit_import_sites.contains_key(name)
+                || matches!(t.symbols[symbol].kind, SymbolKind::Imported { .. });
             if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
                 return Ok((symbol, None));
             }
@@ -1592,7 +1602,7 @@ impl Builder {
             }
         }
         let mut bases = vec![BaseList::new(); self.elements.len()];
-        for (element, scopes) in package_scopes.into_iter().enumerate() {
+        for (element, mut scopes) in package_scopes.into_iter().enumerate() {
             if scopes.is_empty() {
                 continue;
             }
@@ -1600,7 +1610,7 @@ impl Builder {
                 self.resolve_imports(scope);
             }
             let exports = self.collect_exports(element);
-            self.resolve_bases_and_wildcards(&scopes, exports, &mut bases);
+            self.resolve_bases_and_wildcards(&mut scopes, exports, &mut bases);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -1614,7 +1624,7 @@ impl Builder {
         for &scope in &other {
             self.resolve_imports(scope);
         }
-        self.resolve_bases_and_wildcards(&other, Vec::new(), &mut bases);
+        self.resolve_bases_and_wildcards(&mut other, Vec::new(), &mut bases);
         self.check_base_cycles(&bases);
         for &scope in &other {
             self.resolve_types(scope);
@@ -1744,203 +1754,279 @@ impl Builder {
     /// shall match the prototype, and shall be the only one for the method.
     /// A method of a nested class is defined in the scope that declares the
     /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
-    /// §8.24); `C::D::m` after both classes is outside that scope. Each name
-    /// before the last is a class declared in the class before it. The type
-    /// before the name of the method is read in the scope of the declaration,
-    /// and the arguments and the body in the class. Each rule the
-    /// declaration breaks is reported at the declaration.
-    pub(super) fn resolve_out_of_block(&mut self) {
-        for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
-            let Some(name) = node.child_node(NAME) else {
-                continue;
-            };
-            let Some(path) = name.child_node(PATH_EXPR) else {
-                continue;
-            };
-            let parsed = path::parse(&path);
-            if parsed.links.is_empty()
-                || !parsed.links.iter().all(|&link| link == path::Link::Scope)
-            {
-                continue;
-            }
-            // A qualifier can be missing on a recovery path; the syntax
-            // diagnostic stands for it.
-            let Some((last, [first, nested @ ..])) = parsed.segments.split_last() else {
-                continue;
-            };
-            let classes = &parsed.segments[..parsed.segments.len() - 1];
-            let written = parsed.text();
-            let at = path.text_range();
-            let outer = &first.text;
-            let method = &last.text;
-            let declared = self.scopes[scope].symbols.get(outer).copied();
-            let Some(outer_element) = class_named(&self.tables(), declared) else {
-                let elsewhere = self
-                    .elements
-                    .iter()
-                    .any(|element| element.kind == ElementKind::Class && &element.name == outer);
-                let rule = if elsewhere {
-                    "a declaration outside the class shall be in the scope of the class"
-                } else {
-                    "a declaration outside the class names the class that declares the method"
-                };
-                let what = if elsewhere {
-                    format!("is declared in another scope than the class `{outer}`")
-                } else {
-                    format!("names `{outer}`, which the scope does not declare as a class")
-                };
-                self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
-                continue;
-            };
-            let outer_file = self.elements[outer_element].file;
-            let outer_end = self.elements[outer_element].node.text_range().end;
-            if (outer_file, outer_end) > (file, node.text_range().start) {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` is declared before the class `{outer}`: a declaration outside the class shall follow the class declaration ({written})"
-                    ),
-                );
-                continue;
-            }
-            let mut element = outer_element;
-            let mut owner = None;
-            let mut class_symbol = declared;
-            let mut missing = None;
-            for class in nested {
-                let found = self.tables().class_member(element, &class.text);
-                match class_named(&self.tables(), found) {
-                    Some(nested) => {
-                        owner = Some(element);
-                        element = nested;
-                        class_symbol = found;
-                    }
-                    None => {
-                        missing = Some((class.text.clone(), self.elements[element].name.clone()));
-                        break;
-                    }
-                }
-            }
-            if let Some((missing, owner)) = missing {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
-                    ),
-                );
-                continue;
-            }
-            // The class is defined in the scope that declares it (§8.24): for
-            // `C::D::m`, the scope of the class `C`, as `D::m` there.
-            if let Some(owner) = owner {
-                if self.elements[owner].scope != scope {
-                    let last_class = &classes[classes.len() - 1].text;
-                    self.error(
-                        file,
-                        at,
-                        format!(
-                            "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
-                        ),
-                    );
-                    continue;
-                }
-            }
-            let class = classes
-                .iter()
-                .map(|class| class.text.as_str())
-                .collect::<Vec<_>>()
-                .join("::");
-            let class_scope = self.elements[element].scope;
-            let prototype = self.scopes[class_scope].symbols.get(method).copied();
-            let (symbol, prototype_kind) = match prototype
-                .map(|symbol| (symbol, &self.symbols[symbol].kind))
-            {
-                Some((symbol, SymbolKind::Function)) => (symbol, ScopeKind::Function),
-                Some((symbol, SymbolKind::Task)) => (symbol, ScopeKind::Task),
-                _ => {
-                    self.error(
-                        file,
-                        at,
-                        format!(
-                            "`{class}` declares no method `{method}` for the declaration outside the class to give a body ({written})"
-                        ),
-                    );
-                    continue;
-                }
-            };
-            let in_class = self.symbols[symbol].node.clone();
-            if !self.extern_methods.contains(&symbol) {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "the method `{method}` of `{class}` has its body in the class, and `{written}` declares it again ({written})"
-                    ),
-                );
-                continue;
-            }
-            if kind != prototype_kind {
-                let (prototype, written_as) = match kind {
-                    ScopeKind::Task => ("function", "a task"),
-                    _ => ("task", "a function"),
-                };
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "the prototype of `{method}` in `{class}` is a {prototype} and `{written}` {written_as}; the declaration outside the class shall match the prototype ({written})"
-                    ),
-                );
-                continue;
-            }
-            let Some(inner) = self.symbols[symbol].members else {
-                continue;
-            };
-            if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
-                let mut where_ = self.position(*first_file, first.text_range());
-                if *first_file != file {
-                    where_ = format!("{}:{where_}", self.files[*first_file].name);
-                }
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
-                    ),
-                );
-                continue;
-            }
-            if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` {difference}; the declaration outside the class shall match the prototype ({written})"
-                    ),
-                );
-                continue;
-            }
-            // The body is the body of the prototype: its locals belong to
-            // the scope of the method, whose parent is the class.
-            self.out_of_block_bodies
-                .insert(inner, (node.clone(), file, scope));
-            for item in node.child_nodes(BLOCK_ITEM) {
-                self.declare_item(inner, file, ast::Item::from_node(item));
-            }
-            self.walk_statements(inner, file, &node);
-            // The name of the class is a reference to the class the method
-            // is declared in.
-            self.references.push(Reference {
-                node: path.clone(),
-                scope,
-                file,
-                target: class_symbol.map(Target::Symbol),
-                instance: None,
-                sites: Vec::new(),
-            });
+    /// §8.24); `C::D::m` after both classes is outside that scope. The class
+    /// is named where the declaration is: through the class that declares
+    /// it, `C::D::m` inside `C`, or through its package, `pk::G::m`, which
+    /// is in the scope of the class only where it is written in the package.
+    /// Each name before the last is a class declared in the class before it.
+    /// The type before the name of the method is read in the scope of the
+    /// declaration, and the arguments and the body in the class. Each rule
+    /// the declaration breaks is reported at the declaration.
+    fn resolve_out_of_block(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        kind: ScopeKind,
+    ) -> Option<(ScopeId, usize)> {
+        let name = node.child_node(NAME)?;
+        let path = name.child_node(PATH_EXPR)?;
+        let parsed = path::parse(&path);
+        if parsed.links.is_empty() || !parsed.links.iter().all(|&link| link == path::Link::Scope) {
+            return None;
         }
+        // A qualifier can be missing on a recovery path; the syntax
+        // diagnostic stands for it.
+        let Some((last, [first, rest @ ..])) = parsed.segments.split_last() else {
+            return None;
+        };
+        let classes = &parsed.segments[..parsed.segments.len() - 1];
+        let written = parsed.text();
+        let at = path.text_range();
+        let method = &last.text;
+        // The first name is read where the declaration is (§8.24). It
+        // names the class, or the package the class is named in,
+        // `pk::G::m` (A.1.4, A.2.2.2).
+        let used = Use::at(file, &path);
+        let found = match self.lookup(scope, &first.text, Some(used)) {
+            // Preserve the more specific diagnostic for the class that follows
+            // its method definition.
+            Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
+            // Two wildcard imports supplying the name leave it ambiguous, as
+            // at a type use (§26.3); that is not a missing class.
+            Err(ambiguous @ Miss::Ambiguous(_)) => {
+                self.miss(file, &first.node, &first.text, ambiguous);
+                return None;
+            }
+            Err(_) => None,
+        };
+        let package = match found.map(|symbol| &self.symbols[symbol].kind) {
+            Some(SymbolKind::Element(element)) => {
+                (self.elements[*element].kind == ElementKind::Package).then_some(*element)
+            }
+            _ => None,
+        };
+        let (outer, nested, declared): (&Segment, &[Segment], Option<SymbolId>) = if let Some(
+            package,
+        ) = package
+        {
+            let Some((outer, nested)) = rest.split_first() else {
+                self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{written}` names `{}`, which is a package, not a class: a declaration outside the class names the class that declares the method ({written})",
+                            first.text
+                        ),
+                    );
+                return None;
+            };
+            (
+                outer,
+                nested,
+                exported(&self.tables(), package, &outer.text),
+            )
+        } else {
+            (first, rest, found)
+        };
+        // The class, with the scope it is declared in, which a
+        // declaration of its own methods shall be in (§8.24).
+        let Some((declared, outer_element)) = declared.and_then(|symbol| {
+            class_named(&self.tables(), Some(symbol)).map(|element| (symbol, element))
+        }) else {
+            let elsewhere = self
+                .elements
+                .iter()
+                .any(|element| element.kind == ElementKind::Class && element.name == outer.text);
+            let rule = if elsewhere && package.is_none() {
+                "a declaration outside the class shall be in the scope of the class"
+            } else {
+                "a declaration outside the class names the class that declares the method"
+            };
+            let what = if let Some(package) = package {
+                format!(
+                    "names `{}`, which the package `{}` does not declare as a class",
+                    outer.text, self.elements[package].name
+                )
+            } else if elsewhere {
+                format!(
+                    "is declared in another scope than the class `{}`",
+                    outer.text
+                )
+            } else {
+                format!(
+                    "names `{}`, which the scope does not declare as a class",
+                    outer.text
+                )
+            };
+            self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
+            return None;
+        };
+        let mut element = outer_element;
+        let mut class_symbol = Some(declared);
+        let mut chain = vec![outer_element];
+        let mut missing = None;
+        for class in nested {
+            let found = self.tables().class_member(element, &class.text);
+            match class_named(&self.tables(), found) {
+                Some(nested) => {
+                    element = nested;
+                    chain.push(nested);
+                    class_symbol = found;
+                }
+                None => {
+                    missing = Some((class.text.clone(), self.elements[element].name.clone()));
+                    break;
+                }
+            }
+        }
+        if let Some((missing, owner)) = missing {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                ),
+            );
+            return None;
+        }
+        // The declaration follows the class that declares the method: a
+        // nested class is defined inside the class that declares it,
+        // after its own `endclass`. The diagnostic names the first class
+        // of the name the declaration precedes.
+        let start = node.text_range().start;
+        let follows = |class: ElementId| {
+            (
+                self.elements[class].file,
+                self.elements[class].node.text_range().start,
+            ) <= (file, start)
+        };
+        let class_file = self.elements[element].file;
+        let class_end = self.elements[element].node.text_range().end;
+        if (class_file, class_end) > (file, start) {
+            let before = chain
+                .iter()
+                .copied()
+                .find(|&class| !follows(class))
+                .unwrap_or(element);
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{written}` is declared before the class `{}`: a declaration outside the class shall follow the class declaration ({written})",
+                    self.elements[before].name
+                ),
+            );
+            return None;
+        }
+        // The class is defined in the scope that declares it (§8.24): for
+        // `C::D::m`, the scope of the class `C`, as `D::m` there; for
+        // `pk::G::m`, the package `pk`.
+        let scope_of_class = self.scopes[self.elements[element].scope].parent;
+        if scope_of_class != Some(scope) {
+            let last_class = &classes[classes.len() - 1].text;
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
+                ),
+            );
+            return None;
+        }
+        let class = classes
+            .iter()
+            .map(|class| class.text.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        let class_scope = self.elements[element].scope;
+        let prototype = self.scopes[class_scope].symbols.get(method).copied();
+        let (symbol, prototype_kind) = match prototype
+            .map(|symbol| (symbol, &self.symbols[symbol].kind))
+        {
+            Some((symbol, SymbolKind::Function)) => (symbol, ScopeKind::Function),
+            Some((symbol, SymbolKind::Task)) => (symbol, ScopeKind::Task),
+            _ => {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{class}` declares no method `{method}` for the declaration outside the class to give a body ({written})"
+                    ),
+                );
+                return None;
+            }
+        };
+        let in_class = self.symbols[symbol].node.clone();
+        if !self.extern_methods.contains(&symbol) {
+            self.error(
+                file,
+                at,
+                format!(
+                    "the method `{method}` of `{class}` has its body in the class, and `{written}` declares it again ({written})"
+                ),
+            );
+            return None;
+        }
+        if kind != prototype_kind {
+            let (prototype, written_as) = match kind {
+                ScopeKind::Task => ("function", "a task"),
+                _ => ("task", "a function"),
+            };
+            self.error(
+                file,
+                at,
+                format!(
+                    "the prototype of `{method}` in `{class}` is a {prototype} and `{written}` {written_as}; the declaration outside the class shall match the prototype ({written})"
+                ),
+            );
+            return None;
+        }
+        let inner = self.symbols[symbol].members?;
+        if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
+            let mut where_ = self.position(*first_file, first.text_range());
+            if *first_file != file {
+                where_ = format!("{}:{where_}", self.files[*first_file].name);
+            }
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+                ),
+            );
+            return None;
+        }
+        if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{written}` {difference}; the declaration outside the class shall match the prototype ({written})"
+                ),
+            );
+            return None;
+        }
+        // The body is the body of the prototype: its locals belong to
+        // the scope of the method, whose parent is the class.
+        self.out_of_block_bodies
+            .insert(inner, (node.clone(), file, scope));
+        let existing_types = self.types[inner].len();
+        for item in node.child_nodes(BLOCK_ITEM) {
+            self.declare_item(inner, file, ast::Item::from_node(item));
+        }
+        self.walk_statements(inner, file, &node);
+        // The name of the class is a reference to the class the method
+        // is declared in.
+        self.references.push(Reference {
+            node: path.clone(),
+            scope,
+            file,
+            target: class_symbol.map(Target::Symbol),
+            instance: None,
+            sites: Vec::new(),
+        });
+        Some((inner, existing_types))
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
@@ -1988,103 +2074,188 @@ impl Builder {
     /// and a nested scope can use a name before a later use in its parent.
     fn resolve_bases_and_wildcards(
         &mut self,
-        scopes: &[ScopeId],
+        scopes: &mut Vec<ScopeId>,
         exports: Vec<(Use, OrderedUse)>,
-        bases: &mut [BaseList],
+        bases: &mut Vec<BaseList>,
     ) {
-        let has_wildcards = !self.scopes[self.unit].wildcard_imports.is_empty()
-            || scopes
-                .iter()
-                .any(|&scope| !self.scopes[scope].wildcard_imports.is_empty());
+        let collect_names = !self.scopes[self.unit].wildcard_imports.is_empty()
+            || scopes.iter().any(|&scope| {
+                !self.scopes[scope].wildcard_imports.is_empty()
+                    || self.out_of_block.contains_key(&scope)
+            });
         let mut simple_types = BTreeMap::new();
         self.wildcard_uses = Some(exports);
-        for &scope in scopes {
-            if let Some(derived) = self.scopes[scope].element {
-                if let Some(class) = ClassDecl::cast(self.elements[derived].node.clone()) {
-                    for (index, base) in class.extends().enumerate() {
-                        let used = Use::at(self.elements[derived].file, base.syntax());
-                        self.wildcard_uses.as_mut().unwrap().push((
-                            used,
-                            OrderedUse::Base {
-                                derived,
-                                base,
-                                first: index == 0,
-                            },
-                        ));
-                    }
-                }
-            }
-            if !has_wildcards {
-                continue;
-            }
-            self.resolve_names(scope);
-            for (index, pending) in self.types[scope].iter().enumerate() {
-                let Some(&symbol) = pending.symbols.first() else {
-                    continue;
-                };
-                let file = self.symbols[symbol].file;
-                let (name, simple) = if pending.node.kind() == PATH_EXPR {
-                    let parsed = path::parse(&pending.node);
-                    (
-                        Self::lexical_path_use(self.unit, scope, file, &parsed),
-                        parsed.segments.len() == 1,
-                    )
-                } else {
-                    (
-                        path::identifier(&pending.node).map(|name| {
-                            (Use::at(file, &pending.node), OrderedUse::Name(scope, name))
-                        }),
-                        true,
-                    )
-                };
-                // The walk can collect this same type as a path expression.
-                // Both entries must use type lookup rather than value lookup.
-                if let Some((used, _)) = &name {
-                    if simple {
-                        simple_types.insert((scope, *used), index);
-                    }
-                }
-                self.wildcard_uses.as_mut().unwrap().extend(name);
-            }
+        for &scope in scopes.iter() {
+            self.collect_ordered_uses(scope, collect_names, &mut simple_types);
         }
-        let mut ordered = self.wildcard_uses.take().unwrap();
+        let mut ordered = BTreeMap::<Use, Vec<OrderedUse>>::new();
+        for (used, action) in self.wildcard_uses.take().unwrap() {
+            ordered.entry(used).or_default().push(action);
+        }
         // At an extends clause, earlier references have selected any wildcard
         // base. Subsequent uses in the class can now find its inherited members.
-        ordered.sort_by_key(|(used, _)| *used);
-        for (used, action) in ordered {
-            match action {
-                OrderedUse::Name(scope, name) => {
-                    let found = match simple_types.get(&(scope, used)) {
-                        Some(&index) => self.lookup_simple_type(
-                            scope,
-                            &self.types[scope][index],
-                            &name,
-                            Some(used),
-                        ),
-                        None => lookup(&self.tables(), scope, &name, Some(used)),
-                    };
-                    if let Ok((symbol, Some(binding))) = found {
-                        self.record_wildcard(&name, Some((used, used)), symbol, binding);
+        // Bind external methods at their definitions, after the same earlier
+        // uses and bases. Their newly collected bodies also contribute uses.
+        while let Some((used, actions)) = ordered.pop_first() {
+            for action in actions {
+                match action {
+                    OrderedUse::Name(scope, name) => {
+                        let found = match simple_types.get(&(scope, used)) {
+                            Some(&index) => self.lookup_simple_type(
+                                scope,
+                                &self.types[scope][index],
+                                &name,
+                                Some(used),
+                            ),
+                            None => lookup(&self.tables(), scope, &name, Some(used)),
+                        };
+                        if let Ok((symbol, Some(binding))) = found {
+                            self.record_wildcard(&name, Some((used, used)), symbol, binding);
+                        }
                     }
-                }
-                OrderedUse::Base {
-                    derived,
-                    base,
-                    first,
-                } => {
-                    if let Some((target, site)) = self.resolve_base(derived, &base, first) {
-                        bases[derived].entry(target).or_insert(site);
+                    OrderedUse::Base {
+                        derived,
+                        base,
+                        first,
+                    } => {
+                        if let Some((target, site)) = self.resolve_base(derived, &base, first) {
+                            bases[derived].entry(target).or_insert(site);
+                        }
                     }
-                }
-                OrderedUse::Export {
-                    element,
-                    package,
-                    member,
-                    item,
-                } => {
-                    self.resolve_named_export(element, package, member, &item, used);
+                    OrderedUse::Export {
+                        element,
+                        package,
+                        member,
+                        item,
+                    } => {
+                        self.resolve_named_export(element, package, member, &item, used);
+                    }
+                    OrderedUse::ExternalMethod {
+                        scope,
+                        file,
+                        node,
+                        kind,
+                    } => {
+                        let first_new_scope = self.scopes.len();
+                        let Some((inner, existing_types)) =
+                            self.resolve_out_of_block(scope, file, node.clone(), kind)
+                        else {
+                            continue;
+                        };
+                        self.resolve_imports(inner);
+                        let new_scopes = first_new_scope..self.scopes.len();
+                        for scope in new_scopes.clone() {
+                            self.index_scope(scope);
+                            self.resolve_imports(scope);
+                        }
+                        bases.resize_with(self.elements.len(), BaseList::new);
+                        self.wildcard_uses = Some(Vec::new());
+                        // The leading type was queued in the declaring scope;
+                        // the arguments and body belong to the class method.
+                        let name_start = node.child_node(NAME).unwrap().text_range().start;
+                        for child in node
+                            .children()
+                            .filter(|child| child.text_range().end > name_start)
+                        {
+                            self.walk_child(inner, file, &node, child);
+                        }
+                        self.collect_ordered_type_uses(inner, existing_types, &mut simple_types);
+                        for scope in new_scopes.clone() {
+                            self.collect_ordered_uses(scope, true, &mut simple_types);
+                        }
+                        scopes.extend(new_scopes);
+                        for (used, action) in self.wildcard_uses.take().unwrap() {
+                            ordered.entry(used).or_default().push(action);
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    fn collect_ordered_uses(
+        &mut self,
+        scope: ScopeId,
+        collect_names: bool,
+        simple_types: &mut BTreeMap<(ScopeId, Use), usize>,
+    ) {
+        if let Some(derived) = self.scopes[scope].element {
+            if let Some(class) = ClassDecl::cast(self.elements[derived].node.clone()) {
+                for (index, base) in class.extends().enumerate() {
+                    let used = Use::at(self.elements[derived].file, base.syntax());
+                    self.wildcard_uses.as_mut().unwrap().push((
+                        used,
+                        OrderedUse::Base {
+                            derived,
+                            base,
+                            first: index == 0,
+                        },
+                    ));
+                }
+            }
+        }
+        for (file, node, kind) in self.out_of_block.remove(&scope).unwrap_or_default() {
+            let Some(path) = node
+                .child_node(NAME)
+                .and_then(|name| name.child_node(PATH_EXPR))
+            else {
+                continue;
+            };
+            // Read a leading return type at its position before the qualifier.
+            for child in node
+                .children()
+                .filter(|child| child.text_range().end <= path.text_range().start)
+            {
+                self.walk_child(scope, file, &node, child);
+            }
+            self.wildcard_uses.as_mut().unwrap().push((
+                Use::at(file, &path),
+                OrderedUse::ExternalMethod {
+                    scope,
+                    file,
+                    node,
+                    kind,
+                },
+            ));
+        }
+        if collect_names {
+            self.resolve_names(scope);
+            self.collect_ordered_type_uses(scope, 0, simple_types);
+        }
+    }
+
+    fn collect_ordered_type_uses(
+        &mut self,
+        scope: ScopeId,
+        start: usize,
+        simple_types: &mut BTreeMap<(ScopeId, Use), usize>,
+    ) {
+        for (index, pending) in self.types[scope].iter().enumerate().skip(start) {
+            let Some(&symbol) = pending.symbols.first() else {
+                continue;
+            };
+            let file = self.symbols[symbol].file;
+            let (name, simple) = if pending.node.kind() == PATH_EXPR {
+                let parsed = path::parse(&pending.node);
+                (
+                    Self::lexical_path_use(self.unit, scope, file, &parsed),
+                    parsed.segments.len() == 1,
+                )
+            } else {
+                (
+                    path::identifier(&pending.node)
+                        .map(|name| (Use::at(file, &pending.node), OrderedUse::Name(scope, name))),
+                    true,
+                )
+            };
+            // The walk can collect this same type as a path expression.
+            // Both entries must use type lookup rather than value lookup.
+            if let Some((used, _)) = &name {
+                if simple {
+                    simple_types.insert((scope, *used), index);
+                }
+            }
+            self.wildcard_uses.as_mut().unwrap().extend(name);
         }
     }
 
