@@ -7855,6 +7855,30 @@ fn members_after_a_call_agree_with_verilator() {
             &["has no member `x` (get().x) in the instance `top.bad`"],
         ),
         (
+            "module_type_parameter_followed_by_a_value_parameter",
+            concat!(
+                "typedef struct packed { int x; } Item;\n",
+                "module box #(parameter type T = int, parameter int N = 1) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box#(.T(Item)) b(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "mixed_module_parameters_return_type_missing_a_member",
+            concat!(
+                "typedef struct packed { int x; } Item; typedef struct packed { int y; } Other;\n",
+                "module box #(parameter type T = Item, parameter int N = 1) (); T v;\n",
+                "  function automatic T get(); return v; endfunction\n",
+                "  initial $display(get().x); endmodule\n",
+                "module top; box good(); box#(.T(Other)) bad(); endmodule\n",
+            ),
+            &["Member 'x' not found in structure", "top.bad"],
+            &["has no member `x` (get().x) in the instance `top.bad`"],
+        ),
+        (
             "class_method_reading_a_module_function_result",
             concat!(
                 "typedef struct packed { int x; } Item;\n",

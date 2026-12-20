@@ -1051,6 +1051,7 @@ impl Builder {
         let body = entries.peek().is_none().then(|| params.syntax().clone());
         let mut local = body_local;
         let mut type_parameter = false;
+        let mut has_overridable_type = false;
         let mut ty = None;
         let mut symbols = Vec::new();
         for entry in entries.chain(body) {
@@ -1064,13 +1065,18 @@ impl Builder {
                             } else {
                                 SymbolKind::Param { local }
                             };
-                            symbols.extend(self.declare(
+                            if let Some(symbol) = self.declare(
                                 scope,
                                 name,
                                 kind,
                                 assign.syntax().clone(),
                                 file,
-                            ));
+                            ) {
+                                // The declaration groups below drain `symbols`.
+                                // Remember every successfully declared overridable type.
+                                has_overridable_type |= type_parameter && !local;
+                                symbols.push(symbol);
+                            }
                         }
                     }
                     child
@@ -1107,14 +1113,7 @@ impl Builder {
             }
         }
         if let Some(element) = self.scopes[scope].element {
-            if self.elements[element].kind.is_instantiated()
-                && symbols.iter().any(|&id| {
-                    matches!(
-                        self.symbols[id].kind,
-                        SymbolKind::TypeParam { local: false }
-                    )
-                })
-            {
+            if self.elements[element].kind.is_instantiated() && has_overridable_type {
                 self.modules_with_type_parameters.insert(element);
             }
         }
