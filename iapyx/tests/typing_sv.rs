@@ -16732,6 +16732,47 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
 }
 
+#[test]
+fn foreach_header_check_reuses_local_parameters_within_the_statement_budget() {
+    // The budget covers one evaluation of the initializer, with one extra
+    // statement when the declarations and loop are inside a block.
+    for (open, close, max_steps) in [("", "", 44), ("begin", "end", 45)] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int size_of_row();
+                 int v = 0;
+                 repeat (10) v++;
+                 return v;
+             endfunction
+             function automatic int f();
+                 {open}
+                 localparam int N = size_of_row();
+                 int row[N];
+                 int count = 0;
+                 foreach (row[i]) count++;
+                 return count;
+                 {close}
+             endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps,
+                ..Options::default()
+            },
+        );
+        let value = evaluator.evaluate(&expr_sv("f()"), None);
+        assert_eq!(
+            value.and_then(|value| value.to_i128()),
+            Some(10),
+            "{open} {close} within {max_steps} statements: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    }
+}
+
 /// A queue bounded `[$:1]` holds two elements, the bound being its last
 /// index, and one given more keeps the first two (IEEE 1800-2017 §7.10.3); a
 /// write at the index just past a queue's last element appends, and one past

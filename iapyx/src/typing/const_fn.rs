@@ -11,7 +11,7 @@
 mod validate;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -79,6 +79,8 @@ enum FrameMode {
     CheckForeach,
 }
 
+type ResolvedParameters = HashMap<TextRange, Vec<(String, Binding)>>;
+
 /// The bindings of a function body.
 struct Frame {
     /// The function's name, which holds its result.
@@ -88,6 +90,9 @@ struct Frame {
     /// while that expression is read.
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
+    /// Parameter declarations resolved while checking the foreach headers of
+    /// this call. Rebind them in the same lexical scopes during execution.
+    parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
     constant_function: bool,
 }
@@ -300,7 +305,7 @@ impl Evaluator<'_> {
         for index in 0.. {
             let function = calls.borrow().get(index).cloned();
             let Some(function) = function else { break };
-            inner.check_body_types(&function, FrameMode::CheckRuntime);
+            let _ = inner.check_body_types(&function, FrameMode::CheckRuntime);
         }
     }
 
@@ -371,9 +376,10 @@ impl Evaluator<'_> {
         bodies: Result<Vec<ast::FunctionDecl>, validate::BodyError>,
     ) -> bool {
         match bodies {
-            Ok(functions) => functions
-                .iter()
-                .all(|function| self.check_body_types(function, FrameMode::CheckConstant)),
+            Ok(functions) => functions.iter().all(|function| {
+                self.check_body_types(function, FrameMode::CheckConstant)
+                    .is_ok()
+            }),
             Err(error) => {
                 self.invalid_function_body(error);
                 false
@@ -383,16 +389,27 @@ impl Evaluator<'_> {
 
     /// Type the declarations and expressions in their lexical scopes without
     /// executing any statements of the referenced function (§13.4.3).
-    fn check_body_types(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> bool {
-        let Some(name) = function.name() else {
-            return true;
-        };
+    fn check_body_types(
+        &mut self,
+        function: &ast::FunctionDecl,
+        mode: FrameMode,
+    ) -> Result<ResolvedParameters, ()> {
         let errors = self.diags.error_count();
+        let mut parameters = ResolvedParameters::new();
+        if let Some(mut frame) = self.typing_frame(function, mode) {
+            frame.check_statement_types(self, function, mode)?;
+            parameters = frame.parameters;
+        }
+        (self.diags.error_count() == errors)
+            .then_some(parameters)
+            .ok_or(())
+    }
+
+    fn typing_frame(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> Option<Frame> {
+        function.name()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let Some(port_types) = self.port_types(function, &ports) else {
-            return self.diags.error_count() == errors;
-        };
+        let port_types = self.port_types(function, &ports)?;
         let variables = ports
             .iter()
             .zip(port_types)
@@ -410,20 +427,16 @@ impl Evaluator<'_> {
             .in_scope(declaring_scope)
             .function_return_type(function);
         if return_type == DataType::Error {
-            return self.diags.error_count() == errors;
+            return None;
         }
-        let Some(mut frame) = self.frame(
+        self.frame(
             function,
-            name,
             variables,
             &return_type,
             validate::DisableTargets::new(),
             mode,
-        ) else {
-            return self.diags.error_count() == errors;
-        };
-        frame.check_statement_types(self, function, mode).is_ok()
-            && self.diags.error_count() == errors
+            ResolvedParameters::new(),
+        )
     }
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
@@ -492,25 +505,30 @@ impl Evaluator<'_> {
         // Declarations can call another constant function too, including
         // while typing the foreach headers.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let result = if function
+        let parameters = if function
             .syntax()
             .descendants()
             .any(|node| node.kind() == SyntaxKind::FOREACH_STMT)
-            && !self.check_body_types(function, FrameMode::CheckForeach)
         {
-            Self::poison()
+            self.check_body_types(function, FrameMode::CheckForeach)
         } else {
-            let value = self
-                .frame(
-                    function,
-                    name,
-                    variables,
-                    &return_type,
-                    disable_targets,
-                    FrameMode::Execute,
-                )
-                .and_then(|mut frame| frame.run(self, function));
-            Evaluated::new(return_type, value)
+            Ok(ResolvedParameters::new())
+        };
+        let result = match parameters {
+            Ok(parameters) => {
+                let value = self
+                    .frame(
+                        function,
+                        variables,
+                        &return_type,
+                        disable_targets,
+                        FrameMode::Execute,
+                        parameters,
+                    )
+                    .and_then(|mut frame| frame.run(self, function));
+                Evaluated::new(return_type, value)
+            }
+            Err(()) => Self::poison(),
         };
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         result
@@ -654,12 +672,13 @@ impl Evaluator<'_> {
     fn frame(
         &mut self,
         function: &ast::FunctionDecl,
-        name: &str,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
         mode: FrameMode,
+        parameters: ResolvedParameters,
     ) -> Option<Frame> {
+        let name = function.name()?;
         let mut frame = Frame {
             name: name.to_owned(),
             bindings: RefCell::new(
@@ -669,6 +688,7 @@ impl Evaluator<'_> {
                     .collect(),
             ),
             shadowed: Vec::new(),
+            parameters,
             disable_targets,
             constant_function: mode != FrameMode::CheckRuntime,
         };
@@ -686,7 +706,7 @@ impl Evaluator<'_> {
             let decl = match ast::Item::from_node(item) {
                 ast::Item::Var(decl) => decl,
                 ast::Item::Param(decl) => {
-                    frame.declare_parameters(self, &decl).ok()?;
+                    frame.declare_parameters(self, &decl, mode).ok()?;
                     continue;
                 }
                 ast::Item::Typedef(decl) => {
@@ -798,7 +818,15 @@ impl Frame {
         &mut self,
         evaluator: &mut Evaluator<'_>,
         decl: &ast::ParamDecl,
+        mode: FrameMode,
     ) -> Result<(), ()> {
+        let range = decl.syntax().text_range();
+        if let Some(parameters) = self.parameters.get(&range).cloned() {
+            for (name, binding) in parameters {
+                self.bind(&name, Local::ConstantOrType(binding));
+            }
+            return Ok(());
+        }
         let (signing, written) = self.read_declarations(evaluator, |inner| {
             let signing = inner.signing_only(decl.syntax());
             let written = if signing.is_none() {
@@ -808,13 +836,20 @@ impl Frame {
             };
             (signing, written)
         });
+        let mut parameters = Vec::new();
         for assign in decl.assignments() {
             let (name, binding) = self
                 .read_declarations(evaluator, |inner| {
                     inner.parameter(&assign, written.as_ref(), signing)
                 })
                 .ok_or(())?;
+            if mode == FrameMode::CheckForeach {
+                parameters.push((name.clone(), binding.clone()));
+            }
             self.bind(&name, Local::ConstantOrType(binding));
+        }
+        if mode == FrameMode::CheckForeach {
+            self.parameters.insert(range, parameters);
         }
         Ok(())
     }
@@ -1160,7 +1195,7 @@ impl Frame {
         let declaration = match ast::Item::from_node(item.clone()) {
             ast::Item::Var(decl) => Some(decl),
             ast::Item::Param(decl) => {
-                self.declare_parameters(evaluator, &decl)?;
+                self.declare_parameters(evaluator, &decl, mode)?;
                 return Ok(Flow::Next);
             }
             ast::Item::Typedef(decl) => {
