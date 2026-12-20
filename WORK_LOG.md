@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #538**: refactor(elab): read the conditional expression through the typing evaluator
+- **PR #584**: fix(typing): reject a function input as the width of a size cast
+- **PR #578**: feat(elab): bind a select in a non-ANSI header port to the selected bits
+- **Issue #518** (closed): Retire the elaborator evaluator: the conditional expression (#481)
+- **Issue #582** (closed): A function input is accepted as the width of a size cast
 - **PR #581**: fix: read an unsized decimal as 32 signed bits when lowered
 - **PR #570**: feat(names): resolve external methods named through a package or class
 - **PR #575**: fix(elab): report a port expression in a header of port declarations
