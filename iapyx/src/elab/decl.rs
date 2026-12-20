@@ -1350,7 +1350,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
             read,
             self.reference_position(),
             &|name| self.site_declaration(name),
-            false,
+            self.site.allows_specparam_values(),
         );
         self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
