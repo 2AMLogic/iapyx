@@ -12,7 +12,7 @@ use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
     ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
-    Process, ProcessKind, Section, Select, StmtId, Strength,
+    Process, ProcessKind, Section, Select, StmtId, Strength, VectorKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -790,7 +790,8 @@ impl Elaborator<'_> {
 
     // ---- strengths and delays -------------------------------------------
 
-    /// A net's strength, charge and delay, as its declaration gives them.
+    /// A net's strength, charge, delay and vector kind, as its declaration
+    /// gives them.
     pub(crate) fn net_props(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<NetProps> {
         let drive = self.drive_strength(node);
         let charge = node.child_node(CHARGE_STRENGTH).and_then(|charge| {
@@ -804,11 +805,23 @@ impl Elaborator<'_> {
                 })
         });
         let delay = node.child_node(DELAY).map(|delay| self.delay(ctx, &delay));
-        (drive.is_some() || charge.is_some() || delay.is_some()).then_some(NetProps {
-            drive,
-            charge,
-            delay,
-        })
+        let vector = node.child_node(VECTOR_KIND).and_then(|kind| {
+            kind.first_token().map(|token| {
+                if token.kind() == KW_vectored {
+                    VectorKind::Vectored
+                } else {
+                    VectorKind::Scalared
+                }
+            })
+        });
+        (drive.is_some() || charge.is_some() || delay.is_some() || vector.is_some()).then_some(
+            NetProps {
+                drive,
+                charge,
+                delay,
+                vector,
+            },
+        )
     }
 
     /// The drive strength a declaration, an assignment or a gate

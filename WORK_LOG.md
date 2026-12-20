@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #620**: feat: read inside and streaming concatenation in constant expressions
+- **PR #613**: test(names): cover bare array methods on arrays of classes and structs
+- **Issue #622** (closed): names: a modport selected from an interface instance by a hierarchical name, `i.m.v`, is not read
+- **Issue #591** (closed): names: a parameterless array method without parentheses is not read on an array of classes or structs
+- **Issue #621** (closed): names: a value parameter written after a type parameter without `parameter`, `#(type T = int, W = 3)`, is declared as a type parameter
 - **PR #590**: refactor: read constant operators through the typing evaluator
 - **PR #614**: feat: read a foreach over a nested associative array
 - **PR #616**: test(names): route inline Verilator lints through one helper
