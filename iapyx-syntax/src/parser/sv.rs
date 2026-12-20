@@ -87,9 +87,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether `$unit ::` stands here: the compilation-unit scope named as
-    /// a `package_scope` (§A.1.9, §3.12.1), before a type, as the base of
-    /// an `extends` clause or in the class scope of a declaration outside
-    /// the class. `$unit` is lexed as a system identifier.
+    /// a `package_scope` (§A.1.9, §3.12.1). `$unit` is lexed as a system
+    /// identifier.
     pub(super) fn at_unit_scope(&self) -> bool {
         self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
     }
