@@ -413,39 +413,64 @@ impl<'s> Parser<'s> {
         self.nest -= 1;
     }
 
-    /// Skips tokens up to and including the `;` that ends the current
-    /// construct, or up to the closer of the construct around it, a block's
-    /// `end` or `join` or the keyword that closes a function, a module or
-    /// another construct, without recursion. Always consumes at least one
-    /// token unless at the end of the file.
+    /// Skips through the terminating semicolon, leaving the closer of an
+    /// enclosing construct or its `else` for the caller.
     fn skip_nested_construct(&mut self) {
         let mark = self.start(ERROR);
-        let mut level = 0usize;
-        while !self.at(EOF) {
-            match self.kind() {
-                kind if kind.is_block_start() || kind.is_case_keyword() => level += 1,
-                kind if kind.is_block_end() || kind == KW_endcase => {
-                    if level == 0 {
-                        break;
-                    }
-                    level -= 1;
-                }
-                KW_endfunction | KW_endtask | KW_endgenerate | KW_endmodule | KW_endinterface
-                | KW_endpackage | KW_endspecify | KW_endtable | KW_endprimitive | KW_endconfig
-                    if level == 0 =>
-                {
-                    break
-                }
-                kind if level == 0 && kind.is_verification_end() => break,
-                SEMI if level == 0 => {
-                    self.bump();
-                    break;
-                }
-                _ => {}
-            }
+        let end = self.nested_construct_end();
+        while self.raw() < end {
             self.bump();
         }
         self.complete(mark);
+    }
+
+    /// The raw token index where recovery stops. Semicolons and `else`
+    /// inside a delimited group (such as an inline constraint) belong to
+    /// that group. If its closer is missing, recover at the first such
+    /// boundary so the next statement can still be parsed.
+    fn nested_construct_end(&self) -> usize {
+        let mut blocks = 0usize;
+        let mut delimiters = 0usize;
+        let mut fallback = None;
+        let mut index = self.raw();
+        loop {
+            let kind = self.tokens[index].kind;
+            match kind {
+                kind if kind.is_block_start() || kind.is_case_keyword() => blocks += 1,
+                kind if kind.is_block_end() || kind == KW_endcase => {
+                    if blocks == 0 {
+                        break;
+                    }
+                    blocks -= 1;
+                }
+                KW_endfunction | KW_endtask | KW_endgenerate | KW_endmodule | KW_endinterface
+                | KW_endpackage | KW_endspecify | KW_endtable | KW_endprimitive | KW_endconfig
+                    if blocks == 0 =>
+                {
+                    break;
+                }
+                kind if blocks == 0 && kind.is_verification_end() => break,
+                LPAREN | LBRACKET | LBRACE => delimiters += 1,
+                RBRACE if blocks == 0 && delimiters == 0 => break,
+                RPAREN | RBRACKET | RBRACE => {
+                    delimiters = delimiters.saturating_sub(1);
+                    if delimiters == 0 {
+                        fallback = None;
+                    }
+                }
+                SEMI | KW_else if blocks == 0 => {
+                    let end = if kind == SEMI { index + 1 } else { index };
+                    if delimiters == 0 {
+                        return end;
+                    }
+                    fallback.get_or_insert(end);
+                }
+                EOF => break,
+                _ => {}
+            }
+            index += 1;
+        }
+        fallback.unwrap_or(index)
     }
 
     /// Whether item recovery leaves the current token in place: it may
@@ -542,10 +567,10 @@ impl<'s> Parser<'s> {
                 | ESCAPED_IDENT
                 | SYSTEM_IDENT
                 | LBRACE
+                | LPAREN
                 | MACRO_CALL
                 | EOF
-        ) || self.at_attribute()
-            || (self.is_sv() && self.sv_at_stmt_boundary())
+        ) || (self.is_sv() && self.sv_at_stmt_boundary())
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating

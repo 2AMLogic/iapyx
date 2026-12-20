@@ -1690,6 +1690,11 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         ("(v).a = 1;", member),
         ("(c).m();", member),
         ("(c).m(1);", member),
+        ("(c).randomize() with { x == 1; y == 2; };", member),
+        (
+            "(c).randomize() with { if (x) y == 1; else y == 2; };",
+            member,
+        ),
         ("(make()).x = 1;", member),
         ("((v)).a = 1;", member),
         ("(v.a).b = 1;", member),
@@ -1704,10 +1709,11 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         ("(a[0]) = 1;", lvalue),
         ("(a);", bare),
         ("(a) (b);", "expected a statement, found `(`"),
+        ("(a;", "expected a statement, found `(`"),
     ];
     for (statement, message) in cases {
         let source = format!(
-            "module m;\n  int a, b;\n  initial begin\n    {statement}\n    next();\n  end\nendmodule\n"
+            "module m;\n  int a, b;\n  initial begin\n    setup();\n    {statement}\n    next();\n  end\nendmodule\n"
         );
         let parsed = round_trip(&source);
         let (line, column) = position(&source, statement);
@@ -1722,12 +1728,13 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
                 .iter()
                 .map(|stmt| stmt.kind().name())
                 .collect::<Vec<_>>(),
-            ["unclassified", "task"],
+            ["task", "unclassified", "task"],
             "{statement}"
         );
-        let error = statements[0].syntax().child_node(ERROR).unwrap();
+        assert_eq!(statements[0].syntax().text(), "setup();");
+        let error = statements[1].syntax().child_node(ERROR).unwrap();
         assert_eq!(error.text(), statement, "{statement}");
-        assert_eq!(node(&parsed, TASK_ENABLE).text(), "next();", "{statement}");
+        assert_eq!(statements[2].syntax().text(), "next();");
     }
     // Read as Verilog-2005 the statement is reported the same way.
     let source =
@@ -1813,6 +1820,59 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         "  end\n",
         "endmodule\n"
     ));
+}
+
+#[test]
+fn consecutive_parenthesized_statements_each_have_one_error_node() {
+    let parsed = round_trip(concat!(
+        "module m; initial begin\n",
+        "  a = 0;\n",
+        "  (v).a = 1;\n",
+        "  (a) = 1;\n",
+        "  next();\n",
+        "end endmodule",
+    ));
+    assert_eq!(
+        parsed.render("test.sv"),
+        concat!(
+            "test.sv:3:3: error: a member after a parenthesized expression at the start of a statement is not read yet\n",
+            "test.sv:4:3: error: a parenthesized expression is not a left-hand side\n",
+        )
+    );
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 4);
+    for (stmt, (kind, text)) in statements.iter().zip([
+        (BLOCKING_ASSIGN, "a = 0;"),
+        (ERROR, "(v).a = 1;"),
+        (ERROR, "(a) = 1;"),
+        (TASK_ENABLE, "next();"),
+    ]) {
+        assert_eq!(stmt.syntax().child_node(kind).unwrap().text(), text);
+    }
+}
+
+#[test]
+fn a_parenthesized_statement_without_its_semicolon_leaves_the_else_branch() {
+    let parsed = round_trip("module m; initial if (p)\n  (a) = 1 else b = 2; endmodule");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:2:3: error: a parenthesized expression is not a left-hand side\n"
+    );
+    let conditional = ast::IfStmt::cast(node(&parsed, IF_STMT)).unwrap();
+    let then_branch = conditional.then_branch().unwrap();
+    assert_eq!(
+        then_branch.syntax().child_node(ERROR).unwrap().text(),
+        "(a) = 1"
+    );
+    let else_branch = conditional.else_branch().unwrap();
+    assert_eq!(
+        else_branch
+            .syntax()
+            .child_node(BLOCKING_ASSIGN)
+            .unwrap()
+            .text(),
+        "b = 2;"
+    );
 }
 
 #[test]
