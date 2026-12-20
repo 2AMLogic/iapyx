@@ -19117,6 +19117,65 @@ fn a_type_with_packed_dimensions_keeps_the_checks_of_its_name() {
     }
 }
 
+/// A named type in a size query follows ordinary path resolution, so
+/// a hierarchical receiver cannot be hidden by a packed dimension
+/// (IEEE 1800-2017 §6.20.2, §11.2.1).
+#[test]
+fn a_size_query_rejects_a_hierarchical_named_type_with_packed_dimensions() {
+    struct Scope;
+    impl iapyx::typing::Resolver for Scope {
+        fn lookup(&self, path: &[&str]) -> Option<Binding> {
+            matches!(path, ["inst", "T"] | ["T"] | ["T", "member"])
+                .then(|| Binding::Type(DataType::vector(4, Sign::Unsigned)))
+        }
+
+        fn is_hierarchical_receiver(&self, name: &str) -> bool {
+            name == "inst"
+        }
+    }
+
+    for query in [
+        "$bits",
+        "$size",
+        "$left",
+        "$right",
+        "$high",
+        "$low",
+        "$increment",
+        "$dimensions",
+        "$unpacked_dimensions",
+    ] {
+        for operand in ["inst.T", "inst.T [1:0]", "inst[1:0].T"] {
+            let expression = format!("{query}({operand})");
+            let mut diagnostics = Diagnostics::new();
+            let value =
+                Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv(&expression), None);
+            assert_eq!(value, None, "{expression}");
+            assert_eq!(
+                diagnostics.errors().len(),
+                1,
+                "{expression}: {diagnostics:?}"
+            );
+            assert!(
+                diagnostics.messages()[0].contains("hierarchical name"),
+                "{expression}: {diagnostics:?}"
+            );
+        }
+    }
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(T[1:0].member)"), None);
+    assert_eq!(value, None);
+    assert!(diagnostics.messages()[0].contains("complete type name"));
+
+    let mut diagnostics = Diagnostics::new();
+    let value =
+        Evaluator::new(&Scope, &mut diagnostics).evaluate(&expr_sv("$bits(inst::T [1:0])"), None);
+    assert_eq!(value.and_then(|value| value.to_i128()), Some(8));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 // ---- associative arrays (IEEE 1800-2017 §7.8) --------------------------------------
 
 /// The functions that give an associative array of a constant function its

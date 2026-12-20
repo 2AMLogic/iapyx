@@ -295,8 +295,8 @@ pub trait Constants {
             matches!(read, ConditionalRead::Type { .. }).then_some(&report as &dyn Fn(_, _));
         let pending;
         let evaluated = {
-            let calls = conditional_memo(self, node);
-            let resolver = ConstantResolver::new(&mut *self, node, calls);
+            let memo = conditional_memo(self, node);
+            let resolver = ConstantResolver::new(&mut *self, node, memo);
             let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
             evaluator.on_undefined_escape = on_escape;
             evaluator.constant_operands = Some(&resolver);
@@ -889,7 +889,7 @@ enum IntegralKind {
     ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
     /// A conditional expression, which the scope reads through the typing
     /// layer's evaluator when the expression is evaluated.
-    Conditional(SyntaxNode, CallMemo),
+    Conditional(SyntaxNode, OperandMemo),
 }
 
 impl Prepared {
@@ -1002,7 +1002,7 @@ impl Integral {
             // expression the conditional stands in, its context-determined
             // operands (IEEE 1800-2017 §11.8.2, Table 11-21), and only the
             // arm a known condition selects is evaluated (§11.4.11).
-            IntegralKind::Conditional(node, calls) => {
+            IntegralKind::Conditional(node, memo) => {
                 let Conditional {
                     value: Some(Value::Int(bits, _)),
                     operand_two_state,
@@ -1014,7 +1014,7 @@ impl Integral {
                         width: Some(width),
                         sign: Some(sign),
                     },
-                    &calls,
+                    &memo,
                 )
                 else {
                     *two_state = false;
@@ -1644,7 +1644,7 @@ fn real_comparison(truth: bool) -> Value {
 /// context-determined operands of the conditional (§11.8.2, Table 11-21).
 /// A real, a string or an aggregate is read when the value is asked for.
 fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Prepared, State) {
-    let calls = CallMemo::default();
+    let memo = OperandMemo::default();
     let Conditional {
         ty,
         operand_two_state,
@@ -1655,7 +1655,7 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         ConditionalRead::Type {
             check_calls: !cx.want_value,
         },
-        &calls,
+        &memo,
     );
     let state = State {
         of_type: ty.is_integral() && ty.is_two_state(),
@@ -1681,7 +1681,7 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
                 width: None,
                 sign: None,
             },
-            &calls,
+            &memo,
         )
         .value
         .unwrap_or(Value::Error);
@@ -1691,7 +1691,7 @@ fn conditional(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (
         Prepared::Integral(Integral {
             width,
             sign,
-            kind: IntegralKind::Conditional(node.clone(), calls),
+            kind: IntegralKind::Conditional(node.clone(), memo),
         }),
         state,
     )
@@ -2111,8 +2111,15 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
     (value.clone(), State::of_type(two_state, &value))
 }
 
-/// The values a standalone scope supplied for one conditional expression.
-type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
+/// The values a standalone scope supplied for one expression. A conditional
+/// shares them across its type and value passes.
+#[derive(Default)]
+struct OperandValues {
+    calls: HashMap<(TextRange, String), Called>,
+    time_literals: HashMap<TextRange, Option<f64>>,
+}
+
+type OperandMemo = Rc<RefCell<OperandValues>>;
 
 /// Carry a memo across the two trait calls for one prepared conditional.
 /// The default implementation takes the memo before invoking any scope hooks,
@@ -2121,11 +2128,11 @@ type CallMemo = Rc<RefCell<HashMap<(TextRange, String), Called>>>;
 struct ConditionalMemo {
     scope: *const (),
     node: SyntaxNode,
-    calls: CallMemo,
+    memo: OperandMemo,
 }
 
 thread_local! {
-    static NEXT_CALL_MEMO: RefCell<Option<ConditionalMemo>> = const { RefCell::new(None) };
+    static NEXT_OPERAND_MEMO: RefCell<Option<ConditionalMemo>> = const { RefCell::new(None) };
     static TYPE_HOOK_MISSING: Cell<Option<(*const (), bool)>> = const { Cell::new(None) };
 }
 
@@ -2133,32 +2140,32 @@ fn read_conditional(
     scope: &mut impl Constants,
     node: &SyntaxNode,
     read: ConditionalRead,
-    calls: &CallMemo,
+    memo: &OperandMemo,
 ) -> Conditional {
     struct Restore(Option<ConditionalMemo>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            NEXT_CALL_MEMO.with(|slot| slot.replace(self.0.take()));
+            NEXT_OPERAND_MEMO.with(|slot| slot.replace(self.0.take()));
         }
     }
     let memo = ConditionalMemo {
         scope: std::ptr::from_ref(scope).cast(),
         node: node.clone(),
-        calls: Rc::clone(calls),
+        memo: Rc::clone(memo),
     };
-    let _restore = Restore(NEXT_CALL_MEMO.with(|slot| slot.replace(Some(memo))));
+    let _restore = Restore(NEXT_OPERAND_MEMO.with(|slot| slot.replace(Some(memo))));
     scope.conditional(node, read)
 }
 
-fn conditional_memo(scope: &(impl Constants + ?Sized), node: &SyntaxNode) -> CallMemo {
-    NEXT_CALL_MEMO.with(|slot| {
+fn conditional_memo(scope: &(impl Constants + ?Sized), node: &SyntaxNode) -> OperandMemo {
+    NEXT_OPERAND_MEMO.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.as_ref().is_some_and(|memo| {
             memo.scope == std::ptr::from_ref(scope).cast() && memo.node == *node
         }) {
-            slot.take().unwrap().calls
+            slot.take().unwrap().memo
         } else {
-            CallMemo::default()
+            OperandMemo::default()
         }
     })
 }
@@ -2202,7 +2209,7 @@ fn read_call_type(
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
-    calls: CallMemo,
+    memo: OperandMemo,
     /// Callback sites already checked while evaluating this expression.
     checked_calls: RefCell<HashSet<TextRange>>,
     /// Calls whose return type the scope has no hook to read, in a read
@@ -2211,11 +2218,11 @@ struct ConstantResolver<'a, C: ?Sized> {
 }
 
 impl<'a, C: ?Sized> ConstantResolver<'a, C> {
-    fn new(scope: &'a mut C, expression: &'a SyntaxNode, calls: CallMemo) -> Self {
+    fn new(scope: &'a mut C, expression: &'a SyntaxNode, memo: OperandMemo) -> Self {
         Self {
             scope: RefCell::new(scope),
             expression,
-            calls,
+            memo,
             checked_calls: RefCell::default(),
             pending: RefCell::new(Vec::new()),
         }
@@ -2263,12 +2270,12 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
         let mut scope = self.scope.borrow_mut();
         let run = |scope: &mut C| {
             let key = (call.syntax().text_range(), name.to_string());
-            let cached = self.calls.borrow().get(&key).cloned();
+            let cached = self.memo.borrow().calls.get(&key).cloned();
             match cached {
                 Some(called) => called,
                 None => {
                     let called = scope.constant_function(call.syntax(), call, name);
-                    self.calls.borrow_mut().insert(key, called.clone());
+                    self.memo.borrow_mut().calls.insert(key, called.clone());
                     called
                 }
             }
@@ -2307,6 +2314,19 @@ impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
             .borrow_mut()
             .insert(call.syntax().text_range());
         Evaluated::new(ty, value)
+    }
+
+    fn time_literal(&self, node: &SyntaxNode) -> Option<f64> {
+        let range = node.text_range();
+        if let Some(cached) = self.memo.borrow().time_literals.get(&range) {
+            return *cached;
+        }
+        let value = match self.scope.borrow_mut().evaluate_literal(node, None, None) {
+            Some(Value::Real(value)) => Some(value),
+            _ => None,
+        };
+        self.memo.borrow_mut().time_literals.insert(range, value);
+        value
     }
 
     fn check_call(&self, call: &iapyx_syntax::ast::Call, name: &str) -> bool {
@@ -2381,7 +2401,7 @@ fn read_typed(scope: &mut impl Constants, node: &SyntaxNode, want: bool) -> Valu
         escapes.borrow_mut().insert(start, (range.end, escape));
     };
     let value = {
-        let resolver = ConstantResolver::new(scope, node, CallMemo::default());
+        let resolver = ConstantResolver::new(scope, node, OperandMemo::default());
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
         evaluator.on_undefined_escape = Some(&report);
         evaluator.constant_operands = Some(&resolver);

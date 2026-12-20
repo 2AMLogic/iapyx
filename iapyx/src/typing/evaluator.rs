@@ -273,6 +273,8 @@ pub(crate) trait ConstantOperands {
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
+    /// Read a time literal in the caller's scale of time.
+    fn time_literal(&self, node: &SyntaxNode) -> Option<f64>;
     /// Validate a callback at the expression site without executing its body.
     fn check_call(&self, call: &ast::Call, name: &str) -> bool;
     /// Missing return types collected during a speculative type read.

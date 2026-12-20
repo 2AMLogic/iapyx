@@ -14,9 +14,8 @@ use iapyx_syntax::{Diagnostic, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
-use crate::typing::evaluator::{Evaluated, Evaluator, OperandState, SELF};
+use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::scope::Binding;
 use crate::typing::value::{convert_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -907,26 +906,28 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Path(path)))
                     if path.selects().next().is_some() =>
                 {
-                    let segments: Vec<_> = path.segments().collect();
-                    let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-                    // The use-site checks of a name apply as they do for the
-                    // name alone, `T` used before its declaration included.
-                    if let Some(message) = names.first().and_then(|name| {
-                        self.scope.reference_error(name, path.syntax().text_range())
-                    }) {
-                        return self.error(path.syntax().text_range(), message);
-                    }
-                    if !names.is_empty() {
-                        if let Some(Binding::Type(ty)) = self.scope.lookup_type(&names) {
-                            return Evaluated {
-                                ty: self.referenced_named_type(ty, &path),
-                                value: None,
-                                is_type: true,
-                                state: OperandState::Typed,
-                            };
+                    let node = path.syntax();
+                    let mut evaluated = self.type_query_operand(node);
+                    if evaluated.is_type && !self.in_type_reference {
+                        // The ordinary path reader resolves the name and checks
+                        // hierarchy first. Additional dimensions belong after
+                        // the complete, scope-qualified type name.
+                        if node
+                            .children_with_tokens()
+                            .any(|child| child.kind() == SyntaxKind::DOT)
+                            || node
+                                .children_with_tokens()
+                                .skip_while(|child| child.kind() != SyntaxKind::SELECT)
+                                .any(|child| child.kind() == SyntaxKind::PATH_NAME)
+                        {
+                            return self.error(
+                                node.text_range(),
+                                "a packed dimension must follow the complete type name qualified with `::`",
+                            );
                         }
+                        evaluated.ty = self.referenced_named_type(evaluated.ty, &path);
                     }
-                    self.type_query_operand(path.syntax())
+                    evaluated
                 }
                 Some(ast::Expr::Node(kind)) => self.type_query_operand(kind.syntax()),
                 _ => self.argument(arg, SELF, false),

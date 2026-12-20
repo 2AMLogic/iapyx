@@ -19693,3 +19693,75 @@ fn standalone_evaluator_reports_an_undefined_escape_in_a_query_once() {
         assert_eq!(scope.0.len(), escapes, "{expression}: {:?}", scope.0);
     }
 }
+
+/// A time literal uses the caller's scale of time even inside a delegated
+/// system query (IEEE 1800-2017 §5.8, §20.8). Each evaluated occurrence
+/// calls the literal reader once, including across conditional type reads.
+#[test]
+fn standalone_evaluator_keeps_the_callers_time_scale_inside_a_query() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, TimeScale};
+    use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+
+    #[derive(Default)]
+    struct Scope {
+        reads: usize,
+        reports: Vec<String>,
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn evaluate_literal(
+            &mut self,
+            node: &SyntaxNode,
+            string: Option<&SyntaxToken>,
+            target: Option<&DataType>,
+        ) -> Option<Value> {
+            assert!(string.is_none());
+            self.reads += 1;
+            let mut scope = MapScope::new();
+            scope.set_time_scale(TimeScale::parse("1ps/1ps").unwrap());
+            let mut diagnostics = Diagnostics::new();
+            let value = Evaluator::new(&scope, &mut diagnostics).evaluate(node, target);
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            match value? {
+                iapyx::typing::Value::Real(real) => Some(Value::Real(real)),
+                iapyx::typing::Value::Int(bits, sign) => Some(Value::Int(bits, sign)),
+                other => panic!("unexpected literal: {other:?}"),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.reports.push(message);
+        }
+    }
+
+    for (expression, expected, reads) in [
+        ("$clog2(1ns)", 10, 1),
+        ("$clog2(1ns + 1ns)", 11, 2),
+        ("$clog2($clog2(1ns))", 4, 1),
+        ("1 ? $clog2(1ns) : 0", 10, 1),
+        ("0 ? $clog2(1ns) : 7", 7, 0),
+        ("$clog2(1ns ? 2ns : 4ns)", 11, 2),
+        ("$size(logic [$rtoi(1ns)-1:0])", 1000, 1),
+        ("$size(int, $rtoi(1ps))", 32, 1),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::int32(expected),
+            "{expression}: {:?}",
+            scope.reports
+        );
+        assert_eq!(scope.reads, reads, "{expression}");
+        assert!(
+            scope.reports.is_empty(),
+            "{expression}: {:?}",
+            scope.reports
+        );
+    }
+}
