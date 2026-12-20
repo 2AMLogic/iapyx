@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #581**: fix: read an unsized decimal as 32 signed bits when lowered
+- **PR #570**: feat(names): resolve external methods named through a package or class
+- **PR #575**: fix(elab): report a port expression in a header of port declarations
+- **Issue #539** (closed): The lowering pass keeps a sign bit on an unsized decimal where the constant evaluators read 32 bits
+- **Issue #573** (closed): elab: a port expression after an ANSI declaration is dropped without a report
 - **PR #579**: test: remove uncalled test helpers sv_position and succeed
 - **PR #574**: fix(elab): report an ANSI-style port named apart from its object
 - **PR #541**: fix(elab): read literals in constant expressions via the typing layer
