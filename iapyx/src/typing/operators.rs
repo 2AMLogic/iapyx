@@ -838,13 +838,9 @@ impl Evaluator<'_> {
             if self.constant_operands.is_none()
                 && !self.probing_constant
                 && !self.scope.is_constant_function()
+                && !self.check_skipped_constant_operand(rhs)
             {
-                if let SyntaxElement::Node(node) = rhs {
-                    if !self.check_constant_expression(node) || !self.check_untaken_expression(rhs)
-                    {
-                        return Self::poison();
-                    }
-                }
+                return Self::poison();
             }
             let two_state = left.operand_two_state() && right.operand_two_state();
             return flag(Some(Bit::from_bool(result)), two_state);

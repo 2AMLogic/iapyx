@@ -37,6 +37,8 @@ enum Access {
     Read,
     /// A constant expression must also read constant values in its selects.
     Constant,
+    /// A constant expression whose conditional operands were already checked.
+    EvaluatedConstant,
     /// A name shall resolve and need not have a constant value: a type
     /// reference, or a select of a path, whose index has a value only where
     /// the statement runs.
@@ -51,7 +53,11 @@ enum Access {
 
 impl Access {
     fn reads_value(self) -> bool {
-        matches!(self, Self::Read | Self::Constant)
+        self == Self::Read || self.requires_constant()
+    }
+
+    fn requires_constant(self) -> bool {
+        matches!(self, Self::Constant | Self::EvaluatedConstant)
     }
 }
 
@@ -94,12 +100,20 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Check constant reads after evaluation. Called bodies and skipped
-/// conditional operands have already been checked by the evaluator.
-pub(super) fn constant_expression(node: &SyntaxNode, site: &dyn Resolver) -> Result<(), BodyError> {
+/// Check constant reads, descending into conditionals that were only typed.
+pub(super) fn constant_expression(
+    node: &SyntaxNode,
+    site: &dyn Resolver,
+    evaluated: bool,
+) -> Result<(), BodyError> {
+    let access = if evaluated {
+        Access::EvaluatedConstant
+    } else {
+        Access::Constant
+    };
     let mut calls = Vec::new();
     walk(
-        vec![Visit::Node(node.clone(), Access::Constant)],
+        vec![Visit::Node(node.clone(), access)],
         Vec::new(),
         site,
         true,
@@ -243,7 +257,7 @@ fn walk(
             // own evaluator has checked both types and the value reads in
             // the selected arm (or both arms for an ambiguous predicate).
             // A second value-only walk would reject legitimate skipped reads.
-            CONDITIONAL_EXPR if access == Access::Constant => continue,
+            CONDITIONAL_EXPR if access == Access::EvaluatedConstant => continue,
             SEQ_BLOCK => {
                 pending.push(Visit::LeaveScope(locals.len()));
                 if let Some(name) = node.child_text(NAME) {
@@ -431,14 +445,14 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
 /// index when it runs.
 fn select_access(path: Access) -> Access {
     match path {
-        Access::Names | Access::Constant => path,
+        Access::Names | Access::Constant | Access::EvaluatedConstant => path,
         _ => Access::Index,
     }
 }
 
 /// An enum query reads its receiver and any selects only for their type.
 fn path_access(node: &SyntaxNode, access: Access, scope: &dyn Resolver) -> Access {
-    if access == Access::Constant
+    if access.requires_constant()
         && node
             .child_text(PATH_NAME)
             .is_some_and(|name| enum_type_query(node, name, scope))

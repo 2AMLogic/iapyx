@@ -268,9 +268,11 @@ pub(crate) struct LookupSite {
 pub(super) type QueuePop<'a> =
     &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
 
-/// Operations a standalone elaboration scope provides without a function
-/// declaration or a typed binding for the operand of `$bits`.
+/// Operands supplied by a standalone elaboration scope.
 pub(crate) trait ConstantOperands {
+    /// Read a literal in the caller's scope. Only an unbased literal needs
+    /// a width from the surrounding expression.
+    fn literal(&self, literal: SyntaxElement, width: Option<u32>) -> Option<Value>;
     /// `selected` allows a reached call's value to supply its return type,
     /// including in the predicate or either arm of an ambiguous conditional.
     fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;

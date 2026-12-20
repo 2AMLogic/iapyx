@@ -218,7 +218,20 @@ impl Evaluator<'_> {
     /// to name variables. The evaluator itself checks conditional operands in
     /// their selected or unevaluated contexts.
     pub(crate) fn check_constant_expression(&mut self, node: &SyntaxNode) -> bool {
-        match validate::constant_expression(node, self.scope) {
+        self.check_constant_reads(node, true)
+    }
+
+    /// A skipped logical operand was only typed. Check all its constant
+    /// reads and referenced function bodies without running any calls.
+    pub(super) fn check_skipped_constant_operand(&mut self, operand: &SyntaxElement) -> bool {
+        let SyntaxElement::Node(node) = operand else {
+            return true;
+        };
+        self.check_constant_reads(node, false) && self.check_untaken_expression(operand)
+    }
+
+    fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {
+        match validate::constant_expression(node, self.scope, evaluated) {
             Ok(()) => true,
             Err(error) => {
                 self.invalid_function_body(error);

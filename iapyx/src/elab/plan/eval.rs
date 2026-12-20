@@ -739,32 +739,20 @@ pub trait Constants {
 /// standalone adapter ([`ConstantResolver`]), as the default of
 /// [`Constants::conditional`] and of [`Constants::operated`] reads one. An
 /// escape a string literal writes that neither standard defines is reported
-/// once an occurrence. A call whose return type the scope has no hook to
-/// read is reported at the call, unless the read types only and may be
-/// repeated with values. Gives the read and whether it reported an error.
+/// by the scope when it reads the literal. A call whose return type the scope
+/// has no hook to read is reported at the call, unless the read types only
+/// and may be repeated with values. Gives the read and whether it reported
+/// an error.
 fn read_typed<C: Constants + ?Sized>(
     scope: &mut C,
     node: &SyntaxNode,
     read: TypedRead,
 ) -> (Evaluated, bool) {
     let mut diagnostics = Diagnostics::new();
-    // An operand is typed before it is evaluated, and a call may need a
-    // second read. Report each written escape once an occurrence, at its
-    // position.
-    let escapes = RefCell::new(std::collections::BTreeMap::new());
-    let report = |range: TextRange, escape: iapyx_syntax::string::Undefined| {
-        let start = range.start + escape.offset.into();
-        escapes
-            .borrow_mut()
-            .entry(start)
-            .or_insert_with(|| (range.end, escape));
-    };
-    let on_escape = Some(&report as &dyn Fn(_, _));
     let pending;
     let evaluated = {
         let resolver = ConstantResolver::new(&mut *scope, node, CallMemo::default());
         let mut evaluator = Evaluator::new(&resolver, &mut diagnostics);
-        evaluator.on_undefined_escape = on_escape;
         evaluator.constant_operands = Some(&resolver);
         let mut evaluated = read.evaluate(&mut evaluator, node);
         if !resolver.pending.borrow().is_empty() {
@@ -776,7 +764,6 @@ fn read_typed<C: Constants + ?Sized>(
                 resolver.pending.borrow_mut().clear();
                 let mut again = Diagnostics::new();
                 let mut second = Evaluator::new(&resolver, &mut again);
-                second.on_undefined_escape = on_escape;
                 second.constant_operands = Some(&resolver);
                 evaluated =
                     second.with_elaboration_constant(|second| second.eval(node, SELF, true));
@@ -789,16 +776,6 @@ fn read_typed<C: Constants + ?Sized>(
         pending = resolver.pending.take();
         evaluated
     };
-    for (start, (end, escape)) in escapes.into_inner() {
-        let mut literal = node.clone();
-        while let Some(inner) = literal
-            .children()
-            .find(|child| child.text_range().contains(start))
-        {
-            literal = inner;
-        }
-        scope.undefined_escape(&literal, TextRange::new(start, end), escape.message());
-    }
     report_pending(scope, pending);
     for diagnostic in diagnostics
         .errors()
@@ -1758,12 +1735,16 @@ fn read_call_type(
     })
 }
 
+type LiteralReads = HashMap<(TextRange, Option<u32>), Option<Typed>>;
+
 /// Adapt the public constant evaluator's standalone scopes to the typing
 /// evaluator. Full elaboration scopes supply `typed_expression` directly.
 struct ConstantResolver<'a, C: ?Sized> {
     scope: RefCell<&'a mut C>,
     expression: &'a SyntaxNode,
     calls: CallMemo,
+    /// The type and value passes share a literal's read for each width.
+    literals: RefCell<LiteralReads>,
     /// Calls whose return type the scope has no hook to read, in a read
     /// that runs nothing.
     pending: RefCell<Vec<(SyntaxNode, String)>>,
@@ -1775,6 +1756,7 @@ impl<'a, C: ?Sized> ConstantResolver<'a, C> {
             scope: RefCell::new(scope),
             expression,
             calls,
+            literals: RefCell::default(),
             pending: RefCell::new(Vec::new()),
         }
     }
@@ -1790,6 +1772,36 @@ fn report_pending(scope: &mut (impl Constants + ?Sized), mut pending: Vec<(Synta
 }
 
 impl<C: Constants + ?Sized> ConstantOperands for ConstantResolver<'_, C> {
+    fn literal(&self, literal: SyntaxElement, width: Option<u32>) -> Option<Typed> {
+        let range = literal.text_range();
+        self.literals
+            .borrow_mut()
+            .entry((range, width))
+            .or_insert_with(|| {
+                let (node, string) = match literal {
+                    SyntaxElement::Node(node) => (node, None),
+                    SyntaxElement::Token(token) => {
+                        let mut node = self.expression.clone();
+                        while let Some(child) = node
+                            .children()
+                            .find(|child| child.text_range().contains(range.start))
+                        {
+                            node = child;
+                        }
+                        (node, Some(token))
+                    }
+                };
+                let target = width.map(|width| DataType::vector(width, Sign::Unsigned));
+                let value = self.scope.borrow_mut().evaluate_literal(
+                    &node,
+                    string.as_ref(),
+                    target.as_ref(),
+                )?;
+                super::hierarchy::const_fn::typed_value(&value)
+            })
+            .clone()
+    }
+
     fn call(
         &self,
         call: &iapyx_syntax::ast::Call,

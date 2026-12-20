@@ -13319,6 +13319,65 @@ fn number_functions_read_arguments_from_a_caller_defined_constant_scope() {
     );
 }
 
+#[test]
+fn operators_read_literals_from_the_callers_constant_scope() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+    use iapyx_value::Sign;
+
+    struct Picoseconds;
+
+    impl Constants for Picoseconds {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn evaluate_literal(
+            &mut self,
+            node: &SyntaxNode,
+            string: Option<&SyntaxToken>,
+            target: Option<&iapyx::typing::DataType>,
+        ) -> Option<Value> {
+            match (node.text().trim(), string.map(SyntaxToken::text)) {
+                ("1ns", None) => Some(Value::Real(1000.0)),
+                ("0.0", None) => Some(Value::Real(0.0)),
+                ("2", None) => Some(Value::int32(20)),
+                ("'1", None) => {
+                    let width = target
+                        .and_then(iapyx::typing::DataType::bit_width)
+                        .unwrap_or(1);
+                    Some(Value::Int(Vec4::filled(width, Bit::One), Sign::Unsigned))
+                }
+                (_, Some("\"A\"")) => Some(Value::Int(Vec4::from_u64(8, 66), Sign::Unsigned)),
+                _ => panic!("unexpected literal: {}", node.text()),
+            }
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            panic!("{range:?}: {message}");
+        }
+    }
+
+    for (expr, expected) in [
+        ("1ns", Value::Real(1000.0)),
+        ("-1ns", Value::Real(-1000.0)),
+        ("1ns + 0.0", Value::Real(1000.0)),
+        ("-2", Value::int32(-20)),
+        ("'1 + 2", Value::Int(Vec4::from_u64(32, 19), Sign::Unsigned)),
+        (
+            r#""A" + 2"#,
+            Value::Int(Vec4::from_u64(32, 86), Sign::Unsigned),
+        ),
+    ] {
+        assert_eq!(
+            eval(&mut Picoseconds, &typing::expr_sv(expr)),
+            expected,
+            "{expr}"
+        );
+    }
+}
+
 /// A caller can supply the return shape of a skipped call without running
 /// its body (§11.4.11), and the width of a value that only `$bits` may read.
 #[test]
@@ -19013,34 +19072,47 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
 #[test]
 fn short_circuited_logical_operators_check_constant_reads() {
     for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
-        let found = systemverilog(&format!(
-            "module top; logic signal; localparam P = {left} {operator} signal; endmodule"
-        ));
-        let errors = problems(&found, Severity::Error);
-        assert_eq!(errors.len(), 1, "{operator}: {}", found.render());
-        assert!(
-            errors[0].contains("`signal` is a variable"),
-            "{operator}: {errors:?}"
-        );
-        assert_eq!(top_parameter(&found, "P"), None, "{operator}");
+        for rhs in ["signal", "(1 ? signal : 0)", "(signal ? 1 : 0)"] {
+            let found = systemverilog(&format!(
+                "module leaf; endmodule module top; logic signal; \
+                 localparam P = {left} {operator} {rhs}; \
+                 if (P == {expected}) begin : invalid leaf u(); end endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("`signal` is a variable")),
+                "{operator} {rhs}: {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "P"), None, "{operator} {rhs}");
+            assert!(
+                found.design.find("top.invalid.u").is_none(),
+                "{operator} {rhs}"
+            );
+        }
 
         let found = systemverilog(&format!(
-            "module top; logic signal; \
+            "module leaf; endmodule module top; logic signal; \
              function automatic int endless(); return endless(); endfunction \
-             localparam QUERY = {left} {operator} $bits(signal); \
-             localparam CALL = {left} {operator} endless(); endmodule"
+             localparam DIRECT = {left} {operator} $bits(signal); \
+             localparam QUERY = {left} {operator} (1 ? $bits(signal ? 1 : 0) : 0); \
+             localparam CALL = {left} {operator} (1 ? endless() : 0); \
+             if (QUERY == {expected} && CALL == {expected}) begin : valid leaf u(); end endmodule"
         ));
         assert!(
             found.diagnostics.is_empty(),
             "{operator}: {}",
             found.render()
         );
-        for name in ["QUERY", "CALL"] {
+        for name in ["DIRECT", "QUERY", "CALL"] {
             assert_eq!(
                 top_parameter(&found, name),
                 Some(Const::int(expected, 1, false))
             );
         }
+        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
     }
 }
 
