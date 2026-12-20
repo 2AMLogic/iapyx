@@ -3025,10 +3025,11 @@ fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator(
         .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::CALL)
         .collect();
     // In the order of the tree, the call of `f` inside `$isunknown` comes
-    // after it: this reader runs a constant function only there, inside a
-    // call the typing layer reads itself. `$countones(g(70))` runs `g` past
-    // the depth constant functions may call one another, `$countbits(A)` has
-    // no control bit, and a named argument is refused (Annex A.8.2).
+    // after it, and reads 2 on its own too, as a range bound of name
+    // resolution reads a constant function (IEEE 1364-2005 §10.3.5).
+    // `$countones(g(70))` runs `g` past the depth constant functions may
+    // call one another, `$countbits(A)` has no control bit, and a named
+    // argument is refused (Annex A.8.2).
     assert_eq!(
         calls
             .iter()
@@ -3038,7 +3039,7 @@ fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator(
             Some(5),
             Some(1),
             Some(0),
-            None,
+            Some(2),
             Some(3),
             None,
             None,
