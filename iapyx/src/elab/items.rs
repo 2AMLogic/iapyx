@@ -7,7 +7,7 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
-use super::{Ctx, DefId, Elaborator};
+use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
     GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
@@ -439,8 +439,15 @@ impl Elaborator<'_> {
         let mut owners = HashMap::new();
         let mut slots = Vec::new();
         for (index, port) in ports.iter().enumerate() {
-            if let Some(selects) = self.port_selects.get(&(def, index)).cloned() {
-                self.bind_selected_port(ctx, index, port, &selects);
+            if let Some(written) = self.port_selects.get(&(def, index)).cloned() {
+                match written {
+                    PortExpression::Select(selects) => {
+                        self.bind_selected_port(ctx, index, port, &selects);
+                    }
+                    PortExpression::Concatenation(paths) => {
+                        self.bind_concatenated_port(ctx, index, port, &paths);
+                    }
+                }
                 continue;
             }
             if port.direction != Some(Direction::Ref) || port.object_name().is_empty() {

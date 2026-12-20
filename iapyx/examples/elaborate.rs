@@ -1,9 +1,9 @@
 //! Elaborates files as one design and prints each diagnostic with its
 //! file, line and column, the section of the language an unread construct
 //! belongs to, and the macro expansions around it; `--tree` then prints
-//! the design: every instance, its objects, the part of its object each
-//! port bound to a select binds, and its processes. The files are read as
-//! IEEE 1800; `--verilog` reads them as Verilog-2005.
+//! the design: every instance, its objects, what each port bound to a
+//! select or to a concatenation binds, and its processes. The files are
+//! read as IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
 //! cargo run -p iapyx --example elaborate -- --tree src/top.sv src/leaf.sv

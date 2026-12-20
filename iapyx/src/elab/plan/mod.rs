@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
-use iapyx_syntax::SyntaxKind::{ARG_LIST, DECL_ITEM, PORT};
+use iapyx_syntax::SyntaxKind::{ARG_LIST, CONCAT, DECL_ITEM, PORT};
 use iapyx_syntax::TextRange;
 
 use super::SourceFile;
@@ -405,19 +405,34 @@ impl Plan {
                     if let Some(ports) = &definition.ports {
                         for port in ports.ports() {
                             if port.kind() == PORT {
-                                // Only the internal name of `.EXT(sig)` is in module scope.
-                                let object = if port.child_node(ARG_LIST).is_some() {
+                                // Only the internal names are in module scope:
+                                // `sig` of `.EXT(sig)`, and the references of
+                                // a concatenation, `{b, c}` or `.CX({b, c})`;
+                                // the name `CX` is not.
+                                let names = if let Some(concat) = port.child_node(CONCAT) {
+                                    ast::exprs(&concat)
+                                        .filter_map(|operand| super::selected_name(&operand))
+                                        .map(|(name, _)| simple_name(&name))
+                                        .collect::<Vec<_>>()
+                                } else if port.child_node(ARG_LIST).is_some() {
                                     match super::port_object(&port) {
                                         super::PortObject::Name(name)
-                                        | super::PortObject::Select { name, .. } => Some(name),
-                                        _ => None,
+                                        | super::PortObject::Select { name, .. } => {
+                                            vec![simple_name(&name)]
+                                        }
+                                        super::PortObject::Concatenation(operands) => operands
+                                            .iter()
+                                            .filter_map(super::selected_name)
+                                            .map(|(name, _)| simple_name(&name))
+                                            .collect(),
+                                        _ => Vec::new(),
                                     }
                                 } else {
-                                    super::selected_name(&port).map(|(name, _)| name)
+                                    super::selected_name(&port)
+                                        .map(|(name, _)| vec![simple_name(&name)])
+                                        .unwrap_or_default()
                                 };
-                                definition
-                                    .port_names
-                                    .extend(object.as_deref().map(simple_name));
+                                definition.port_names.extend(names);
                             }
                             definition.port_names.extend(
                                 port.child_nodes(DECL_ITEM)

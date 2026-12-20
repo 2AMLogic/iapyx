@@ -20,8 +20,8 @@ syntax, so running one never looks at the text it came from.
 
 | Table | What it holds | Key fields |
 |---|---|---|
-| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, the part of its object each port binds where a select of the header gives one, its parameter overrides, its time scale, where it was written |
+| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
@@ -141,8 +141,7 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   IDs. Given either ID, including the `ExprKind::Ref` in a child
   assignment, `Design::variable_storage` returns the same storage owner.
   A rejected reference connection has no storage owner. A port of the
-  header that nothing declares is reported. A concatenated port
-  expression is reported as unread.
+  header that nothing declares is reported.
   A port of a header of names may be written `.EXT(sig)`, which names the
   port apart from the object it binds (IEEE 1364-2005 §12.3.2): the
   definition's port is `EXT`, `Port::object_name` is `sig`, and the body
@@ -162,8 +161,23 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   it: an instance connects it by position alone, a named connection
   `.bus(x)` is refused, and `.*` connects nothing to it. `.SEL(bus[1])`
   connects by `SEL`. A select in a `ref` formal is reported as unsupported
-  and leaves that connection unbound. A concatenation, an empty pair of
-  parentheses or another expression in place of `sig` is reported as unread.
+  and leaves that connection unbound. An empty pair of parentheses or
+  another expression in place of `sig` is reported as unread.
+  A concatenation of references may stand where a select does, `{b, c}` in
+  the list or `.CX({b, c})` in the parentheses of a port (IEEE 1364-2005
+  §12.3.2): the port binds the concatenation of its references, each whole
+  or the part its select gives; `Port::members` names the references in
+  order and `Port::object_name` is empty. Each reference is declared as the
+  object of a port of a header of names is, and takes its own direction
+  declaration; a port of the list has no name and connects by position
+  alone, and `.CX({b, c})` connects by `CX`, by position and with `.*`. A
+  reference nothing declares a direction, and a member that is not a port
+  reference, are errors where they stand, and the port then binds nothing.
+  A concatenation whose references are declared with different directions
+  is reported as unread and binds nothing: Icarus Verilog reads each
+  reference with its own direction, and no reading of the standard was
+  checked against that. A concatenation in a `ref` port is reported as a
+  select in one is.
   In a header of port declarations, a port expression such as a
   concatenation, a select or `.EXT(sig)` is reported where it stands and
   the design is incomplete (IEEE 1800 §23.2.2, A.2.1.2). A leading
