@@ -1688,6 +1688,18 @@ fn a_unit_scoped_task_rejects_a_parameterized_type_as_an_argument() {
 }
 
 #[test]
+fn a_unit_scoped_call_in_an_expression_preserves_its_type_argument() {
+    let parsed = ok(concat!(
+        "class C #(type T = int); endclass\n",
+        "function automatic int f(input int v); return v; endfunction\n",
+        "module top; int y; initial y = $unit::f(C#(int)); endmodule\n",
+    ));
+    let call = node(&parsed, BLOCKING_ASSIGN).descendant(CALL).unwrap();
+    let arg = call.descendant(ARG).unwrap();
+    assert_eq!(arg.descendant(DATA_TYPE).unwrap().text(), "C#(int)");
+}
+
+#[test]
 fn a_fork_reports_its_own_join_kind() {
     let parsed = ok("module dut; initial fork begin end fork ; join_any join_none endmodule");
     let block = ast::ParBlock::cast(node(&parsed, PAR_BLOCK)).unwrap();
