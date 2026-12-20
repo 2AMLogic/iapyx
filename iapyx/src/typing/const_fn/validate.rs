@@ -396,6 +396,15 @@ fn walk(
                 continue;
             }
             TF_PORT | ATTRIBUTE => continue,
+            // A function called by its name alone, `f;`, is a call with no
+            // argument (IEEE 1800-2017 A.6.10). A task or a name of another
+            // kind is checked as a path below.
+            TASK_ENABLE if node.child_node(CALL).is_none() => {
+                if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
+                    record_call(function, &[], &path, access, calls.as_deref_mut())?;
+                    continue;
+                }
+            }
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
                 access = path_access(&node, access, scope);
@@ -694,6 +703,26 @@ fn call_children(
         pending.push(Visit::Node(arg.syntax().clone(), operand));
     }
     Ok(())
+}
+
+/// The function a statement calls by its name alone, `f;`, with the path
+/// that names it: one name, with no select, that is no local of the body.
+fn function_called_by_name(
+    node: &SyntaxNode,
+    locals: &[(String, Local)],
+    scope: &dyn Resolver,
+) -> Option<(ast::FunctionDecl, SyntaxNode)> {
+    let path = node.child_node(PATH_EXPR)?;
+    let name = path.child_text(PATH_NAME)?;
+    if path.child_nodes(PATH_NAME).nth(1).is_some() || path.child_node(SELECT).is_some() {
+        return None;
+    }
+    match local(locals, name) {
+        None | Some(Local::FunctionResult) => {
+            scope.function(&[name]).map(|function| (function, path))
+        }
+        Some(_) => None,
+    }
 }
 
 fn record_call(

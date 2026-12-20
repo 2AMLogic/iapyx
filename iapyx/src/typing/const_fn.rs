@@ -565,7 +565,20 @@ impl Evaluator<'_> {
         function: &ast::FunctionDecl,
         want: bool,
     ) -> Evaluated {
-        let node = call.syntax();
+        let args = Self::arguments(call);
+        self.call_at(call.syntax(), function, &args, want)
+    }
+
+    /// [`Self::call_function`] of a call written at `node`: the call itself,
+    /// or the name of a function called as a statement by its name alone.
+    pub(crate) fn call_at(
+        &mut self,
+        node: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        args: &[ast::Arg],
+        want: bool,
+    ) -> Evaluated {
+        let range = node.text_range();
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let return_type = self
             .in_scope(declaring_scope)
@@ -574,11 +587,9 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let Some(name) = function.name() else {
-            return self.error(node.text_range(), "the function has no name");
+            return self.error(range, "the function has no name");
         };
-        let args = Self::arguments(call);
-        let Some(variables) = self.bind_arguments(function, name, &args, node.text_range(), want)
-        else {
+        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
             return Self::poison();
         };
         if !want {
@@ -589,13 +600,13 @@ impl Evaluator<'_> {
                 }
             }
             if self.folding_skipped_predicates()
-                && !self.check_skipped_body(call, function, variables, &return_type)
+                && !self.check_skipped_body(node, function, variables, &return_type)
             {
                 return Self::poison();
             }
             return Evaluated::new(return_type, None);
         }
-        self.call_constant_body(node.text_range(), function, variables, return_type)
+        self.call_constant_body(range, function, variables, return_type)
     }
 
     fn call_constant_body(
@@ -670,7 +681,7 @@ impl Evaluator<'_> {
 
     fn check_skipped_body(
         &mut self,
-        call: &ast::Call,
+        call: &SyntaxNode,
         function: &ast::FunctionDecl,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
@@ -684,7 +695,7 @@ impl Evaluator<'_> {
                 return true;
             }
             reads.functions.push(function.clone());
-            reads.path.push(call.syntax().clone());
+            reads.path.push(call.clone());
             reads.site();
         }
         let mode = FrameMode::CheckSkipped;
@@ -713,7 +724,7 @@ impl Evaluator<'_> {
     /// found a value-dependent query. Keep the static checks for every arm.
     fn check_body_reachability(
         &self,
-        call: &ast::Call,
+        call: &SyntaxNode,
         function: &ast::FunctionDecl,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
@@ -730,7 +741,7 @@ impl Evaluator<'_> {
         let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         evaluator.skipped_call_probe = Some(&probe);
         let result = evaluator.call_constant_body(
-            call.syntax().text_range(),
+            call.text_range(),
             function,
             variables,
             return_type.clone(),
@@ -821,13 +832,22 @@ impl Evaluator<'_> {
             let key = identifier_key(port_name);
             let ctx = Context::of_target(&port_type);
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
-            let evaluated = if let Some(argument) = supplied {
-                self.argument(argument, ctx, want)
-            } else {
-                let probing_constant = self.probing_constant;
-                let mut default = self.in_scope(declaring_scope);
-                default.probing_constant = probing_constant;
-                default.value_of_node(&port.default_value()?, ctx, want)
+            // The default of a port is read where the function was declared,
+            // a pattern at its top in the type of the port (§10.9).
+            let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
+                let default = port.default_value()?;
+                let probing_constant = evaluator.probing_constant;
+                let mut default_in = evaluator.in_scope(declaring_scope);
+                default_in.probing_constant = probing_constant;
+                Some(
+                    default_in
+                        .assignment_pattern(&default, Some(&port_type), want)
+                        .unwrap_or_else(|| default_in.value_of_node(&default, ctx, want)),
+                )
+            };
+            let evaluated = match supplied {
+                Some(argument) => self.argument_typed(argument, &port_type, want),
+                None => read_default(self, want)?,
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -851,11 +871,17 @@ impl Evaluator<'_> {
             }
             let value = if !want && self.folding_skipped_predicates() {
                 if let Some(argument) = supplied {
-                    self.skipped_value(|probe| probe.argument(argument, ctx, true).value)
+                    self.skipped_value(|probe| {
+                        probe.argument_typed(argument, &port_type, true).value
+                    })
                 } else {
-                    let default = port.default_value()?;
-                    self.in_scope(declaring_scope)
-                        .skipped_value(|probe| probe.value_of_node(&default, ctx, true).value)
+                    self.in_scope(declaring_scope).skipped_value(|probe| {
+                        let default = port.default_value()?;
+                        probe
+                            .assignment_pattern(&default, Some(&port_type), true)
+                            .unwrap_or_else(|| probe.value_of_node(&default, ctx, true))
+                            .value
+                    })
                 }
             } else {
                 evaluated.value
@@ -1572,6 +1598,33 @@ impl Frame {
                 }
                 // A disable target names a block and is not a value expression.
                 DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                TASK_ENABLE if mode != FrameMode::CheckForeach => {
+                    // A call of a function as a statement is checked as a
+                    // call read for a value is, each argument in the type of
+                    // its port; any other call has its arguments typed one by
+                    // one, as its children.
+                    let call = ast::TaskEnable::from_syntax(node.clone()).call();
+                    let callee = call
+                        .as_ref()
+                        .and_then(|call| call.callee())
+                        .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
+                    let args = call.as_ref().map(Evaluator::arguments).unwrap_or_default();
+                    if self.check_call_statement(evaluator, mode, &node, callee, &args)? {
+                        continue;
+                    }
+                }
+                // An argument that is an assignment pattern takes the type
+                // of its port (IEEE 1800-2017 §10.9), which the call alone
+                // knows: the call is checked as a whole.
+                CALL if mode != FrameMode::CheckForeach
+                    && node
+                        .descendants()
+                        .any(|child| child.kind() == ASSIGN_PATTERN) =>
+                {
+                    let call = ast::Call::from_syntax(node.clone());
+                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
+                    continue;
+                }
                 _ if ast::is_expr(&node) => {
                     // A pattern, constructor or type operand needs its enclosing context.
                     if mode != FrameMode::CheckForeach
@@ -1863,7 +1916,19 @@ impl Frame {
                     if let Some(flow) = self.iterator_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if let Some(callee) = call.callee() {
+                    // A call of a function the scope knows is a statement
+                    // too: the function runs and its value is done without
+                    // (IEEE 1800-2017 §13.4, A.6.10).
+                    let callee = call.callee();
+                    if self.call_statement(
+                        evaluator,
+                        call.syntax(),
+                        callee.clone(),
+                        &Evaluator::arguments(&call),
+                    )? {
+                        return Ok(Flow::Next);
+                    }
+                    if let Some(callee) = callee {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
                         }
@@ -1875,6 +1940,10 @@ impl Frame {
                 {
                     if self.array_method(evaluator, &callee)? {
                         return Err(());
+                    }
+                    // A function called by its name alone takes no argument.
+                    if self.call_statement(evaluator, callee.syntax(), Some(callee.clone()), &[])? {
+                        return Ok(Flow::Next);
                     }
                 }
                 let name = task
@@ -1896,7 +1965,9 @@ impl Frame {
             }
             ast::StmtKind::Expr(statement) => {
                 // `void'(s.itoa(5));` calls the method as a statement does
-                // (IEEE 1800-2017 §6.24, §13.4).
+                // (IEEE 1800-2017 §6.24, §13.4), and so `void'(f(x));`
+                // calls a function the scope knows: it runs and the value
+                // the cast does without is not read (A.6.10).
                 if let Some(call) = void_call(statement) {
                     if let Some(flow) = self.string_method(evaluator, &call)? {
                         return Ok(flow);
@@ -1907,7 +1978,16 @@ impl Frame {
                     if let Some(flow) = self.iterator_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if let Some(callee) = call.callee() {
+                    let callee = call.callee();
+                    if self.call_statement(
+                        evaluator,
+                        call.syntax(),
+                        callee.clone(),
+                        &Evaluator::arguments(&call),
+                    )? {
+                        return Ok(Flow::Next);
+                    }
+                    if let Some(callee) = callee {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
                         }
@@ -2939,6 +3019,71 @@ impl Frame {
         let written = Value::Str(string_written(writing, bytes, &args));
         self.store(evaluator, &name, &path, written, at)
             .map(|_| Some(Flow::Next))
+    }
+
+    /// A call of a function the scope knows, written as a statement (IEEE
+    /// 1800-2017 §13.4, A.6.10): `f(x);`, `void'(f(x));` or `f;`. The
+    /// function runs as a call read for a value runs, and the value it
+    /// gives is done without; a function declared `void` is called this way
+    /// alone. `Ok(false)` when the callee names no function of the scope:
+    /// a task, a system call and a method keep their own diagnostics.
+    fn call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: &[ast::Arg],
+    ) -> Result<bool, ()> {
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        // A callee that reports an error where it runs ends where it stands,
+        // and its own caller gives no value: both end this function too.
+        let errors = evaluator.diags.error_count();
+        let evaluated = self.read(evaluator, |inner| inner.call_at(at, &function, args, true));
+        if evaluated.ty == DataType::Error || evaluator.diags.error_count() != errors {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// [`Self::call_statement`] where no value is read: the call is checked
+    /// with each argument in the type of its port, as a call read for a
+    /// value is. `Ok(false)` when the callee names no function.
+    fn check_call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: &[ast::Arg],
+    ) -> Result<bool, ()> {
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        let evaluated = self.read_for_check(evaluator, mode, |inner| {
+            inner.call_at(at, &function, args, false)
+        });
+        if evaluated.ty == DataType::Error {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// The function the callee of a statement names, `None` for a system
+    /// call, a task, a method or a name the scope does not know.
+    fn called_function(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: Option<ast::PathExpr>,
+    ) -> Option<ast::FunctionDecl> {
+        let callee = callee?;
+        if callee.is_system() {
+            return None;
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        self.read(evaluator, |inner| inner.scope.function(&names))
     }
 
     /// Reports a deferred or invalid method in a statement on a local
