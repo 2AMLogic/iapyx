@@ -73,6 +73,10 @@
 //! rejects it for an input, an output net and an inout and reads it for an
 //! output variable, Verilator 5.054 drives each but refuses an inout, and
 //! elaboration follows Icarus Verilog.
+//! A twentieth pins a port of a non-ANSI header written `.EXT(sig)`: Icarus
+//! Verilog 13.0 reads it and binds the `sig` the body declares, Verilator
+//! refuses the form (`Unsupported: complex ports`), and elaboration binds the
+//! object as Icarus Verilog does.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2488,7 +2492,7 @@ endmodule"#;
 /// (IEEE 1800-2017 §11.5.1). Verilator 5.054 rejects a negative width and
 /// Icarus Verilog 13.0 accepts the select and gives it a value, which is the
 /// disagreement `elaboration-coverage.md` records. Elaboration rejects it at
-/// the width.
+/// the select, as the typing layer reads it.
 #[test]
 fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
     let references = references();
@@ -2506,9 +2510,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         panic!("iapyx accepted an indexed part select whose width is negative");
     };
     assert!(
-        error.contains(
-            "top.sv:3:23: error: the width of an indexed part select shall be a positive constant integer"
-        ),
+        error.contains("top.sv:3:19: error: the width of an indexed part-select shall be positive"),
         "{error}"
     );
     for (simulator, _path, version) in &references {
@@ -6243,5 +6245,148 @@ fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
                 }
             }
         }
+    }
+}
+
+/// A port of a non-ANSI header written `.EXT(sig)` names the port apart from
+/// the object it binds (IEEE 1364-2005 §12.3.2): an instance connects the port
+/// as `EXT`, and the object is the `sig` the body declares. Icarus Verilog
+/// 13.0 reads it so, and refuses the name `sig` in a connection, a
+/// declaration of `EXT` in the body and a hierarchical reference to
+/// `top.u.EXT`. Verilator reports `Unsupported: complex ports` for each
+/// port of the form, so no reference compares values with elaboration;
+/// what Icarus Verilog prints is pinned beside the connections elaboration
+/// lowers, which are those of the header that repeats the names of the
+/// objects.
+#[test]
+fn a_port_named_apart_from_its_object_binds_it_as_icarus_binds_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-alias");
+    let program = r#"module leaf ( .EXT (sig), .OUT (reg_o), .DATA (w2) );
+  input sig;
+  output reg reg_o;
+  input [3:0] w2;
+  always @* reg_o = sig ^ w2[0] ^ w2[3];
+  initial #1 $display("%m sig=%b reg_o=%b", sig, reg_o);
+endmodule
+
+module mid ( .UP (down_sig), .DN (up_sig) );
+  input down_sig;
+  output up_sig;
+  assign up_sig = ~down_sig;
+  initial #1 $display("%m down_sig=%b up_sig=%b", down_sig, up_sig);
+endmodule
+
+module top;
+  reg [3:0] w;
+  reg src;
+  reg [3:0] d;
+  leaf u ( .EXT (src), .OUT (w), .DATA (d) );
+  leaf v ( .DATA (4'b0110), .EXT (1'b0), .OUT () );
+  mid m ( .UP (w[0]), .DN () );
+  initial begin
+    src = 1; d = 4'b1001;
+    #2 $display("%m w=%b", w);
+  end
+endmodule"#;
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    // The same design with a header that repeats the names of the objects.
+    let repeated = program
+        .replacen(".EXT (sig), .OUT (reg_o), .DATA (w2)", "sig, reg_o, w2", 1)
+        .replacen(".UP (down_sig), .DN (up_sig)", "down_sig, up_sig", 1)
+        .replacen(".EXT (src), .OUT (w), .DATA (d)", "src, w, d", 1)
+        .replacen(
+            ".DATA (4'b0110), .EXT (1'b0), .OUT ()",
+            "1'b0, , 4'b0110",
+            1,
+        )
+        .replacen(".UP (w[0]), .DN ()", "w[0], ", 1);
+    let parsed = Language::SystemVerilog.parse(&repeated);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let again = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    let lowered = |found: &iapyx::elab::Elaborated, path: &str| -> Vec<String> {
+        let instance = found.design.instance(instance_of(found, path));
+        let mut lines: Vec<String> = instance
+            .connections
+            .iter()
+            .map(|connection| {
+                format!(
+                    "{}={}",
+                    connection.port.unwrap_or(u32::MAX),
+                    connection
+                        .expr
+                        .map_or("_".to_owned(), |expr| { found.design.expr_text(expr) })
+                )
+            })
+            .collect();
+        for object in found.design.objects_of(instance_of(found, path)) {
+            let object = found.design.object(*object);
+            lines.push(format!(
+                "{} {:?} {} {:?}",
+                object.name,
+                object.kind,
+                found.design.r#type(object.ty),
+                object.port
+            ));
+        }
+        lines
+    };
+    for path in ["top.u", "top.v", "top.m"] {
+        assert_eq!(lowered(&found, path), lowered(&again, path), "{path}");
+    }
+    assert_eq!(
+        found
+            .design
+            .instance(instance_of(&found, "top.u"))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+            .collect::<Vec<_>>(),
+        [
+            Some("src".to_owned()),
+            Some("w".to_owned()),
+            Some("d".to_owned())
+        ]
+    );
+
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 0)
+                .unwrap_or_else(|error| panic!("Icarus Verilog {version} reads the form: {error}"));
+            assert_eq!(
+                lines(&printed),
+                [
+                    "top w=0001",
+                    "top.m down_sig=1 up_sig=0",
+                    "top.u sig=1 reg_o=1",
+                    "top.v sig=0 reg_o=0",
+                ],
+                "Icarus Verilog {version} binds a port named apart from its object otherwise; \
+                 make the record in docs/elaboration-coverage.md again"
+            );
+        } else {
+            let refused = run_verilator(&source, work.path(), 0)
+                .expect_err("Verilator refuses a port named apart from its object");
+            assert!(
+                refused.contains("Unsupported: complex ports"),
+                "Verilator {version} reads the form otherwise; make the record in \
+                 docs/elaboration-coverage.md again: {refused}"
+            );
+        }
+    }
+}
+
+/// The instance at `path`.
+fn instance_of(found: &iapyx::elab::Elaborated, path: &str) -> iapyx::design::InstanceId {
+    match found.design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
     }
 }

@@ -47,7 +47,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication. A replication with a count of zero has no bits: within a concatenation that has an operand of a positive size it is ignored, giving the vector neither a width nor a state type, and alone, alone in its braces, beside operands that are all ignored or as the list a replication repeats it is an error (IEEE 1800-2017 §11.4.12.1); a select of one is refused | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation`, `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`, `tests/typing_sv.rs::a_select_is_read_up_to_the_widest_value` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned`, called by a bare system identifier, with one argument given by position and no `with` clause (IEEE 1800-2017 Annex A.8.2); a type parameter used as the argument is a type, not a value | done | | `sign_function`, `BitQuery::validate_bare` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign`, `tests/typing_sv.rs::the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause` |
@@ -269,6 +269,35 @@ Icarus reports “packed array parameters are not supported yet” for the
 variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
 `SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
 `B[2]`.
+
+### A select after a bit select
+
+IEEE 1364-2005 §5.2.1 and Annex A.8.4, and IEEE 1800-2017 §11.5.1 and
+Annex A.8.4, let a second select follow an element of an unpacked array,
+which is a value of a type of its own, and let a bit select follow a part
+select, which leaves a vector. A bit select leaves one bit, a scalar, which
+has no bit range, so no select reads it again. For `localparam [7:0] V =
+8'hA5; localparam P = 1; localparam int A[2] = '{1, 2}; localparam logic
+[1:0][3:0] K = 8'hA5;`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `A[1][5]`, `A[0][31]`, `A[1][1:0]`, `A[1][1+:2]` | does not read the parameter | `0`, `0`, `10`, `01` | the same |
+| `K[1][2]`, `K[1][1:0]` | does not read the parameter | `0`, `10` | the same |
+| `V[3:1][1]`, `V[3:1][1:0]` | `0`, `1`: the last select alone, `V[1]` and `V[1:0]` | `1`, `2` | `1`, `2` |
+| `V[1][0]`, `V[P][0]`, `V[2 +: 1][0]`, `V[3:1][1][0]`, `A[1][5][0]`, `K[1][2][0]` | `1`, `1`, `1`, `1`, does not read the parameter: the last select alone | rejects: `Illegal bit or array select; type does not have a bit range, or bad dimension` | reports `a bit select reads one bit, which no select reads again` at the second select |
+
+Icarus Verilog 13.0 reads only the last select of a chain, so its values
+are not a reading of the construct. A scalar of a declaration keeps the
+reading `elaboration-coverage.md` records for `F[0+:1]`. The same rule
+selects what a constant function writes. The regression is
+`tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`.
+
+A select is read up to the widest a value may be, an indexed part select
+and a fixed part select alike: `V[0+:1048576]` and `V[1048575:0]` of a
+`localparam [7:0] V` are one value of 1048576 bits, and a wider select is
+reported where it is written, `the select is too wide`. The regression is
+`tests/typing_sv.rs::a_select_is_read_up_to_the_widest_value`.
 
 ### A select after a concatenation or a replication
 

@@ -2222,6 +2222,115 @@ fn two_state_selects_read_zero_outside_the_declared_range() {
     }
 }
 
+/// A second select follows an element of an unpacked array, which is a
+/// value of a type of its own, and a part select, which leaves a vector; a
+/// bit select leaves one bit, which no select reads again (IEEE 1364-2005
+/// §5.2.1, Annex A.8.4; IEEE 1800-2017 §11.5.1, Annex A.8.4). Verilator 5.054
+/// rejects the last with `Illegal bit or array select; type does not have a
+/// bit range`. Icarus Verilog 13.0 accepts the program and reads the last
+/// select alone, `V[0]`, which `elaboration-coverage.md` records.
+#[test]
+fn a_bit_select_leaves_one_bit_which_no_select_reads_again() {
+    let scope = scope_of_sv(
+        "localparam [7:0] V = 8'hA5; localparam P = 1; localparam int A[2] = '{1, 2}; \
+         localparam logic [1:0][3:0] K = 8'hA5;",
+    );
+    for (expression, expected) in [
+        ("A[1][5]", "1'b0"),
+        ("A[1][31]", "1'b0"),
+        ("A[1][1:0]", "2'b10"),
+        ("A[1][1+:2]", "2'b01"),
+        ("V[3:1][1]", "1'b1"),
+        ("V[3:1][1:0]", "2'b10"),
+        ("K[1][2]", "1'b0"),
+        ("K[1][1:0]", "2'b10"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for expression in [
+        "V[1][0]",
+        "V[P][0]",
+        "V[1][P]",
+        "V[2 +: 1][0]",
+        "A[1][5][0]",
+        "V[3:1][1][0]",
+        "K[1][2][0]",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages().iter().any(|message| message
+                .contains("a bit select reads one bit, which no select reads again")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // What a constant function writes is selected as what it reads.
+    let scope = scope_of_sv(
+        "function automatic int put(); logic [7:0] L = 8'hA5; L[1][0] = 1'b1; return L; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    let call = expr_sv("put()");
+    assert_eq!(
+        common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&call, None)
+        }),
+        None
+    );
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("a bit select reads one bit")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A select is read up to the widest a value may be, an indexed part select
+/// and a fixed part select alike, and one wider is reported where it is
+/// written.
+#[test]
+fn a_select_is_read_up_to_the_widest_value() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'hA5;");
+    let (Value::Int(indexed, _), Value::Int(fixed, _)) = (
+        eval_sv(&scope, "V[0+:1048576]"),
+        eval_sv(&scope, "V[1048575:0]"),
+    ) else {
+        panic!("a select gives an integral value");
+    };
+    assert_eq!(indexed.width(), 1 << 20);
+    assert_eq!(indexed, fixed);
+    assert_eq!(
+        indexed.part_select(7, 0).map(|bits| bits.to_string()),
+        Some("10100101".to_owned())
+    );
+    for expression in ["V[0+:1048577]", "V[1048576:0]", "V[0+:128'h1_0000_0000]"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("the select is too wide")),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 /// The same fill reads `0` in the two-state integer atom types and in a
 /// packed array of a two-state element, and `x` in a four-state one
 /// (IEEE 1800-2017 §11.5.1).
