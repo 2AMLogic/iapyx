@@ -367,29 +367,6 @@ impl ResolvedType {
         })
     }
 
-    /// The type a cast to a data type of the design gives its value: as
-    /// [`Self::of_type`], and a packed type of several dimensions is the
-    /// vector as wide as all of them.
-    pub(crate) fn cast_type(cx: &mut impl Constants, node: &SyntaxNode, ty: &Type) -> Self {
-        let Some(width) = ty.width() else {
-            return Self::of_type(cx, node, ty);
-        };
-        if ty.packed.len() > 1 && i128::from(width) < MAX_BITS {
-            return Self::Integral {
-                width: width as u32,
-                sign: if ty.signed {
-                    Sign::Signed
-                } else {
-                    Sign::Unsigned
-                },
-                range: None,
-                two_state: !ty.element.is_four_state(),
-                element: ty.element,
-            };
-        }
-        Self::of_type(cx, node, ty)
-    }
-
     /// The parameter type a data type of the design makes: an integral type
     /// with its range, a real or a string.
     pub(crate) fn of_type(cx: &mut impl Constants, node: &SyntaxNode, ty: &Type) -> Self {

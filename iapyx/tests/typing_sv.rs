@@ -1060,9 +1060,9 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 /// defines, as it casts an integral expression: Icarus Verilog 13.0 refuses
 /// the cast, `Cast base expression must be a vector type.`, and Verilator
 /// 5.054 rounds the real to the nearest integer (IEEE 1364-2005 §4.8.2) and
-/// reads that integer signed. The cast is read as Verilator reads it, as the
-/// elaboration evaluator does
-/// (`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`).
+/// reads that integer signed. The cast is read as Verilator reads it, and
+/// elaboration reads it through this evaluator
+/// (`tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`).
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
@@ -1147,14 +1147,25 @@ fn casts_convert_to_the_cast_type() {
     assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
 }
 
-/// A string cast to an integral type is the unsigned constant of its
-/// bytes: the type keeps its low bytes when it is narrower, with the low
-/// bits of the byte its width cuts, zeros extend it at the left when the
-/// type is wider, and the cast's own signing reads the result (IEEE
-/// 1800-2017 §5.9, §6.24.1). The bits are what Icarus Verilog 13.0 and
-/// Verilator 5.050 print with `%h` for the same string literal given to a
-/// parameter of the same width; Icarus Verilog 13.0 refuses a cast whose
-/// operand is a string, `Cast base expression must be a vector type.`
+/// The text a diagnostic of the expression `expression` names, from the
+/// expression's own start.
+fn reported_text(expression: &str, range: iapyx_syntax::TextRange) -> String {
+    let node = expr_sv(expression);
+    let offset = node.text_range().start.as_usize();
+    node.text()[range.start.as_usize() - offset..range.end.as_usize() - offset].to_owned()
+}
+
+/// A string cast to an integer type is the unsigned constant of its bytes:
+/// the type keeps its low bytes when it is narrower, with the low bits of
+/// the byte its width cuts, zeros extend it at the left when the type is
+/// wider, and the cast's own signing reads the result (IEEE 1800-2017 §5.9,
+/// §6.24.1). The bits are what Icarus Verilog 13.0 and Verilator 5.054 print
+/// for `int'(S)` of a string parameter and with `%h` for the same string
+/// literal given to a parameter of the same width; Icarus Verilog 13.0 reads
+/// `longint'("a")` as 0. The operand of a size cast shall be an integral
+/// expression (§6.24.1): a value of the string type is an error at the
+/// operand, as Icarus Verilog 13.0 refuses `8'(S)`, and Verilator 5.054
+/// stops on it; a string literal is the unsigned constant it stands for.
 #[test]
 fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
     let scope = scope_of_sv("localparam string S = \"abcd\";");
@@ -1163,10 +1174,26 @@ fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
         ("shortint'(S)", Value::int(0x6364, 16, Sign::Signed)),
         ("int'(S)", Value::int(0x61626364, 32, Sign::Signed)),
         ("longint'(S)", Value::int(0x61626364, 64, Sign::Signed)),
-        ("12'(S)", Value::int(0x364, 12, Sign::Unsigned)),
-        ("64'(S)", Value::int(0x61626364, 64, Sign::Unsigned)),
+        ("12'(\"abcd\")", Value::int(0x364, 12, Sign::Unsigned)),
+        ("64'(\"abcd\")", Value::int(0x61626364, 64, Sign::Unsigned)),
     ] {
         assert_eq!(eval_sv(&scope, expression), expected, "{expression}");
+    }
+    for (expression, at) in [("8'(S)", "(S)"), ("12'(S)", "(S)"), ("64'(S)", "(S)")] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            "the operand of a size cast shall be an integral value, and this is a string",
+            "{expression}"
+        );
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
     }
 }
 
@@ -1208,33 +1235,289 @@ fn a_string_cast_to_a_real_type_reads_its_packed_bytes() {
     }
 }
 
-/// A size cast keeps the signedness of its operand in a constant function
-/// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
-/// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).
+/// The size of a size cast is a constant expression (IEEE 1800-2017 §6.24.1,
+/// Annex A.8.5): a literal, `4'(x)` or `4'bx'(x)`, one in parentheses,
+/// `(W + 1)'(x)`, and the name of a parameter, `W'(x)`, where the name of a
+/// type casts to the type. The cast is a vector of that many bits with the
+/// signedness of its operand. A size that is zero, negative, real, a string,
+/// unknown or wider than a value may be is an error at the size, and the
+/// operand is not read: Icarus Verilog 13.0 refuses the first four with
+/// `Cast size expression must be constant and greater than zero.`
 #[test]
-fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
+fn the_size_of_a_size_cast_is_a_constant_expression() {
     let scope = scope_of_sv(
-        "localparam signed [7:0] S = -8'sd5; localparam [7:0] V = 8'hFD; \
-         function automatic integer value(input signed [7:0] v); return 4'(v); endfunction \
-         function automatic integer negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
-         function automatic integer twice(input signed [7:0] v); return 4'(v) * 2; endfunction \
-         function automatic integer wide(input signed [7:0] v); return 12'(v); endfunction \
-         function automatic integer wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
-         function automatic integer narrowed(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
-         function automatic integer plain(input [7:0] v); return 4'(v) < 0; endfunction \
-         function automatic integer plain_value(input [7:0] v); return 4'(v); endfunction",
+        "localparam W = 4; localparam [7:0] V = 8'hA5; localparam signed [7:0] S = -8'sd1; \
+         parameter type T = logic [3:0]; localparam real R = 2.5; localparam X = 4'bx010; \
+         localparam string S4 = \"abcd\";",
     );
-    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
-    assert_eq!(eval_sv(&scope, "value(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "narrowed(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "negative(S)").to_i128(), Some(1));
-    assert_eq!(eval_sv(&scope, "twice(S)").to_i128(), Some(-10));
-    assert_eq!(eval_sv(&scope, "wide(S)").to_i128(), Some(-5));
-    assert_eq!(eval_sv(&scope, "wide_negative(S)").to_i128(), Some(1));
-    assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
-    assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
-    assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
+    for (expression, width, sign, value) in [
+        ("(4)'(1)", 4, Sign::Signed, 1),
+        ("(W)'(1)", 4, Sign::Signed, 1),
+        ("(W + 1)'(1)", 5, Sign::Signed, 1),
+        ("(2 + 2)'(1)", 4, Sign::Signed, 1),
+        ("W'(V)", 4, Sign::Unsigned, 5),
+        ("(W)'(S)", 4, Sign::Signed, -1),
+        ("(W)'(R)", 4, Sign::Signed, 3),
+        ("(W)'(\"AB\")", 4, Sign::Unsigned, 2),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::vector(width, sign),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(value),
+            "{expression}"
+        );
+    }
+    // The size is the value of the name: `V` is 165.
+    assert_eq!(
+        typed_sv(&scope, "V'(0)"),
+        DataType::vector(165, Sign::Signed)
+    );
+    assert_eq!(
+        eval_sv(&scope, "V'(0)").to_string(),
+        format!("165'b{}", "0".repeat(165))
+    );
+    // The name of a type casts to the type, not to a size.
+    assert_eq!(
+        typed_sv(&scope, "T'(19)"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "T'(19)").to_i128(), Some(3));
+    const RULE: &str = "the size of a cast shall be a positive constant integer";
+    const UNKNOWN: &str = "a number with an `x` or a `z` bit";
+    for (expression, at, message) in [
+        ("0'(V)", "0", format!("{RULE}, and this is 0")),
+        ("(-4)'(V)", "(-4)", format!("{RULE}, and this is -4")),
+        ("(2.5)'(V)", "(2.5)", format!("{RULE}, and this is a real")),
+        ("R'(V)", "R", format!("{RULE}, and this is a real")),
+        ("(X)'(V)", "(X)", format!("{RULE}, and this is {UNKNOWN}")),
+        ("4'bx'(V)", "4'bx", format!("{RULE}, and this is {UNKNOWN}")),
+        ("S4'(V)", "S4", format!("{RULE}, and this is a string")),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
+    }
+    // A size wider than any value is an error of the same kind as a type
+    // that is too wide.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "(1 << 30)'(V)", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the size of a cast would be 1073741824 bits wide: the widest a value may be is 1048576"]
+    );
+    // An invalid size is the one error: the operand is not read.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "0'(NOPE)", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [format!("{RULE}, and this is 0")]);
+}
+
+#[test]
+fn a_wide_size_cast_parameter_is_checked_by_value() {
+    let scope =
+        scope_of_sv("localparam [255:0] W = 4, OVER = 1048577, HIGH = (256'd1 << 200) | 4;");
+    assert_eq!(
+        eval_sv(&scope, "W'(8'hAB)"),
+        Value::int(11, 4, Sign::Unsigned)
+    );
+    for (name, message) in [
+        ("OVER", "the size of a cast would be 1048577 bits wide"),
+        ("HIGH", "the size of a cast is too large"),
+    ] {
+        let expression = format!("{name}'(NOPE)");
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &expression, &mut diagnostics).is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("{message}: the widest a value may be is 1048576")
+        );
+        assert_eq!(reported_text(&expression, error.range), name);
+    }
+}
+
+/// A cast to a real type reads an integral value by its known bits, an `x`
+/// or a `z` reading 0 (IEEE 1364-2005 §4.8.2), and a string by its bytes,
+/// the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE
+/// 1800-2017 §6.24.1). Icarus Verilog 13.0 and Verilator 5.054 print 1, 2
+/// and 6382179 for `real'(8'hx1)`, `real'(X)` and `real'(S)`.
+#[test]
+fn a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string() {
+    let scope = scope_of_sv(
+        "localparam X = 4'bx010; localparam string S = \"abc\"; localparam string E = \"\"; \
+         localparam [7:0] U = 8'hx5;",
+    );
+    for (expression, expected) in [
+        ("real'(8'hx1)", 1.0),
+        ("real'(X)", 2.0),
+        ("real'(U)", 5.0),
+        ("real'(S)", 6382179.0),
+        ("real'(E)", 0.0),
+        ("real'(\"A\")", 65.0),
+        ("realtime'(X)", 2.0),
+        ("shortreal'(8'hx1)", 1.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            real_value(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "real'(X)"), DataType::real());
+    assert_eq!(typed_sv(&scope, "shortreal'(X)"), DataType::shortreal());
+    assert_eq!(typed_sv(&scope, "realtime'(X)"), DataType::realtime());
+}
+
+/// A cast to `string` gives a character for each byte of the operand that
+/// is not zero (IEEE 1800-2017 §6.16), so a byte with an `x` or a `z` bit
+/// names no character and is an error at the operand. Neither reference
+/// reads the cast: Verilator 5.054 stops on it.
+#[test]
+fn a_cast_to_a_string_takes_no_unknown_bit() {
+    let scope = scope_of_sv("localparam X = 4'bx010; localparam [15:0] Z = 16'h4100;");
+    assert_eq!(eval_sv(&scope, "string'(65)"), Value::string("A"));
+    assert_eq!(eval_sv(&scope, "string'(Z)"), Value::string("A"));
+    for expression in ["string'(X)", "string'(8'h4x)", "string'(Z | X)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            "the operand of a cast to `string` holds an `x` or a `z` bit, which names no \
+             character",
+            "{expression}"
+        );
+    }
+}
+
+/// A real is neither string-assignment-compatible nor cast-compatible
+/// with string (IEEE 1800-2017 §6.16, §6.22.4, §6.24.1). The operand is an
+/// error even when only its type is needed.
+#[test]
+fn a_real_cannot_be_cast_to_a_string() {
+    let scope = scope_of_sv(
+        "localparam real R = 2.5; localparam shortreal SR = 2.5; typedef string text_t;",
+    );
+    for (expression, operand) in [
+        ("string'(R)", "R"),
+        ("string'(2.5)", "2.5"),
+        ("text_t'(R)", "R"),
+        ("string'(SR)", "SR"),
+        ("1 ? string'(65) : string'(R)", "R"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.starts_with(
+                "the operand of a cast to `string` shall be an integral value or a string"
+            ),
+            "{expression}: {}",
+            error.message
+        );
+        assert_eq!(
+            reported_text(expression, error.range),
+            operand,
+            "{expression}"
+        );
+    }
+}
+
+/// `$signed` and `$unsigned` are called by a bare system identifier, take
+/// one argument, given by position, and no `with` clause (IEEE 1364-2005
+/// §5.5.2; IEEE 1800-2017 §11.7, Annex A.8.2). Icarus Verilog 13.0 reports
+/// ``The system function `$signed` has no argument called `x`.`` and Verilator
+/// 5.054 a syntax error for `$signed(.x(1))`.
+#[test]
+fn the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause() {
+    let scope = scope_of_sv("localparam [7:0] V = 8'hA5;");
+    for (expression, at, message) in [
+        ("$signed(V,)", "$signed(V,)", "`$signed` takes one argument"),
+        (
+            "$unsigned(V,)",
+            "$unsigned(V,)",
+            "`$unsigned` takes one argument",
+        ),
+        (
+            "$signed(.x(1))",
+            ".x(1)",
+            "`$signed` takes no named argument",
+        ),
+        (
+            "$unsigned(.x(V))",
+            ".x(V)",
+            "`$unsigned` takes no named argument",
+        ),
+        (
+            "$signed.x(1)",
+            "$signed.x",
+            "`$signed` requires a bare system function identifier",
+        ),
+        (
+            "$unsigned::x(V)",
+            "$unsigned::x",
+            "`$unsigned` requires a bare system function identifier",
+        ),
+        (
+            "$signed[0](V)",
+            "$signed[0]",
+            "`$signed` requires a bare system function identifier",
+        ),
+        (
+            "$signed(V) with (item == 1)",
+            "with (item == 1)",
+            "`$signed` does not accept a `with` clause",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, message, "{expression}");
+        assert_eq!(reported_text(expression, error.range), at, "{expression}");
+    }
+}
+
+/// `$signed.with(1)` never reaches the typing layer: the parser reads a
+/// name after the dot and refuses the keyword `with` there.
+#[test]
+fn a_with_clause_spelled_as_a_select_of_a_signedness_function_is_a_parse_error() {
+    let parse = iapyx_syntax::Language::SystemVerilog
+        .parse("module m;\nwire w = $signed.with(1);\nendmodule\n");
+    assert!(!parse.is_ok());
+    assert!(
+        parse
+            .render("expr.v")
+            .contains("expr.v:2:18: error: expected a name"),
+        "{}",
+        parse.render("expr.v")
+    );
 }
 
 /// An input of a constant function is a variable in the size of a size
@@ -13230,19 +13513,29 @@ fn a_string_operand_makes_a_concatenation_a_string() {
     assert_eq!(eval_sv(&scope, "{S, \"c\"} == S"), bit_value(false));
     assert_eq!(eval_sv(&scope, "{S, E} == \"ab\""), bit_value(true));
     assert_eq!(eval_sv(&scope, "{E, \"x\"} != \"x\""), bit_value(false));
-    assert_eq!(hex(&eval_sv(&scope, "24'({S, \"c\"})")), "24'h616263");
     assert_eq!(
         eval_sv(&scope, "int'({S, \"c\"})"),
         Value::int(0x616263, 32, Sign::Signed)
     );
-    assert_eq!(hex(&eval_sv(&scope, "16'({\"\", S})")), "16'h6162");
+    assert_eq!(
+        eval_sv(&scope, "shortint'({\"\", S})"),
+        Value::int(0x6162, 16, Sign::Signed)
+    );
     assert_eq!(
         eval_in_sv(&scope, "{S, \"c\"}", "string s").as_str(),
         Some("abc")
     );
     assert_eq!(
-        eval_in_sv(&scope, "24'({S, \"c\"})", "logic [23:0] v").to_i128(),
+        eval_in_sv(&scope, "int'({S, \"c\"})", "logic [23:0] v").to_i128(),
         Some(0x616263)
+    );
+    // The operand of a size cast shall be an integral expression (IEEE
+    // 1800-2017 §6.24.1): a string is none, as Icarus Verilog 13.0 refuses
+    // `24'({S, "c"})`, and a cast to an integer type converts it.
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = 24'({S, \"c\"});",
+        "({S, \"c\"})",
+        "the operand of a size cast shall be an integral value, and this is a string",
     );
     // A string literal alone stands for its bytes, and an integral value
     // without a string operand is joined as bits.
@@ -13380,7 +13673,7 @@ fn a_string_concatenation_in_a_constant_function() {
          return t.len(); endfunction \
          function automatic int sc_compare(input string a); string t; t = {a, \"c\"}; \
          return (t == \"abc\") * 10 + (t == a); endfunction \
-         function automatic int sc_cast(input string a); return 24'({a, \"c\"}); endfunction \
+         function automatic int sc_cast(input string a); return shortint'({a, \"c\"}); endfunction \
          function automatic int sc_named_cast(input string a); return int'({a, \"c\"}); endfunction \
          function automatic int sc_literal(input string a); string t; t = {\"x\", a}; return t.getc(0); endfunction \
          function automatic int sc_whole(input string a); string t; t = {a, \"cd\"}; t = {t}; \
@@ -13404,7 +13697,7 @@ fn a_string_concatenation_in_a_constant_function() {
         ("sc_member()", 3),
         ("sc_element()", 3),
         ("sc_compare(S)", 10),
-        ("sc_cast(S)", 0x616263),
+        ("sc_cast(S)", 0x6263),
         ("sc_named_cast(S)", 6382179),
         ("sc_literal(S)", 120),
         ("sc_whole(S)", 41),

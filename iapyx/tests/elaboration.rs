@@ -5150,6 +5150,15 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
             concat!(
                 "module top;\n",
                 "  specparam delay = 50;\n",
+                "  wire [$signed(delay):0] w;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
                 "  reg r [0:delay];\n",
                 "endmodule\n",
             ),
@@ -5211,16 +5220,12 @@ fn a_nonconstant_cast_width_is_reported_before_the_operand() {
     for declaration in ["integer W;", "wire [3:0] W;"] {
         for width in ["@W", "(@W)"] {
             let cast = format!("{width}'(NOPE)");
-            for (statement, error) in [
-                (
-                    format!("localparam X = {cast};"),
-                    "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
-                ),
-                (
-                    format!("wire [{cast}:0] x;"),
-                    "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums",
-                ),
+            for statement in [
+                format!("localparam X = {cast};"),
+                format!("wire [{cast}:0] x;"),
             ] {
+                let error = "`W` is a variable: a constant expression may only read parameters, \
+                             localparams, specparams, genvars and the members of enums";
                 let column = statement.find('@').unwrap() + 1;
                 let source = format!(
                     "module top;\n{declaration}\n{}\nendmodule",
@@ -10087,7 +10092,14 @@ fn a_non_ansi_output_variable_initializer_requires_a_constant_in_verilog_2005() 
 
 #[test]
 fn a_non_ansi_output_initializer_can_read_an_earlier_specparam_in_verilog_2005() {
-    for rhs in ["D", "D[3:0]", "D + 1", "1 ? D : 0", "{D{1'b1}}"] {
+    for rhs in [
+        "D",
+        "D[3:0]",
+        "D + 1",
+        "1 ? D : 0",
+        "$signed(D)",
+        "{D{1'b1}}",
+    ] {
         let source = format!(
             "module leaf(y); specparam D = 5; output reg [3:0] y = {rhs}; endmodule\n\
              module top; wire [3:0] z; leaf u(z); endmodule"
@@ -13179,31 +13191,57 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
     );
 }
 
+#[test]
+fn constant_primaries_set_the_width_of_a_parameter_cast() {
+    use iapyx::typing::{Sign, Value};
+
+    for (expression, width) in [
+        ("{2'b01, 2'b00}'(8'hAB)", 4),
+        ("{2{2'b01}}'(8'hAB)", 5),
+        (r#""\004"'(8'hAB)"#, 4),
+    ] {
+        let (value, _) = one_parameter("cast width", "", "localparam", expression);
+        assert_eq!(value, Value::int(11, width, Sign::Unsigned), "{expression}");
+    }
+}
+
 /// A size cast `N'(x)` gives the low `N` bits of `x` with the signedness
-/// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter,
-/// in a declaration range, in a generate condition, as an override and in
-/// a defparam. A real is rounded to the nearest integer, away from zero at
-/// a half (IEEE 1364-2005 §4.8.2), and that integer is signed, as the
-/// typing layer reads the same cast in
-/// `tests/typing_sv.rs::casts_convert_to_the_cast_type`; a string literal
-/// is the unsigned constant it stands for (IEEE 1364-2005 §2.6.1). The
+/// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter, in
+/// a declaration range, in a generate condition, as an override and in a
+/// defparam. The operand is read as the right side of an assignment to the
+/// size is (IEEE 1364-2005 §5.5.2): a context-determined operation computes
+/// in at least that many bits, and the result takes the low bits. The size
+/// is a constant expression (IEEE 1800 Annex A.8.5), including a parameter
+/// name or a constant function call. A real is rounded to the nearest
+/// integer, away from zero at a half (IEEE 1364-2005 §4.8.2), and that
+/// integer is signed, as Verilator 5.054 reads it; a string literal is the
+/// unsigned constant it stands for (IEEE 1364-2005 §2.6.1). Elaboration
+/// reads the cast through the typing layer's evaluator (#520), which
+/// `tests/typing_sv.rs::casts_convert_to_the_cast_type` reads alone. The
 /// values are those Icarus Verilog 13.0 and Verilator 5.054 give, except for
 /// a real operand, which Icarus Verilog rejects.
 #[test]
-fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
+fn size_casts_are_read_by_the_typing_layer_where_a_constant_is_read() {
     let found = systemverilog(concat!(
         "module inner #(parameter V = 0); endmodule\n",
         "module top;\n",
         "  localparam [7:0] A = 8'hAB;\n",
         "  localparam signed [7:0] S = -8'sd5;\n",
         "  localparam W = 4;\n",
+        "  function automatic int width_of_nibble(); return 4; endfunction\n",
+        "  localparam BY_BITS = $bits(4'b0)'(A), BY_FUNCTION = width_of_nibble()'(A);\n",
         "  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);\n",
-        "  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A));\n",
+        "  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), OF_NAME = A'(0);\n",
         "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
         "  localparam TEXT = 16'(\"AB\"), TEXT_LOW = 8'(\"ABC\"), CONCAT = 4'({A[7:4], S[7:4]});\n",
         "  localparam REAL = 8'(1.5), REAL_NEGATIVE = 8'(-1.9), HALF = 4'(0.5), NEGATIVE_HALF = 4'(-0.5);\n",
         "  localparam real REAL_PARAMETER = -0.5;\n",
         "  localparam FROM_REAL = 4'(REAL_PARAMETER), REAL_LESS = 4'(REAL_PARAMETER) < 0, REAL_HALF = 4'(REAL_PARAMETER) / 2;\n",
+        "  localparam SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);\n",
+        "  localparam TRUNCATED = 4'(4'd15 + 4'd1), KEPT = 4'(A + 0), SHIFT = 2'(A >> 4);\n",
+        "  localparam ARITHMETIC = 12'(S >>> 1), LOGICAL = 12'(S >> 1);\n",
+        "  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), WIDE_SUM = 12'(S - 4'sd8);\n",
+        "  localparam [15:0] OUTER = 4'(4'd15 + 4'd1);\n",
         "  wire [4'(A)-1:0] w;\n",
         "  inner #(4'(A)) u();\n",
         "  inner #(.V(16'(\"AB\"))) named();\n",
@@ -13220,8 +13258,13 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         ("WIDE", Const::int(0xAB, 12, false)),
         ("SIGNED_WIDE", Const::int(0xFFB, 12, true)),
         ("BY_NAME", Const::int(0xB, 4, false)),
+        ("BY_BITS", Const::int(0xB, 4, false)),
+        ("BY_FUNCTION", Const::int(0xB, 4, false)),
         ("PARENTHESIZED", Const::int(0xAB, 12, false)),
         ("NESTED", Const::int(0xB, 4, false)),
+        // The size is the value of the name: `A` is 171, and the signedness
+        // is the operand's, so a signed literal gives a signed cast.
+        ("OF_NAME", Const::int(0, 171, true)),
         ("MINUS", Const::int(0xD, 4, true)),
         ("FILLED", Const::int(0xFF, 8, false)),
         ("ZERO", Const::int(0, 4, false)),
@@ -13235,6 +13278,19 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         ("FROM_REAL", Const::int(0xF, 4, true)),
         ("REAL_LESS", Const::int(1, 1, false)),
         ("REAL_HALF", Const::int(0, 32, true)),
+        ("SUM", Const::int(253, 8, false)),
+        ("CARRY", Const::int(16, 8, false)),
+        ("PRODUCT", Const::int(225, 8, false)),
+        ("TRUNCATED", Const::int(0, 4, false)),
+        ("KEPT", Const::int(0xB, 4, false)),
+        ("SHIFT", Const::int(2, 2, false)),
+        ("ARITHMETIC", Const::int(0xFFD, 12, true)),
+        ("LOGICAL", Const::int(0x7FD, 12, true)),
+        // `4'sd8` is -8 in four bits.
+        ("SIGNED_SUM", Const::int(0xD, 4, true)),
+        ("WIDE_SUM", Const::int(3, 12, true)),
+        // The range around the cast does not reach into it.
+        ("OUTER", Const::int(0, 16, false)),
     ] {
         assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
     }
@@ -13264,100 +13320,216 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
     assert!(found.design.find("top.skipped").is_none());
 }
 
-/// The operand of a size cast is read as the right side of an assignment
-/// to the size is (IEEE 1364-2005 §5.5.2): a context-determined operation
-/// computes in at least that many bits, so widening keeps a carry, and a
-/// shift keeps the width of its left operand. The result takes the low
-/// bits, with the signedness of the whole operand. The values are those
-/// Icarus Verilog 13.0 and Verilator 5.054 give.
+/// A cast to an integer type of a string literal, a cast of a `string`
+/// parameter, a cast to `realtime` or to `shortreal` and a `const'` cast are
+/// read as the typing layer reads them, as Verilator 5.054 does (IEEE 1800
+/// §6.24.1, §6.24.2), where the elaborator's own evaluator reported each as
+/// not elaborated yet (#520). A cast to a real reads an integral value by
+/// its known bits and a string by its bytes (IEEE 1364-2005 §2.6.1, §4.8.2),
+/// as both references do. Icarus Verilog 13.0 reads `longint'("a")` as 0.
 #[test]
-fn a_size_cast_reads_its_operand_as_an_assignment_to_its_size() {
+fn casts_the_elaborator_did_not_read_are_read_by_the_typing_layer() {
     let found = systemverilog(concat!(
         "module top;\n",
-        "  localparam [7:0] A = 8'hAB;\n",
-        "  localparam signed [7:0] S = -8'sd5;\n",
-        "  localparam SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);\n",
-        "  localparam CHOICE = 8'(1 ? 4'd15 + 1 : 4'd1);\n",
-        "  localparam TRUNCATED = 4'(4'd15 + 4'd1), KEPT = 4'(A + 0), SHIFT = 2'(A >> 4);\n",
-        "  localparam ARITHMETIC = 12'(S >>> 1), LOGICAL = 12'(S >> 1);\n",
-        "  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), WIDE_SUM = 12'(S - 4'sd8);\n",
-        "  localparam SIGNED_DIFFERENCE = 12'(4'sd8 - 4'sd5);\n",
-        "  localparam [15:0] OUTER = 4'(4'd15 + 4'd1);\n",
+        "  parameter P = 8;\n",
+        "  localparam string S = \"abc\";\n",
+        "  localparam X = 4'bx010;\n",
+        "  localparam bit [3:0] B = 4'b1010;\n",
+        "  localparam BIT = bit'(\"a\"), INT = int'(\"a\"), LONG = longint'(\"a\"), UNSIGNED = unsigned'(\"a\");\n",
+        "  localparam OF_STRING = int'(S);\n",
+        "  localparam real REALTIME = realtime'(P), SHORTREAL = shortreal'(P);\n",
+        "  localparam CONST = const'(P), CONST_B = const'(B);\n",
+        "  localparam real OF_UNKNOWN = real'(8'hx1), OF_X = real'(X), REAL_OF_STRING = real'(S);\n",
+        "  localparam real SHORTREAL_UNKNOWN = shortreal'(X);\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     for (name, expected) in [
-        ("SUM", Const::int(253, 8, false)),
-        ("CARRY", Const::int(16, 8, false)),
-        ("PRODUCT", Const::int(225, 8, false)),
-        ("CHOICE", Const::int(16, 8, false)),
-        ("TRUNCATED", Const::int(0, 4, false)),
-        ("KEPT", Const::int(0xB, 4, false)),
-        ("SHIFT", Const::int(2, 2, false)),
-        ("ARITHMETIC", Const::int(0xFFD, 12, true)),
-        ("LOGICAL", Const::int(0x7FD, 12, true)),
-        // `4'sd8` is -8 in four bits.
-        ("SIGNED_SUM", Const::int(0xD, 4, true)),
-        ("WIDE_SUM", Const::int(3, 12, true)),
-        ("SIGNED_DIFFERENCE", Const::int(0xFF3, 12, true)),
-        // The range around the cast does not reach into it.
-        ("OUTER", Const::int(0, 16, false)),
+        ("BIT", Const::int(1, 1, false)),
+        ("INT", Const::int(97, 32, true)),
+        ("LONG", Const::int(97, 64, true)),
+        ("UNSIGNED", Const::int(97, 8, false)),
+        ("OF_STRING", Const::int(6382179, 32, true)),
+        ("CONST", Const::int(8, 32, true)),
+        ("CONST_B", Const::int(10, 4, false)),
     ] {
         assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
     }
+    for (name, expected) in [
+        ("REALTIME", 8.0),
+        ("SHORTREAL", 8.0),
+        ("OF_UNKNOWN", 1.0),
+        ("OF_X", 2.0),
+        ("REAL_OF_STRING", 6382179.0),
+        ("SHORTREAL_UNKNOWN", 2.0),
+    ] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+    // A `bit` cast of a value with an unknown bit reads 0 (IEEE 1800
+    // §6.11.2), and an `int'` cast of a string literal is read in a range.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam X = 4'bx010;\n",
+        "  localparam [7:0] LOW = bit'(X);\n",
+        "  wire [int'(\"a\") - 90:0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "LOW"), Some(Const::int(0, 8, false)));
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(7, 0)],
+        "`[int'(\"a\") - 90:0]` is `[7:0]`"
+    );
 }
 
-/// The size of a size cast shall be a positive constant integer, and its
-/// operand an integral value (IEEE 1800 §6.24.1): Icarus Verilog 13.0 and
-/// Verilator 5.054 refuse a size of zero, a negative one, an unknown one
-/// and a real, and an operand of another kind. Each is an error where it is
-/// written, and the operand of an invalid size is not read. A cast that is
-/// of neither kind, `const'(x)`, stays unread, and the apostrophe of a cast
-/// is of no Verilog-2005.
+/// The size of a size cast shall be a positive constant integer and its
+/// operand an integral value (IEEE 1800 §6.24.1); a string value is none,
+/// where a string literal is the constant it stands for (IEEE 1364-2005
+/// §2.6.1), and a byte with an `x` or a `z` bit names no character of a
+/// string. `$signed` and `$unsigned` take one integral argument, by a bare
+/// system identifier and with no `with` clause (IEEE 1364-2005 §5.5.2; IEEE
+/// 1800-2017 §11.7, Annex A.8.2). Icarus Verilog 13.0 and Verilator 5.054
+/// refuse each. Each is an error where it is written, in the words of the
+/// typing layer's evaluator, which elaboration reads the family with
+/// (#520). An invalid size is the one error: its operand is not read.
 #[test]
-fn size_casts_report_invalid_sizes_and_operands_at_the_source() {
-    const SIZE: &str =
-        "the size of a size cast shall be a positive constant integer (IEEE 1800 §6.24.1)";
-    const OPERAND: &str =
-        "the operand of a size cast shall be an integral value (IEEE 1800 §6.24.1)";
+fn casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does() {
+    const SIZE: &str = "the size of a cast shall be a positive constant integer";
+    const INTEGRAL: &str =
+        "the operand of a size cast shall be an integral value, and this is a string";
     let source = |declarations: &str, initializer: &str| {
         format!("module top;\n  {declarations}\n  localparam X = {initializer};\nendmodule\n")
     };
     let cast = "localparam [7:0] A = 8'hAB;";
+    let string = "localparam string S = \"AB\"; localparam X4 = 4'bx010;";
     for (declarations, initializer, column, message) in [
-        (cast, "0'(A)", 18, SIZE.to_owned()),
-        (cast, "(-4)'(A)", 18, SIZE.to_owned()),
-        (cast, "4'bx'(A)", 18, SIZE.to_owned()),
-        (cast, "(2.5)'(A)", 18, SIZE.to_owned()),
+        (cast, "0'(A)", 18, format!("{SIZE}, and this is 0")),
+        (cast, "(-4)'(A)", 18, format!("{SIZE}, and this is -4")),
+        (
+            cast,
+            "4'bx'(A)",
+            18,
+            format!("{SIZE}, and this is a number with an `x` or a `z` bit"),
+        ),
+        (cast, "(2.5)'(A)", 18, format!("{SIZE}, and this is a real")),
         (
             "localparam [7:0] A = 8'hAB; localparam real W = 4.0;",
             "W'(A)",
             18,
-            SIZE.to_owned(),
+            format!("{SIZE}, and this is a real"),
         ),
         (
-            "localparam [7:0] A = 8'hAB; localparam string S = \"AB\";",
-            "S'(A)",
+            "localparam [7:0] A = 8'hAB; localparam X4 = 4'bx010;",
+            "(X4)'(A)",
             18,
-            SIZE.to_owned(),
+            format!("{SIZE}, and this is a number with an `x` or a `z` bit"),
+        ),
+        (string, "S'(A)", 18, format!("{SIZE}, and this is a string")),
+        (string, "8'(S)", 20, INTEGRAL.to_owned()),
+        (string, "(16)'(S)", 23, INTEGRAL.to_owned()),
+        (
+            string,
+            "string'(X4)",
+            26,
+            "the operand of a cast to `string` holds an `x` or a `z` bit, which names no \
+             character"
+                .to_owned(),
         ),
         (
-            "localparam string S = \"AB\";",
-            "8'(S)",
-            21,
-            format!("{OPERAND}, and this is a string"),
+            "localparam [7:0] A = 8'hAB; localparam int M[2] = '{1, 2};",
+            "M'(A)",
+            18,
+            format!("{SIZE}, and this is a int $ [0:1]"),
         ),
         (
-            "localparam int M[2] = '{1, 2};",
-            "16'(M)",
-            22,
-            format!("{OPERAND}, and this is an unpacked array"),
+            cast,
+            "(1 << 30)'(A)",
+            18,
+            "the size of a cast would be 1073741824 bits wide: the widest a value may be is \
+             1048576"
+                .to_owned(),
+        ),
+        (
+            "localparam string S = \"A\";",
+            "$signed(S)",
+            18,
+            "`$signed` needs an integral argument, and this is a string".to_owned(),
+        ),
+        (
+            cast,
+            "$signed(1.5)",
+            18,
+            "`$signed` needs an integral argument, and this is a real".to_owned(),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$unsigned(R)",
+            18,
+            "`$unsigned` needs an integral argument, and this is a real".to_owned(),
         ),
         (
             "localparam type T = int;",
-            "4'(T)",
-            21,
-            format!("{OPERAND}, and this is a type"),
+            "$unsigned(T)",
+            18,
+            "`int` is a type, not a value".to_owned(),
+        ),
+        (
+            "localparam int M[2] = '{1, 2};",
+            "$signed(M)",
+            18,
+            "`$signed` needs an integral argument, and this is a int $ [0:1]".to_owned(),
+        ),
+        (
+            cast,
+            "$signed(A,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            cast,
+            "$unsigned(A,)",
+            18,
+            "`$unsigned` takes one argument".to_owned(),
+        ),
+        (
+            cast,
+            "$signed(A, A)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            cast,
+            "$unsigned()",
+            18,
+            "`$unsigned` takes one argument".to_owned(),
+        ),
+        (
+            cast,
+            "$signed(.x(A))",
+            26,
+            "`$signed` takes no named argument".to_owned(),
+        ),
+        (
+            cast,
+            "$signed.foo(A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            cast,
+            "$signed[0](A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            cast,
+            "$signed(A) with (item == 1)",
+            29,
+            "`$signed` does not accept a `with` clause".to_owned(),
         ),
     ] {
         let found = systemverilog(&source(declarations, initializer));
@@ -13374,24 +13546,8 @@ fn size_casts_report_invalid_sizes_and_operands_at_the_source() {
     let found = systemverilog(&source(cast, "0'(NOPE)"));
     assert_eq!(
         problems(&found, Severity::Error),
-        [format!("top.sv:3:18: {SIZE}")]
+        [format!("top.sv:3:18: {SIZE}, and this is 0")]
     );
-
-    let found = systemverilog(&source(cast, "(1 << 30)'(A)"));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        ["top.sv:3:18: a size cast wider than 2^22 \
-          bits (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
-    );
-    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
-
-    let found = systemverilog(&source(cast, "const'(A)"));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        ["top.sv:3:18: this cast (IEEE 1364-2005 §5.4; \
-          IEEE 1800 clause 11) is not elaborated yet"]
-    );
-    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
 
     let text = source(cast, "4'(A)");
     let at = text.find("4'(").unwrap() + 1;
@@ -13484,19 +13640,22 @@ fn a_function_input_is_no_size_of_a_size_cast() {
 /// `x`, read with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
 /// §11.7), in either language, in a parameter, in a declaration range, as
 /// an override and in a generate condition. In a sum or a comparison, an
-/// operand that is not signed makes the whole expression unsigned. The
+/// operand that is not signed makes the whole expression unsigned.
+/// Elaboration reads them through the typing layer's evaluator (#520). The
 /// values are those Icarus Verilog 13.0 and Verilator 5.054 give.
 #[test]
-fn sign_functions_keep_the_bits_and_set_the_signedness() {
+fn sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read() {
     let text = concat!(
         "module inner #(parameter V = 0); endmodule\n",
         "module top;\n",
         "  localparam [7:0] A = 8'hAB;\n",
         "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam bit [3:0] B = 4'b1010;\n",
         "  localparam SIGNED_A = $signed(A), UNSIGNED_S = $unsigned(S);\n",
         "  localparam SIGNED_CAST = $signed(4'(A)), UNSIGNED_CAST = $unsigned(4'(S));\n",
         "  localparam SIGNED_TEXT = $signed(\"AB\"), UNSIGNED_TEXT = $unsigned((\"A\"));\n",
         "  localparam SIGNED_PAIR = $signed({A, A}), SIGNED_SELECT = $signed(A[3:0]);\n",
+        "  localparam SIGNED_B = $signed(B), UNSIGNED_B = $unsigned(B);\n",
         "  localparam [8:0] SUM = $signed(A) + $unsigned(S), CASTS = 4'(A) + 4'(S);\n",
         "  localparam DIFFERENCE = $signed(S) - $unsigned(A);\n",
         "  localparam SHIFTED = $signed(A) >>> 2, NEGATED = -$unsigned(S);\n",
@@ -13520,6 +13679,8 @@ fn sign_functions_keep_the_bits_and_set_the_signedness() {
         ("UNSIGNED_TEXT", Const::int(0x41, 8, false)),
         ("SIGNED_PAIR", Const::int(0xABAB, 16, true)),
         ("SIGNED_SELECT", Const::int(0xB, 4, true)),
+        ("SIGNED_B", Const::int(10, 4, true)),
+        ("UNSIGNED_B", Const::int(10, 4, false)),
         ("SUM", Const::int(422, 9, false)),
         ("CASTS", Const::int(22, 9, false)),
         ("DIFFERENCE", Const::int(80, 8, false)),
@@ -13563,161 +13724,6 @@ fn sign_functions_keep_the_bits_and_set_the_signedness() {
         ("R", Const::int(0xEA, 8, true)),
     ] {
         assert_eq!(top_parameter(&verilog, name), Some(expected), "{name}");
-    }
-}
-
-/// `$signed` and `$unsigned` take one integral argument, by a bare system
-/// identifier and with no `with` clause (IEEE 1364-2005 §5.5.2; IEEE
-/// 1800-2017 §11.7). Icarus Verilog 13.0 and Verilator 5.054 refuse a
-/// real, an unpacked array, a type and another number of arguments; each
-/// is an error at the argument or at the call.
-#[test]
-fn sign_functions_report_invalid_calls_at_the_source() {
-    let source = |declarations: &str, call: &str| {
-        format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
-    };
-    let constant = "localparam [7:0] A = 8'hAB;";
-    const INTEGRAL: &str = "`$signed` requires an integral argument";
-    for (declarations, call, column, message) in [
-        (
-            constant,
-            "$signed(1.5)",
-            26,
-            format!("{INTEGRAL}, and this is a real"),
-        ),
-        (
-            "localparam real R = 1.5;",
-            "$unsigned(R)",
-            28,
-            "`$unsigned` requires an integral argument, and this is a real".to_owned(),
-        ),
-        (
-            "localparam string S = \"A\";",
-            "$signed(S)",
-            26,
-            format!("{INTEGRAL}, and this is a string"),
-        ),
-        (
-            "localparam type T = int;",
-            "$unsigned(T)",
-            28,
-            "`$unsigned` requires an integral argument, and this is a type".to_owned(),
-        ),
-        (
-            "localparam int M[2] = '{1, 2};",
-            "$signed(M)",
-            26,
-            format!("{INTEGRAL}, and this is an unpacked array"),
-        ),
-        (constant, "$signed(int)", 26, INTEGRAL.to_owned()),
-        (
-            constant,
-            "$signed(A, A)",
-            18,
-            "`$signed` takes one argument".to_owned(),
-        ),
-        (
-            constant,
-            "$unsigned()",
-            18,
-            "`$unsigned` takes one argument".to_owned(),
-        ),
-        (
-            constant,
-            "$signed(,)",
-            18,
-            "`$signed` takes one argument".to_owned(),
-        ),
-        (
-            constant,
-            "$signed(A,)",
-            18,
-            "`$signed` takes one argument".to_owned(),
-        ),
-        (
-            constant,
-            "$signed(,A)",
-            18,
-            "`$signed` takes one argument".to_owned(),
-        ),
-        (
-            constant,
-            "$signed(.x(A))",
-            26,
-            "`$signed` takes no named argument".to_owned(),
-        ),
-        (
-            constant,
-            "$signed.foo(A)",
-            18,
-            "`$signed` requires a bare system function identifier".to_owned(),
-        ),
-        (
-            constant,
-            "$signed[0](A)",
-            18,
-            "`$signed` requires a bare system function identifier".to_owned(),
-        ),
-        (
-            constant,
-            "$signed(A) with (item == 1)",
-            29,
-            "`$signed` does not accept a `with` clause".to_owned(),
-        ),
-    ] {
-        let found = systemverilog(&source(declarations, call));
-        assert_eq!(
-            problems(&found, Severity::Error),
-            [format!("top.sv:3:{column}: {message}")],
-            "{call}: {}",
-            found.render()
-        );
-        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{call}");
-    }
-
-    let found = systemverilog(&source(constant, "$signed(null)"));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        ["top.sv:3:18: a lone token in a constant \
-          expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
-    );
-    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
-}
-
-/// A cast in a parameter override is read onto the parameter as the
-/// hierarchy pass evaluates it, and no expression is lowered for the
-/// override (IEEE 1800 §6.24.1), as for a data type or a constant function
-/// call: `#(.V(int'(8'hAB)))` gives 171, `#(.V(T'(19)))` 3 for `T = bit
-/// [3:0]`, and `#(4'(A))` the four bits of `A`. The values are those
-/// Icarus Verilog 13.0 and Verilator 5.054 give.
-#[test]
-fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
-    let found = systemverilog(concat!(
-        "module inner #(parameter V = 0); endmodule\n",
-        "module top;\n",
-        "  localparam [7:0] A = 8'hAB;\n",
-        "  parameter type T = bit [3:0];\n",
-        "  inner #(.V(int'(8'hAB))) a();\n",
-        "  inner #(.V(T'(19))) b();\n",
-        "  inner #(.V(4'(A) + 1)) c();\n",
-        "  inner #(4'(A)) d();\n",
-        "endmodule\n",
-    ));
-    assert!(found.diagnostics.is_empty(), "{}", found.render());
-    for (name, expected) in [
-        ("a.V", Const::int(0xAB, 32, true)),
-        ("b.V", Const::int(3, 4, false)),
-        ("c.V", Const::int(12, 32, false)),
-        ("d.V", Const::int(0xB, 4, false)),
-    ] {
-        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
-        let instance = &found
-            .design
-            .instance(instance(&found, &format!("top.{}", &name[..1])));
-        let [written] = instance.params.as_slice() else {
-            panic!("top.{name}: {}", found.render());
-        };
-        assert!(written.value.is_none(), "top.{name} lowers no expression");
     }
 }
 
@@ -13926,22 +13932,936 @@ endmodule"#,
 }
 
 /// A cast to `real` of an operand that is no number is an error at the
-/// operand, as Verilator 5.054 refuses it.
+/// operand, as Verilator 5.054 refuses it. The typing layer's evaluator
+/// reports it for elaboration, in its words.
 #[test]
 fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
     let found = systemverilog(concat!(
         "module top;\n",
         "  localparam real A [0:1] = '{1.5, 2.5};\n",
         "  localparam R = real'(A);\n",
+        "  localparam S = string'(A);\n",
         "endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            "top.sv:3:24: the operand of a cast to `real` shall be an integral \
-          value, a real or a string (IEEE 1800 §6.24.1), and this is an unpacked array"
-        ]
+            "top.sv:3:24: the operand of a cast to `real` shall be an integral value, a real \
+             or a string, and this is real $ [0:1]",
+            "top.sv:4:26: the operand of a cast to `string` shall be an integral value or a string, \
+             and this is real $ [0:1]",
+        ],
+        "{}",
+        found.render()
     );
+}
+
+/// The static cast and string assignment rules (IEEE 1800-2017 §6.16,
+/// §6.22.4, §6.24.1) do not allow a real to be cast to a string.
+#[test]
+fn a_real_to_string_cast_is_reported_at_the_operand() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real R = 2.5;\n",
+        "  localparam string S = string'(R);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:33: the operand of a cast to `string` shall be an integral value or a string, and this is real"],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn casts_preserve_the_public_elaboration_evaluator() {
+    use iapyx::elab::eval::{eval, Constant, Constants, TypedExpression};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+
+    impl Constants for Scope {
+        fn lookup(&mut self, name: &str) -> Option<Value> {
+            (name == "T")
+                .then(|| Value::Type(iapyx::design::Type::of(iapyx::design::Element::Byte)))
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            let value = match name {
+                "P" => Value::int32(4),
+                "S" => Value::Str(b"AB".to_vec()),
+                "M" => Value::Array {
+                    left: 0,
+                    right: 0,
+                    elements: vec![Value::Array {
+                        left: 0,
+                        right: 0,
+                        elements: vec![Value::int32(1)],
+                    }],
+                },
+                _ => return None,
+            };
+            Some(Constant {
+                value,
+                two_state: true,
+                ty: None,
+            })
+        }
+
+        fn has_value_name(&self, name: &str) -> bool {
+            matches!(name, "P" | "S" | "M")
+        }
+
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    let mut scope = Scope::default();
+    for (expression, expected) in [
+        (
+            "4'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+        ),
+        (
+            "$signed(4'hF)",
+            Value::Int(Vec4::from_u128(4, 15), Sign::Signed),
+        ),
+        (
+            "$unsigned(-1)",
+            Value::Int(Vec4::from_u128(32, u32::MAX.into()), Sign::Unsigned),
+        ),
+        (
+            "(P + 1)'(8'hAB)",
+            Value::Int(Vec4::from_u128(5, 11), Sign::Unsigned),
+        ),
+        (
+            "$signed(P'(8'hFF))",
+            Value::Int(Vec4::from_u128(4, 15), Sign::Signed),
+        ),
+        ("int'(2.5)", Value::int32(3)),
+        ("int'($clog2(2 + (3 inside {3})))", Value::int32(2)),
+        ("T'(300)", Value::Int(Vec4::from_u128(8, 44), Sign::Signed)),
+        ("real'(P)", Value::Real(4.0)),
+        ("int'($bitstoshortreal(32'h40000000))", Value::int32(2)),
+        ("int'(P[2])", Value::int32(1)),
+        ("int'(S[1])", Value::int32(66)),
+        ("int'(S.len())", Value::int32(2)),
+        ("int'({2'b10, 2'b11})", Value::int32(11)),
+        ("string'(65)", Value::Str(b"A".to_vec())),
+        ("1 ? 7 : int'(1 / 0)", Value::int32(7)),
+    ] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+    let expr = typing::expr_sv("0'(NOPE)");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0);
+    };
+    assert_eq!(expr.text_at(*range), "0");
+    assert!(message.contains("the size of a cast shall be a positive constant integer"));
+
+    scope.0.clear();
+    let expr = typing::expr_sv("real'(M[0])");
+    assert_eq!(eval(&mut scope, &expr), Value::Error);
+    let [(range, message)] = scope.0.as_slice() else {
+        panic!("{:?}", scope.0)
+    };
+    assert_eq!(expr.text_at(*range), "M[0]");
+    assert!(
+        message.contains("the operand of a cast to `real`"),
+        "{message}"
+    );
+
+    // A caller with its own typing hook must receive casts, as it receives
+    // the other delegated expression families.
+    struct DelegatingScope(Vec<bool>);
+    impl Constants for DelegatingScope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+
+        fn typed_expression(
+            &mut self,
+            _: &SyntaxNode,
+            target: Option<&iapyx::typing::DataType>,
+            want_value: bool,
+        ) -> Option<TypedExpression> {
+            assert!(target.is_none());
+            self.0.push(want_value);
+            Some(TypedExpression {
+                value: Value::int32(5),
+                two_state: true,
+            })
+        }
+    }
+    let mut scope = DelegatingScope(Vec::new());
+    for expression in ["4'(8'hAB)", "$signed(4'hF)", "$unsigned(-1)"] {
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::int32(5)
+        );
+    }
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv("1 ? 7 : 4'(0)")),
+        Value::int32(7)
+    );
+    // A conditional is read whole by the scope's `conditional` (IEEE 1800-2017
+    // §11.4.11), so its untaken cast arm is typed there and the scope's
+    // `typed_expression` is asked only for the three casts read on their own.
+    assert_eq!(scope.0, [true, true, true]);
+}
+
+#[test]
+fn standalone_bit_queries_read_membership_with_nested_operands() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx_syntax::TextRange;
+
+    struct Scope;
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected) in [
+        ("$countones(int'(1) inside {1,2})", 1),
+        ("$countbits(int'(1) inside {1,2}, 1'b1)", 1),
+        ("$onehot(int'(1) inside {1,2})", 1),
+        ("$onehot0(int'(1) inside {1,2})", 1),
+        ("$isunknown(int'(1) inside {1,2})", 0),
+        ("$countones(!(1 inside {[$signed(2):int'(3)]}))", 1),
+        ("$countones(int'(1) inside {2,3})", 0),
+        ("$countbits(2'b10, {1'b1} inside {1})", 1),
+        ("$isunknown(1'bx inside {$unsigned(1'b1)})", 1),
+        ("$countones(int'(3) ==? 2'b1?)", 1),
+        ("$countones({<<{4'(3)}})", 2),
+        (r#"$countones(string'(65) == "A")"#, 1),
+    ] {
+        let result = eval(&mut Scope, &typing::expr_sv(expression));
+        assert_eq!(result.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+/// The typical expression takes the widest of all three expression types,
+/// including casts in either of the other expressions.
+#[test]
+fn standalone_queries_type_all_three_min_typ_max_expressions() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::TextRange;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.0.push(message);
+        }
+    }
+
+    for (expression, expected) in [
+        ("$countones((8'd0:'1:8'd0))", 8),
+        ("$countones((8'(0):'1:8'd0))", 8),
+        ("$countones((8'd0:'1:8'(0)))", 8),
+        ("$onehot((8'(0):'1:8'd0))", 0),
+        ("$countbits((8'd0:'1:8'(0)), 1'b1)", 8),
+        ("$countones(int'((8'(0):'1:8'd0)))", 32),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+            Some(expected),
+            "{expression}: {:?}",
+            scope.0
+        );
+        assert!(scope.0.is_empty(), "{expression}: {:?}", scope.0);
+    }
+
+    for expression in [
+        "$countones((int'(0):1:missing))",
+        "$countones((missing:1:int'(0)))",
+        "int'((int'(0):1:missing))",
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            Value::Error,
+            "{expression}"
+        );
+        assert!(
+            scope.0.iter().any(|message| message.contains("missing")),
+            "{expression}: {:?}",
+            scope.0
+        );
+    }
+}
+
+/// Nested queries share the reached callback result across type and value
+/// reads, even when the enclosing expression must be read by typing.
+#[test]
+fn standalone_nested_bit_queries_share_reached_function_reads() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(usize, Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.0 += 1;
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            self.1.push(message);
+        }
+    }
+
+    for operand in [
+        "$countones(f())",
+        "$countbits(f(), 1'b1)",
+        "$onehot(f())",
+        "$onehot0(f())",
+        "!$isunknown(f())",
+    ] {
+        for expression in [
+            format!("$countones({operand})"),
+            format!("$countones({operand} inside {{1}})"),
+            format!("$countones({operand} ==? 1)"),
+            format!("$countones({operand} !=? 0)"),
+            format!("int'($countones({operand} inside {{1}}))"),
+            format!("int'({operand} ==? 1)"),
+            format!("$countbits({operand} inside {{1}}, 1'b1)"),
+        ] {
+            let mut scope = Scope::default();
+            assert_eq!(
+                eval(&mut scope, &typing::expr_sv(&expression)).to_i128(),
+                Some(1),
+                "{expression}: {:?}",
+                scope.1
+            );
+            assert!(scope.1.is_empty(), "{expression}: {:?}", scope.1);
+            assert_eq!(scope.0, 1, "{expression}");
+        }
+    }
+
+    let expression = "$countones($countones(f()) inside {$countones(f())})";
+    let mut scope = Scope::default();
+    assert_eq!(
+        eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+        Some(1),
+        "{expression}: {:?}",
+        scope.1
+    );
+    assert!(scope.1.is_empty(), "{expression}: {:?}", scope.1);
+    assert_eq!(scope.0, 2, "{expression}");
+}
+
+#[test]
+fn standalone_casts_use_the_callers_value_and_type_callbacks() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope {
+        values: usize,
+        types: usize,
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.values += 1;
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn constant_function_type(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.types += 1;
+            Called {
+                value: Value::int32(0),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected, values, types) in [
+        ("int'(f())", Value::int32(4), 1, 0),
+        ("int'(0 ? f() : (2 inside {2}))", Value::int32(1), 0, 1),
+        (r#"int'($size((("AB"))))"#, Value::int32(16), 0, 0),
+        (r#"$bits((("AB")))"#, Value::int32(16), 0, 0),
+        ("1 ? 7 : int'($clog2(f()))", Value::int32(7), 0, 1),
+        ("$signed(f())", Value::int32(4), 1, 0),
+        (
+            "f()'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            1,
+            0,
+        ),
+        ("1 ? 7 : int'(f())", Value::int32(7), 0, 1),
+        ("int'(0 ? f() : 7)", Value::int32(7), 0, 1),
+        (
+            "64'(f() << 32)",
+            Value::Int(Vec4::from_u128(64, 4 << 32), Sign::Signed),
+            1,
+            0,
+        ),
+        ("int'(1 + $signed(f()))", Value::int32(5), 1, 0),
+        ("int'($countones(f()))", Value::int32(1), 1, 0),
+        ("int'($countones(f()) inside {1})", Value::int32(1), 1, 1),
+        (
+            "$countones(0 ? ($countones(f()) inside {1}) : 0)",
+            Value::int32(0),
+            0,
+            1,
+        ),
+        (
+            "f()'({2'b10, 2'b11})",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            1,
+            0,
+        ),
+        ("1 ? 7 : f()'(f())", Value::int32(7), 1, 1),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert_eq!((scope.values, scope.types), (values, types), "{expression}");
+    }
+}
+
+/// Signing casts preserve the declared type and the state the operand
+/// contributes to enclosing operators (IEEE 1800-2017 §6.24.1, §11.3.4).
+#[test]
+fn signing_casts_contribute_the_same_state_in_parameters_and_constant_functions() {
+    for (expression, index, expected) in [
+        ("!(signed'(A + 8'd0))", 9, 2),
+        ("!(unsigned'(A + 8'd0))", 9, 2),
+        ("!(signed'(A + 8'd0) + 8'd0)", 9, 2),
+        ("!(1'b1 ? A : unsigned'(A + 8'd0))", 9, 2),
+        ("!(signed'(A / 8'd0 & 8'd0))", 9, 2),
+        ("!(signed'(A / 8'd0))", 9, 1),
+        ("!(signed'(C + 8'd0))", 9, 1),
+        ("!(signed'(8'h5a))", 9, 1),
+        ("signed'(A + 8'd0)", 19, 1),
+        ("unsigned'(A + 8'd0)", 19, 1),
+        ("signed'(A)", 19, 2),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+              localparam bit [7:0] A = 8'h5a;
+              localparam logic [7:0] C = 8'h5a;
+              localparam P = {expression};
+              localparam Q = {{P,P}};
+              function automatic logic fn();
+                localparam P = {expression};
+                localparam Q = {{P,P}};
+                return Q[{index}];
+              endfunction
+              wire [(Q[{index}] === 1'b0 ? 2 : 1):0] module_result;
+              wire [(fn() === 1'b0 ? 2 : 1):0] fn_result;
+            endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        for name in ["module_result", "fn_result"] {
+            let object = found.design.object(object(&found, &format!("top.{name}")));
+            assert_eq!(
+                found.design.r#type(object.ty).packed,
+                vec![Dim::new(expected, 0)],
+                "{expression}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn standalone_casts_keep_the_callers_declared_function_dimensions() {
+    use iapyx::elab::eval::{eval, Called, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    use iapyx::typing::{DataType, ElementType, Range, VectorType};
+
+    struct Scope {
+        ranges: Vec<(i128, i128)>,
+        types: usize,
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn constant_function(&mut self, _: &SyntaxNode, _: &Call, _: &str) -> Called {
+            panic!("a fixed-size bounds query must not run the function");
+        }
+
+        fn constant_function_type(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
+            assert_eq!(name, "f");
+            self.types += 1;
+            Called {
+                value: Value::Int(Vec4::from_u128(4, 0), Sign::Unsigned),
+                two_state: Some(true),
+                ty: Some(DataType::Vector(VectorType {
+                    element: ElementType::Bit,
+                    sign: Sign::Unsigned,
+                    dims: self
+                        .ranges
+                        .iter()
+                        .map(|&(left, right)| Range::new(left, right))
+                        .collect(),
+                })),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (ranges, cases) in [
+        (
+            vec![(1, 4)],
+            vec![
+                ("int'($left(f()))", 1),
+                ("$unsigned($right(f()))", 4),
+                ("int'($increment(f()))", -1),
+                ("int'($low((f())))", 1),
+                ("int'($high(f()))", 4),
+                ("$left(f())'(8'hAB)", 1),
+                ("($right(f()) + 1)'(8'hAB)", 11),
+            ],
+        ),
+        (
+            vec![(1, 2), (5, 6)],
+            vec![
+                ("int'($dimensions(f()))", 2),
+                ("int'($size(f(),2))", 2),
+                ("int'($left(f(),2))", 5),
+                ("$right(f(),2)'(8'hAB)", 43),
+            ],
+        ),
+    ] {
+        for (expression, expected) in cases {
+            let mut scope = Scope {
+                ranges: ranges.clone(),
+                types: 0,
+            };
+            let result = eval(&mut scope, &typing::expr_sv(expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            assert!(scope.types > 0, "{expression}");
+        }
+    }
+}
+
+#[test]
+fn standalone_casts_keep_the_packed_bounds_of_selected_array_elements() {
+    use iapyx::elab::eval::{eval, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx::typing::{ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType};
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    struct Scope;
+
+    impl Constants for Scope {
+        fn has_value_name(&self, name: &str) -> bool {
+            name == "A"
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            assert_eq!(name, "A");
+            let element = Value::Int(Vec4::from_u128(4, 3), Sign::Unsigned);
+            Some(Constant {
+                value: Value::Array {
+                    left: 1,
+                    right: 2,
+                    elements: vec![element; 2],
+                },
+                two_state: false,
+                ty: Some(DataType::Array(ArrayType {
+                    element: Box::new(DataType::Vector(VectorType {
+                        element: ElementType::Logic,
+                        sign: Sign::Unsigned,
+                        dims: vec![Range::new(1, 4)],
+                    })),
+                    dims: vec![ArrayDimension::Fixed(Range::new(1, 2))],
+                })),
+            })
+        }
+
+        fn selection(&mut self, _: &SyntaxNode, path: &SyntaxNode, want: bool) -> (Value, bool) {
+            assert_eq!(path.text(), "A[1]");
+            assert!(!want, "a fixed-size bounds query only needs the type");
+            (Value::Int(Vec4::from_u128(4, 3), Sign::Unsigned), false)
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected) in [
+        ("$left(A[1])", 1),
+        ("int'($left(A[1]))", 1),
+        ("$unsigned($right((A[1])))", 4),
+        ("int'($increment(A[1]))", -1),
+        ("int'($unpacked_dimensions(A[1]))", 0),
+        ("$left(A[1])'(8'hAB)", 1),
+    ] {
+        let result = eval(&mut Scope, &typing::expr_sv(expression));
+        assert_eq!(result.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+#[test]
+fn standalone_casts_use_the_callers_operand_callbacks() {
+    use iapyx::elab::eval::{eval, Called, Concatenated, Constant, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{ast::Call, SyntaxNode, TextRange};
+
+    #[derive(Default)]
+    struct Scope(Vec<(String, bool)>);
+
+    impl Scope {
+        fn read(&mut self, node: &SyntaxNode, want: bool) -> Called {
+            self.0.push((node.text().to_owned(), want));
+            Called {
+                value: Value::int32(4),
+                two_state: Some(true),
+                ty: None,
+            }
+        }
+    }
+
+    impl Constants for Scope {
+        fn has_value_name(&self, name: &str) -> bool {
+            matches!(name, "P" | "S" | "signal")
+        }
+
+        fn constant(&mut self, name: &str, _: &SyntaxNode) -> Option<Constant> {
+            let value = match name {
+                "signal" => Value::Int(Vec4::zero(4), iapyx_value::Sign::Unsigned),
+                "P" => Value::int32(1),
+                "S" => Value::Str(b"ABC".to_vec()),
+                _ => return None,
+            };
+            Some(Constant {
+                value,
+                two_state: true,
+                ty: None,
+            })
+        }
+
+        fn selection(&mut self, _: &SyntaxNode, path: &SyntaxNode, want: bool) -> (Value, bool) {
+            (self.read(path, want).value, true)
+        }
+
+        fn string_index(&mut self, node: &SyntaxNode, want: bool) -> Called {
+            self.read(node, want)
+        }
+
+        fn string_method(&mut self, node: &SyntaxNode, want: bool) -> Option<Called> {
+            Some(self.read(node, want))
+        }
+
+        fn system_function(&mut self, node: &SyntaxNode, _: &Call, _: &str, want: bool) -> Called {
+            self.read(node, want)
+        }
+
+        fn concatenated(
+            &mut self,
+            node: &SyntaxNode,
+            _: Option<&iapyx::typing::DataType>,
+            want: bool,
+        ) -> Concatenated {
+            Concatenated {
+                value: self.read(node, want).value,
+                two_state: true,
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for operand in [
+        "$bits(signal)",
+        "P[0]",
+        "S[0]",
+        "S.len()",
+        "S.len",
+        "$sqrt(4)",
+        "{1'b1,1'b0}",
+        "{2{1'b1}}",
+    ] {
+        for (expression, expected, want) in [
+            (format!("int'({operand})"), 4, true),
+            (format!("$signed({operand})"), 4, true),
+            (format!("$unsigned({operand})"), 4, true),
+            (format!("({operand})'(8'hAB)"), 11, true),
+            (format!("int'(1 + {operand})"), 5, true),
+            (format!("1 ? 7 : int'({operand})"), 7, false),
+        ] {
+            let mut scope = Scope::default();
+            let result = eval(&mut scope, &typing::expr_sv(&expression));
+            assert_eq!(result.to_i128(), Some(expected), "{expression}");
+            let callbacks: Vec<(String, bool)> = if !want || operand == "$bits(signal)" {
+                Vec::new()
+            } else {
+                vec![(operand.to_owned(), want)]
+            };
+            assert_eq!(scope.0, callbacks, "{expression}");
+        }
+    }
+    let mut scope = Scope::default();
+    let expr = typing::expr_sv("$bits(signal)'(8'hAB)");
+    assert_eq!(eval(&mut scope, &expr).to_i128(), Some(11));
+    assert!(scope.0.is_empty());
+
+    // The caller supplies 4 for this select, while the stored P[0] is 1.
+    for (expression, expected, value_reads) in [
+        ("$countones(P[0] inside {[3:5]})", 1, 1),
+        ("$countones(1 ? 0 : (P[0] inside {[3:5]}))", 0, 0),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+        assert!(!scope.0.is_empty());
+        assert!(scope.0.iter().all(|(node, _)| node == "P[0]"));
+        assert_eq!(
+            scope.0.iter().filter(|(_, want)| *want).count(),
+            value_reads
+        );
+    }
+}
+
+#[test]
+fn standalone_casts_use_the_callers_literal_reader() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, TimeScale, Value as Typed};
+    use iapyx_syntax::{SyntaxNode, SyntaxToken, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<String>);
+
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+
+        fn evaluate_literal(
+            &mut self,
+            node: &SyntaxNode,
+            string: Option<&SyntaxToken>,
+            target: Option<&DataType>,
+        ) -> Option<Value> {
+            if let Some(token) = string {
+                assert!(node.text_range().contains(token.text_range().start));
+                self.0.push(token.text().to_owned());
+                return Some(Value::Int(Vec4::from_u128(8, 66), Sign::Unsigned));
+            }
+            self.0.push(node.text().to_owned());
+            let mut scope = MapScope::new();
+            scope.set_time_scale(TimeScale::parse("10ns/1ns").unwrap());
+            let mut diagnostics = Diagnostics::new();
+            let value = Evaluator::new(&scope, &mut diagnostics).evaluate(node, target);
+            assert!(diagnostics.all().is_empty());
+            match value.unwrap() {
+                Typed::Int(bits, sign) => Some(Value::Int(bits, sign)),
+                Typed::Real(real) => Some(Value::Real(real)),
+                other => panic!("unexpected literal value {other:?}"),
+            }
+        }
+
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+    }
+
+    for (expression, expected, literals) in [
+        ("real'(10ns)", Value::Real(1.0), &["10ns"][..]),
+        ("int'(10ns)", Value::int32(1), &["10ns"]),
+        ("int'(10ns + 1)", Value::int32(2), &["10ns", "1"]),
+        (
+            r#"int'(1 ? "A" : "B")"#,
+            Value::int32(66),
+            &["1", r#""A""#, r#""B""#],
+        ),
+        (
+            "(int'(10ns))'(8'hAB)",
+            Value::Int(Vec4::from_u128(1, 1), Sign::Unsigned),
+            &["10ns", "8'hAB"],
+        ),
+        (
+            "4'(8'hAB)",
+            Value::Int(Vec4::from_u128(4, 11), Sign::Unsigned),
+            &["4", "8'hAB"],
+        ),
+        (
+            "8'('1)",
+            Value::Int(Vec4::from_u128(8, 255), Sign::Unsigned),
+            &["8", "'1", "'1"],
+        ),
+        ("$signed($clog2(10ns))", Value::int32(0), &["10ns"]),
+        (
+            "$unsigned($clog2(10ns))",
+            Value::Int(Vec4::zero(32), Sign::Unsigned),
+            &["10ns"],
+        ),
+        (
+            r#"$signed("A")"#,
+            Value::Int(Vec4::from_u128(8, 66), Sign::Signed),
+            &[r#""A""#],
+        ),
+        (
+            r#"$unsigned(("A"))"#,
+            Value::Int(Vec4::from_u128(8, 66), Sign::Unsigned),
+            &[r#""A""#],
+        ),
+    ] {
+        let mut scope = Scope::default();
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expression)),
+            expected,
+            "{expression}"
+        );
+        assert_eq!(scope.0, literals, "{expression}");
+    }
+}
+
+#[test]
+fn standalone_casts_report_each_undefined_escape_at_its_source() {
+    use iapyx::elab::eval::{eval, Constants};
+    use iapyx::elab::Value;
+    use iapyx_syntax::{SyntaxNode, TextRange};
+    use iapyx_value::Sign;
+
+    #[derive(Default)]
+    struct Scope(Vec<(TextRange, String)>);
+    impl Constants for Scope {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, range: TextRange, message: String) {
+            self.0.push((range, message));
+        }
+    }
+
+    for (expression, sign) in [
+        (r#"8'("\q")"#, Sign::Unsigned),
+        (r#"$signed("\q")"#, Sign::Signed),
+    ] {
+        let mut scope = Scope::default();
+        let expr = typing::expr_sv(expression);
+        assert_eq!(
+            eval(&mut scope, &expr),
+            Value::Int(Vec4::from_u128(8, 113), sign)
+        );
+        let [(range, message)] = scope.0.as_slice() else {
+            panic!("{:?}", scope.0)
+        };
+        assert!(expr.text_at(*range).contains(r#""\q""#));
+        assert_eq!(message, r"unknown escape sequence `\q`");
+    }
+
+    #[derive(Default)]
+    struct Escapes {
+        occurrences: Vec<(TextRange, String)>,
+    }
+    impl Constants for Escapes {
+        fn has_value_name(&self, _: &str) -> bool {
+            false
+        }
+        fn report_range(&mut self, _: TextRange, message: String) {
+            panic!("{message}");
+        }
+        fn undefined_escape(
+            &mut self,
+            literal: &SyntaxNode,
+            backslash: TextRange,
+            message: String,
+        ) {
+            assert!(literal.text_range().contains(backslash.start));
+            self.occurrences.push((backslash, message));
+        }
+    }
+    let mut scope = Escapes::default();
+    let expr = typing::expr_sv(r#"16'($unsigned("\q\q"))"#);
+    assert_eq!(
+        eval(&mut scope, &expr),
+        Value::Int(Vec4::from_u128(16, 0x7171), Sign::Unsigned)
+    );
+    let ranges: Vec<_> = scope
+        .occurrences
+        .iter()
+        .map(|(range, message)| {
+            assert_eq!(message, r"unknown escape sequence `\q`");
+            expr.text_at(*range)
+        })
+        .collect();
+    assert_eq!(ranges, [r#"\q\q""#, r#"\q""#]);
 }
 
 #[test]
@@ -14179,7 +15099,7 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
 
     impl Constants for Scope {
         fn constant_function(&mut self, _: &SyntaxNode, _: &Call, name: &str) -> Called {
-            assert!(matches!(name, "f" | "g"));
+            assert!(matches!(name, "f" | "g" | "bits"));
             self.runs += 1;
             if name == "g" {
                 // Reenter eval and the direct conditional hook with another
@@ -14225,6 +15145,22 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         ("1 ? (f() ? f() : 0) : 0", 7, 2),
         ("1'bx ? f() : 7", 7, 1),
         ("1'bx ? f() : f()", 7, 2),
+        ("int'(1 ? f() : (2 inside {2}))", 7, 1),
+        ("$signed(0 ? (2 inside {2}) : f())", 7, 1),
+        ("int'(1 ? f() ==? 7 : 0)", 1, 1),
+        ("int'(1 ? int'(f()) : (2 inside {2}))", 7, 1),
+        ("int'(1 ? $signed(f()) : (2 inside {2}))", 7, 1),
+        ("int'(1 ? $clog2(f()) : (2 inside {2}))", 3, 1),
+        ("int'(1 ? $countones(f()) : (2 inside {2}))", 3, 1),
+        ("int'(1 ? {f()} : (2 inside {2}))", 7, 1),
+        ("int'(1 ? $clog2(f() + 1) : (2 inside {2}))", 3, 1),
+        ("int'($size((1 + f())'(3)) ==? 8)", 1, 1),
+        ("int'($size(f()'(3)) ==? 7)", 1, 1),
+        ("int'(0 ? 0 : f() !=? 6)", 1, 1),
+        (r#"int'(1 ? f() + "A" : 0)"#, 72, 1),
+        ("1 ? $bits(bits()) : 0", 32, 1),
+        ("0 ? 0 : $bits(bits())", 32, 1),
+        ("1 ? int'($bits(bits())) : 0", 32, 1),
         ("1 ? $bits(f()) : 5", 32, 1),
         ("1 ? $bits(f() ? 1 : 2) : 0", 32, 1),
         ("(1 ? f() : 0) + (1 ? g() : 0)", 14, 2),
@@ -14242,6 +15178,62 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         );
         assert_eq!(scope.runs, runs, "{expr}");
         assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    for (expr, expected) in [
+        ("int'($clog2(f()))", Value::int32(3)),
+        (
+            "4'($clog2(f()))",
+            Value::Int(Vec4::from_u128(4, 3), iapyx_value::Sign::Signed),
+        ),
+        ("int'($clog2(2 + f()))", Value::int32(4)),
+        ("int'(1 + $clog2(f()))", Value::int32(4)),
+        ("1 ? int'($clog2(f())) : 0", Value::int32(3)),
+    ] {
+        let mut scope = Scope::new(7);
+        assert_eq!(
+            eval(&mut scope, &typing::expr_sv(expr)),
+            expected,
+            "{expr}: {:?}",
+            scope.reports
+        );
+        assert_eq!(scope.runs, 1, "{expr}");
+        assert!(scope.reports.is_empty(), "{expr}: {:?}", scope.reports);
+    }
+
+    // The width expression runs even for a shape-only query. Reading the
+    // query again in an enclosing cast must reuse that result.
+    for (query, expected) in [
+        ("$size", 7),
+        ("$left", 6),
+        ("$right", 0),
+        ("$high", 6),
+        ("$low", 0),
+        ("$increment", 1),
+        ("$dimensions", 1),
+        ("$unpacked_dimensions", 0),
+        ("$bits", 7),
+    ] {
+        for expression in [
+            format!("int'({query}(f()'(3)))"),
+            format!("8'({query}(f()'(3)))"),
+            format!("signed'({query}(f()'(3)))"),
+        ] {
+            let mut scope = Scope::new(7);
+            let value = eval(&mut scope, &typing::expr_sv(&expression));
+            assert_eq!(
+                value.to_i128(),
+                Some(expected),
+                "{expression}: {:?}",
+                scope.reports
+            );
+            assert_eq!(scope.runs, 1, "{expression}");
+            assert!(
+                scope.reports.is_empty(),
+                "{expression}: {:?}",
+                scope.reports
+            );
+        }
     }
 
     // Direct reads and later evaluations must use their own scope, even
@@ -14292,6 +15284,9 @@ fn a_caller_with_only_the_value_hook_reads_a_selected_call_once() {
         "0 -> f()",
         "1 + (0 && f())",
         "0 ? $bits(f()) : 5",
+        "0 ? int'($clog2(f())) : 5",
+        "int'(0 ? f() : (2 inside {2}))",
+        "$signed(1 ? (2 inside {2}) : f())",
         "1 ? 4 : $clog2(f())",
         "$clog2(1 ? 4 : f())",
         "$size(f())",
@@ -15385,6 +16380,72 @@ fn a_wide_signed_operand_keeps_its_sign_as_a_real() {
         ("E", two_100),
     ] {
         assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
+/// The array queries read a string parameter by its bytes in an
+/// initializer and in a declaration range alike, and an array of strings
+/// counts its own unpacked dimensions once.
+#[test]
+fn array_queries_of_a_string_parameter_agree_across_contexts() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam string T[0:1] = '{\"ab\", \"cd\"};\n",
+        "  localparam int N = $size(S), U = $unpacked_dimensions(T);\n",
+        "  wire [$size(S) - 1:0] w;\n",
+        "  wire [$unpacked_dimensions(T):0] v;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "U"), Some(Const::int(1, 32, true)));
+    let packed = |name: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty)
+            .packed
+            .clone()
+    };
+    assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
+    assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+#[test]
+fn casts_and_sign_functions_keep_the_byte_bounds_of_strings() {
+    let found = systemverilog(
+        r#"module top;
+            localparam string S = "AB", E = "";
+            localparam string T[0:1] = '{"a", "abcd"};
+            wire [$size(S):0] direct_size;
+            wire [int'($size(S)):0] cast_size;
+            wire [$unsigned($size(S)):0] unsigned_size;
+            wire [$signed($left(S)):0] signed_left;
+            wire [$bits($size(S)'(1)):0] cast_width;
+            wire [int'($size(E, 1)):0] empty_size;
+            wire [int'($size(T[1])):0] element_size;
+            wire [int'($size(T, 2)):0] array_element_size;
+            wire [int'($dimensions(T)):0] array_dimensions;
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, left) in [
+        ("direct_size", 16),
+        ("cast_size", 16),
+        ("unsigned_size", 16),
+        ("signed_left", 15),
+        ("cast_width", 16),
+        ("empty_size", 8),
+        ("element_size", 32),
+        ("array_element_size", 8),
+        ("array_dimensions", 2),
+    ] {
+        let wire = found.design.object(object(&found, &format!("top.{name}")));
+        assert_eq!(
+            found.design.r#type(wire.ty).packed,
+            [Dim::new(left, 0)],
+            "{name}"
+        );
     }
 }
 
@@ -17989,6 +19050,29 @@ fn a_display_probe_reads_the_names_of_the_blocks_around_it() {
     assert_eq!(lines, ["top 32", "top 8", "top.b 8"]);
 }
 
+#[test]
+fn a_display_probe_resolves_a_cast_width_in_its_procedural_block() {
+    let probe = |declaration| {
+        let source = format!(
+            r#"module top;
+                localparam W = 4;
+                initial begin : b
+                    {declaration}
+                    $display("%m %0d", W'(8'hAB));
+                end
+            endmodule"#
+        );
+        block_probe(&source)
+    };
+    assert_eq!(probe("localparam W = 2;").unwrap(), ["top.b 3"]);
+    assert!(probe("localparam W = MISSING;").is_err());
+    assert_eq!(
+        probe("integer W;").unwrap_err(),
+        "`W` is a variable: a constant expression may only read parameters, \
+         localparams, specparams, genvars and the members of enums"
+    );
+}
+
 /// A `$display` probe reads a mathematical function or a conversion in the
 /// scope of the process it stands in, as the typing layer reads it in a
 /// parameter initializer (#524): of a parameter of the module and of a
@@ -19489,6 +20573,36 @@ fn typed_constant(constant: &Const) -> iapyx::typing::Value {
     }
 }
 
+/// The value a constant function gives of the same expression as the
+/// parameter holds: the function returns `logic [63:0]` for an integral
+/// value, which the value fills by its own signedness (IEEE 1800 §11.8.2),
+/// and a `real` for a real; elaboration reads no function that returns a
+/// string, so `None` for one.
+fn through_a_constant_function(
+    declarations: &str,
+    expression: &str,
+    value: &iapyx::typing::Value,
+) -> Option<iapyx::typing::Value> {
+    let return_type = match value {
+        iapyx::typing::Value::Real(_) => "real",
+        iapyx::typing::Value::Str(_) => return None,
+        _ => "logic [63:0]",
+    };
+    let declarations = format!("{declarations}{}", called_functions(expression));
+    let found = systemverilog(&format!(
+        "module top;\n  {declarations}\n  function automatic {return_type} probe_function();\n    \
+         return {expression};\n  endfunction\n  localparam VIA_FUNCTION = probe_function();\nendmodule\n"
+    ));
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
+        "`{expression}` in a constant function: {}",
+        found.render()
+    );
+    top_parameter(&found, "VIA_FUNCTION")
+        .as_ref()
+        .map(typed_constant)
+}
+
 /// The functions of [`EVALUATOR_PROBE_FUNCTIONS`] that `expression` calls,
 /// as the declarations of the module.
 fn called_functions(expression: &str) -> String {
@@ -19643,7 +20757,7 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// reads one: the function's body runs with the parameters of the instance,
 /// and its call gives the value the typing layer gives the same call. A
 /// concatenation, a replication and the select after them (#519) are read
-/// the same way, as are selects of a named constant (#515), bit-vector
+/// the same way, as are selects of a named constant (#515), casts and signedness functions (#520), bit-vector
 /// queries (#522), string methods (#525), and `$bits`, `$clog2` and the
 /// array query functions (#523), which read a net, a variable, an array, a
 /// string and a type parameter with a packed dimension by their types. Each
@@ -19819,11 +20933,34 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "string'(300)",
                 "T'(0)",
                 "byte'(8'hFF)",
+                "(4)'(1)",
+                "(P)'(1)",
+                "(P+1)'(1)",
+                "(2+2)'(1)",
+                "V'(0)",
+                "P'(0)",
+                "bit'(\"a\")",
+                "int'(\"a\")",
+                "longint'(\"a\")",
+                "unsigned'(\"a\")",
+                "int'(S)",
+                "realtime'(P)",
+                "shortreal'(P)",
+                "const'(P)",
+                "real'(8'hx1)",
+                "real'(X)",
+                "real'(S)",
             ],
         ),
         (
             "$signed and $unsigned",
-            &["$signed(4'(V))", "$unsigned(N)", "$signed(\"A\")"],
+            &[
+                "$signed(4'(V))",
+                "$unsigned(N)",
+                "$signed(\"A\")",
+                "$signed(B)",
+                "$unsigned(B)",
+            ],
         ),
         (
             "$bits and $clog2",
@@ -19886,6 +21023,23 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 expression,
             );
             read_on_its_own(family, &scope, expression, &value);
+
+            // The same expression in a constant function gives the value
+            // the parameter holds.
+            if matches!(*family, "casts" | "$signed and $unsigned") {
+                let expected = match &value {
+                    Value::Int(bits, sign) => {
+                        Some(Value::Int(bits.resized(64, *sign), Sign::Unsigned))
+                    }
+                    Value::Real(real) => Some(Value::Real(*real)),
+                    _ => None,
+                };
+                assert_eq!(
+                    through_a_constant_function(EVALUATOR_PROBE_DECLARATIONS, expression, &value),
+                    expected,
+                    "{family}: `{expression}` in a constant function"
+                );
+            }
             // A function's body does not call another one here.
             let nested_call = expression.contains("f(1)");
             if matches!(*family, "unary operators" | "binary operators")

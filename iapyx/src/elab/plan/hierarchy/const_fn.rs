@@ -1360,10 +1360,22 @@ fn read_operator(
     let location = loc(file, node.text_range());
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
-    let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-        read.evaluate(evaluator, node)
-    });
+    let (evaluated, two_state) =
+        scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+            let evaluated = read.evaluate(evaluator, node);
+            // Inferred parameters take their type from the type pass. An
+            // intermediate X can be masked in the final, known value.
+            let mut two_state = evaluated.ty.is_integral() && evaluated.ty.is_two_state();
+            if !two_state
+                && !evaluator.diags.has_errors()
+                && matches!(&evaluated.value, Some(Typed::Int(bits, _)) if bits.is_two_state())
+            {
+                two_state = evaluator.type_of(node).is_two_state();
+            }
+            (evaluated, two_state)
+        });
     let mut reported = reports(file, &evaluation, &diagnostics);
+    let operand_two_state = evaluated.operand_two_state();
     let ty = evaluated.ty;
     let read_value = match read {
         // An operator no value is asked for gives the initial value of its type.
@@ -1391,8 +1403,9 @@ fn read_operator(
         }
     };
     ExpressionResult {
+        operand_two_state,
         value,
-        two_state: ty.is_integral() && ty.is_two_state(),
+        two_state,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
@@ -1628,6 +1641,7 @@ fn read_literal(
 pub(in crate::elab) struct ExpressionResult {
     pub value: Value,
     pub two_state: bool,
+    pub operand_two_state: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
@@ -1665,7 +1679,7 @@ pub(super) fn expression(
     node: &SyntaxNode,
     target: Option<&DataType>,
     want_value: bool,
-) -> super::TypedExpression {
+) -> (super::TypedExpression, bool) {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -1679,10 +1693,13 @@ pub(super) fn expression(
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    super::TypedExpression {
-        value: result.value,
-        two_state: result.two_state,
-    }
+    (
+        super::TypedExpression {
+            value: result.value,
+            two_state: result.two_state,
+        },
+        result.operand_two_state,
+    )
 }
 
 /// [`expression`] in a finished plan, where the expression stands in
@@ -1740,21 +1757,35 @@ fn read(
         })
     };
     let mut diagnostics = Diagnostics::new();
-    let (ty, value) = match target {
+    let (ty, value, operand_two_state) = match target {
         // The value stands in the type of the target.
-        Some(target) => (target.clone(), evaluate(&mut diagnostics, Some(target))),
+        Some(target) => (
+            target.clone(),
+            evaluate(&mut diagnostics, Some(target)),
+            target.is_integral() && target.is_two_state(),
+        ),
         None if !want_value => {
-            let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
-                evaluator.evaluate_with_type(node, false).ty
+            let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
+                evaluator.evaluate_with_type(node, false)
             });
-            let value = Typed::initial(&ty);
-            (ty, value)
+            let operand_two_state = evaluated.operand_two_state();
+            let value = Typed::initial(&evaluated.ty);
+            (evaluated.ty, value, operand_two_state)
         }
         None => {
-            let ty = scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
-                evaluator.type_of(node)
-            });
-            (ty, evaluate(&mut diagnostics, None))
+            let evaluated =
+                scopes.with_evaluator(id, &evaluation, &mut Diagnostics::new(), |evaluator| {
+                    evaluator.eval(node, SELF, false)
+                });
+            // Parameter inference in typing uses this type-only reading.
+            // Retain the signing cast's computed operand state from that
+            // same walk so operators in elaboration infer the same type.
+            let operand_two_state = evaluated.operand_two_state();
+            (
+                evaluated.ty,
+                evaluate(&mut diagnostics, None),
+                operand_two_state,
+            )
         }
     };
     let mut reported = reports(file, &evaluation, &diagnostics);
@@ -1784,6 +1815,7 @@ fn read(
     ExpressionResult {
         value,
         two_state: ty.is_integral() && ty.is_two_state(),
+        operand_two_state,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),
     }
@@ -1846,6 +1878,7 @@ fn read_selection(
     let evaluated = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
         evaluator.constant_selection(path, want_value)
     });
+    let operand_two_state = evaluated.operand_two_state();
     let mut reported = reports(file, &evaluation, &diagnostics);
     let value = if evaluated.ty == DataType::Error {
         Value::Error
@@ -1868,6 +1901,7 @@ fn read_selection(
         }
     };
     ExpressionResult {
+        operand_two_state,
         two_state: !matches!(value, Value::Error)
             && evaluated.ty.is_integral()
             && evaluated.ty.is_two_state(),

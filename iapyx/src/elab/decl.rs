@@ -1400,6 +1400,9 @@ impl ConstantSite {
         }
     }
 
+    /// A Verilog output variable initializer can read an earlier module
+    /// specparam (IEEE 1364-2005 §3.12 and A.2.1.2), including through a
+    /// signedness conversion (§5.5.2).
     fn allows_specparam_values(self) -> bool {
         matches!(self, Self::OutputInitializer)
     }
@@ -1728,6 +1731,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
         target: Option<&crate::typing::DataType>,
         want_value: bool,
     ) -> Option<eval::TypedExpression> {
+        self.typed_expression_with_state(node, target, want_value)
+            .map(|(read, _)| read)
+    }
+
+    fn typed_expression_with_state(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&crate::typing::DataType>,
+        want_value: bool,
+    ) -> Option<(eval::TypedExpression, bool)> {
         let result = self.typed(|site| {
             super::plan::expression_resolved(
                 self.elaborator.hierarchy,
@@ -1742,10 +1755,13 @@ impl eval::Constants for RangeConstants<'_, '_> {
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
-        Some(eval::TypedExpression {
-            value: result.value,
-            two_state: result.two_state,
-        })
+        Some((
+            eval::TypedExpression {
+                value: result.value,
+                two_state: result.two_state,
+            },
+            result.operand_two_state,
+        ))
     }
 
     fn selection(

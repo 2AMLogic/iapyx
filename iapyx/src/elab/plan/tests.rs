@@ -2384,11 +2384,15 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
 }
 
 #[test]
-fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths() {
+fn casts_are_read_as_the_typing_layer_reads_them() {
     let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));
     // A signing, a real and a string each cast a number their own way. A
     // real reads an integral value by its known bits, and a string literal
-    // as the unsigned constant it stands for.
+    // as the unsigned constant it stands for. An integer type keyword, a
+    // `shortreal'` and a `realtime'` cast a number through their element and
+    // a string literal as the constant it stands for, and `const'` keeps the
+    // operand's own type, as Verilator 5.054 reads each (IEEE 1800 §6.24.1,
+    // §6.24.2): the typing layer reads them for elaboration.
     for (cast, value) in [
         ("signed'(3)", "3"),
         ("unsigned'(-1)", "4294967295"),
@@ -2396,6 +2400,12 @@ fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths()
         ("real'(8'hx1)", "1"),
         ("real'(\"ab\")", "24930"),
         ("string'(65)", "A"),
+        ("int'(\"ab\")", "24930"),
+        ("longint'(\"a\")", "97"),
+        ("int'(\"a\")", "97"),
+        ("shortreal'(3)", "3"),
+        ("realtime'(3)", "3"),
+        ("const'(3)", "3"),
     ] {
         let design = one(cast);
         assert_eq!(decimal(&design, "top", "E"), value, "{cast}");
@@ -2405,24 +2415,13 @@ fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths()
             design.render_diagnostics()
         );
     }
-    // Only a keyword that names an integer type coerces a number through
-    // its element, and it takes a number only: a string stays unread by it.
-    for cast in [
-        "int'(\"ab\")",
-        "shortreal'(3)",
-        "realtime'(3)",
-        "event'(3)",
-        "void'(3)",
-        "chandle'(3)",
-    ] {
-        let design = one(cast);
-        assert_eq!(decimal(&design, "top", "E"), "<error>", "{cast}");
-        assert_eq!(
-            design.render_diagnostics(),
-            "top.sv:1:28: error: not supported yet in a constant expression: this cast\n",
-            "{cast}"
-        );
-    }
+    // A cast to `void` gives no value a parameter can hold (IEEE 1800 §6.24).
+    let design = one("void'(3)");
+    assert_eq!(decimal(&design, "top", "E"), "<error>");
+    assert_eq!(
+        design.render_diagnostics(),
+        "top.sv:1:28: error: `void'(3)` gave no value\n"
+    );
 }
 
 #[test]
@@ -3051,25 +3050,19 @@ fn a_bit_vector_query_is_read_from_a_finished_plan_through_the_typing_evaluator(
 
 #[test]
 fn a_named_cast_width_uses_the_nearest_declaration() {
-    // The name is the typing layer's to read: a variable gives the typing
-    // layer's error, and an event or a genvar outside its loop, which is no
-    // value at all, the error of what it names.
-    for (declaration, expected, error) in [
-        ("integer W;", None, "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
-        ("wire [3:0] W;", None, "`W` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"),
-        (
-            "event W;",
-            None,
-            "`W` does not name a parameter or a loop index variable in this scope",
-        ),
-        (
-            "genvar W;",
-            None,
-            "`W` does not name a parameter or a loop index variable in this scope",
-        ),
-        ("localparam W = 2;", Some(3), ""),
-        ("localparam type W = byte;", Some(-85), ""),
-        ("", Some(11), ""),
+    const VARIABLE: &str = "`W` is a variable: a constant expression may only read parameters, \
+        localparams, specparams, genvars and the members of enums";
+    // Events and genvars outside their loops have no value or type binding
+    // in the typing resolver, just as when they are used as select indices.
+    const UNBOUND: &str = "`W` is not a name this scope knows";
+    for (declaration, expected) in [
+        ("integer W;", Err(VARIABLE)),
+        ("wire [3:0] W;", Err(VARIABLE)),
+        ("event W;", Err(UNBOUND)),
+        ("genvar W;", Err(UNBOUND)),
+        ("localparam W = 2;", Ok(3)),
+        ("localparam type W = byte;", Ok(-85)),
+        ("", Ok(11)),
     ] {
         let source = format!(
             r#"module top;
@@ -3088,9 +3081,9 @@ endmodule"#
             .unwrap();
         let probe = design.probe_lines();
         match expected {
-            Some(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
-            None => assert_eq!(probe.unwrap_err(), error, "{declaration}"),
+            Ok(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
+            Err(message) => assert_eq!(probe.unwrap_err(), message, "{declaration}"),
         }
-        assert_eq!(design.constant(scope, &cast), expected, "{source}");
+        assert_eq!(design.constant(scope, &cast), expected.ok(), "{source}");
     }
 }

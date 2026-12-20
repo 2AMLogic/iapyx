@@ -69,7 +69,7 @@ pub use data_type::{
 };
 pub use diagnostics::Diagnostics;
 pub(crate) use evaluator::{
-    ConstantOperands, Context as EvaluationContext, Evaluated, LookupSite, SELF,
+    ConstantOperands, Context as EvaluationContext, Evaluated, LookupSite, StandaloneOperands, SELF,
 };
 pub use evaluator::{Evaluator, Options};
 pub use iapyx_value::Sign;

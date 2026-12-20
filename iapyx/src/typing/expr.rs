@@ -511,6 +511,12 @@ impl Evaluator<'_> {
     }
 
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        if let Some(value) = self
+            .standalone_operands
+            .and_then(|scope| scope.read_leaf(node, want))
+        {
+            return value;
+        }
         if let Some(operand) = self
             .constant_operands
             .and_then(|operands| operands.typed_expression(node, want))
@@ -872,7 +878,10 @@ impl Evaluator<'_> {
             .is_some_and(|token| token.kind() == SyntaxKind::UNBASED);
         if let Some(operands) = self.constant_operands {
             // A time literal an untaken operand holds is typed, not read.
-            if number.is_time_literal() && !want {
+            if number.is_time_literal()
+                && !want
+                && !(self.standalone_operands.is_some() && self.call_value_for_type)
+            {
                 return Evaluated::new(DataType::realtime(), None);
             }
             let width = ctx.width.filter(|_| unbased);

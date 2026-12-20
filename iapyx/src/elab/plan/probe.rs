@@ -236,12 +236,19 @@ impl Probe<'_> {
         let (elaborated, blocks) = self
             .lowered
             .get_or_init(|| super::super::lower(self.design));
-        // Process calls may be unsupported by lowering after the block
-        // declarations have been resolved.
+        // Lowering resolves block declarations before it reports unsupported
+        // procedural expressions, such as casts, string method calls and
+        // process calls.
         if elaborated.diagnostics.iter().any(|diagnostic| {
             diagnostic.severity == crate::elab::Severity::Error
                 && !(diagnostic.code == crate::elab::Code::Unsupported
-                    && diagnostic.section == Some(crate::elab::Section::TasksFunctions))
+                    && matches!(
+                        diagnostic.section,
+                        Some(
+                            crate::elab::Section::SvExpressions
+                                | crate::elab::Section::TasksFunctions
+                        )
+                    ))
         }) {
             return None;
         }
@@ -489,16 +496,29 @@ impl Constants for ScopeConstants<'_> {
         target: Option<&DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
+        self.typed_expression_with_state(node, target, want_value)
+            .map(|(read, _)| read)
+    }
+
+    fn typed_expression_with_state(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Option<(TypedExpression, bool)> {
         // The plan's reports are dropped here, as its `report_range` drops
         // them: the caller asks only for a value, as a range bound does,
         // which reads no specparam either.
         let read = self.typed(|site| {
             expression_resolved(self.design, self.scope, node, target, want_value, site)
         });
-        Some(TypedExpression {
-            value: read.value,
-            two_state: read.two_state,
-        })
+        Some((
+            TypedExpression {
+                value: read.value,
+                two_state: read.two_state,
+            },
+            read.operand_two_state,
+        ))
     }
 
     fn selection(
@@ -681,16 +701,29 @@ impl Constants for Probe<'_> {
         target: Option<&DataType>,
         want_value: bool,
     ) -> Option<TypedExpression> {
+        self.typed_expression_with_state(node, target, want_value)
+            .map(|(read, _)| read)
+    }
+
+    fn typed_expression_with_state(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        want_value: bool,
+    ) -> Option<(TypedExpression, bool)> {
         let read = self.typed(|site| {
             expression_resolved(self.design, self.scope, node, target, want_value, site)
         });
         for diagnostic in read.diagnostics {
             self.errors.push(diagnostic.message);
         }
-        Some(TypedExpression {
-            value: read.value,
-            two_state: read.two_state,
-        })
+        Some((
+            TypedExpression {
+                value: read.value,
+                two_state: read.two_state,
+            },
+            read.operand_two_state,
+        ))
     }
 
     fn selection(
