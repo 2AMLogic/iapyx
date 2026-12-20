@@ -3557,11 +3557,19 @@ fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
 /// Icarus Verilog 13.0 reads a 32-bit integral. A string literal is the
 /// packed constant of its characters (§5.9), so a literal beside an
 /// integral value stays integral, as both references read it.
+///
+/// An ambiguous condition combines the two arms bit by bit (§11.4.11), a
+/// rule a value of the string type has no bits for, so the standard gives a
+/// result only where both arms read as the same string, after the conversion
+/// an assignment makes, and none where they differ (§6.16). Verilator 5.054
+/// reads the condition as zero and gives the second arm; Icarus Verilog 13.0
+/// refuses a parameter of the type `string`.
 #[test]
 fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
     let scope = scope_of_sv(
         "localparam bit P = 1, N = 0; localparam string S = \"abc\"; localparam [7:0] V = 8'hA5; \
-         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\";",
+         localparam logic X = 1'bx, Z = 1'bz; localparam string SAME = \"abc\", OTHER = \"cd\", \
+         PART = \"ab\";",
     );
     assert_eq!(typed_sv(&scope, "P ? S : 66"), DataType::String);
     assert_eq!(typed_sv(&scope, "P ? V : S"), DataType::String);
@@ -3571,12 +3579,22 @@ fn a_branch_of_the_string_type_makes_a_conditional_a_string() {
     assert_eq!(eval_sv(&scope, "N ? S : V"), Value::Str(vec![0xA5]));
 
     for condition in ["X", "Z"] {
-        for arms in ["S : S", "S : SAME", "S : \"abc\"", "24'h616263 : S"] {
+        for arms in [
+            "S : S",
+            "S : SAME",
+            "S : \"abc\"",
+            "24'h616263 : S",
+            "S : 24'h616263",
+            // A byte that is 0 gives no character, so these agree as strings
+            // though their vectors differ in width.
+            "32'h00616263 : S",
+            "S : 32'h00616263",
+        ] {
             let expression = format!("{condition} ? {arms}");
             assert_eq!(typed_sv(&scope, &expression), DataType::String);
             assert_eq!(eval_sv(&scope, &expression), Value::string("abc"));
         }
-        for arms in ["S : OTHER", "S : 66", "V : S"] {
+        for arms in ["S : OTHER", "S : PART", "S : 66", "66 : S", "V : S"] {
             let expression = format!("{condition} ? {arms}");
             let mut diagnostics = Diagnostics::new();
             assert_eq!(eval_sv_diags(&scope, &expression, &mut diagnostics), None);

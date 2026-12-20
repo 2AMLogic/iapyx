@@ -3688,14 +3688,29 @@ fn a_conditional_gives_one_value_in_a_parameter_and_in_a_constant_function() {
 }
 
 /// When an ambiguous predicate leaves both string arms possible, the
-/// conditional keeps their common value after assignment conversion.
+/// conditional keeps their common value after assignment conversion. IEEE
+/// 1800-2017 §11.4.11 combines the arms of an ambiguous condition bit by
+/// bit, a rule a value of the string type has no bits for, so the standard
+/// gives the common string and no result for two different strings (§6.16):
+/// a parameter and a constant function read alike, and the conditional
+/// stays unsupported where the arms differ.
 #[test]
 fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values() {
     const DECLARATIONS: &str = r#"localparam logic X = 1'bx, Z = 1'bz;
-        localparam string S = "ab", SAME = "ab", OTHER = "cd";
+        localparam string S = "ab", SAME = "ab", OTHER = "cd", PREFIX = "a";
         localparam [7:0] V = 8'hA5;"#;
     for predicate in ["X", "Z"] {
-        for arms in ["S : S", "S : SAME", "S : \"ab\"", "16'h6162 : S"] {
+        for arms in [
+            "S : S",
+            "S : SAME",
+            "S : \"ab\"",
+            "16'h6162 : S",
+            "S : 16'h6162",
+            // A byte that is 0 gives no character, so these agree as strings
+            // though their vectors differ in width.
+            "32'h00006162 : S",
+            "S : 32'h00006162",
+        ] {
             let found = systemverilog(&format!(
                 "module top; {DECLARATIONS}
                    localparam T = {predicate} ? {arms};
@@ -3713,20 +3728,35 @@ fn an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values
             assert_eq!(top_parameter(&found, "U"), Some(Const::int(1, 1, false)));
             assert_eq!(top_parameter(&found, "C"), Some(Const::int(98, 8, true)));
         }
-        for arms in ["S : OTHER", "S : 66", "V : S"] {
+        for arms in [
+            "S : OTHER",
+            "S : PREFIX",
+            "S : 16'h6364",
+            "S : 66",
+            "66 : S",
+            "V : S",
+        ] {
             let found = systemverilog(&format!(
                 "module top; {DECLARATIONS}
-                   localparam string T = {predicate} ? {arms};
-                 endmodule"
+                    localparam string T = {predicate} ? {arms};
+                    function automatic bit f(); return ({predicate} ? {arms}) == S; endfunction
+                    localparam U = f();
+                  endmodule"
             ));
-            let [diagnostic] = found.diagnostics.as_slice() else {
-                panic!("{predicate} ? {arms}: {}", found.render());
-            };
-            assert_eq!(diagnostic.code, Code::Unsupported);
-            assert!(diagnostic
-                .message
-                .contains("branches differ under an ambiguous condition"));
+            assert_eq!(
+                found.diagnostics.len(),
+                2,
+                "{predicate} ? {arms}: {}",
+                found.render()
+            );
+            for diagnostic in &found.diagnostics {
+                assert_eq!(diagnostic.code, Code::Unsupported);
+                assert!(diagnostic
+                    .message
+                    .contains("branches differ under an ambiguous condition"));
+            }
             assert_eq!(top_parameter(&found, "T"), None);
+            assert_eq!(top_parameter(&found, "U"), None);
         }
     }
 }

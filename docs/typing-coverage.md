@@ -77,7 +77,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
-| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition; a branch of the `string` type makes the result a string (§6.16), and a real that is no number takes the branch a nonzero real takes | partial | `an ambiguous condition with unpacked branches` and `a string conditional whose branches differ under an ambiguous condition` in constant evaluation (equal arms keep the converted string; unequal string arms [#543](https://github.com/2AMLogic/iapyx/issues/543)) | `conditional`, `string_branches`, `truth_of` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
+| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition; a branch of the `string` type makes the result a string (§6.16), an ambiguous condition keeps the string two converted arms share, and a real that is no number takes the branch a nonzero real takes | partial | `an ambiguous condition with unpacked branches` and `a string conditional whose branches differ under an ambiguous condition` in constant evaluation (equal arms keep the converted string; IEEE 1800-2017 gives two different strings no result under an ambiguous condition, see *An ambiguous condition with string arms*) | `conditional`, `string_branches`, `truth_of` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
 | 1800-2017 | §11.4.13 | `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for; beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives; what the operators do not take is an error at the operand or at the member (§6.16). Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16). Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case` | done | | `inside`, `inside_type`, `compare_strings`, `operands_of` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`, `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`, `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`, `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`, `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::inside_of_strings_match_verilator`, `tests/typing_differential.rs::inside_of_string_literals_match_verilator`, `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -621,6 +621,67 @@ With an unknown condition, the evaluator keeps equal real branch values
 and returns 0.0 when the values differ. Icarus Verilog 13.0 returns 1.5 for
 `1'bx ? 1.5 : 1.5` and 0.0 for `1'bx ? 1.5 : 2.5`. The regression also
 covers an unknown condition with one integral branch converted to real.
+
+### An ambiguous condition with string arms
+
+A conditional whose condition is `x` or `z` evaluates both arms and
+combines their results bit by bit with the truth table for an ambiguous
+condition (IEEE 1800-2017 §11.4.11; IEEE 1364-2005 §5.1.8, Table 5-23): two
+equal bits give that bit, and bits that differ, or an `x` or a `z` in
+either arm, give `x`. That is a rule over bits, and a value of the string
+type has none to combine: §6.16 gives the string type its length in
+characters, reads a string literal in an expression as an unsigned constant
+(§5.9) but a string variable only through an explicit conversion (§6.24.1),
+and neither §11.4.11 nor §6.16 says how two string values are combined. So
+the standard gives the conditional a result where both arms read as the
+same string, which every reading of the table yields, and none where they
+differ:
+
+- two named strings that differ, as `X ? S : U` of `string S = "ab", U = "cd"`;
+- a string beside a packed integral value whose characters differ after the
+  conversion an assignment to a string makes (§6.16), which gives a
+  character to each byte that is not 0, as `X ? S : 66`, whose other arm
+  reads `B`.
+
+In the second case the integral arm has bits, but the string arm has none
+for them to combine with, and the standard gives no implicit conversion of
+a string variable to an integral value: read as strings, the arms meet the
+same unspecified combination; read as bits, the string arm has no bits to
+read. The result having the string type at all follows Verilator 5.054 and
+the concatenation rule, as
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records for a known condition.
+
+This crate keeps the common string where the converted arms agree, in
+either order and after a byte that is 0 gives no character, and reports a
+construct it does not read yet where the conditional stands for two
+different strings, in a parameter initializer and in a constant function
+alike. A known condition reads the arm it selects, as before.
+
+| Conditional, of `localparam logic X = 1'bx, Z = 1'bz` and `localparam string S = "ab", T = "ab", U = "cd"` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `X ? S : T`, `Z ? S : T`, in a parameter of the type `string` | refuses the parameter: `The expression '(X)?(S):(T)' cannot be implicitly cast to the target type.` | `ab`, `ab` | `ab`, `ab` |
+| `X ? S : U`, `Z ? S : U`, in a parameter of the type `string` | refuses it the same way | `cd` for `X`, the condition reading as 0; the build stops for `Z`: `%Error-UNSUPPORTED: Unsupported: don't know how to deal with tristate logic in the conditional expression` | the unsupported diagnostic, and a parameter with no value |
+| `X ? S : 16'h6162`, `X ? 16'h6162 : S`, `X ? S : 32'h00006162`, and the same three with `Z`, in a parameter of the type `string` | refuses each | `ab` for each | `ab` for each: the byte that is 0 gives no character |
+| `X ? S : 16'h6364`, `X ? S : 66`, `X ? 66 : S`, and the same three with `Z`, in a parameter of the type `string` | refuses each | `cd`, `B`, `ab` for `X`; the build stops for `Z` as above | the unsupported diagnostic for each, for `X` and `Z` alike |
+| `return X ? S : U;` in a function returning `string` | `a` and then the character 0x60, called from an initial block: the characters merged as the vector below | `cd`, for `Z` too, called from an initial block | the unsupported diagnostic where a constant function is called from a parameter initializer, for `Z` too |
+
+Neither reference reads the string type in four states, so neither is an
+oracle for the differing arms: Verilator 5.054 is two-state, reading an `x`
+condition as 0 and stopping on a `z` condition, and Icarus Verilog 13.0
+reads the characters as a bit vector. In a parameter with no written type
+Icarus Verilog 13.0 makes the conditional as wide as its wider arm and
+merges it bit by bit: `X ? S : U` is `16'h6X6X`, `X ? S : 66` is
+`32'h0000XXX2` and `X ? S : "a"` is `16'hXX6X`, the same with `Z`, and `%s`
+prints the unknown bits as 0. Those readings give no four-state result for
+a string, and the standard gives none, so the diagnostic stays.
+
+The regressions are
+`tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`
+and
+`tests/elaboration.rs::an_ambiguous_string_conditional_keeps_equal_values_and_reports_unequal_values`.
+Measured on 2026-12-20 with `iverilog -g2012` and `vvp -n`, and with
+`verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style --top-module top`.
 
 ### An index outside the range of a constant array
 

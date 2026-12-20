@@ -1022,7 +1022,10 @@ impl Evaluator<'_> {
             let value = match truth {
                 Some(true) => left,
                 Some(false) => right,
-                // Compare the converted strings when both arms can contribute.
+                // An ambiguous condition combines its arms bit by bit (IEEE
+                // 1800-2017 §11.4.11), which gives a string only where the
+                // converted arms agree: two different strings have no result
+                // the standard gives (§6.16).
                 None if left == right => left,
                 None if left.is_none() || right.is_none() => None,
                 None => {
