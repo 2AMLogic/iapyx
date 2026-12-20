@@ -17275,3 +17275,40 @@ fn a_long_binary_chain_in_the_value_of_an_override_resolves_on_a_small_stack() {
         );
     });
 }
+
+// The first name of a declaration outside the class is read where the
+// declaration is (IEEE 1800 §8.24, §26.3): an import or a declaration that
+// follows it does not hide the package it names.
+#[test]
+fn the_package_of_a_declaration_outside_its_class_is_read_where_it_is_written() {
+    for trailing in ["import other::*;\n", "import other::pk;\n", "int pk;\n"] {
+        clean(&resolve(&format!(
+            "package other; int pk; endpackage\n\
+             package pk;\n\
+             class G; extern function int f(); endclass\n\
+             function int pk::G::f(); return 1; endfunction\n\
+             {trailing}\
+             endpackage\n"
+        )));
+    }
+}
+
+// A declaration before the classes of its name is reported naming the first
+// class it precedes, not the last (IEEE 1800 §8.24).
+#[test]
+fn a_declaration_before_a_nested_path_names_the_first_class_it_precedes() {
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  function int C::Middle::D::f(); return 1; endfunction\n",
+            "  class Middle; class D; extern function int f(); endclass endclass\n",
+            "endclass\n",
+        ),
+        2,
+        "C::Middle::D::f",
+        &["`C::Middle::D::f` is declared before the class `Middle`: \
+             a declaration outside the class shall follow the class declaration \
+             (C::Middle::D::f)"
+            .to_owned()],
+    );
+}

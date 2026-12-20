@@ -1778,9 +1778,27 @@ impl Builder {
             // The first name is read where the declaration is (§8.24). It
             // names the class, or the package the class is named in,
             // `pk::G::m` (A.1.4, A.2.2.2).
-            let found = lookup(&self.tables(), scope, &first.text, None)
-                .ok()
-                .map(|(symbol, _)| symbol);
+            let used = Use::at(file, &path);
+            // Explicit imports are not resolved yet, and one that follows the
+            // declaration does not hide the name from it (§26.3): the search
+            // goes on outside the scope of the import.
+            let mut from = scope;
+            let found = loop {
+                match lookup(&self.tables(), from, &first.text, Some(used)) {
+                    // A class declared after the declaration is reported there.
+                    Ok((symbol, _)) | Err(Miss::DeclaredLater(symbol)) => {
+                        let declared = &self.symbols[symbol];
+                        let later_import = matches!(declared.kind, SymbolKind::Imported { .. })
+                            && used < Use::at(declared.file, &declared.node);
+                        match (later_import, self.scopes[declared.scope].parent) {
+                            (true, Some(parent)) => from = parent,
+                            (true, None) => break None,
+                            _ => break Some(symbol),
+                        }
+                    }
+                    Err(_) => break None,
+                }
+            };
             let package = match found.map(|symbol| &self.symbols[symbol].kind) {
                 Some(SymbolKind::Element(element)) => {
                     (self.elements[*element].kind == ElementKind::Package).then_some(*element)
@@ -1846,6 +1864,7 @@ impl Builder {
             let mut element = outer_element;
             let mut owner = None;
             let mut class_symbol = Some(declared);
+            let mut chain = vec![outer_element];
             let mut missing = None;
             for class in nested {
                 let found = self.tables().class_member(element, &class.text);
@@ -1853,6 +1872,7 @@ impl Builder {
                     Some(nested) => {
                         owner = Some(element);
                         element = nested;
+                        chain.push(nested);
                         class_symbol = found;
                     }
                     None => {
@@ -1885,11 +1905,11 @@ impl Builder {
             let class_file = self.elements[element].file;
             let class_end = self.elements[element].node.text_range().end;
             if (class_file, class_end) > (file, start) {
-                let before = if follows(outer_element) {
-                    element
-                } else {
-                    outer_element
-                };
+                let before = chain
+                    .iter()
+                    .copied()
+                    .find(|&class| !follows(class))
+                    .unwrap_or(element);
                 self.error(
                     file,
                     at,
