@@ -9324,7 +9324,9 @@ fn empty_non_ansi_header_slots_preserve_the_elaborated_wiring() {
             let expected = [("", None), ("p", Some(p)), ("", None), ("q", q), ("", None)];
             assert_eq!(child.connections.len(), expected.len());
             for (connection, (formal, actual)) in child.connections.iter().zip(expected) {
-                assert_eq!(ports[connection.port.unwrap() as usize].name, formal);
+                let port = &ports[connection.port.unwrap() as usize];
+                assert_eq!(port.name, formal);
+                assert!(port.objects().eq((!formal.is_empty()).then_some(formal)));
                 assert_eq!(
                     connection.expr.map(|id| refers(&found, id)).as_deref(),
                     actual
@@ -10594,21 +10596,24 @@ fn port_aliases_reject_a_comma_between_the_parentheses() {
 }
 
 #[test]
-fn a_port_bound_to_a_concatenation_an_empty_pair_of_parentheses_or_an_expression_is_reported() {
-    // The verdicts are Icarus Verilog 13.0's on 2026-12-19: it reads the
-    // concatenation, and refuses an empty pair of parentheses.
+fn a_port_bound_to_an_empty_pair_of_parentheses_or_an_expression_is_reported() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-19: it refuses an
+    // empty pair of parentheses and an expression in the parentheses, each
+    // with a syntax error. A concatenation in the parentheses is read
+    // (`a_concatenation_in_a_port_of_the_header_binds_its_references`).
     let found = plain(concat!(
-        "module leaf(.CX({p, q}), .E(), .X(p + q), .IN(i));\n",
+        "module leaf(.E(), .X(p + q), .COND({p,q} ? p : q), .IN(i));\n",
         "  input p, q, i;\n",
         "endmodule\n",
     ));
     assert!(!found.design.is_complete(), "{}", found.render());
     assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Ports; 3]);
+    assert_eq!(selects(&found, "leaf"), [None, None, None, None]);
     let reported = problems(&found, Severity::Error);
     for message in [
-        "a concatenated port expression",
         "the port `.E` with an empty pair of parentheses",
         "the port `.X` bound to an expression",
+        "the port `.COND` bound to an expression",
     ] {
         assert!(has(&reported, message), "{message} in {reported:#?}");
     }
@@ -11262,6 +11267,822 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
         ["top.v:1:33: the port `bus` has no input, output or inout declaration".to_owned()],
         "{errors:#?}"
     );
+}
+
+#[test]
+fn a_concatenation_in_a_port_of_the_header_binds_its_references() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-20. It reads a
+    // concatenation of references as one port: without a name where the
+    // list writes it, `{b[1], c}`, connected by position alone, and by the
+    // name of the port where it stands in the parentheses, `.CX({d, e})`.
+    // Verilator 5.050 refuses each form with `Unsupported: complex ports`.
+    let found = plain(concat!(
+        "module leaf({b[1], c}, .CX({d, e}), .OUT({y, z}), .IO({io1, io2}), k);\n",
+        "  input [1:0] b, c, d, e;\n",
+        "  output reg [1:0] y;\n",
+        "  output wire z;\n",
+        "  inout wire io1;\n",
+        "  inout wire [1:0] io2;\n",
+        "  input k;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [3:0] x;\n",
+        "  reg [1:0] w;\n",
+        "  wire [2:0] out, o;\n",
+        "  wire [2:0] IO;\n",
+        "  reg [1:0] CX;\n",
+        "  reg k;\n",
+        "  leaf u(x, w, out, IO, k);\n",
+        "  leaf named(.CX(w), .OUT(o), .IO(), .k(k));\n",
+        "  leaf star(.OUT(o), .k(k), .*);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let design = &found.design;
+    let leaf = design.def(design.instance(instance(&found, "top.u")).def);
+    let ports =
+        |leaf: &iapyx::design::Def| -> Vec<(String, String, Vec<String>, Option<Direction>)> {
+            leaf.ports
+                .iter()
+                .map(|port| {
+                    (
+                        port.name.clone(),
+                        port.object_name().to_owned(),
+                        port.members.clone(),
+                        port.direction,
+                    )
+                })
+                .collect()
+        };
+    // A concatenation port names no one object: `object_name` is empty and
+    // `members` names its references in order. A port of the list has no
+    // name at all.
+    assert_eq!(
+        ports(leaf),
+        [
+            (
+                "".to_owned(),
+                "".to_owned(),
+                ["b", "c"].map(str::to_owned).to_vec(),
+                Some(Direction::Input)
+            ),
+            (
+                "CX".to_owned(),
+                "".to_owned(),
+                ["d", "e"].map(str::to_owned).to_vec(),
+                Some(Direction::Input)
+            ),
+            (
+                "OUT".to_owned(),
+                "".to_owned(),
+                ["y", "z"].map(str::to_owned).to_vec(),
+                Some(Direction::Output)
+            ),
+            (
+                "IO".to_owned(),
+                "".to_owned(),
+                ["io1", "io2"].map(str::to_owned).to_vec(),
+                Some(Direction::Inout)
+            ),
+            (
+                "k".to_owned(),
+                "k".to_owned(),
+                Vec::new(),
+                Some(Direction::Input)
+            ),
+        ]
+    );
+    for (port, expected) in leaf.ports.iter().zip([
+        &["b", "c"][..],
+        &["d", "e"],
+        &["y", "z"],
+        &["io1", "io2"],
+        &["k"],
+    ]) {
+        assert_eq!(port.objects().collect::<Vec<_>>(), expected);
+    }
+    // Each reference is declared once, with the type and the direction of
+    // its declarations.
+    assert_eq!(
+        names(&found, "top.u"),
+        ["b", "c", "d", "e", "y", "z", "io1", "io2", "k"]
+    );
+    for (name, kind, ty, direction) in [
+        (
+            "b",
+            ObjKind::Net(NetType::Wire),
+            "logic [1:0]",
+            Direction::Input,
+        ),
+        (
+            "c",
+            ObjKind::Net(NetType::Wire),
+            "logic [1:0]",
+            Direction::Input,
+        ),
+        (
+            "d",
+            ObjKind::Net(NetType::Wire),
+            "logic [1:0]",
+            Direction::Input,
+        ),
+        (
+            "e",
+            ObjKind::Net(NetType::Wire),
+            "logic [1:0]",
+            Direction::Input,
+        ),
+        ("y", ObjKind::Var, "logic [1:0]", Direction::Output),
+        ("z", ObjKind::Net(NetType::Wire), "logic", Direction::Output),
+        (
+            "io1",
+            ObjKind::Net(NetType::Wire),
+            "logic",
+            Direction::Inout,
+        ),
+        (
+            "io2",
+            ObjKind::Net(NetType::Wire),
+            "logic [1:0]",
+            Direction::Inout,
+        ),
+        ("k", ObjKind::Net(NetType::Wire), "logic", Direction::Input),
+    ] {
+        let object = design.object(object(&found, &format!("top.u.{name}")));
+        assert_eq!(
+            (&object.kind, object.port),
+            (&kind, Some(direction)),
+            "top.u.{name}"
+        );
+        assert_eq!(design.r#type(object.ty).to_string(), ty, "top.u.{name}");
+    }
+    // The concatenation each port binds, as an lvalue in the scope of the
+    // instance, each reference whole or the part its select gives.
+    let bound = [
+        Some("{b[1], c}".to_owned()),
+        Some("{d, e}".to_owned()),
+        Some("{y, z}".to_owned()),
+        Some("{io1, io2}".to_owned()),
+        None,
+    ];
+    for path in ["top.u", "top.named", "top.star"] {
+        assert_eq!(selects(&found, path), bound, "{path}");
+    }
+    let ExprKind::Concat(parts) = &design
+        .expr(design.port_select(instance(&found, "top.u"), 1).unwrap())
+        .kind
+    else {
+        panic!("`top.u` port 1 binds no concatenation");
+    };
+    let refs = parts
+        .iter()
+        .map(|part| match &design.expr(*part).kind {
+            ExprKind::Ref(object) => format!("{object:?}"),
+            kind => panic!("{kind:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        refs,
+        [object(&found, "top.u.d"), object(&found, "top.u.e")].map(|object| format!("{object:?}"))
+    );
+    let ExprKind::Select { base, .. } = &design
+        .expr(
+            match &design
+                .expr(design.port_select(instance(&found, "top.u"), 0).unwrap())
+                .kind
+            {
+                ExprKind::Concat(parts) => parts[0],
+                kind => panic!("{kind:?}"),
+            },
+        )
+        .kind
+    else {
+        panic!("the first reference of `top.u` port 0 is no select");
+    };
+    assert_eq!(
+        design.expr(*base).kind,
+        ExprKind::Ref(object(&found, "top.u.b"))
+    );
+    // An instance connects a port of the list by position alone and a port
+    // named in the header by that name; `.*` finds the port of the name of
+    // the object the parent declares, and nothing for a port with no name.
+    assert_eq!(
+        connections(&found, "top.u"),
+        [
+            Some("x".to_owned()),
+            Some("w".to_owned()),
+            Some("out".to_owned()),
+            Some("IO".to_owned()),
+            Some("k".to_owned()),
+        ]
+    );
+    assert_eq!(
+        connections(&found, "top.named"),
+        [
+            None,
+            Some("w".to_owned()),
+            Some("o".to_owned()),
+            None,
+            Some("k".to_owned()),
+        ]
+    );
+    assert_eq!(
+        connections(&found, "top.star"),
+        [
+            None,
+            Some("CX".to_owned()),
+            Some("o".to_owned()),
+            Some("IO".to_owned()),
+            Some("k".to_owned()),
+        ]
+    );
+    // The name of a concatenation port names no object; its references do.
+    for external in ["top.u.CX", "top.u.OUT", "top.u.IO"] {
+        assert!(design.find(external).is_none(), "{external}");
+    }
+    for member in ["top.u.b", "top.u.e", "top.u.z", "top.u.io2"] {
+        assert!(
+            matches!(design.find(member), Some(Found::Object(_))),
+            "{member}"
+        );
+    }
+    // A named connection to a port of the list is refused.
+    let found = plain(concat!(
+        "module leaf({b[1], c}, .CX({d, e}));\n",
+        "  input [1:0] b, c, d, e;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [1:0] b, d;\n",
+        "  leaf u(.b(b), .CX(d));\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:6:10: the module `leaf` has no port `b`".to_owned()],
+        "{errors:#?}"
+    );
+    // Two concatenation ports may bind one reference, and a reference may
+    // be a port of its own beside them.
+    let shared = plain(concat!(
+        "module leaf({p, q}, {p, r}, p);\n",
+        "  input p, q, r;\n",
+        "endmodule\n",
+        "module top; reg a, b, c; leaf u(a, b, c); endmodule\n",
+    ));
+    assert!(shared.diagnostics.is_empty(), "{}", shared.render());
+    assert_eq!(names(&shared, "top.u"), ["p", "q", "r"]);
+    assert_eq!(
+        selects(&shared, "top.u"),
+        [Some("{p, q}".to_owned()), Some("{p, r}".to_owned()), None]
+    );
+    // The top-level instance binds its concatenation ports too.
+    let root = plain(concat!(
+        "module top({a, b}, .CX({c[1]}));\n",
+        "  input a, b;\n",
+        "  input [1:0] c;\n",
+        "endmodule\n"
+    ));
+    assert!(root.diagnostics.is_empty(), "{}", root.render());
+    assert_eq!(
+        selects(&root, "top"),
+        [Some("{a, b}".to_owned()), Some("{c[1]}".to_owned())]
+    );
+}
+
+#[test]
+fn a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
+    // Icarus Verilog 13.0 reads a select of a reference with the parameters
+    // of each instance, as it reads a select of a port (2026-12-20).
+    let found = plain(concat!(
+        "module leaf #(parameter I = 1)({a[I], b}, .CX({c, d[I+1]}));\n",
+        "  input [3:0] a, d;\n",
+        "  input b, c;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [3:0] x, y;\n",
+        "  reg p, q;\n",
+        "  leaf #(2) u(x, y);\n",
+        "  leaf v(x, y);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (path, bound) in [
+        ("top.u", ["{a[2], b}", "{c, d[3]}"]),
+        ("top.v", ["{a[1], b}", "{c, d[2]}"]),
+    ] {
+        assert_eq!(
+            selects(&found, path),
+            bound.map(|s| Some(s.to_owned())),
+            "{path}"
+        );
+    }
+    // A select a parameter of one instance puts beyond the range is
+    // reported in that instance alone, and the port there binds nothing.
+    let found = plain(concat!(
+        "module leaf #(parameter I = 1)(.CX({a[I], b}));\n",
+        "  input [1:0] a;\n",
+        "  input b;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  reg [1:0] x, y;\n",
+        "  leaf u(x);\n",
+        "  leaf #(7) v(y);\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:1:39: index 7 of the port reference `a` is out of range: 1 to 0".to_owned()],
+        "{errors:#?}"
+    );
+    assert_eq!(selects(&found, "top.u"), [Some("{a[1], b}".to_owned())]);
+    assert_eq!(selects(&found, "top.v"), [None]);
+}
+
+#[test]
+fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_of_its_references() {
+    // Icarus Verilog 13.0 refuses a reference nothing declares a direction,
+    // `Port c (1) of module leaf has no direction declaration.`, and a
+    // member that is not a port reference as a syntax error (2026-12-20).
+    // It reads a concatenation whose references differ in direction, each
+    // with its own; elaboration reports that port as not elaborated yet,
+    // and no reading of the standard was checked against it.
+    let undirected = |called: &str, name: &str| {
+        format!("the port reference `{name}` of the concatenation port `{called}` has no input, output or inout declaration")
+    };
+    for (module, message) in [
+        (
+            "module leaf(.CX({b, c})); input b; endmodule",
+            undirected("CX", "c"),
+        ),
+        (
+            "module leaf(.CX({b, c})); input b; wire c; endmodule",
+            undirected("CX", "c"),
+        ),
+        (
+            "module leaf({b, c[1]}); input [1:0] b; endmodule",
+            undirected("{b, c}", "c"),
+        ),
+        (
+            "module leaf(.CX({b, c})); input [3:0] b; wire b; input c; endmodule",
+            "the port `b` has a range in its input declaration and none in its net or variable declaration"
+                .to_owned(),
+        ),
+        (
+            "module leaf(.CX({b, c})); input b; reg b; input c; endmodule",
+            "the input port `b` is also declared as a variable".to_owned(),
+        ),
+        (
+            "module leaf({b, c}); input b; output b; input c; endmodule",
+            "`b` is declared twice as a port".to_owned(),
+        ),
+        (
+            "module leaf(.CX({b, c})); input b, c; endmodule module top; wire w; leaf u(.b(w)); endmodule",
+            "the module `leaf` has no port `b`".to_owned(),
+        ),
+        (
+            "module leaf(.CX({b, c})); input b, c; initial $display(\"%b\", CX); endmodule",
+            "nothing declares `CX`".to_owned(),
+        ),
+        (
+            "module leaf(.CX({b[5], c})); input [1:0] b; input c; endmodule",
+            "index 5 of the port reference `b` is out of range: 1 to 0".to_owned(),
+        ),
+        (
+            "module leaf({b, m[1]}); input b; input [1:0] m [0:1]; endmodule",
+            "the port of the header selects an element of the array `m`: a port reference selects a bit or a part of a vector".to_owned(),
+        ),
+        // A member that is not a port reference is an error where it
+        // stands, and the port keeps its slot.
+        (
+            "module leaf(.CX({b, 1'b0})); input b; endmodule",
+            "a port reference must be a simple name with an optional bit or part select".to_owned(),
+        ),
+        (
+            "module leaf(.CX({b, {c, d}})); input b, c, d; endmodule",
+            "a port reference must be a simple name with an optional bit or part select".to_owned(),
+        ),
+        (
+            "module leaf({u.b, c}); input c; endmodule",
+            "a port reference must be a simple name with an optional bit or part select".to_owned(),
+        ),
+    ] {
+        let found = plain(&format!("{module} module top; reg r; leaf u(r); endmodule\n"));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.ends_with(&format!(": {message}"))),
+            "{module}: wanted {message:?} in {errors:#?}"
+        );
+        assert!(found.has_errors(), "{module}");
+        assert_eq!(
+            found
+                .design
+                .def(found.design.instance(instance(&found, "top.u")).def)
+                .ports
+                .len(),
+            1,
+            "{module}"
+        );
+    }
+    // The errors stand where the references are written, each once for
+    // every instance of the definition, and the port binds nothing.
+    let found = plain(concat!(
+        "module leaf(.CX({b, 1'b0}), {c, d[9]});\n",
+        "  input b, c;\n",
+        "  input [1:0] d;\n",
+        "endmodule\n",
+        "module top; reg r, s; leaf u(r, s), v(r, s); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        [
+            "top.v:1:21: a port reference must be a simple name with an optional bit or part select".to_owned(),
+            "top.v:1:35: index 9 of the port reference `d` is out of range: 1 to 0".to_owned(),
+        ],
+        "{errors:#?}"
+    );
+    assert_eq!(selects(&found, "top.u"), [None, None]);
+    // A concatenation a reference of which is reported binds nothing.
+    let found = plain(concat!(
+        "module leaf(.CX({b, c}), .WHOLE(a));\n",
+        "  input a;\n",
+        "  input b;\n",
+        "  wire c;\n",
+        "endmodule\n",
+        "module top; reg r, s; leaf u(r, s); endmodule\n",
+    ));
+    assert_eq!(selects(&found, "top.u"), [None, None]);
+    assert_eq!(
+        connections(&found, "top.u"),
+        [Some("r".to_owned()), Some("s".to_owned())]
+    );
+    // A reference declared with a direction but not a port of the list is
+    // reported for what it declares, not for the concatenation.
+    let found = plain("module leaf(.CX({b, c})); input b, c, e; endmodule");
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(&errors, "`e` is not in the port list of the module"),
+        "{errors:#?}"
+    );
+    assert_eq!(errors.len(), 1, "{errors:#?}");
+    // A concatenation whose references differ in direction is reported
+    // once with its definition, as a port not elaborated yet, and binds
+    // nothing: not as an error of the design.
+    for module in [
+        "module leaf(.CX({b, c})); input b; output c; endmodule",
+        "module leaf({b, c}); output reg [1:0] b; input [1:0] c; endmodule",
+    ] {
+        let found = plain(&format!(
+            "{module} module top; wire [1:0] r, s; leaf u(r), v(s); endmodule\n"
+        ));
+        assert!(!found.design.is_complete(), "{module}: {}", found.render());
+        assert_eq!(
+            found.unsupported().collect::<Vec<_>>(),
+            [Section::Ports],
+            "{module}"
+        );
+        let called = if module.contains(".CX") {
+            "CX"
+        } else {
+            "{b, c}"
+        };
+        let unread = problems(&found, Severity::Error);
+        assert_eq!(unread.len(), 1, "{module}: {unread:#?}");
+        assert!(
+            has(
+                &unread,
+                &format!("the concatenation port `{called}` whose references are declared with different directions")
+            ),
+            "{module}: {unread:#?}"
+        );
+        let leaf = found
+            .design
+            .def(found.design.instance(instance(&found, "top.u")).def);
+        assert_eq!(leaf.ports.len(), 1, "{module}");
+        assert!(leaf.ports[0].direction.is_none(), "{module}");
+        assert_eq!(selects(&found, "top.u"), [None], "{module}");
+        assert_eq!(
+            connections(&found, "top.u"),
+            [Some("r".to_owned())],
+            "{module}"
+        );
+    }
+}
+
+#[test]
+fn a_concatenation_port_requires_references_and_cannot_itself_be_selected() {
+    for (header, body, at, message) in [
+        (
+            ".C({a,b}[0])",
+            "input a,b;",
+            "[0]",
+            "a select on a concatenation",
+        ),
+        (".C({})", "", "{}", "at least one port reference"),
+        ("{}", "", "{}", "at least one port reference"),
+    ] {
+        let source = format!("module leaf({header}); {body} endmodule");
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Port);
+        assert!(error.message.contains(message), "{}", found.render());
+        let loc = error.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], at);
+        assert_eq!(selects(&found, "leaf"), [None]);
+    }
+}
+
+#[test]
+fn an_unbound_concatenation_port_keeps_its_declared_objects_in_every_instance() {
+    for (header, body, message, objects) in [
+        (
+            ".C({a,b})",
+            "input a;",
+            "has no input, output or inout declaration",
+            vec![("a", Direction::Input)],
+        ),
+        (
+            ".C({a,1'b0,b})",
+            "input a,b;",
+            "a port reference must be a simple name",
+            vec![("a", Direction::Input), ("b", Direction::Input)],
+        ),
+        (
+            ".C({a,b})",
+            "input a; output b; assign b=a;",
+            "declared with different directions",
+            vec![("a", Direction::Input), ("b", Direction::Output)],
+        ),
+        (
+            ".C({a,b})",
+            "input a; input a; input b;",
+            "`a` is declared twice as a port",
+            vec![("a", Direction::Input), ("b", Direction::Input)],
+        ),
+    ] {
+        let source = format!("module leaf({header}); {body} endmodule module top; wire w; leaf u(w), v(w); endmodule");
+        let found = plain(&source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert!(
+            diagnostic.message.contains(message),
+            "{source}: {}",
+            found.render()
+        );
+        for path in ["top.u", "top.v"] {
+            assert_eq!(selects(&found, path), [None], "{source}: {path}");
+            assert_eq!(
+                names(&found, path),
+                objects.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+            );
+            for (name, direction) in &objects {
+                let member = object(&found, &format!("{path}.{name}"));
+                assert_eq!(
+                    found.design.object(member).port,
+                    Some(*direction),
+                    "{source}: {path}.{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_binds_nothing_after_a_conflicting_or_shadowed_member() {
+    for (body, message) in [
+        (
+            "module leaf(.C({a,b})); input a,b; wire [1:0] a; wire a; endmodule",
+            "declared twice",
+        ),
+        (
+            "module leaf #(parameter a=0)(.C({a,b})); input a,b; endmodule",
+            "declared twice",
+        ),
+        (
+            "module leaf(.C({a,b})); input wire a; tri a; input b; endmodule",
+            "declared as a `wire` net and as a `tri` net",
+        ),
+        (
+            "module leaf(.C({a,b})); input a; reg a; input b; endmodule",
+            "also declared as a variable",
+        ),
+        (
+            "module leaf(.C({a,b})); output wire a; reg a; output b; endmodule",
+            "also declared as a variable",
+        ),
+    ] {
+        let source = format!("{body} module top; wire [1:0] w; leaf u(w), v(w); endmodule");
+        let found = plain(&source);
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(message)),
+            "{source}: {}",
+            found.render()
+        );
+        for path in ["top.u", "top.v"] {
+            assert_eq!(selects(&found, path), [None], "{source}: {path}");
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_accepts_split_declarations_but_rejects_an_explicit_kind_twice() {
+    for header in [".C({a,b})", "{a,b}"] {
+        for (direction, kind) in [("input", "wire"), ("output", "reg")] {
+            let source = |body: &str| {
+                format!("module leaf({header}); {body} {direction} b; endmodule module top; wire [1:0] w; leaf u(w), v(w); endmodule")
+            };
+            let split = plain(&source(&format!("{direction} a; {kind} a;")));
+            assert!(split.diagnostics.is_empty(), "{}", split.render());
+            for path in ["top.u", "top.v"] {
+                assert_eq!(selects(&split, path), [Some("{a, b}".to_owned())]);
+            }
+
+            for body in [
+                format!("{direction} {kind} a; {kind} a;"),
+                format!("{kind} a; {direction} {kind} a;"),
+            ] {
+                let source = source(&body);
+                let found = plain(&source);
+                let [error] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(error.code, Code::Duplicate, "{source}");
+                assert_eq!(
+                    error.loc.unwrap().start as usize,
+                    source.rfind("a;").unwrap()
+                );
+                for path in ["top.u", "top.v"] {
+                    assert_eq!(selects(&found, path), [None], "{source}");
+                    assert!(found
+                        .design
+                        .object(object(&found, &format!("{path}.a")))
+                        .port
+                        .is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_rejects_a_data_typed_direction_with_a_net_declaration() {
+    for header in [".C({a,b})", "{a,b}"] {
+        for direction in ["input", "inout"] {
+            let source = |body: &str| {
+                format!("module leaf({header}); {body} {direction} b; endmodule module top; wire [32:0] w; leaf u(w), v(w); endmodule")
+            };
+            let control = systemverilog(&source(&format!("{direction} int a;")));
+            assert!(control.diagnostics.is_empty(), "{}", control.render());
+            for path in ["top.u", "top.v"] {
+                assert_eq!(selects(&control, path), [Some("{a, b}".to_owned())]);
+                let member = control
+                    .design
+                    .object(object(&control, &format!("{path}.a")));
+                assert_eq!(control.design.r#type(member.ty).width(), Some(32));
+            }
+
+            for kind in [
+                NetType::Wire,
+                NetType::Tri,
+                NetType::Tri0,
+                NetType::Tri1,
+                NetType::Wand,
+                NetType::Wor,
+            ] {
+                for body in [
+                    format!("{direction} a; {kind} a;"),
+                    format!("{kind} a; {direction} a;"),
+                ] {
+                    let split = systemverilog(&source(&body));
+                    assert!(split.diagnostics.is_empty(), "{body}: {}", split.render());
+                    for path in ["top.u", "top.v"] {
+                        assert_eq!(selects(&split, path), [Some("{a, b}".to_owned())]);
+                        let member = split.design.object(object(&split, &format!("{path}.a")));
+                        assert_eq!(member.kind, ObjKind::Net(kind));
+                        assert_eq!(split.design.r#type(member.ty).width(), Some(1));
+                    }
+                }
+
+                for (body, first_kind, first_width) in [
+                    (format!("{direction} int a; {kind} a;"), NetType::Wire, 32),
+                    (format!("{kind} a; {direction} int a;"), kind, 1),
+                ] {
+                    let source = source(&body);
+                    let found = systemverilog(&source);
+                    let [error] = found.diagnostics.as_slice() else {
+                        panic!("{source}: {}", found.render());
+                    };
+                    assert_eq!(error.code, Code::Duplicate, "{source}");
+                    assert_eq!(
+                        error.loc.unwrap().start as usize,
+                        source.rfind("a;").unwrap(),
+                        "{source}"
+                    );
+                    for path in ["top.u", "top.v"] {
+                        assert_eq!(selects(&found, path), [None], "{source}");
+                        let member = found.design.object(object(&found, &format!("{path}.a")));
+                        assert_eq!(member.kind, ObjKind::Net(first_kind));
+                        assert_eq!(found.design.r#type(member.ty).width(), Some(first_width));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_checks_member_declarations_per_instance() {
+    for header in [".C({a,b})", "{a,b}"] {
+        let source = format!(
+            "module leaf #(parameter W=2)({header}); input [W-1:0] a; wire [1:0] a; input b; endmodule
+             module top; wire [2:0] w; leaf u(w); leaf #(4) v(w), v2(w); endmodule"
+        );
+        let found = plain(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{source}: {}", found.render());
+        };
+        assert!(
+            error
+                .message
+                .contains("declared as `logic [3:0]` and as `logic [1:0]`"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(selects(&found, "top.u"), [Some("{a, b}".to_owned())]);
+        for path in ["top.v", "top.v2"] {
+            assert_eq!(selects(&found, path), [None]);
+            assert_eq!(
+                found
+                    .design
+                    .object(object(&found, &format!("{path}.a")))
+                    .port,
+                Some(Direction::Input)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_concatenation_port_reports_every_bad_select_once() {
+    let source = "module leaf(.C({a[5],b[6]})); input [1:0] a,b; endmodule module top; wire [3:0] w; leaf u(w); endmodule";
+    let found = plain(source);
+    let bad = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == Code::Port)
+        .count();
+    assert_eq!(bad, 2, "{}", found.render());
+    assert_eq!(selects(&found, "top.u"), [None]);
+}
+
+#[test]
+fn a_concatenation_in_a_ref_port_of_the_header_is_reported() {
+    // As a select in a ref formal is: reported as unsupported, with the
+    // connection left unbound (`header_port_selects_on_ref_formals_leave_the_actual_unbound`).
+    let found = systemverilog(
+        "module leaf({p, q}, .WHOLE(r));\n\
+         ref logic [1:0] p, q, r;\n\
+         endmodule\n\
+         module top; logic [1:0] a, b; leaf u(a, b); endmodule",
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::Ports],
+        "{}",
+        found.render()
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(connections(&found, "top.u"), [None, Some("b".into())]);
+    assert_eq!(selects(&found, "top.u"), [None, None]);
+    assert_eq!(
+        found.design.variable_storage(object(&found, "top.u.r")),
+        Some(object(&found, "top.b"))
+    );
+    // A reference of the concatenation nothing declares a direction is
+    // reported as one of any concatenation port is, and the port then
+    // binds nothing, with no further report.
+    let found = systemverilog(
+        "module leaf({p, q});\nref logic [1:0] p;\nendmodule\nmodule top; logic [1:0] a; leaf u(a); endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.sv:1:17: the port reference `q` of the concatenation port `{p, q}` has no input, output or inout declaration".to_owned()],
+        "{errors:#?}"
+    );
+    assert_eq!(connections(&found, "top.u"), [Some("a".to_owned())]);
 }
 
 /// A header of port declarations takes, where a port stands, a name that
