@@ -461,6 +461,41 @@ fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
 }
 
 #[test]
+fn non_ansi_header_ports_read_the_same_in_both_dialects() {
+    let source = "module m(a, \\escaped , 5, .named(x), {c, d});\nendmodule\n";
+    let port_list = |parsed: &iapyx_syntax::Parse| parsed.syntax().descendant(PORT_LIST).unwrap();
+    let parsed = [parse(source), iapyx_syntax::parse_systemverilog(source)];
+    for parsed in &parsed {
+        let list = port_list(parsed);
+        let ports: Vec<_> = ast::PortList::cast(list.clone())
+            .unwrap()
+            .ports()
+            .map(|port| (port.kind(), port.text().to_string()))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                (PORT, "a".to_string()),
+                (PORT, "\\escaped".to_string()),
+                (PORT, ".named(x)".to_string()),
+                (PORT, "{c, d}".to_string()),
+            ],
+            "{}",
+            parsed.render("t.v")
+        );
+        assert_eq!(list.child_node(ERROR).unwrap().text(), "5");
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("expected one diagnostic:\n{}", parsed.render("t.v"));
+        };
+        assert_eq!(diagnostic.message, "expected a port, found `5`");
+        assert_eq!(diagnostic.range.start.as_usize(), source.find("5").unwrap());
+        assert_eq!(parsed.syntax().text_at(diagnostic.range), "5");
+        assert_eq!(parsed.syntax().text(), source);
+    }
+    assert_eq!(dump(&port_list(&parsed[0])), dump(&port_list(&parsed[1])));
+}
+
+#[test]
 fn verilog_2005_port_initializers_follow_the_declaration() {
     for header in ["inout", "input", "output", "output wire"] {
         let source = format!("module m(output reg x = 0, {header} a, b = 1, {header} c = 2, output reg y = 3); endmodule");

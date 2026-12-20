@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-20
 
+- **PR #589**: fix: return the empty string for unequal string arms under x or z
+- **Issue #543** (closed): typing: settle unequal string arms under an ambiguous conditional predicate
+- **PR #572**: feat: read the entries of an associative array in constant functions
 - **PR #538**: refactor(elab): read the conditional expression through the typing evaluator
 - **PR #584**: fix(typing): reject a function input as the width of a size cast
 - **PR #578**: feat(elab): bind a select in a non-ANSI header port to the selected bits
