@@ -1605,18 +1605,19 @@ in an untaken call as where a value is read. The text of the standard was
 not at hand in this session: the rule is that of the name spaces of the
 standards, and where each gives it was not confirmed. What the references
 do was measured on 2026-12-21 with Icarus Verilog 13.0 (`iverilog -g2012`)
-and Verilator 5.050 (`verilator --lint-only -Wno-fatal`), which is not the
-pinned build:
+and the pinned Verilator 5.054 (`verilator --lint-only -Wno-fatal`, through
+`tools/oracle/verilator`):
 
-| Program | Icarus Verilog 13.0 | Verilator 5.050 | This crate |
+| Program | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
 | `int a; int a;`, `wire c; wire c;`, `parameter T = 1; localparam T = 2;`, `localparam A = 1; parameter A = 2;` | `'a' has already been declared in this scope.`, with `It was declared here as a variable.` or `as a parameter.` | `Duplicate declaration of signal: 'a'` | `` `a` is declared twice in this scope `` at the second `a`; `T` stays 1 and `A` stays 1 |
 | `enum { A, B } e1; enum { A, B } e2;`, `int A; enum { A, B } e;` | `'A' has already been declared in this scope.`, `It was declared here as an enum type or value.` | `Duplicate declaration of enum value: A` | the same, at `A` of the second enum, and at `B` |
 | `function automatic int f(); return 1; endfunction int f;` | `'f' has already been declared in this scope.` | `Unsupported in C: Variable has same name as function: 'f'` | reported at the second `f` |
-| `typedef int T; wire T = 1;` | `syntax error` | `Unsupported in C: Variable has same name as TYPEDEF: 'T'` | reported at the `T` of the net |
+| `typedef int T; wire T = 1;` | `syntax error` | `Unsupported in C: Variable has same name as TYPEDEF 'T': 'T'`, and `Data type used where a non-data type is expected: 'T'` | reported at the `T` of the net |
 | `wire \a ; int a;` | `'a' has already been declared in this scope.`, `It was declared here as a net.` | `Duplicate declaration of signal: 'a'` | reported as `` `a` is declared twice in this scope `` (§2.7.1) |
 | `input a; wire a;` | read | read | no report: a port is no item of a flat scope |
-| in `f`: `int x; int x;`, an argument `input int x` and `int x;`, `input int x` twice, `localparam P = 1; int P = 2;`, `typedef int t; int t = 4;` | `'x' has already been declared in this scope.`, `It was declared here as a variable.` or `as a parameter.` | `Duplicate declaration of signal: 'x'` | reported at the second declaration, at the first read of `f` |
+| in `f`: `int x; int x;`, an argument `input int x` and `int x;`, `input int x` twice, `localparam P = 1; int P = 2;` | `'x' has already been declared in this scope.`, `It was declared here as a variable.` or `as a parameter.` | `Duplicate declaration of signal: 'x'` | reported at the second declaration, at the first read of `f` |
+| in `f`: `typedef int t; int t = 4;` | `syntax error`, `Syntax error in variable list.` | `Unsupported in C: TYPEDEF 't' has the same name as variable: 't'`, and `Data type used where a non-data type is expected: 't'` | reported at the second declaration, at the first read of `f` |
 | `function automatic int f(input n); integer n;`, a port of the header | `'n' has already been declared in this scope.` | `Duplicate declaration of signal: 'n'` | reported at the `n` of `integer n` |
 | `function automatic int f(); input [7:0] n; int n;`, a port the body declares with a type | `Vectored port ''n'' [7:0] has a scalar net declaration` | `Non-ANSI I/O declaration of signal conflicts with type declaration: 'n'` | reported at the `n` of `int n` |
 | `function integer fact; input n; integer n;`, a port the body declares without a type | `fact(5)` is 120 | the same | the same: the port takes its type from the declaration (IEEE 1364-2005 §10.3.1) |
