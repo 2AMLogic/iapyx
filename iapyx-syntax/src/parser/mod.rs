@@ -3083,6 +3083,21 @@ impl<'s> Parser<'s> {
     }
 
     fn stmt_content(&mut self, label: Option<&'s str>) {
+        // A qualifier introduces only an if or case statement (§12.4.2, §12.5.3).
+        while self.kind().is_uniqueness_qualifier() {
+            match self.nth(1) {
+                KW_if => return self.if_stmt(),
+                kind if kind.is_case_keyword() => return self.case_stmt(),
+                _ => {
+                    // Leave the misplaced token in STMT, outside the recovered statement's node.
+                    self.bump();
+                    self.error(format!(
+                        "expected `if`, `case`, `casez` or `casex` after a qualifier, found {}",
+                        self.found()
+                    ));
+                }
+            }
+        }
         if self.is_sv() && self.sv_statement() {
             return;
         }
@@ -3095,14 +3110,6 @@ impl<'s> Parser<'s> {
             KW_begin => self.seq_block(label),
             KW_fork => self.par_block(label),
             KW_if => self.if_stmt(),
-            kind if kind.is_uniqueness_qualifier() => {
-                // `unique if`, `priority case` and the like (§12.4.2).
-                if matches!(self.nth(1), KW_case | KW_casez | KW_casex) {
-                    self.case_stmt();
-                } else {
-                    self.if_stmt();
-                }
-            }
             kind if kind.is_case_keyword() => self.case_stmt(),
             KW_for => self.for_stmt(),
             KW_while => {

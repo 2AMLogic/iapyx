@@ -6773,6 +6773,39 @@ fn an_if_qualifier_in_an_else_if_chain_is_rejected_at_the_keyword() {
 }
 
 #[test]
+fn a_qualifier_before_any_other_statement_is_rejected_at_the_next_token() {
+    for (qualifier, statement, unexpected) in [
+        ("priority", "while (a) n = 1;", "while"),
+        ("unique0", "repeat (a) n = 1;", "repeat"),
+        ("unique", "n = 1;", "n"),
+    ] {
+        let text = format!(
+            "module top;\n  bit a;\n  int n;\n  initial {qualifier}\n    {statement}\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        assert!(found.has_errors(), "{text}");
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{text}\n{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Syntax);
+        let loc = diagnostic.loc.expect("a location on the unexpected token");
+        assert_eq!(found.design.sources().text(loc), Some(unexpected));
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            "top.sv:5:5"
+        );
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "expected `if`, `case`, `casez` or `casex` after a qualifier, found `{unexpected}`"
+            )
+        );
+        let (_, body) = procedural(&found, "top", 0);
+        assert_eq!(found.design.stmt_text(body), statement);
+    }
+}
+
+#[test]
 fn an_else_branch_can_hold_a_block_with_a_qualified_if_or_a_qualified_case() {
     let found = systemverilog(concat!(
         "module top;\n",
