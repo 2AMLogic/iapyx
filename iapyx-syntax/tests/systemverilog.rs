@@ -1518,6 +1518,8 @@ fn an_event_control_item_carries_its_edge_and_its_iff_condition() {
         "  always @(a or b iff c) x = y;\n",
         "  always @(edge clk iff en == 1, negedge rst or d) x = y;\n",
         "  always @(a) x = y;\n",
+        "  always @clk x = y;\n",
+        "  always @(edge clk) x = y;\n",
         "endmodule\n",
     ));
     let events: Vec<String> = ast::SourceFile::cast(parsed.syntax())
@@ -1550,6 +1552,8 @@ fn an_event_control_item_carries_its_edge_and_its_iff_condition() {
             "a | b iff c",
             "edge clk iff en == 1 | negedge rst | d",
             "a",
+            "clk",
+            "edge clk",
         ]
     );
     let refused = [
@@ -1593,6 +1597,32 @@ fn an_event_control_item_carries_its_edge_and_its_iff_condition() {
         "endmodule\n",
     ));
     assert!(identifier.is_ok(), "{}", identifier.render("test.v"));
+}
+
+#[test]
+fn an_edge_keyword_in_an_event_control_requires_parentheses() {
+    for (statement, keyword) in [
+        ("always @edge clk q = 1;", "edge"),
+        ("always @posedge clk q = 1;", "posedge"),
+        ("always @negedge clk q = 1;", "negedge"),
+        ("initial q <= @edge clk 1;", "edge"),
+        ("initial q <= repeat (2) @edge clk 1;", "edge"),
+        ("always @a or edge clk q = 1;", "edge"),
+    ] {
+        let source = format!("module top; logic clk, a, q; {statement} endmodule");
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "{statement}: expected one diagnostic\n{}",
+                parsed.render("top.sv")
+            );
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            keyword,
+            "{statement}"
+        );
+    }
 }
 
 #[test]

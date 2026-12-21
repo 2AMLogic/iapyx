@@ -26,9 +26,9 @@ The entry format and the release steps are in
   as not elaborated yet: an item of the control holds its edge, `edge`
   being a posedge or a negedge, and the condition after `iff`, which
   qualifies that item alone. Read as Verilog-2005, both are syntax
-  errors, and so are an `iff` after an unparenthesized `@` and the
-  `edge [01]` of a timing check in an event control, which the parser
-  read before.
+  errors. An event control requires parentheses around an edge keyword
+  or an `iff` qualifier, and rejects the `edge [01]` descriptor of a
+  timing check.
 
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as

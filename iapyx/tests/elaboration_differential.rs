@@ -5357,14 +5357,12 @@ fn iff_qualifies_the_item_it_follows_as_verilator_reads_it() {
 }
 
 /// `edge` in an event control and the `iff` qualifier are of IEEE 1800
-/// (§9.4.2; A.6.5), and two forms are of no event control: an `iff` after
-/// an unparenthesized `@`, which names one event, and the `edge [01]` of
-/// a timing check. Each is a syntax error here. Icarus Verilog 13.0 and
-/// Verilator 5.054 refuse `iff` read as 1364-2005, and both misplaced
-/// forms read as IEEE 1800. Read as 1364-2005, `edge` is where the
-/// references disagree: Icarus Verilog 13.0 refuses it, `Edge event
-/// requires SystemVerilog.`, and Verilator 5.054 reads it, which
-/// `elaboration-coverage.md` records.
+/// (§9.4.2, A.6.5). An edge keyword or `iff` in an unparenthesized
+/// event control and the `edge [01]` of a timing check are syntax errors
+/// here. Icarus Verilog 13.0 and Verilator 5.054 refuse the misplaced
+/// forms read as IEEE 1800 and refuse `iff` read as 1364-2005.
+/// In 1364-2005 mode Icarus Verilog refuses `@(edge clk)` and
+/// Verilator accepts it, as recorded in `elaboration-coverage.md`.
 #[test]
 fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them(
 ) {
@@ -5409,6 +5407,14 @@ fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_t
             "top.sv:3:15: error: expected a statement, found `iff`",
             "syntax error",
             "syntax error, unexpected iff",
+        ),
+        (
+            Language::SystemVerilog,
+            "module top;\n  logic clk, q;\n  always @edge clk q = 1;\nendmodule\n",
+            "`@edge clk`",
+            "top.sv:3:11: error: an edge keyword in an event control requires parentheses",
+            "syntax error",
+            "syntax error, unexpected edge",
         ),
         (
             Language::SystemVerilog,
