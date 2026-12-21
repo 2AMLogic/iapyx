@@ -199,9 +199,20 @@ pub enum StmtKind {
         name: String,
         target: Option<StmtId>,
     },
-    /// `-> event;`
+    /// `disable fork;` (IEEE 1800 clause 9): ends every descendant
+    /// process of the process that runs it, and no other process.
+    DisableFork,
+    /// `wait fork;` (IEEE 1800 clause 9): blocks the process that runs it
+    /// until every descendant process of it has ended.
+    WaitFork,
+    /// `-> event;`, or `->> event;` with the delay or event control it
+    /// may carry before the event (IEEE 1800 §15.5.1). A nonblocking
+    /// trigger makes the event in the nonblocking assign region of the
+    /// time step, and the process goes on without waiting for it.
     Trigger {
         event: ExprId,
+        nonblocking: bool,
+        control: Option<TimingControl>,
     },
     /// `assign`, `deassign`, `force` or `release` in a process.
     ProceduralAssign {
@@ -239,6 +250,8 @@ impl Stmt {
         match &self.kind {
             StmtKind::Null
             | StmtKind::Trigger { .. }
+            | StmtKind::DisableFork
+            | StmtKind::WaitFork
             | StmtKind::ProceduralAssign { .. }
             | StmtKind::Assign { .. }
             | StmtKind::Call { .. }
@@ -287,6 +300,8 @@ impl Stmt {
             | StmtKind::Parallel { .. }
             | StmtKind::Forever { .. }
             | StmtKind::Disable { .. }
+            | StmtKind::DisableFork
+            | StmtKind::WaitFork
             | StmtKind::Unsupported => Vec::new(),
             StmtKind::If { cond, .. } => vec![*cond],
             StmtKind::Case { selector, arms, .. } => {
@@ -302,7 +317,19 @@ impl Stmt {
             StmtKind::Delay { delay, .. } => delay.values.to_vec(),
             StmtKind::Event { control, .. } => control.exprs().collect(),
             StmtKind::Wait { cond, .. } => vec![*cond],
-            StmtKind::Trigger { event } => vec![*event],
+            StmtKind::Trigger {
+                event,
+                control: Some(control),
+                ..
+            } => {
+                let mut exprs = vec![*event];
+                match control {
+                    TimingControl::Delay(delay) => exprs.extend_from_slice(&delay.values),
+                    TimingControl::Event(event) => exprs.extend(event.exprs()),
+                }
+                exprs
+            }
+            StmtKind::Trigger { event, .. } => vec![*event],
             StmtKind::ProceduralAssign { lhs, rhs, .. } => {
                 let mut exprs = vec![*lhs];
                 exprs.extend(*rhs);
