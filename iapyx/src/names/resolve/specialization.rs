@@ -757,6 +757,15 @@ impl Builder {
     ) -> Option<String> {
         let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
         bindings.extend_from_slice(enclosing);
+        // The class the specialization gives shall not be abstract either
+        // (§8.21, §8.26.5).
+        if let Some(class) = self
+            .named_types
+            .get(&target.declared)
+            .and_then(|reference| self.abstract_class_denoted(reference, &bindings))
+        {
+            return Some(self.constructed_abstract(class, "new", &new.text, false));
+        }
         let (class, qualifier, given) = self.hidden_constructor_of(target.declared, &bindings)?;
         let scope = self.elements[class].scope;
         let read_in = self.enclosing_classes(new.scope, new.file, &new.allocated);
