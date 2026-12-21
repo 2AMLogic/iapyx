@@ -32,8 +32,8 @@ use iapyx::typing::{
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
-    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS,
-    POP_OPERANDS,
+    ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS,
+    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -1000,7 +1000,7 @@ fn expected(
     let _ = &mut diagnostics;
     let bits = |value: &Value| match value {
         Value::Int(bits, _) => Some(bits.to_string()),
-        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => {
+        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
             None
         }
     };
@@ -7117,6 +7117,63 @@ fn assignment_patterns_for_associative_arrays_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that give an associative array its entries by a pattern, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// The `default` entry of an assignment pattern for an associative array,
+/// in a constant function (IEEE 1800-2017 §10.9, §7.8): its value is what a
+/// read of a key without an entry takes, alone, after the entries and
+/// before them, for `int`, `byte`, `real`, string, struct and queue
+/// elements and the wildcard `*`, over a member of a struct and an element
+/// of an array; `num`, `exists`, `first` and `foreach` see the entries
+/// alone; `++`, a compound assignment and a write to a member, to bits and
+/// through a method start from it; `delete` leaves it, a copy and an
+/// `input` argument take it, a pattern without one ends it, and `==`
+/// compares the entries alone. No function asks how many entries its array
+/// holds after it read a key without one, since Verilator 5.050 gives the
+/// key an entry there, and no entry is an array of a fixed size, which it
+/// does not compile; `tests/typing_sv.rs` checks those against the standard.
+/// Verilator 5.050 reads the same function bodies at run time; Icarus
+/// Verilog 13.0 does not parse a keyed pattern and reads no associative
+/// array, and neither reference reads a constant of the type. All
+/// self-determined results in this fixture have the return type `int`.
+#[test]
+fn defaults_of_associative_array_patterns_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "compare the defaults of assignment patterns for associative arrays",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_DEFAULTS,
+    };
+    let calls: Vec<&str> = ASSOCIATIVE_DEFAULT_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "assoc-defaults");
+    let output = run_verilator(&dir, "assoc_defaults", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that read the default of an associative array, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

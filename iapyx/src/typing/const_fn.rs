@@ -2463,7 +2463,7 @@ impl Frame {
                         }),
                     Slot::Key(variable, ..) => {
                         frame.value(variable.text()).and_then(|key| match value {
-                            Value::Assoc(entries) => Value::entry(entries, &key),
+                            Value::Assoc(entries, _) => Value::entry(entries, &key),
                             _ => None,
                         })
                     }
@@ -2511,7 +2511,7 @@ impl Frame {
         let name = variable.text();
         let ty = ty.clone();
         let Some(keys) = self.foreach_selected(evaluator, loops, level, |value| match value {
-            Value::Assoc(entries) => Some(sorted_keys(entries)),
+            Value::Assoc(entries, _) => Some(sorted_keys(entries)),
             _ => None,
         })?
         else {
@@ -3360,7 +3360,7 @@ impl Frame {
         // receiver. Read its current value through the saved selections.
         let current = receiver_path.map(|path| path.read(evaluator));
         let receiver = current.as_ref().unwrap_or(receiver);
-        let Some(Value::Assoc(entries)) = receiver.value.as_ref() else {
+        let Some(Value::Assoc(entries, _)) = receiver.value.as_ref() else {
             return Err(());
         };
         let keys = sorted_keys(entries);
@@ -3582,26 +3582,31 @@ impl Frame {
             return Ok(pop_default());
         };
         let size = size.get_or_insert_with(|| AggregateSize::of(declared, current));
-        size.grow_by(0)
-            .map_err(|message| evaluator.diags.error(range, message))?;
         for part in &path.parts {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
                 (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
-                (Part::Key(Some(key), ty), Value::Assoc(entries)) => Some(
-                    Self::ensure_entry(entries, key, ty, Some(size))
-                        .map_err(|message| evaluator.diags.error(range, message))?,
-                ),
+                (Part::Key(Some(key), ty), Value::Assoc(entries, default)) => {
+                    Some(match Value::entry_position(entries, key) {
+                        Some(position) => &mut entries[position].1,
+                        None => {
+                            Self::insert_default_entry(entries, default.as_deref(), key, ty, size)
+                                .map_err(|message| evaluator.diags.error(range, message))?
+                        }
+                    })
+                }
                 _ => None,
             };
             let Some(next) = next else {
+                checked_total(size.bits, "the constant")
+                    .map_err(|message| evaluator.diags.error(range, message))?;
                 return Ok(pop_default());
             };
             current = next;
         }
         let (popped, added) = match current {
-            Value::Assoc(entries) => {
+            Value::Assoc(entries, _) => {
                 let key = args.first().and_then(Option::as_ref);
                 (None, -Self::delete_entries(entries, key, &element))
             }
@@ -3650,21 +3655,26 @@ impl Frame {
         removed as i128
     }
 
-    /// A write through a key creates and charges its default element once (§7.8).
-    fn ensure_entry<'a>(
+    /// A write through a key creates and charges its default element once
+    /// (§7.8): the value the `default` of an assignment pattern gave the
+    /// array, where one did, as a read of the key takes it (§10.9), and the
+    /// default value of the element type otherwise.
+    /// Check the total width after the write: it can shrink the copied default.
+    fn insert_default_entry<'a>(
         entries: &'a mut Vec<(Value, Value)>,
+        default: Option<&Value>,
         key: &Value,
         ty: &DataType,
-        size: Option<&mut AggregateSize>,
+        size: &mut AggregateSize,
     ) -> Result<&'a mut Value, String> {
-        if let Some(position) = Value::entry_position(entries, key) {
-            return Ok(&mut entries[position].1);
-        }
-        let initial = Value::initial(ty)
+        // A new entry can only add to its enclosing array, even if the
+        // operation about to run removes most of the entry's initial value.
+        checked_total(size.bits, "the constant")?;
+        let initial = default
+            .cloned()
+            .or_else(|| Value::initial(ty))
             .ok_or_else(|| "the array element has no default constant value".to_owned())?;
-        if let Some(size) = size {
-            size.grow_by(Value::entry_bits(key, &initial, ty) as i128)?;
-        }
+        size.bits += Value::entry_bits(key, &initial, ty);
         entries.push((key.clone(), initial));
         Ok(&mut entries.last_mut().expect("just added").1)
     }
@@ -3678,8 +3688,8 @@ impl Frame {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last(),
-                (Part::Key(key, _), Value::Assoc(entries)) => {
-                    key.as_ref().and_then(|key| Value::entry(entries, key))
+                (Part::Key(key, _), Value::Assoc(entries, default)) => {
+                    Value::entry_or_default(entries, default, key.as_ref())
                 }
                 (Part::Append(..) | Part::Missing(_), _) => None,
                 (Part::Member(index), Value::Struct(members)) => members.get(*index),
@@ -3887,10 +3897,10 @@ impl Frame {
                         return;
                     };
                     let element = array.element_type();
-                    let Some(Value::Assoc(entries)) = reached else {
+                    let Some(Value::Assoc(entries, default)) = reached else {
                         return;
                     };
-                    reached = key.as_ref().and_then(|key| Value::entry(entries, key));
+                    reached = Value::entry_or_default(entries, default, key.as_ref());
                     ty = element;
                 }
                 Part::Member(index) => {
@@ -3959,10 +3969,12 @@ impl Frame {
                     }
                 },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
-                // A key no write has given an element reads the default
-                // value of the element type (IEEE 1800-2017 §7.8).
-                (Part::Key(key, ty), Value::Assoc(entries)) => {
-                    match key.as_ref().and_then(|key| Value::entry(entries, key)) {
+                // A key no write has given an element reads the value the
+                // `default` of an assignment pattern gave the array, and
+                // without one the default value of the element type (IEEE
+                // 1800-2017 §7.8, §10.9).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
+                    match Value::entry_or_default(entries, default, key.as_ref()) {
                         Some(value) => value,
                         None => {
                             initial = Value::initial(ty).ok_or_else(|| {
@@ -4097,7 +4109,7 @@ impl Frame {
             && (ty.value_bits().is_none()
                 || matches!(
                     value,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_)
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..)
                 ))
         {
             *size = Some(AggregateSize::of(ty, current));
@@ -4105,9 +4117,24 @@ impl Frame {
         // The type of the part reached, to charge a value at its own width.
         let mut reached_ty = ty.clone();
         let mut parts = path.parts.iter();
-        while let Some(part) = parts.next() {
+        loop {
+            let Some(part) = parts.next() else {
+                if path.bits.is_empty() {
+                    if let Some(size) = size {
+                        size.bits -= current.unaccounted_bits_of(&reached_ty, size.declared);
+                        size.bits += value.unaccounted_bits_of(&reached_ty, size.declared);
+                    }
+                    *current = value;
+                } else {
+                    let Value::Int(base, _) = current else {
+                        return Err(());
+                    };
+                    Selection::store(&path.bits, base, value.bits().ok_or(())?);
+                }
+                break;
+            };
             let inner_ty = match part {
-                Part::Missing(_) => return Ok(Flow::Next),
+                Part::Missing(_) => break,
                 Part::Append(_, ty) | Part::Key(_, ty) => Some(ty.clone()),
                 Part::Element(_) | Part::Last { .. } | Part::Slice(_) => {
                     reached_ty.array().map(|array| array.element_type())
@@ -4121,21 +4148,15 @@ impl Frame {
             reached_ty = inner_ty.unwrap_or(DataType::Error);
             current = match (part, current) {
                 (Part::Append(_, ty), Value::Array(elements)) => {
-                    let mut push = |element: Value| -> Result<(), ()> {
+                    let mut push = |element: Value| {
                         if let Some(size) = size {
-                            let grown = size
-                                .bits
-                                .saturating_add(element.unaccounted_bits_of(ty, size.declared));
-                            checked_total(grown, "the constant")
-                                .map_err(|message| evaluator.diags.error(range, message))?;
-                            size.bits = grown;
+                            size.bits += element.unaccounted_bits_of(ty, size.declared);
                         }
                         elements.push(element);
-                        Ok(())
                     };
                     if parts.as_slice().is_empty() && path.bits.is_empty() {
-                        push(value)?;
-                        return Ok(Flow::Next);
+                        push(value);
+                        break;
                     }
                     let Some(initial) = Value::initial(ty) else {
                         return fail(
@@ -4144,7 +4165,7 @@ impl Frame {
                             "the queue element has no default constant value",
                         );
                     };
-                    push(initial)?;
+                    push(initial);
                     elements.last_mut().expect("just appended")
                 }
                 (Part::Element(position), Value::Array(elements)) => {
@@ -4154,26 +4175,38 @@ impl Frame {
                 // and the write gives none a value (IEEE 1800-2017 §7.10.1).
                 (Part::Last { .. }, Value::Array(elements)) => match elements.last_mut() {
                     Some(last) => last,
-                    None => return Ok(Flow::Next),
+                    None => break,
                 },
                 (Part::Member(index), Value::Struct(members)) => {
                     members.get_mut(*index).ok_or(())?
                 }
-                // A write gives the key an entry if it has none, its
-                // element the default value of the element type, charged
-                // for the key and for it (IEEE 1800-2017 §7.8).
-                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                // A whole-entry write supplies its own initial value. A
+                // partial write starts from what a read would see (§7.8.7).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
                     let Some(key) = key else {
-                        return Ok(Flow::Next);
+                        break;
                     };
-                    Self::ensure_entry(entries, key, ty, size.as_mut())
-                        .map_err(|message| evaluator.diags.error(range, message))?
+                    let size = size
+                        .as_mut()
+                        .expect("associative arrays have variable width");
+                    match Value::entry_position(entries, key) {
+                        Some(position) => &mut entries[position].1,
+                        None if parts.as_slice().is_empty() && path.bits.is_empty() => {
+                            size.bits += Value::entry_bits(key, &value, ty);
+                            entries.push((key.clone(), value));
+                            break;
+                        }
+                        None => {
+                            Self::insert_default_entry(entries, default.as_deref(), key, ty, size)
+                                .map_err(|message| evaluator.diags.error(range, message))?
+                        }
+                    }
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {
                     let (mut byte, _) = string_byte(bytes, *index);
                     Selection::store(&path.bits, &mut byte, value.bits().ok_or(())?);
                     putc(bytes, *index, byte.to_u64().ok_or(())? as u8);
-                    return Ok(Flow::Next);
+                    break;
                 }
                 (Part::Slice(slice), Value::Array(elements)) => {
                     Self::write_slice(
@@ -4184,23 +4217,14 @@ impl Frame {
                         &reached_ty,
                         size.as_mut(),
                     )?;
-                    return Ok(Flow::Next);
+                    break;
                 }
                 _ => return Err(()),
             };
         }
-        if path.bits.is_empty() {
-            if let Some(size) = size {
-                if let Err(message) = size.replace(&reached_ty, current, &value) {
-                    return fail(evaluator, range, message);
-                }
-            }
-            *current = value;
-        } else {
-            let Value::Int(base, _) = current else {
-                return Err(());
-            };
-            Selection::store(&path.bits, base, value.bits().ok_or(())?);
+        if let Some(size) = size {
+            checked_total(size.bits, "the constant")
+                .map_err(|message| evaluator.diags.error(range, message))?;
         }
         Ok(Flow::Next)
     }
@@ -4293,14 +4317,6 @@ impl AggregateSize {
         }
         checked_total(bits as u128, "the constant")?;
         self.bits = bits as u128;
-        Ok(())
-    }
-
-    fn replace(&mut self, ty: &DataType, old: &Value, new: &Value) -> Result<(), String> {
-        let retained = self.bits - old.unaccounted_bits_of(ty, self.declared);
-        let bits = retained + new.unaccounted_bits_of(ty, self.declared);
-        checked_total(bits, "the constant")?;
-        self.bits = bits;
         Ok(())
     }
 }

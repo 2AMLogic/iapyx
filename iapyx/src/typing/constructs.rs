@@ -886,9 +886,10 @@ impl Evaluator<'_> {
                         Ok(true) => {
                             self.assoc_pattern(pattern, target, array, &element, &items, want)
                         }
-                        Ok(false) if items.is_empty() => {
-                            Evaluated::new(target.clone(), want.then(|| Value::Assoc(Vec::new())))
-                        }
+                        Ok(false) if items.is_empty() => Evaluated::new(
+                            target.clone(),
+                            want.then(|| Value::Assoc(Vec::new(), None)),
+                        ),
                         Ok(false) => self.error(
                             node.text_range(),
                             "an assignment pattern for an associative array gives each entry its \
@@ -1127,12 +1128,15 @@ impl Evaluator<'_> {
     /// by key gives one. A key that is not known, and one an entry before
     /// it gave its value, are errors at the key, as in a pattern for a
     /// fixed-size array, and a value that cannot take the element type is
-    /// an error at the value. A `default` entry and a data type as a key
-    /// name the elements no entry names, and the array holds none a write
-    /// did not give one: what the first gives a key no entry names is not
-    /// read, and both are reported as unsupported where they are written.
-    /// Each entry is charged to the width of the constant as a write by
-    /// key charges it.
+    /// an error at the value. A `default: value` entry gives no key an
+    /// entry: its value, read in the element type, is what a read of a
+    /// key without an entry takes from then on, in place of the default
+    /// value of the element type, and a second one is an error where it
+    /// is written. A data type as a key names the elements no entry names
+    /// too, and is reported as unsupported where it is written. Each
+    /// entry is charged to the width of the constant as a write by key
+    /// charges it, and the value of a `default` as an element without a
+    /// key.
     fn assoc_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1144,15 +1148,50 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = pattern.syntax();
         let mut entries = Vec::new();
+        let mut default = None;
         let mut bits: u128 = 0;
         for item in items {
             let key = match key_of(item) {
                 Key::Expression(key) => key,
                 Key::Default => {
-                    return self.unsupported(
-                        item.syntax().text_range(),
-                        "a `default` entry of an assignment pattern for an associative array",
-                    );
+                    if default.is_some() {
+                        return self.error(
+                            item.syntax().text_range(),
+                            "the assignment pattern has a `default` entry already",
+                        );
+                    }
+                    let fallback = match self.pattern_fallback(item, element.has_pattern_subparts())
+                    {
+                        Ok(fallback) => fallback,
+                        Err(reported) => return reported,
+                    };
+                    let mut keys = Keys {
+                        typed: &[],
+                        default: fallback,
+                        bits,
+                        declared: false,
+                        cache: &mut EntryCache::default(),
+                    };
+                    match self.filled_from_keys(
+                        node,
+                        element,
+                        &mut keys,
+                        accepts_array_default,
+                        want,
+                    ) {
+                        Ok(Filled::Given(value)) => default = Some(value),
+                        Ok(Filled::Missing) => {
+                            return self.error(
+                                item.syntax().text_range(),
+                                format!(
+                                    "the default gives no value to an element of type `{element}`"
+                                ),
+                            );
+                        }
+                        Err(reported) => return reported,
+                    }
+                    bits = keys.bits;
+                    continue;
                 }
                 _ => {
                     return self.unsupported(
@@ -1218,6 +1257,7 @@ impl Evaluator<'_> {
                     .into_iter()
                     .filter_map(|(key, value)| value.map(|value| (key, value)))
                     .collect(),
+                default.flatten().map(Box::new),
             )
         });
         Evaluated::new(target.clone(), value)
@@ -1469,6 +1509,29 @@ impl Evaluator<'_> {
         Ok(())
     }
 
+    /// Determine whether a default expression initializes an aggregate as a
+    /// whole or must be matched against its parts (§10.9.1, §10.9.2).
+    fn pattern_fallback<'i>(
+        &mut self,
+        item: &'i ast::PatternItem,
+        has_subparts: bool,
+    ) -> Result<Fallback<'i>, Evaluated> {
+        let Some(value) = item.value() else {
+            return Err(self.error(
+                item.syntax().text_range(),
+                "an element of an assignment pattern has no value",
+            ));
+        };
+        if !has_subparts || is_pattern(&value) {
+            return Ok(Fallback::Whole(item));
+        }
+        let ty = self.pattern_expr(&value, SELF, false).ty;
+        if ty == DataType::Error {
+            return Err(Self::poison());
+        }
+        Ok(Fallback::Typed(item, ty))
+    }
+
     /// Gives each slot no entry names, whose type has pattern subparts and
     /// which the `default` does not take as a whole, a value from the type
     /// keys and the `default` of the pattern, applied part by part (IEEE
@@ -1496,23 +1559,8 @@ impl Evaluator<'_> {
             return Ok((missing, false));
         }
         let default = match keyed.default {
+            Some(item) => self.pattern_fallback(item, reaches)?,
             None => Fallback::None,
-            Some(item) => match item.value() {
-                Some(value) if is_pattern(&value) => Fallback::Pattern(item),
-                Some(expr) => {
-                    let ty = self.pattern_expr(&expr, SELF, false).ty;
-                    if ty == DataType::Error {
-                        return Err(Self::poison());
-                    }
-                    Fallback::Typed(item, ty)
-                }
-                None => {
-                    return Err(self.error(
-                        item.syntax().text_range(),
-                        "an element of an assignment pattern has no value",
-                    ));
-                }
-            },
         };
         let mut keys = Keys {
             typed: &keyed.typed,
@@ -1585,7 +1633,7 @@ impl Evaluator<'_> {
             return self.fill_parts(node, ty, keys, want);
         }
         match keys.default {
-            Fallback::Pattern(item) | Fallback::Typed(item, _) => {
+            Fallback::Whole(item) | Fallback::Typed(item, _) => {
                 Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
             }
             Fallback::None => Ok(Filled::Missing),
@@ -2285,9 +2333,9 @@ enum Filled {
 enum Fallback<'a> {
     /// The pattern writes no `default`.
     None,
-    /// A `default` whose value is a pattern of its own: it has the type of
-    /// each slot it fills and gives it a value as a whole.
-    Pattern(&'a ast::PatternItem),
+    /// Read the value in the destination type. The slot has no subparts,
+    /// or the value is a nested assignment pattern.
+    Whole(&'a ast::PatternItem),
     /// A `default` whose value is an expression, and the type of that
     /// expression.
     Typed(&'a ast::PatternItem, DataType),
@@ -2318,7 +2366,7 @@ impl Keys<'_, '_> {
     ) -> bool {
         match &self.default {
             Fallback::None => false,
-            Fallback::Pattern(_) => true,
+            Fallback::Whole(_) => true,
             Fallback::Typed(_, at) => {
                 ty.matches_type(at)
                     || (accepts_default(ty, at)
@@ -2479,7 +2527,7 @@ fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
                 flatten_elements(element, into);
             }
         }
-        Value::Assoc(entries) => {
+        Value::Assoc(entries, _) => {
             for (_, element) in entries {
                 flatten_elements(element, into);
             }
