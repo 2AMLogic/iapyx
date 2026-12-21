@@ -16193,7 +16193,7 @@ fn inside_beside_a_string_reports_what_cannot_compare() {
         one_error_at(source, operand, beside);
     }
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = S inside {\"c\", A};",
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; localparam R = S inside {\"c\", A};",
         "A",
         beside,
     );
@@ -17597,7 +17597,7 @@ fn a_case_inside_reports_what_cannot_compare() {
         "an operand of `inside` shall be integral",
     );
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; \
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; \
          function automatic int f(input string s); case (s) inside \"a\": return 1; A: return 2; default: return 0; endcase endfunction \
          localparam P = f(\"a\");",
         "A",
@@ -24153,4 +24153,80 @@ fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
             );
         }
     }
+}
+
+/// `inside` takes a singular operand (IEEE 1800-2017 §11.4.13, §6.4): an
+/// unpacked array or struct is an error at the operand. A member that is an
+/// unpacked array is traversed down to its singular elements, and the
+/// operand is inside it when it is inside one of them.
+#[test]
+fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() {
+    let scope = scope_of_sv(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int Q[$] = '{8, 9}; \
+         localparam string SS[2] = '{\"ab\", \"cd\"}; localparam string S = \"cd\"; \
+         localparam int A[int] = '{10: 5, 20: 6}; localparam int EMPTY[int] = '{}; \
+         localparam int N[2][string] = '{'{\"a\": 11}, '{\"b\": 12}};",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    for expression in [
+        "5 inside {D}",
+        "6 inside {D}",
+        "4 inside {M}",
+        "1 inside {7, M}",
+        "9 inside {Q}",
+        "S inside {SS}",
+        "6 inside {A}",
+        "12 inside {N}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "7 inside {D}",
+        "5 inside {M}",
+        "7 inside {Q}",
+        "\"zz\" inside {SS}",
+        "20 inside {A}",
+        "13 inside {N}",
+        "0 inside {EMPTY}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; localparam R = D inside {F};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam R = 5 inside {[D:7]};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+}
+
+/// `case ... inside` follows the same rule (§12.5.4): an aggregate selector
+/// is an error at the selector, and an array item is traversed.
+#[test]
+fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
+    let scope = scope_of_sv(
+        "function automatic int pick(input int x); int a[2] = '{5, 6}; \
+         int keyed[int] = '{10: 15, 20: 16}; \
+         int rows[string][2] = '{\"row\": '{25, 26}}; \
+         case (x) inside a: return 1; keyed: return 2; rows: return 3; \
+           default: return 0; endcase endfunction \
+         localparam int HIT = pick(6), MISS = pick(7);",
+    );
+    assert_eq!(eval_sv(&scope, "HIT").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "MISS").to_i128(), Some(0));
+    for (call, expected) in [("pick(16)", 2), ("pick(20)", 0), ("pick(26)", 3)] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    one_error_at(
+        "localparam int A[2] = '{1, 2}; \
+         function automatic int f(); case (A) inside 1: return 1; default: return 0; endcase endfunction \
+         localparam P = f();",
+        "A",
+        "the selector of `case ... inside` shall be integral or a string",
+    );
 }

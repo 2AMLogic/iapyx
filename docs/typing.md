@@ -75,6 +75,10 @@ ordering.
 
 All integral comparisons in an `inside` set share a width and signedness
 (IEEE 1800-2017 §11.4.13), including when another member is a string.
+The selector must be singular. An unpacked array on the right contributes
+its elements recursively. For an associative array, each stored value is
+an element, so an empty array contributes no matches. A `case ... inside`
+item uses the same comparison (§12.5.4).
 Each integral singleton is the right operand of wildcard equality, and a
 range includes both bounds. Comparisons with a string use the character
 equality and ordering rules above, with the selector evaluated at its own

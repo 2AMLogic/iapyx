@@ -301,7 +301,7 @@ impl Evaluator<'_> {
         want: bool,
         until_match: bool,
     ) -> Result<Vec<Bit>, Evaluated> {
-        let Some(operand_type) = self.inside_type(operand, false) else {
+        let Some((operand_type, _)) = self.inside_type(operand, false, false) else {
             return Err(Self::poison());
         };
         let string_operand = operand_type == DataType::String;
@@ -312,7 +312,7 @@ impl Evaluator<'_> {
         // Classify each comparison before evaluating the selector so even a
         // later integral bound can set the width of its arithmetic.
         let mut prepare = |member: SyntaxElement, bound: bool| {
-            let ty = self.inside_type(&member, saw_string)?;
+            let (ty, array) = self.inside_type(&member, saw_string, !bound)?;
             let string_member = ty == DataType::String;
             saw_string |= string_member;
             let as_string = string_operand || string_member;
@@ -329,7 +329,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            Some((member, as_string))
+            Some((member, as_string, array))
         };
         let mut items = Vec::new();
         for member in members {
@@ -408,24 +408,35 @@ impl Evaluator<'_> {
         } else {
             None
         };
-        let mut compare = |(member, as_string): &(SyntaxElement, bool), kind| {
-            let ctx = if *as_string { SELF } else { at };
+        let mut compare = |(member, as_string, array): &(SyntaxElement, bool, bool), kind| {
+            let ctx = if *as_string || *array { SELF } else { at };
             let value = self.eval_element(member, ctx, true).value?;
-            if *as_string {
-                return Some(compare_strings(
-                    kind,
-                    selector_string.as_ref()?,
-                    &string_of(&value)?,
-                ));
+            // An unpacked array is traversed down to its singular elements,
+            // and the operand is inside it when it is inside one of them
+            // (§11.4.13).
+            let mut leaves = Vec::new();
+            if *array {
+                flatten_elements(&value, &mut leaves);
+            } else {
+                leaves.push(&value);
             }
-            let selector = selector_bits.as_ref()?;
-            let bits = integral_bits(&value)?.resized(width, sign);
-            Some(match kind {
-                SyntaxKind::GE => selector.ge(&bits, sign),
-                SyntaxKind::LE => selector.le(&bits, sign),
-                SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
-                _ => unreachable!("an inside comparison"),
-            })
+            let mut result = Bit::Zero;
+            for leaf in leaves {
+                let bit = if *as_string {
+                    compare_strings(kind, selector_string.as_ref()?, &string_of(leaf)?)
+                } else {
+                    let selector = selector_bits.as_ref()?;
+                    let bits = integral_bits(leaf)?.resized(width, sign);
+                    match kind {
+                        SyntaxKind::GE => selector.ge(&bits, sign),
+                        SyntaxKind::LE => selector.le(&bits, sign),
+                        SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
+                        _ => unreachable!("an inside comparison"),
+                    }
+                };
+                result = bit_or(result, bit);
+            }
+            Some(result)
         };
         let mut results = Vec::new();
         for (low, high) in items {
@@ -455,10 +466,30 @@ impl Evaluator<'_> {
         Ok(results)
     }
 
-    fn inside_type(&mut self, element: &SyntaxElement, beside_string: bool) -> Option<DataType> {
+    /// The type of the operand or of a member of `inside`, and the error
+    /// where it is of another type. With `array_ok`, a member may be an
+    /// unpacked array whose singular elements are integral or strings; the
+    /// type is then that of its element and the `bool` is set.
+    fn inside_type(
+        &mut self,
+        element: &SyntaxElement,
+        beside_string: bool,
+        array_ok: bool,
+    ) -> Option<(DataType, bool)> {
         let ty = self.element_type(element);
         if ty.is_integral() || ty == DataType::String {
-            return Some(ty);
+            return Some((ty, false));
+        }
+        if array_ok {
+            let mut leaf = ty.clone();
+            let mut array = false;
+            while let DataType::Array(inner) = &leaf {
+                array = true;
+                leaf = inner.element_type();
+            }
+            if array && (leaf.is_integral() || leaf == DataType::String) {
+                return Some((leaf, true));
+            }
         }
         if ty != DataType::Error {
             let required = if beside_string {
@@ -2438,4 +2469,21 @@ fn missing_message(missing: &[usize], range: Range, target: &DataType) -> String
         ),
     };
     format!("the assignment pattern gives no value to {what} {names} of `{target}` and has no `default`")
+}
+
+/// The singular elements of an unpacked array value, in order.
+fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
+    match value {
+        Value::Array(elements) => {
+            for element in elements {
+                flatten_elements(element, into);
+            }
+        }
+        Value::Assoc(entries) => {
+            for (_, element) in entries {
+                flatten_elements(element, into);
+            }
+        }
+        other => into.push(other),
+    }
 }
