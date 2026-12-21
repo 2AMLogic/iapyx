@@ -11005,18 +11005,19 @@ impl Builder {
     /// The instance select of the name `previous`, when one of its indices
     /// selects no element of what `cursor` denotes: an index of an instance
     /// array or of an array of interface ports that is not one of the legal
-    /// index values of the dimension it selects, or of a loop generate block
-    /// that is not a value its genvar assumed (IEEE 1800 §23.6, §27.4). An
-    /// index is a constant expression a hierarchical name reads where it is
-    /// written, so it is compared in each instance that reads the name and,
-    /// within a generate loop, in each iteration; the first index that
-    /// selects nothing is reported, once in each instance. `None` when every
-    /// index selects an element, when the name has no index, and when the
-    /// elaboration plan gives no value to an index or to the extent of what
-    /// it selects. What the array declares is read in the iteration of each
-    /// loop generate block an earlier index of the path selected
-    /// ([`Self::in_iterations`]), and without one, where the name is
-    /// written.
+    /// index values of the dimension it selects, the lowest or the highest
+    /// index of a range select on one that is not, or an index of a loop
+    /// generate block that is not a value its genvar assumed (IEEE 1800
+    /// §23.6, §27.4). An index is a constant expression a hierarchical name
+    /// reads where it is written, so it is compared in each instance that
+    /// reads the name and, within a generate loop, in each iteration; the
+    /// first index that selects nothing is reported, once in each instance.
+    /// `None` when every index selects an element, when the name has no
+    /// index, and when the elaboration plan gives no value to an index, to a
+    /// bound of a range or to the extent of what it selects. What the array
+    /// declares is read in the iteration of each loop generate block an
+    /// earlier index of the path selected ([`Self::in_iterations`]), and
+    /// without one, where the name is written.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -11077,33 +11078,56 @@ impl Builder {
                     reference,
                     !read_in.iterations.is_empty(),
                 );
+                // A name inside a generate block is read once per
+                // iteration; the iteration whose index selects nothing
+                // is named.
+                let block = matches!(
+                    plan.scopes[reference].kind,
+                    crate::elab::plan::ScopeKind::Generate { .. }
+                )
+                .then(|| format!(" in the generate block `{}`", plan.path(reference)))
+                .unwrap_or_default();
                 for (values, select) in legal.iter().zip(&previous.selects) {
-                    let Some(values) = values.as_ref().filter(|_| !is_range(select)) else {
+                    let Some(values) = values.as_ref() else {
                         continue;
                     };
-                    let Some(index) = ast::exprs(select).next() else {
-                        continue;
+                    // A single index selects an element. A range select on
+                    // an array names every element from its lowest to its
+                    // highest index, so each of the two shall be a legal
+                    // index (§23.6). A loop generate block takes none.
+                    let range = is_range(select).then(|| compact(select));
+                    let indices = if range.is_some() {
+                        let Values::Between(..) = values else {
+                            continue;
+                        };
+                        let Some((low, high)) =
+                            self.range_ends(plan, reference, read_in.scope, select)
+                        else {
+                            continue;
+                        };
+                        [low, high]
+                    } else {
+                        let Some(index) = ast::exprs(select).next() else {
+                            continue;
+                        };
+                        let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                        else {
+                            continue;
+                        };
+                        [value, value]
                     };
-                    let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                    let Some(&value) = indices.iter().find(|&&value| !values.contains(value))
                     else {
                         continue;
                     };
-                    if values.contains(value) {
-                        continue;
-                    }
-                    // A name inside a generate block is read once per
-                    // iteration; the iteration whose index selects nothing
-                    // is named.
-                    let block = matches!(
-                        plan.scopes[reference].kind,
-                        crate::elab::plan::ScopeKind::Generate { .. }
-                    )
-                    .then(|| format!(" in the generate block `{}`", plan.path(reference)))
-                    .unwrap_or_default();
+                    let range = range
+                        .map(|written| format!("the range select `{written}` of "))
+                        .unwrap_or_default();
                     failure = Some(IndexProblem::Outside(
                         select.text_range(),
                         format!(
-                            "index {value} of {what} `{}` is out of range: {} ({text}{block})",
+                            "index {value} of {}{what} `{}` is out of range: {} ({text}{block})",
+                            range,
                             previous.text,
                             values.describe()
                         ),
@@ -11119,6 +11143,36 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// The lowest and the highest index that the range select `select`
+    /// names, `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800
+    /// §11.5.1), as the scope `scope` reads its constant expressions in the
+    /// plan scope `reference` (§23.6). `None` for a bound the plan gives no
+    /// value.
+    fn range_ends(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        reference: crate::elab::plan::ScopeId,
+        scope: ScopeId,
+        select: &SyntaxNode,
+    ) -> Option<(i128, i128)> {
+        let mut bounds = ast::exprs(select);
+        let first = bounds.next()?;
+        let second = bounds.next()?;
+        let first = self.select_index(plan, reference, scope, &first)?;
+        let second = self.select_index(plan, reference, scope, &second)?;
+        let form = select
+            .children_with_tokens()
+            .find_map(|child| match child.kind() {
+                COLON | PLUS_COLON | DASH_COLON => Some(child.kind()),
+                _ => None,
+            })?;
+        Some(match form {
+            COLON => (first.min(second), first.max(second)),
+            PLUS_COLON => (first, first.checked_add(second)?.checked_sub(1)?),
+            _ => (first.checked_sub(second)?.checked_add(1)?, first),
+        })
     }
 
     /// The plan scopes that elaborate the declaration in the instance the

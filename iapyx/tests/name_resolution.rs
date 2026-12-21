@@ -5565,9 +5565,6 @@ fn each_dimension_of_an_array_port_has_the_size_of_the_actual() {
         ("interface p[2]", "[4]", ".p(a[0:1])"),
         ("interface p[2]", "[4]", ".p(a[2:3])"),
         ("interface p[3]", "[4]", ".p(a[1+:3])"),
-        // The sizes agree; that the range is past the dimension is for the
-        // index checks of clause 27.
-        ("interface p[3]", "[2]", ".p(a[0:2])"),
         ("interface p[2][2]", "[2][2]", ".p(a)"),
         ("interface p[2]", "[2][2]", ".p(a[0])"),
         ("interface p[2]", "[2][2]", ".p(a[0:1][0])"),
@@ -5823,6 +5820,369 @@ fn the_size_of_an_array_port_dimension_is_compared_in_each_instance() {
             "t.sv:6:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)",
             columns[5]
         )],
+    );
+}
+
+// A range select on the actual of an interface port names every element of
+// the dimension from its lowest to its highest index, and "the expression
+// shall evaluate to one of the legal index values of the array" (IEEE 1800
+// §23.6): an index that is none selects no instance of the interface, and
+// what the port takes shall be one (§25.3).
+
+/// The diagnostic of a range select on an interface actual that reaches
+/// past the dimension it selects (IEEE 1800 §23.6): the index `index`, which
+/// is no legal index of `what`, whose legal index values are `values`, in
+/// the range select `range` of the path `text`.
+fn reaches_past(index: &str, range: &str, what: &str, values: &str, text: &str) -> String {
+    format!(
+        "index {index} of the range select `{range}` of {what} is out of range: {values} ({text})"
+    )
+}
+
+#[test]
+fn a_range_select_on_an_interface_actual_is_compared_with_its_dimension() {
+    // `@` marks the range select the report is at.
+    let connect = |formal: &str, instance: &str, connection: &str| {
+        let member = if formal.contains("][") {
+            "p[0][0].x"
+        } else {
+            "p[0].x"
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule");
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let past = |index: &str, range: &str, values: &str, written: &str| {
+        format!(
+            "error: {}",
+            reaches_past(
+                index,
+                range,
+                "instance array `a`",
+                &format!("its elements are indexed {values}"),
+                written
+            )
+        )
+    };
+    // By name and by position, at a port that declares its interface and at
+    // a generic one; a dimension counts from zero or from either bound; the
+    // index reported is the first bound of the range that is no legal index.
+    for (formal, instance, connection, index, range, values, written) in [
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4]",
+            "a@[5:2]",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "interface p[4]",
+            "[4]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4:1]",
+            ".p(a@[5:2])",
+            "5",
+            "[5:2]",
+            "from 1 to 4",
+            "a[5:2]",
+        ),
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[0:4])",
+            "4",
+            "[0:4]",
+            "from 0 to 3",
+            "a[0:4]",
+        ),
+        // Both bounds past the dimension: the lower one is reported.
+        (
+            "bus p[4]",
+            "[4]",
+            ".p(a@[5:6])",
+            "5",
+            "[5:6]",
+            "from 0 to 3",
+            "a[5:6]",
+        ),
+        // An indexed range names the index its width reaches, upward or
+        // downward of its base, whichever way the dimension runs.
+        (
+            "bus p[4]",
+            "[8]",
+            ".p(a@[6+:4])",
+            "9",
+            "[6+:4]",
+            "from 0 to 7",
+            "a[6+:4]",
+        ),
+        (
+            "bus p[4]",
+            "[8]",
+            ".p(a@[2-:4])",
+            "-1",
+            "[2-:4]",
+            "from 0 to 7",
+            "a[2-:4]",
+        ),
+        (
+            "bus p[4]",
+            "[4:1]",
+            ".p(a@[4+:4])",
+            "7",
+            "[4+:4]",
+            "from 1 to 4",
+            "a[4+:4]",
+        ),
+        // The range selects the second dimension.
+        (
+            "bus p[2][4]",
+            "[2][4]",
+            ".p(a[1]@[5:2])",
+            "5",
+            "[5:2]",
+            "from 0 to 3",
+            "a[1][5:2]",
+        ),
+        // The sizes agree and the range still reaches past the dimension.
+        (
+            "interface p[3]",
+            "[2]",
+            ".p(a@[0:2])",
+            "2",
+            "[0:2]",
+            "from 0 to 1",
+            "a[0:2]",
+        ),
+    ] {
+        let (column, design) = connect(formal, instance, connection);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: {}",
+                past(index, range, values, written)
+            )],
+        );
+        assert_eq!(reference(&design, written).target, None, "{written}");
+    }
+    // A range within the dimension is read, and the member through the port
+    // resolves to the interface: one that covers the whole array, written
+    // in either order, one within it, an indexed one and one on the second
+    // dimension.
+    for (formal, instance, connection) in [
+        ("bus p[4]", "[8]", ".p(a[3:6])"),
+        ("bus p[4]", "[4]", "a[3:0]"),
+        ("bus p[4]", "[4]", "a[0:3]"),
+        ("bus p[4]", "[4:1]", ".p(a[4:1])"),
+        ("bus p[4]", "[8]", ".p(a[4+:4])"),
+        ("bus p[4]", "[8]", ".p(a[3-:4])"),
+        ("bus p[2]", "[4]", ".p(a[1:0])"),
+        ("interface p[4]", "[4]", ".p(a[3:0])"),
+        ("bus p[2]", "[2][4]", ".p(a[1][0:1])"),
+    ] {
+        let (_, design) = connect(formal, instance, connection);
+        clean(&design);
+        let member = if formal.contains("][") {
+            "p[0][0].x"
+        } else {
+            "p[0].x"
+        };
+        assert_eq!(
+            target(&design, member),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+        );
+    }
+}
+
+#[test]
+fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration() {
+    // `@` marks the range select the report is at.
+    let program = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        (columns, resolve(&lines.join("\n").replace('@', "")))
+    };
+    // A parameter overridden in one instance of the element gives the
+    // actual another extent there; the instance is named unless all are so.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[3]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 4; bus a[N](); leaf u(.p(a@[0:2])); endmodule",
+        "module top; mid m1(); mid #(.N(2)) m2(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: {}",
+            columns[2],
+            reaches_past(
+                "2",
+                "[0:2]",
+                "instance array `a`",
+                "its elements are indexed from 0 to 1",
+                "a[0:2] in the instance `top.m2`"
+            )
+        )],
+    );
+    // The bound is a parameter of the connection's scope, read in each
+    // instance: the range and the port's dimension take it there.
+    let (_, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf #(parameter W)(bus p[W]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 4; bus a[4](); leaf #(.W(N)) u(.p(a[0:N-1])); endmodule",
+        "module top; mid m1(); mid #(.N(2)) m2(); endmodule",
+    ]);
+    clean(&design);
+    // Each iteration of a loop that repeats the instantiation is compared
+    // with the extent of that iteration: the first that fails is named.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 1; i <= 3; i++) begin : g",
+        "    bus a[i*2]();",
+        "    leaf u(.p(a@[0:i+1]));",
+        "  end",
+        "endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:6:{}: error: {}",
+            columns[5],
+            reaches_past(
+                "2",
+                "[0:i+1]",
+                "instance array `a`",
+                "its elements are indexed from 0 to 1",
+                "a[0:i+1] in the generate block `top.g[1]`"
+            )
+        )],
+    );
+    // An interface port array forwarded through a port, an array of
+    // instances each taking the actual, and a hierarchical actual.
+    for (lines, line, index, range, what, values, written) in [
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule",
+                "module mid(bus q[4]); leaf u(.p(q@[5:2])); endmodule",
+                "module top; bus a[4](); mid m(.q(a)); endmodule",
+            ],
+            3,
+            "5",
+            "[5:2]",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 3",
+            "q[5:2]",
+        ),
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p); wire w = p.x; endmodule",
+                "module top; bus a[4](); leaf u[4](.p(a@[5:2])); endmodule",
+            ],
+            3,
+            "5",
+            "[5:2]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 3",
+            "a[5:2]",
+        ),
+        (
+            vec![
+                "interface bus; wire x; endinterface",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule",
+                "module sub; bus a[4](); endmodule",
+                "module top; sub s(); leaf u(.p(s.a@[5:2])); endmodule",
+            ],
+            4,
+            "5",
+            "[5:2]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 3",
+            "s.a[5:2]",
+        ),
+    ] {
+        let (columns, design) = program(&lines);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:{line}:{}: error: {}",
+                columns[line - 1],
+                reaches_past(index, range, what, values, written)
+            )],
+        );
+    }
+    // A hierarchical actual within the extent of the instance it is
+    // declared in is read.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+        "module sub; bus a[4](); endmodule\n",
+        "module top; sub s(); leaf u(.p(s.a[3:0])); endmodule\n",
+    )));
+    // A bound whose value the elaboration plan cannot read is not compared:
+    // one naming a parameter of a package and one that is not constant.
+    for (prefix, connection) in [
+        (
+            "package pk; parameter N = 3; endpackage\nimport pk::*;\n",
+            ".p(a[pk::N:0])",
+        ),
+        ("int r;\n", ".p(a[0:r])"),
+    ] {
+        clean(&resolve(&format!(
+            "{prefix}interface bus; wire x; endinterface\nmodule leaf(bus p[2]); wire w = p[0].x; endmodule\nmodule top; bus a[2](); leaf u({connection}); endmodule\n"
+        )));
+    }
+    // A range past the dimension is reported before the size it selects is
+    // compared with the port, and a range on a scalar instance keeps its
+    // diagnostic.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus p[6]); wire w = p[0].x; endmodule\n",
+            "module top; bus a[2](); leaf u(.p(a[0:5])); endmodule\n",
+        )),
+        &[&reaches_past(
+            "5",
+            "[0:5]",
+            "instance array `a`",
+            "its elements are indexed from 0 to 1",
+            "a[0:5]",
+        )],
+    );
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus p); wire w = p.x; endmodule\n",
+            "module top; bus a(); leaf u(.p(a[0:1])); endmodule\n",
+        )),
+        &["`a` is not an array and cannot be indexed (a[0:1])"],
     );
 }
 

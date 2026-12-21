@@ -30,8 +30,13 @@
 //! array of interface ports connected to an actual with another number of
 //! dimensions (§23.3.3.5), or with another size in one of them, an index
 //! of an array of interface ports that selects no element of the dimension
-//! it declares (§23.6), and an array of interface ports with an unsized
-//! dimension, which has no size to compare (A.2.5).
+//! it declares (§23.6), a range select on an actual that reaches past the
+//! dimension it selects, and an array of interface ports with an unsized
+//! dimension, which has no size to compare (A.2.5). Verilator 5.054 also
+//! refuses a range select whose order runs against the dimension, which no
+//! clause of the standard states, and there the resolver reads the elements
+//! the range names; `a_range_select_reversed_against_the_dimension_is_read_where_verilator_refuses_it`
+//! holds each to its own verdict.
 //!
 //! The programs about an ordered connection past the last port of the
 //! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
@@ -1449,8 +1454,10 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// It refuses an index of an array
 /// of interface ports that selects no element of the dimension the port
 /// declares, in each instance and iteration in which it does so, as §23.6
-/// requires, and after an index of a loop generate block, from the extent
-/// that iteration gives the port (§27.4). These are the programs it
+/// requires, and a range select on an actual that reaches past the
+/// dimension it selects, as the resolver does; after an index of a loop
+/// generate block, from the extent that iteration gives the port (§27.4).
+/// These are the programs it
 /// elaborates and the resolver reports nothing about, and the programs both
 /// refuse.
 #[test]
@@ -3009,7 +3016,292 @@ fn interface_ports_agree_with_verilator() {
             verilator: "Selection index out of range of interface array: 1 outside 0:0 (IEEE 1800-2023 23.6)",
             ours: &["index 1 of interface port array `p` is out of range: its elements are indexed 0 (g[1].m.p[1].x)"],
         },
+        // A range select on the actual names every element of the dimension
+        // from its lowest to its highest index, and each shall be a legal
+        // index (§23.6). Verilator 5.054 refuses one that reaches past the
+        // dimension, `Slice selection index '[5:2]' outside data type's
+        // '[0:3]'`, as the resolver does: by name as by position, at a port
+        // that declares its interface as at a generic one, for a dimension
+        // written as a size or as a range, for an indexed range, in the
+        // instance and in the iteration whose extent it exceeds.
+        Port {
+            name: "range_past_the_dimension_at_a_typed_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[5:2])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[5:2])"],
+        },
+        Port {
+            name: "range_past_the_dimension_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(a[5:2]); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[5:2])"],
+        },
+        Port {
+            name: "range_past_the_dimension_at_a_generic_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[5:2])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[5:2])"],
+        },
+        Port {
+            name: "range_past_a_dimension_written_as_a_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4:1](); leaf u(.p(a[5:2])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[4:1]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 1 to 4 (a[5:2])"],
+        },
+        Port {
+            name: "range_one_past_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[5]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[0:4])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[0:4]' outside data type's '[0:3]'",
+            ours: &["index 4 of the range select `[0:4]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[0:4])"],
+        },
+        Port {
+            name: "both_bounds_past_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[5:6])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:6]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:6]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[5:6])"],
+        },
+        Port {
+            name: "indexed_range_reaching_above_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[8](); leaf u(.p(a[6+:4])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[6:9]' outside data type's '[0:7]'",
+            ours: &["index 9 of the range select `[6+:4]` of instance array `a` is out of range: its elements are indexed from 0 to 7 (a[6+:4])"],
+        },
+        Port {
+            name: "indexed_range_reaching_below_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[8](); leaf u(.p(a[2-:4])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[-1:2]' outside data type's '[0:7]'",
+            ours: &["index -1 of the range select `[2-:4]` of instance array `a` is out of range: its elements are indexed from 0 to 7 (a[2-:4])"],
+        },
+        Port {
+            name: "indexed_range_reaching_above_a_dimension_written_as_a_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4:1](); leaf u(.p(a[4+:4])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[7:4]' outside data type's '[4:1]'",
+            ours: &["index 7 of the range select `[4+:4]` of instance array `a` is out of range: its elements are indexed from 1 to 4 (a[4+:4])"],
+        },
+        Port {
+            name: "range_past_the_second_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2][4]); wire w = p[0][0].x; endmodule\n",
+                "module top; bus a[2][4](); leaf u(.p(a[1][5:2])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[1][5:2])"],
+        },
+        Port {
+            name: "range_past_the_dimension_distributed_to_an_array_of_instances",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](.p(a[5:2])); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of instance array `a` is out of range: its elements are indexed from 0 to 3 (a[5:2])"],
+        },
+        Port {
+            name: "range_past_the_dimension_forwarded_through_a_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module mid(bus q[4]); leaf u(.p(q[5:2])); endmodule\n",
+                "module top; bus a[4](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "Slice selection index '[5:2]' outside data type's '[0:3]'",
+            ours: &["index 5 of the range select `[5:2]` of interface port array `q` is out of range: its elements are indexed from 0 to 3 (q[5:2])"],
+        },
+        Port {
+            name: "range_past_the_dimension_in_one_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[3]); wire w = p[0].x; endmodule\n",
+                "module mid; parameter N = 4; bus a[N](); leaf u(.p(a[0:2])); endmodule\n",
+                "module top; mid m1(); mid #(.N(2)) m2(); endmodule\n",
+            ),
+            verilator: "Slice selection index '[0:2]' outside data type's '[0:1]'",
+            ours: &["index 2 of the range select `[0:2]` of instance array `a` is out of range: its elements are indexed from 0 to 1 (a[0:2] in the instance `top.m2`)"],
+        },
+        Port {
+            name: "range_past_the_dimension_in_one_iteration",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W)(bus p[W]); wire w = p[0].x; endmodule\n",
+                "module top;\n",
+                "  for (genvar i = 1; i <= 3; i++) begin : g\n",
+                "    bus a[i*2]();\n",
+                "    leaf #(.W(i+1)) u(.p(a[0:i+1]));\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            verilator: "Slice selection index '[0:2]' outside data type's '[0:1]'",
+            ours: &["index 2 of the range select `[0:i+1]` of instance array `a` is out of range: its elements are indexed from 0 to 1 (a[0:i+1] in the generate block `top.g[1]`)"],
+        },
+        // A range within the dimension is read by both.
+        Port {
+            name: "range_within_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[8](); leaf u(.p(a[3:6])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "range_within_a_dimension_written_as_a_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4:1](); leaf u(.p(a[4:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "indexed_ranges_within_the_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4], bus q[4]); wire w = p[0].x, z = q[0].x; endmodule\n",
+                "module top; bus a[8](); leaf u(.p(a[4+:4]), .q(a[3-:4])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "a_range_within_the_dimension_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[8](); leaf u(a[3-:4]); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "a_range_of_the_second_dimension_within_it",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][4](); leaf u(.p(a[1][0:3])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "a_range_within_the_dimension_of_each_iteration",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W)(bus p[W]); wire w = p[0].x; endmodule\n",
+                "module top;\n",
+                "  for (genvar i = 1; i <= 3; i++) begin : g\n",
+                "    bus a[i*2]();\n",
+                "    leaf #(.W(i+1)) u(.p(a[0:i]));\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
     ]);
+}
+
+/// Verilator 5.054 refuses a range select whose order runs against the
+/// dimension of the array unless it covers the whole array: `a[6:3]` of
+/// `a[0:7]` is `Slice selection '[6:3]' has reversed range order versus data
+/// type's '[0:7]'`, for an interface array as for any other. No clause of
+/// IEEE 1800-2017 states an order for a range select: each index of `[6:3]`
+/// is a legal index of the dimension, so the resolver reads the elements the
+/// range names (§23.6) and compares the size it selects with the port's
+/// dimension (§23.3.3.5). The rule is recorded in
+/// `docs/name-resolution-coverage.md`, and this test holds each to its own
+/// verdict. Icarus Verilog 13.0 reads no interface port, so only its refusal
+/// is checked.
+#[test]
+fn a_range_select_reversed_against_the_dimension_is_read_where_verilator_refuses_it() {
+    check_ports(
+        "interface-ports-reversed-range",
+        &[
+            Port {
+                name: "a_partial_range_reversed_against_the_dimension",
+                program: concat!(
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                    "module top; bus a[8](); leaf u(.p(a[6:3])); endmodule\n",
+                ),
+                verilator:
+                    "Slice selection '[6:3]' has reversed range order versus data type's '[0:7]'",
+                ours: &[],
+            },
+            Port {
+                name: "a_partial_range_reversed_against_the_dimension_by_position",
+                program: concat!(
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                    "module top; bus a[8](); leaf u(a[6:3]); endmodule\n",
+                ),
+                verilator:
+                    "Slice selection '[6:3]' has reversed range order versus data type's '[0:7]'",
+                ours: &[],
+            },
+            Port {
+                name: "a_partial_range_reversed_against_a_dimension_written_as_a_range",
+                program: concat!(
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                    "module top; bus a[4:1](); leaf u(.p(a[2:3])); endmodule\n",
+                ),
+                verilator:
+                    "Slice selection '[2:3]' has reversed range order versus data type's '[4:1]'",
+                ours: &[],
+            },
+            // The whole array is read in either order by both.
+            Port {
+                name: "the_whole_array_in_reverse_order",
+                program: concat!(
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(bus p[4]); wire w = p[0].x; endmodule\n",
+                    "module top; bus a[4](); leaf u(.p(a[3:0])); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24),
