@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #700**: fix(names): read super.new as the implicit new of a base without one
+- **PR #695**: feat(elab): hold tasks and functions in the design with their calls
+- **PR #698**: fix(preproc): count no keyword inside an escaped identifier
+- **Issue #696** (closed): super.new() is reported for a base class that declares no constructor
+- **Issue #691** (closed): preproc: an escaped identifier is read as a design-element keyword, refusing a later `resetall`
 - **PR #690**: feat: add the iapyx command and the runner's --unsupported-exit
 - **PR #693**: feat(names): report a member after a signing cast as one after a size cast
 - **PR #683**: fix(value): run Vec2 division and power on the kernels Vec4 runs
