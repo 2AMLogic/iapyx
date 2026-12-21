@@ -6084,6 +6084,60 @@ fn an_indexed_range_on_an_interface_actual_requires_a_positive_width() {
 }
 
 #[test]
+fn an_indexed_range_on_an_interface_actual_checks_width_without_known_bounds() {
+    // The plan cannot read cfg::N or cfg::B. The literal width alone proves
+    // an indexed range invalid, including in a later dimension or a port
+    // forwarded through another port.
+    for (declaration, actual, tail, what) in [
+        (
+            "module top; bus a[cfg::N]();",
+            "a",
+            "endmodule",
+            "instance array",
+        ),
+        (
+            "module top; bus a[2][cfg::N]();",
+            "a[1]",
+            "endmodule",
+            "instance array",
+        ),
+        (
+            "module mid(bus a[cfg::N]);",
+            "a",
+            "endmodule\nmodule top; bus b[4](); mid m(.a(b)); endmodule",
+            "interface port array",
+        ),
+    ] {
+        for operator in ["+:", "-:"] {
+            let connect = |base: &str, width: &str| {
+                format!(
+                    "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n\
+                     interface bus; endinterface\n\
+                     module leaf(bus p[1]); endmodule\n\
+                     {declaration}\n\
+                     leaf u(.p({actual}[{base}{operator}{width}]));\n\
+                     {tail}"
+                )
+            };
+            for base in ["cfg::B", "1"] {
+                for width in ["0", "-1"] {
+                    one_error_at(
+                        &connect(base, width),
+                        5,
+                        &format!("{width}]"),
+                        &[
+                            format!("of {what} `a`"),
+                            format!("must have a positive width, found {width}"),
+                        ],
+                    );
+                }
+                clean(&resolve(&connect(base, "1")));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() {
     // `cfg::LO` is 2 and `cfg::ONE` is 1, but the plan gives neither a value
     // here; the literal alone proves the first four connections invalid.

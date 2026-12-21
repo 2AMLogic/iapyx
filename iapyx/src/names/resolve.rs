@@ -11021,13 +11021,13 @@ impl Builder {
     /// reads where it is written, so it is compared in each instance that
     /// reads the name and, within a generate loop, in each iteration; the
     /// first index that selects nothing is reported, once in each instance.
-    /// A nonpositive indexed range width is reported at the width expression.
-    /// `None` when every index selects an element, when the name has no
-    /// index, and when the elaboration plan gives no value to an index, to a
-    /// bound of a range or to the extent of what it selects. What the array
-    /// declares is read in the iteration of each loop generate block an
-    /// earlier index of the path selected ([`Self::in_iterations`]), and
-    /// without one, where the name is written.
+    /// A known nonpositive indexed range width is reported at the width
+    /// expression, even without the base or the extent of the dimension.
+    /// `None` when no known index or width proves the select invalid, or
+    /// when the name has no index. The array declaration is read in the
+    /// iteration of each loop generate block an earlier index of the path
+    /// selected ([`Self::in_iterations`]), and without one, where the name
+    /// is written.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -11097,19 +11097,18 @@ impl Builder {
                 )
                 .then(|| format!(" in the generate block `{}`", plan.path(reference)))
                 .unwrap_or_default();
-                for (values, select) in legal.iter().zip(&previous.selects) {
-                    let Some(values) = values.as_ref() else {
-                        continue;
-                    };
+                for (dimension, select) in previous.selects.iter().enumerate() {
+                    let values = legal.get(dimension).and_then(Option::as_ref);
                     // A single index selects an element. A range select on
                     // an array names every element from its lowest to its
                     // highest index, so each of the two shall be a legal
                     // index (§23.6). A loop generate block takes none.
                     let range = is_range(select).then(|| compact(select));
                     let indices = if let Some(written) = &range {
-                        let Values::Between(..) = values else {
+                        if matches!(selected, Selected::Loop { .. }) {
                             continue;
-                        };
+                        }
+                        // Width validity does not depend on the array extent.
                         match self.range_ends(plan, reference, read_in.scope, select) {
                             Some(RangeEnds::Bounds(indices)) => indices,
                             Some(RangeEnds::InvalidWidth(at, width)) => {
@@ -11133,6 +11132,9 @@ impl Builder {
                             continue;
                         };
                         vec![Some(value), Some(value)]
+                    };
+                    let Some(values) = values else {
+                        continue;
                     };
                     let Some(index) = indices
                         .into_iter()

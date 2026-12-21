@@ -3171,6 +3171,63 @@ fn interface_ports_agree_with_verilator() {
             verilator: "Slice selection index '[0:2]' outside data type's '[0:1]'",
             ours: &["index 2 of the range select `[0:i+1]` of instance array `a` is out of range: its elements are indexed from 0 to 1 (a[0:i+1] in the generate block `top.g[1]`)"],
         },
+        // A known nonpositive width (IEEE 1800 §11.5.1) is invalid even
+        // when the plan cannot read the parameters of the package.
+        Port {
+            name: "indexed_range_upward_with_zero_width",
+            program: concat!(
+                "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[1]); endmodule\n",
+                "module top; bus a[cfg::N](); leaf u(.p(a[cfg::B +: 0])); endmodule\n",
+            ),
+            verilator: "mismatch between port which is an interface array of size 1",
+            ours: &["must have a positive width, found 0"],
+        },
+        Port {
+            name: "indexed_range_downward_with_zero_width",
+            program: concat!(
+                "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[1]); endmodule\n",
+                "module top; bus a[cfg::N](); leaf u(.p(a[cfg::B -: 0])); endmodule\n",
+            ),
+            verilator: "mismatch between port which is an interface array of size 1",
+            ours: &["must have a positive width, found 0"],
+        },
+        Port {
+            name: "indexed_range_upward_with_negative_width",
+            program: concat!(
+                "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[1]); endmodule\n",
+                "module top; bus a[cfg::N](); leaf u(.p(a[cfg::B +: -1])); endmodule\n",
+            ),
+            verilator: "Width of :+ or :- is < 0",
+            ours: &["must have a positive width, found -1"],
+        },
+        Port {
+            name: "indexed_range_downward_with_negative_width",
+            program: concat!(
+                "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[1]); endmodule\n",
+                "module top; bus a[cfg::N](); leaf u(.p(a[cfg::B -: -1])); endmodule\n",
+            ),
+            verilator: "Width of :+ or :- is < 0",
+            ours: &["must have a positive width, found -1"],
+        },
+        Port {
+            name: "indexed_ranges_with_positive_width_and_package_bounds",
+            program: concat!(
+                "package cfg; parameter int N = 4; parameter int B = 1; endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[1], bus q[1]); endmodule\n",
+                "module top; bus a[cfg::N](); leaf u(.p(a[cfg::B +: 1]), .q(a[cfg::B -: 1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
         // A range within the dimension is read by both.
         Port {
             name: "range_within_the_dimension",
