@@ -596,9 +596,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   statement declares is no name in the condition. A label before `do` names
   an enclosing block, as a label before any statement does. The loop is of
   IEEE 1800 alone: read as Verilog-2005, `do` is an identifier and the
-  statement is a syntax error. Icarus Verilog 13.0 and Verilator 5.054 print
-  the same for a `do` loop and for the block it stands for,
-  `begin statement; while (condition) statement; end`.
+  statement is a syntax error. For the examples in the differential test,
+  Icarus Verilog 13.0 and Verilator 5.054 print the same trace for each
+  loop and its hand-written `while` comparison. Every pass through a
+  native loop shares any static local declared in its body. Copying that
+  declaration into a first-pass block and a `while` body would give each
+  its own variable.
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
   A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2

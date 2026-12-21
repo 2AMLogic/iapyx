@@ -110,11 +110,10 @@
 //! Icarus Verilog 13.0 refuses the header in every generation, and, read
 //! as Verilog-2005, a second assignment in a clause is an error here, as
 //! the standard gives each clause one.
-//! A twenty-seventh pins a `do` loop: both references print the same for
-//! the loop and for the block it stands for, `begin statement; while
-//! (condition) statement; end`, and elaboration holds the loop as written;
-//! both refuse a name the statement declares read in the condition, and
-//! read `do` as an identifier of Verilog-2005.
+//! A twenty-seventh checks selected `do` loops against hand-written `while`
+//! loops in both references. Elaboration keeps each `do` body once. Both
+//! references reject a body-local name in the condition and read `do` as
+//! an identifier in Verilog-2005.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4478,8 +4477,8 @@ fn an_operator_assignment_requires_systemverilog() {
     }
 }
 
-/// Each `do` loop of `do_loop_program` beside the loop it stands for,
-/// `begin statement; while (condition) statement; end` (IEEE 1800 §12.7.5).
+/// Each fixture pairs a `do` loop with a hand-written comparison. Copying
+/// a body that declares a static local would create two distinct variables.
 fn do_loop_forms() -> [(&'static str, &'static str); 8] {
     [
         (
@@ -4495,10 +4494,10 @@ fn do_loop_forms() -> [(&'static str, &'static str); 8] {
             "begin x = x + 1; while (1'bx) x = x + 1; end",
         ),
         (
-            "do begin : again x = x + 1; c = c + 1; if (x > 10) disable again; end while (c < 20);",
-            "begin : again x = x + 1; c = c + 1; if (x > 10) disable again; \
-             while (c < 20) begin : again x = x + 1; c = c + 1; \
-             if (x > 10) disable again; end end",
+            "do begin : again c = c + 1; if (c != 2) disable again; x = x + 1; end while (c < 3);",
+            "begin begin : first_pass c = c + 1; if (c != 2) disable first_pass; x = x + 1; end \
+             while (c < 3) begin : later_pass c = c + 1; if (c != 2) disable later_pass; \
+             x = x + 1; end end",
         ),
         (
             "do @(posedge clk); while (x < 0);",
@@ -4529,7 +4528,7 @@ const DO_LOOP_LINES: [&str; 11] = [
     "a x=3 c=3",
     "b x=6",
     "c x=1",
-    "d x=21 c=20",
+    "d x=1 c=3",
     "e x=0 c=0 t=5",
     "f x=1 t=6",
     "g pass c=1 x=1 m=top",
@@ -4539,7 +4538,7 @@ const DO_LOOP_LINES: [&str; 11] = [
     "i c=4 x=4 t=7",
 ];
 
-/// A program of `do` loops, or of the loop each stands for.
+/// Builds the native or comparison program from the same fixture pairs.
 fn do_loop_program(written_out: bool) -> String {
     let forms = do_loop_forms();
     let pick = |index: usize| {
@@ -4564,7 +4563,7 @@ fn do_loop_program(written_out: bool) -> String {
             "    x = 0;\n",
             "    {c}\n",
             "    $display(\"c x=%0d\", x);\n",
-            "    c = 0;\n",
+            "    x = 0; c = 0;\n",
             "    {d}\n",
             "    $display(\"d x=%0d c=%0d\", x, c);\n",
             "    x = 0; c = 0;\n",
@@ -4593,12 +4592,11 @@ fn do_loop_program(written_out: bool) -> String {
     )
 }
 
-/// A `do` loop runs its statement once and again while its condition
-/// holds (IEEE 1800 §12.7.5), as the block it stands for does. Icarus
-/// Verilog 13.0 and Verilator 5.054 print the same for the two writings,
-/// and elaboration holds the loop as it is written.
+/// Both references produce the expected trace for each fixture pair. In
+/// the named block, all three passes increment `c`, but only the second
+/// reaches the increment of `x`. Elaboration retains the native loop.
 #[test]
-fn a_do_loop_prints_what_the_loop_written_out_prints() {
+fn selected_do_loops_match_their_while_comparisons() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "do-loop");
     let sources = [false, true].map(|written_out| {
