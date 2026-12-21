@@ -11738,10 +11738,10 @@ fn a_function_called_as_a_statement_read_as_verilog_2005_follows_icarus() {
 /// is lowered where a call the design lowers reaches it, and none does, so
 /// elaboration holds the task without a body and reads the design whole,
 /// reporting nothing, read as IEEE 1800 and as Verilog-2005. Icarus Verilog
-/// 13.0 and Verilator 5.054 refuse the program at the assignment: an
-/// implicit net is declared for an identifier in the port expression of a
-/// module alone (IEEE 1364-2005 §4.5; IEEE 1800 §6.10), and the name is
-/// searched in the name spaces of the task and of the module around it,
+/// 13.0 and Verilator 5.054 refuse the program at the assignment: a
+/// procedural assignment declares no implicit net (IEEE 1364-2005 §4.5;
+/// IEEE 1800 §6.10), and the name is searched in the name spaces of the
+/// task and of the module around it,
 /// which declare it nowhere (IEEE 1364-2005 §12.7; IEEE 1800 §23.9). With a
 /// call, `initial bad(1);`, the body is lowered and the assignment is an
 /// error at the name here as well. The disagreement is recorded in
@@ -11802,7 +11802,7 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
                 );
             } else {
                 assert!(
-                    !found.has_errors(),
+                    found.diagnostics.is_empty(),
                     "iapyx, read as {language:?}, {changed}: {rendered}"
                 );
             }

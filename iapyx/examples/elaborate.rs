@@ -12,12 +12,15 @@
 //! cargo run -p iapyx --example elaborate -- --tree src/top.sv src/leaf.sv
 //! ```
 
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
 
-use iapyx::design::{DefKind, ObjKind, ProcessKind, ScopeId, SourceUnit, SubroutineKind};
+use iapyx::design::{
+    DefKind, InstanceId, ObjKind, ProcessKind, ScopeId, SourceUnit, SubroutineId, SubroutineKind,
+};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
@@ -73,17 +76,50 @@ fn main() {
     exit(status.min(1));
 }
 
+/// What the listing looks up by instance and by scope, gathered in one
+/// pass over the design, each list in the order of declaration.
+#[derive(Default)]
+struct Index {
+    /// The scopes of each instance that [`blocks`] lists.
+    blocks: HashMap<InstanceId, Vec<ScopeId>>,
+    /// The tasks and functions each scope declares.
+    subroutines: HashMap<ScopeId, Vec<SubroutineId>>,
+}
+
+impl Index {
+    fn new(design: &iapyx::design::Design) -> Self {
+        let mut index = Index::default();
+        // The scopes of the arguments and locals of the subroutines.
+        let mut own = HashSet::new();
+        for (number, subroutine) in design.subroutines().iter().enumerate() {
+            own.insert(subroutine.own);
+            index
+                .subroutines
+                .entry(subroutine.scope)
+                .or_default()
+                .push(SubroutineId::from(number as u32));
+        }
+        for (number, scope) in design.scopes().iter().enumerate() {
+            let id = ScopeId::from(number as u32);
+            if !scope.name.is_empty() && !own.contains(&id) {
+                index.blocks.entry(scope.instance).or_default().push(id);
+            }
+        }
+        index
+    }
+}
 /// The design, an instance at a time.
 fn listing(found: &Elaborated) -> String {
     let design = &found.design;
+    let index = Index::new(design);
     let mut out = String::new();
     for root in design.roots() {
-        instance(design, *root, &mut out);
+        instance(design, &index, *root, &mut out);
     }
     out
 }
 
-fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: &mut String) {
+fn instance(design: &iapyx::design::Design, index: &Index, id: InstanceId, out: &mut String) {
     use std::fmt::Write;
     let found = design.instance(id);
     let _ = writeln!(
@@ -99,9 +135,9 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
             .map_or_else(String::new, |position| position.to_string())
     );
     objects(design, design.objects_of(id), "  ", out);
-    for (index, _) in design.def(found.def).ports.iter().enumerate() {
-        if let Some(select) = design.port_select(id, index) {
-            let _ = writeln!(out, "  port {index} binds {}", design.expr_text(select));
+    for (port, _) in design.def(found.def).ports.iter().enumerate() {
+        if let Some(select) = design.port_select(id, port) {
+            let _ = writeln!(out, "  port {port} binds {}", design.expr_text(select));
         }
     }
     for process in design.processes_of(id) {
@@ -144,11 +180,11 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
         );
     }
     if let Some(scope) = found.scope {
-        subroutines(design, scope, "  ", out);
-        blocks(design, id, scope, out);
+        subroutines(design, index, scope, "  ", out);
+        blocks(design, index, id, scope, out);
     }
     for child in design.children(id) {
-        instance(design, *child, out);
+        instance(design, index, *child, out);
     }
 }
 
@@ -180,10 +216,16 @@ fn objects(
 
 /// The tasks and functions a scope declares, each with the return variable
 /// of a function and the locals of its body.
-fn subroutines(design: &iapyx::design::Design, scope: ScopeId, indent: &str, out: &mut String) {
+fn subroutines(
+    design: &iapyx::design::Design,
+    index: &Index,
+    scope: ScopeId,
+    indent: &str,
+    out: &mut String,
+) {
     use std::fmt::Write;
-    for id in design.subroutines_of(scope) {
-        let subroutine = design.subroutine(id);
+    for id in index.subroutines.get(&scope).into_iter().flatten() {
+        let subroutine = design.subroutine(*id);
         let arguments = subroutine
             .arguments
             .iter()
@@ -244,23 +286,17 @@ fn subroutines(design: &iapyx::design::Design, scope: ScopeId, indent: &str, out
 /// is listed under the subroutine.
 fn blocks(
     design: &iapyx::design::Design,
-    owner: iapyx::design::InstanceId,
+    index: &Index,
+    owner: InstanceId,
     own: ScopeId,
     out: &mut String,
 ) {
     use std::fmt::Write;
-    for (index, scope) in design.scopes().iter().enumerate() {
-        let id = ScopeId::from(index as u32);
-        if scope.instance != owner
-            || id == own
-            || scope.name.is_empty()
-            || design
-                .subroutines()
-                .iter()
-                .any(|subroutine| subroutine.own == id)
-        {
+    for id in index.blocks.get(&owner).into_iter().flatten().copied() {
+        if id == own {
             continue;
         }
+        let scope = design.scope(id);
         let _ = writeln!(
             out,
             "  scope {} ({})",
@@ -270,7 +306,7 @@ fn blocks(
                 .map_or_else(String::new, |position| position.to_string())
         );
         objects(design, &scope.objects, "    ", out);
-        subroutines(design, id, "    ", out);
+        subroutines(design, index, id, "    ", out);
     }
 }
 
