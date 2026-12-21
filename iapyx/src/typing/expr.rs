@@ -133,6 +133,30 @@ pub(crate) enum Index {
     Broken,
 }
 
+/// The signed or unsigned index, or the nearest endpoint on overflow.
+pub(super) fn index_number(bits: &Vec4, sign: Sign) -> Result<Option<i128>, i128> {
+    if !bits.is_two_state() {
+        return Ok(None);
+    }
+    let width = bits.width();
+    let extension = if sign.is_signed() && width > 0 {
+        bits.bit(width - 1)
+    } else {
+        Bit::Zero
+    };
+    if (127..width).any(|bit| bits.bit(bit) != extension) {
+        return Err(if extension == Bit::One {
+            i128::MIN
+        } else {
+            i128::MAX
+        });
+    }
+    Ok(bits
+        .resized(128, sign)
+        .to_u128()
+        .map(|number| number as i128))
+}
+
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
@@ -810,26 +834,8 @@ impl Evaluator<'_> {
         let Value::Int(bits, sign) = value else {
             return Ok(Index::Broken);
         };
-        if !bits.is_two_state() {
-            return Ok(Index::Unknown);
-        }
-        let width = bits.width();
-        let extension = if sign.is_signed() && width > 0 {
-            bits.bit(width - 1)
-        } else {
-            Bit::Zero
-        };
-        if (127..width).any(|bit| bits.bit(bit) != extension) {
-            return Err(if extension == Bit::One {
-                i128::MIN
-            } else {
-                i128::MAX
-            });
-        }
-        Ok(match bits.resized(128, sign).to_u128() {
-            Some(number) => Index::Known {
-                number: number as i128,
-            },
+        Ok(match index_number(&bits, sign)? {
+            Some(number) => Index::Known { number },
             None => Index::Unknown,
         })
     }
@@ -878,43 +884,12 @@ impl Evaluator<'_> {
                 None => self.error(node.text_range(), format!("`{text}` is not a real number")),
             };
         }
-        let read = if number.is_based() {
-            let base = number.base().unwrap_or_default();
-            let signed = base.to_ascii_lowercase().contains('s');
-            // The base token spells `'<s?><d|b|o|h>`: the `s` marks a signed literal.
-            let radix = match base
-                .chars()
-                .find(|c| c.is_ascii_alphabetic() && !matches!(c, 's' | 'S'))
-                .map(|c| c.to_ascii_lowercase())
-            {
-                Some('b') => 2,
-                Some('o') => 8,
-                Some('d') => 10,
-                Some('h') => 16,
-                _ => {
-                    return self.error(node.text_range(), format!("`{base}` is not a number base"));
-                }
-            };
-            let size = match number.size() {
-                Some(text) => match text.replace('_', "").parse::<u32>() {
-                    Ok(size) => Some(size),
-                    Err(_) => {
-                        return self
-                            .error(node.text_range(), format!("`{text}` is not a number size"));
-                    }
-                },
-                None => None,
-            };
-            literal::based(size, radix, signed, number.digits().unwrap_or_default())
-        } else {
-            literal::decimal(node.first_token_text().unwrap_or_default())
-        };
-        match read {
+        match literal::integral_number(number) {
             Ok(read) => Evaluated {
                 state: OperandState::Literal,
                 ..self.integral(read.value, read.width, read.sign, ctx)
             },
-            Err(error) => self.error(node.text_range(), error.message()),
+            Err(message) => self.error(node.text_range(), message),
         }
     }
 

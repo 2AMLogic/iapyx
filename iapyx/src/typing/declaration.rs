@@ -18,10 +18,10 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{
     checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
-use crate::typing::expr::Index;
+use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{identifier_key, Binding, MapScope, Resolver};
+use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -78,99 +78,80 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
 /// The most names a range of an enum name declares (IEEE 1800-2017 §6.19).
 /// The standard sets no limit; a tool does, and a wider range is reported
 /// rather than declared.
-const MAX_ENUM_RANGE: i128 = 1 << 16;
+const MAX_ENUM_RANGE: u128 = 1 << 16;
 
-/// A range after a name of an enum (IEEE 1800-2017 §6.19, Annex A.2.2.1):
-/// `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends `n` to `m`,
-/// in the order written, a descending range as much as an ascending one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EnumRange {
-    first: i128,
-    count: i128,
-    descending: bool,
-}
-
-/// What is wrong with the range of an enum name, and where it is written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EnumRangeError {
-    /// The range is neither `[n]` nor `[n:m]`.
-    Malformed(TextRange),
-    /// `[0]` names no name, as neither reference reads it.
-    NoName(TextRange),
-    /// More names than [`MAX_ENUM_RANGE`], with how many the range names.
-    TooMany(TextRange, i128),
-}
-
-impl EnumRange {
-    /// The range of the values of its bounds: one is a count, two are its
-    /// first and its last number.
-    fn of(bounds: &[i128], range: TextRange) -> Result<Self, EnumRangeError> {
-        let (first, last) = match bounds {
-            [count] => {
-                if *count < 1 {
-                    return Err(EnumRangeError::NoName(range));
-                }
-                (0, count - 1)
-            }
-            [first, last] => (*first, *last),
-            _ => return Err(EnumRangeError::Malformed(range)),
-        };
-        let (low, high) = if first <= last {
-            (first, last)
-        } else {
-            (last, first)
-        };
-        let count = high - low + 1;
-        if count > MAX_ENUM_RANGE {
-            return Err(EnumRangeError::TooMany(range, count));
+/// Expand one member in declaration order (IEEE 1800-2017 §6.19).
+pub(super) fn enum_member_names(
+    identifier: &str,
+    dimension: Option<SyntaxNode>,
+) -> Result<Vec<String>, (TextRange, String)> {
+    let Some(dimension) = dimension else {
+        return Ok(vec![identifier.to_owned()]);
+    };
+    let bounds = ast::exprs(&dimension)
+        .map(|bound| enum_name_number(&bound))
+        .collect::<Result<Vec<_>, _>>()?;
+    let at = dimension.text_range();
+    let (first, last) = match bounds.as_slice() {
+        [0] => return Err((at, "the range of an enum name names no name".to_owned())),
+        [count] => (0, count - 1),
+        [first, last] => (*first, *last),
+        _ => {
+            return Err((
+                at,
+                "the range of an enum name is `[n]` or `[n:m]`".to_owned(),
+            ))
         }
-        Ok(Self {
-            first,
-            count,
-            descending: first > last,
-        })
+    };
+    // Both endpoints are nonnegative i128 values, so their inclusive count fits u128.
+    let count = first.abs_diff(last) + 1;
+    if count > MAX_ENUM_RANGE {
+        let message = format!(
+            "the range of an enum name declares at most {MAX_ENUM_RANGE} names, and this one {count}"
+        );
+        return Err((at, message));
     }
-
-    /// The numbers the range appends to the name, in the order they are
-    /// written.
-    pub(crate) fn numbers(self) -> impl Iterator<Item = String> + use<> {
-        (0..self.count).map(move |offset| {
-            if self.descending {
-                (self.first - offset).to_string()
+    Ok((0..count as i128)
+        .map(|offset| {
+            let suffix = if first > last {
+                first - offset
             } else {
-                (self.first + offset).to_string()
-            }
+                first + offset
+            };
+            format!("{identifier}{suffix}")
         })
-    }
+        .collect())
 }
 
-impl EnumRangeError {
-    fn at(self) -> TextRange {
-        match self {
-            Self::Malformed(range) | Self::NoName(range) | Self::TooMany(range, _) => range,
-        }
+/// Annex A.2.2.1 requires an integral_number, excluding unbased unsized
+/// literals and expressions. Read its width and sign as for an expression.
+fn enum_name_number(bound: &SyntaxNode) -> Result<i128, (TextRange, String)> {
+    let at = bound.text_range();
+    let Some(number) = ast::Number::cast(unwrap_number(bound)).filter(|number| {
+        !number.is_time_literal()
+            && number.syntax().first_token().is_some_and(|token| {
+                matches!(token.kind(), SyntaxKind::INT_NUMBER | SyntaxKind::BASE)
+            })
+    }) else {
+        let message = format!(
+            "the range of an enum name shall be written with integral numbers, and this is `{}`",
+            bound.text()
+        );
+        return Err((at, message));
+    };
+    let literal = literal::integral_number(&number).map_err(|message| (at, message))?;
+    match index_number(&literal.value, literal.sign) {
+        Ok(Some(number)) if number >= 0 => Ok(number),
+        Ok(Some(_)) | Err(i128::MIN) => Err((
+            at,
+            "a number of the range of an enum name shall be nonnegative".to_owned(),
+        )),
+        Ok(None) => Err((
+            at,
+            "a number of the range of an enum name shall be known".to_owned(),
+        )),
+        Err(_) => Err((at, "the number is too large for an index".to_owned())),
     }
-
-    fn message(self) -> String {
-        match self {
-            Self::Malformed(_) => "the range of an enum name is `[n]` or `[n:m]`".to_owned(),
-            Self::NoName(_) => "the range of an enum name names no name".to_owned(),
-            Self::TooMany(_, count) => format!(
-                "the range of an enum name declares at most {MAX_ENUM_RANGE} names, and this one \
-                 {count}"
-            ),
-        }
-    }
-}
-
-/// The range of an enum name for a reader that has no evaluator: `None`
-/// when a bound is not an integral number of a known value, or the range is
-/// not read; the declaration reports each where it is written.
-pub(crate) fn enum_range(dimension: &SyntaxNode) -> Option<EnumRange> {
-    let bounds = ast::exprs(dimension)
-        .map(|bound| literal::integral_number(&unwrap_number(&bound)))
-        .collect::<Option<Vec<_>>>()?;
-    EnumRange::of(&bounds, dimension.text_range()).ok()
 }
 
 /// The `NUMBER` inside the `EXPR` wrappers the parser puts around a number.
@@ -1049,19 +1030,14 @@ impl Evaluator<'_> {
                 continue;
             };
             let range = name.syntax().text_range();
-            let numbers = name.range().map_or_else(
-                || Ok(Vec::from([String::new()])),
-                |dimension| self.enum_name_numbers(&dimension),
-            );
-            let numbers = match numbers {
-                Ok(numbers) => numbers,
-                Err(()) => return DataType::Error,
+            let members = match enum_member_names(identifier, name.range()) {
+                Ok(members) => members,
+                Err((at, message)) => return self.error(at, message).ty,
             };
-            for (position, number) in numbers.into_iter().enumerate() {
-                let text = format!("{identifier}{number}");
+            let mut initializer = name.value();
+            for text in members {
                 // A written value is that of the first name of a sequence.
-                let value = name.value().filter(|_| position == 0);
-                let bits = if let Some(value) = value {
+                let bits = if let Some(value) = initializer.take() {
                     let evaluated = self.in_scope(&scope).value_of_node(
                         &value,
                         Context::of_target(&base),
@@ -1129,11 +1105,7 @@ impl Evaluator<'_> {
                 } else {
                     Vec4::zero(width)
                 };
-                let key = identifier_key(&text);
-                if names
-                    .iter()
-                    .any(|previous| identifier_key(&previous.name) == key)
-                {
+                if scope.members.get(&text).is_some() {
                     return self
                         .error(range, format!("enum name `{text}` is declared twice"))
                         .ty;
@@ -1157,53 +1129,6 @@ impl Evaluator<'_> {
             base: Box::new(base),
             names: names.into(),
         })
-    }
-
-    /// The numbers a range after a name of an enum appends to the name
-    /// (IEEE 1800-2017 §6.19, Annex A.2.2.1): each bound is read as an
-    /// index reads a constant, as both references read it, and what breaks
-    /// a rule is reported at the bound or at the range.
-    fn enum_name_numbers(&mut self, dimension: &SyntaxNode) -> Result<Vec<String>, ()> {
-        let mut bounds = Vec::new();
-        for bound in ast::exprs(dimension) {
-            bounds.push(self.enum_name_number(&bound)?);
-        }
-        match EnumRange::of(&bounds, dimension.text_range()) {
-            Ok(sequence) => Ok(sequence.numbers().collect()),
-            Err(error) => {
-                self.diags.error(error.at(), error.message());
-                Err(())
-            }
-        }
-    }
-
-    /// An integral number written as a bound of the range of an enum name,
-    /// through the `EXPR` wrappers the parser puts around it.
-    fn enum_name_number(&mut self, node: &SyntaxNode) -> Result<i128, ()> {
-        let number = unwrap_number(node);
-        if !ast::Number::cast(number.clone())
-            .is_some_and(|number| !number.is_real() && !number.is_time_literal())
-        {
-            self.diags.error(
-                node.text_range(),
-                format!(
-                    "the range of an enum name shall be written with integral numbers, and this \
-                     is `{}`",
-                    node.text()
-                ),
-            );
-            return Err(());
-        }
-        match self.index(node) {
-            Index::Known { number } => Ok(number),
-            _ => {
-                self.diags.error(
-                    number.text_range(),
-                    "a number of the range of an enum name shall be known",
-                );
-                Err(())
-            }
-        }
     }
 
     /// A type with the unpacked dimensions a declared name adds, the first

@@ -16515,6 +16515,49 @@ fn enum_names_with_a_range_declare_sequences_of_names() {
     assert_eq!(eval_sv(&scope, "P").to_i128(), Some(4 + 3 + 3));
 }
 
+#[test]
+fn enum_name_initializers_see_earlier_generated_members_in_both_scopes() {
+    let declaration = "typedef enum { K[2], J = K1 + 1 } t;";
+    for body in [
+        format!("{declaration} localparam int P = J;"),
+        format!("function automatic int f(); {declaration} return J; endfunction localparam int P = f();"),
+    ] {
+        let scope = scope_of_sv(&body);
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(2));
+    }
+}
+
+#[test]
+fn enum_name_bounds_have_the_same_diagnostics_in_both_scopes() {
+    for (bounds, at, message) in [
+        ("'1", "'1", "shall be written with integral numbers"),
+        ("2'sb11:0", "2'sb11", "shall be nonnegative"),
+        ("1:2'sb11", "2'sb11", "shall be nonnegative"),
+        ("2'sb11", "2'sb11", "shall be nonnegative"),
+        ("1'bx", "1'bx", "shall be known"),
+        ("1ns", "1ns", "shall be written with integral numbers"),
+        (
+            "0:127'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff",
+            "[0:127'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff]",
+            "declares at most 65536 names",
+        ),
+    ] {
+        let declaration = format!("typedef enum {{ A[{bounds}] }} t;");
+        one_error_at(&declaration, at, message);
+        one_error_at(
+            &format!("function automatic int f(); {declaration} return A0; endfunction localparam int P = f();"),
+            at,
+            message,
+        );
+    }
+}
+
+#[test]
+fn enum_name_ranges_accept_the_full_name_limit() {
+    let scope = scope_of_sv("typedef enum { A[65536] } t;");
+    assert_eq!(eval_sv(&scope, "A65535").to_i128(), Some(65535));
+}
+
 /// What breaks a rule in a range of an enum name is an error at the bound
 /// or at the range, as both references refuse it: a bound that is no
 /// integral number (Annex A.2.2.1 asks for `integral_number`), one that is
@@ -16594,6 +16637,11 @@ fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
             "typedef enum { A[2] = 1, A0 = 7 } e;",
             "A0 = 7",
             "enum name `A0` is declared twice",
+        ),
+        (
+            r"typedef enum { \A [2], A1 = 7 } e;",
+            "A1 = 7",
+            "enum name `A1` is declared twice",
         ),
     ] {
         let source = format!("module m; {declaration} endmodule");
