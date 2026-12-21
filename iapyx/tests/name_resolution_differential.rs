@@ -9100,6 +9100,125 @@ fn members_after_a_range_select_agree_with_verilator() {
     check_with_verilator("member-after-range-select", programs);
 }
 
+/// The constant cast gives the operand its own type (IEEE 1800 §6.24.2), so
+/// a member after it is read as one after the operand in parentheses is
+/// (A.8.1). Icarus Verilog 13.0 refuses `const'` at syntax, so Verilator
+/// 5.054 is the one reference: it reads the member in the type of a
+/// variable, of a parameter, of an element of an array, of a value read
+/// through an instance, of the result of a call, of the type another cast
+/// names, of a class handle and of an unpacked struct, the cast in
+/// parentheses too, and refuses a member the type lacks and a member of a
+/// value of a built-in type. It refuses a range select written after the
+/// cast at parsing, and an enum name read through the cast of a value of
+/// the enum type makes it fault, so those have rule tests only.
+#[test]
+fn members_after_a_constant_cast_agree_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_member_of_a_variable",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(const'(v).a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_of_a_parameter",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; localparam s_t P = s_t'(3); initial $display(const'(P).b); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_of_an_element",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t arr[2]; initial $display(const'(arr[1]).b); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_type_lacks",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(const'(v).c); endmodule\n",
+            ),
+            &["Member 'c' not found in structure"],
+            &["`v` is a variable and has no member `c` (const'(v).c)"],
+        ),
+        (
+            "a_member_of_a_built_in_type",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; int y; initial $display(const'(y).a); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["`y` is a variable and has no member `a` (const'(y).a)"],
+        ),
+        (
+            "the_result_of_a_call",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "function s_t f(); return s_t'(0); endfunction\n",
+                "module top; initial $display(const'(f()).a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_value_read_through_an_instance",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf; s_t v; endmodule\n",
+                "module top; leaf u1(); initial $display(const'(u1.v).b); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "the_type_another_cast_names",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(const'(s_t'(v)).a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "the_cast_in_parentheses",
+            concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display((const'(v)).b, const'((v)).a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_class_handle",
+            concat!(
+                "class C; int x; endclass\n",
+                "module top; C c; initial $display(const'(c).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "an_unpacked_struct",
+            concat!(
+                "typedef struct {int a; int b;} u_t;\n",
+                "module top; u_t u; initial $display(const'(u).a); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("member-after-constant-cast", programs);
+}
+
 /// Runs each program through name resolution and Verilator and collects
 /// what is not as expected of them: name resolution reports one diagnostic
 /// per fragment expected of it, and Verilator elaborates a program nothing
