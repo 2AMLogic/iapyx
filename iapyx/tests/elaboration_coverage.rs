@@ -299,13 +299,14 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "sv_statements",
             SV_UNREAD(concat!(
-                "module top; int x; int a[4]; logic clk;\n",
+                "module top; int x; int a[4]; logic clk; event ev;\n",
                 "  initial begin\n",
                 "    do x++; while (x); foreach (a[i]) ; break; continue; return;\n",
                 "    wait_order(x, y); randcase 1: ; endcase\n",
                 "    randsequence(main) main : { x = 1; }; endsequence\n",
                 "    cb; ##2 ;\n",
                 "  end\n",
+                "  initial begin ->> ev; fork x = 1; join_none disable fork; wait fork; end\n",
                 "  clocking cb @(posedge clk); endclocking\n",
                 "endmodule\n",
             )),

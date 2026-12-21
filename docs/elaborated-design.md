@@ -53,7 +53,9 @@ control carries the `edge` keyword and the `iff` condition of IEEE 1800
 `StmtKind::DoWhile`, with the statement run once before its condition is
 first tested; an `if` or a `case` statement carries the `unique`,
 `unique0` or `priority` written before it as its qualifier (§12.4.2,
-§12.5.3); or an unread statement.
+§12.5.3); `disable fork` and `wait fork`, `StmtKind::DisableFork` and
+`StmtKind::WaitFork` (IEEE 1800 clause 9); a `->>` with the delay or
+event control written before its event (§15.5.1); or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -657,6 +659,31 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   5.054 reads it.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records both.
+- **`->>`, `disable fork` and `wait fork`.** A nonblocking event trigger
+  `->>` is held on the trigger with the event it names and the delay or
+  event control written before it, `->> #2 ready;` and `->> @(posedge clk)
+  ready;`, lowered as the control of an assignment is (IEEE 1800 §15.5.1):
+  `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its
+  event alone, and the expressions of the control are expressions of the
+  statement. The event is made in the nonblocking assign region of the time
+  step, and the process goes on without waiting for the processes waiting
+  on the event; whether the kernel resumes them so, and reads the control
+  as the standard does, is for the kernel to decide as the design runs,
+  which it does not yet. `disable fork` ends every descendant process of
+  the process that runs it and no other process, and `wait fork` blocks the
+  process until every descendant process of it has ended (IEEE 1800
+  clause 9); each is a statement alone, `StmtKind::DisableFork` and
+  `StmtKind::WaitFork`, and a `wait` whose statement is a `fork` block is a
+  `wait` on its condition still. All three are of IEEE 1800: read as
+  Verilog-2005, each is a syntax error, as Icarus Verilog 13.0 refuses
+  `disable fork` and `wait fork` and Verilator 5.054 reads them, and
+  Verilator 5.054 refuses `->>` where Icarus Verilog 13.0 stops with a
+  fault of the tool. With the pinned references, both run `disable fork`
+  and `wait fork` alike, Verilator 5.054 reads `->>` and its process goes on
+  at once, Icarus Verilog 13.0 refuses every `->>`, and neither reads the
+  `repeat` control of one.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records it.
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
   A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2

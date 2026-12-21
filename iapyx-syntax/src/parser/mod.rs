@@ -2667,13 +2667,17 @@ impl<'s> Parser<'s> {
                 continue;
             }
             // A timing check argument may name an edge (§13.5), and an
-            // event argument the `edge [ ... ]` list of A.7.5.3. Alone, or
-            // before a limit argument, `edge` opens no event (A.7.5.1,
+            // event argument the `edge [ ... ]` list of A.7.5.3, or in
+            // SystemVerilog a bare `edge`, which A.7.5.3 lists beside the
+            // list. In 1364-2005 a bare `edge` opens no event, and before a
+            // limit argument `edge` opens none in either language (A.7.5.1,
             // A.7.5.2): the rest of the check is skipped.
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             } else if index < event_count && self.at(KW_edge) && self.nth(1) == LBRACKET {
                 self.edge_control_specifier();
+            } else if index < event_count && self.is_sv() && self.at(KW_edge) {
+                self.bump();
             } else if self.at(KW_edge) {
                 let message = if index < event_count {
                     "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"

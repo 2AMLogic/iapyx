@@ -5356,11 +5356,13 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
 /// the lexer reads a digit followed by a letter as a number and a name.
 /// Icarus Verilog 13.0 and Verilator 5.054 read the list alike, in `-g2012`
 /// and in `-g2005`, with a `&&&` condition after the event. A list that
-/// takes no descriptor, a descriptor split by white space, a bare `edge`
-/// and a list before a limit argument (A.7.5.2) are reported once, at the
-/// construct, and the timing check after each is read: Icarus Verilog
-/// refuses each, and Verilator each but the descriptor split by white
-/// space. The `x` and `z` are the `z_or_x` of A.7.5.3, `x | X | z | Z`, so
+/// takes no descriptor, a descriptor split by white space and a list
+/// before a limit argument (A.7.5.2) are reported once, at the construct,
+/// and the timing check after each is read: Icarus Verilog refuses each,
+/// and Verilator each but the descriptor split by white space. A bare
+/// `edge` before an event is read as IEEE 1800 (A.7.5.3 lists it beside
+/// the list) and reported once as IEEE 1364-2005, which gives the list
+/// alone; Icarus Verilog refuses it in both and Verilator reads it. The `x` and `z` are the `z_or_x` of A.7.5.3, `x | X | z | Z`, so
 /// `0X`, `X1`, `1Z` and `Z0` are read as the lower-case spellings are,
 /// where Icarus Verilog refuses them and Verilator reads them.
 #[test]
@@ -5495,18 +5497,10 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
             skipped: &[],
         },
         Refused {
-            check: "$setup(edge a, posedge b, 1);",
-            at: "edge a",
-            message: "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"
-                .to_owned(),
-            descriptors: &[],
-            skipped: &["edge a, posedge b, 1);"],
-        },
-        Refused {
             check: "$width(posedge a, edge[01] b);",
             at: "edge[01]",
-            message:
-                "an `edge [ ... ]` list qualifies an event argument of a timing check alone".to_owned(),
+            message: "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                .to_owned(),
             descriptors: &[],
             skipped: &["edge[01] b);"],
         },
@@ -5565,6 +5559,58 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
             assert_eq!(errors, skipped, "{check}");
         }
     }
+
+    // A bare `edge` before an event argument: IEEE 1800 A.7.5.3 lists it
+    // beside the `edge [ ... ]` list, so SystemVerilog reads it, with the
+    // event and the argument after it kept; IEEE 1364-2005 gives the event
+    // control the list alone, and refuses it once, skipping the rest of the
+    // check.
+    let source = concat!(
+        "module m(input a, b);\n",
+        "  specify\n",
+        "    $setup(edge a, posedge b, 1);\n",
+        "    $hold(posedge b, a, 2);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    assert_eq!(parsed.syntax().text(), source);
+    let arguments: Vec<String> = parsed
+        .syntax()
+        .descendant(TIMING_CHECK)
+        .expect("a timing check")
+        .descendant(ARG_LIST)
+        .expect("an argument list")
+        .child_nodes(ARG)
+        .map(|arg| arg.text().to_owned())
+        .collect();
+    assert_eq!(arguments, ["edge a", "posedge b", "1"]);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CHECK)
+            .count(),
+        2
+    );
+    let (line, column) = position(source, "edge a");
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert_eq!(
+        parsed.render("test.v"),
+        format!(
+            "test.v:{line}:{column}: error: `edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`\n"
+        )
+    );
+    let checks: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TIMING_CHECK)
+        .map(|node| node.text().to_owned())
+        .collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1], "$hold(posedge b, a, 2);");
 }
 
 #[test]

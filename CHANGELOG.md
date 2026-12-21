@@ -30,6 +30,13 @@ The entry format and the release steps are in
   or an `iff` qualifier, and rejects the `edge [01]` descriptor of a
   timing check.
 
+- The nonblocking event trigger `->>`, with the delay or event control
+  written before its event, and the `disable fork` and `wait fork`
+  statements are elaborated (IEEE 1800-2017 §15.5.1, clause 9), where each
+  was reported as not elaborated yet: the trigger holds its event and its
+  control, and each of the two statements is held on its own. Read as
+  Verilog-2005, each is a syntax error.
+
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
   a subroutine call statement with the parentheses for the receiver
@@ -108,7 +115,9 @@ The entry format and the release steps are in
 - An `edge [01, 10]` list before the event of a timing check argument, the
   `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and IEEE 1800 A.7.5.3,
   is parsed with its ten edge descriptors, where it was refused with a
-  cascade of parse errors. A list with no descriptor, a bare `edge` and a
+  cascade of parse errors. A bare `edge` before an event is read as IEEE 1800
+  (A.7.5.3 lists it beside the list) and reported once as IEEE 1364-2005. A
+  list with no descriptor and a
   list before a limit argument are each reported once, at the construct,
   and the timing check after each is read (A.7.5.1, A.7.5.2). Icarus
   Verilog 13.0 and Verilator 5.054 read the list alike; where Verilator

@@ -79,14 +79,18 @@ impl Elaborator<'_> {
                 control: self.event_control(ctx, control.syntax()),
                 body: self.optional(ctx, body.as_deref()),
             },
-            WrittenKind::Wait(statement) => StmtKind::Wait {
-                cond: self.condition(ctx, statement.syntax()),
-                body: Some(self.body(ctx, statement.syntax())),
-            },
+            WrittenKind::Wait(statement) => {
+                if is_fork_wait(statement.syntax()) {
+                    StmtKind::WaitFork
+                } else {
+                    StmtKind::Wait {
+                        cond: self.condition(ctx, statement.syntax()),
+                        body: Some(self.body(ctx, statement.syntax())),
+                    }
+                }
+            }
             WrittenKind::Disable(statement) => self.disable(ctx, statement.syntax()),
-            WrittenKind::Trigger(statement) => StmtKind::Trigger {
-                event: self.trigger(ctx, statement.syntax()),
-            },
+            WrittenKind::Trigger(statement) => self.trigger(ctx, statement.syntax()),
             WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
             WrittenKind::Blocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), true);
@@ -559,17 +563,18 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A `disable` statement: the named block it disables, when that block
-    /// encloses the statement (IEEE 1364-2005 clause 11).
+    /// A `disable` statement (IEEE 1364-2005 clause 11): the named block
+    /// it disables, when that block encloses the statement; `disable fork`
+    /// ends every descendant process of the process that runs it (IEEE
+    /// 1800 clause 9).
     fn disable(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::DisableStmt::from_syntax(node.clone());
         let loc = self.loc(node);
         if node
-            .descendant_tokens()
-            .any(|token| token.kind() == KW_fork)
+            .children_with_tokens()
+            .any(|element| element.kind() == KW_fork)
         {
-            self.unsupported(Section::SvStatements, loc, "`disable fork`");
-            return StmtKind::Unsupported;
+            return StmtKind::DisableFork;
         }
         let Some(target) = statement.target() else {
             return StmtKind::Unsupported;
@@ -611,19 +616,27 @@ impl Elaborator<'_> {
         StmtKind::Disable { name, target }
     }
 
-    /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2).
-    fn trigger(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+    /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2) or `->> event`
+    /// (IEEE 1800 §15.5.1): the event, and for `->>` the delay or event
+    /// control written before it, `->> #2 ready;`, which is read as the
+    /// timing control of an assignment is. The control is lowered before
+    /// the event, as it is written first.
+    fn trigger(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::EventTrigger::from_syntax(node.clone());
-        if statement.is_nonblocking() {
-            self.unsupported(
-                Section::SvStatements,
-                self.loc(node),
-                "a nonblocking event trigger",
-            );
-        }
-        match statement.event() {
+        let nonblocking = statement.is_nonblocking();
+        let control = if nonblocking {
+            self.timing_control(ctx, node)
+        } else {
+            None
+        };
+        let event = match statement.event() {
             Some(event) => self.lower_expr(ctx, event.syntax()),
             None => self.unread_expr(self.loc(node)),
+        };
+        StmtKind::Trigger {
+            event,
+            nonblocking,
+            control,
         }
     }
 
@@ -1026,6 +1039,15 @@ impl Elaborator<'_> {
         };
         self.builder.add_stmt(Stmt { kind, loc })
     }
+}
+
+/// Whether a `wait` statement is `wait fork;` (IEEE 1800 clause 9): the
+/// keyword `fork` stands directly after `wait`, with no condition and no
+/// statement; a `fork` block as the body of a `wait (condition)` is not
+/// one.
+fn is_fork_wait(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .any(|element| element.kind() == KW_fork)
 }
 
 /// The `unique`, `unique0` or `priority` written before an `if` or a
