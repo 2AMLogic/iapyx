@@ -12386,68 +12386,187 @@ fn constant_system_functions_typing_match_the_name_as_written() {
     assert_eq!(eval_sv(&scope, "$ln(1)"), Value::Real(0.0));
 }
 
-/// An unpacked operand of `$countbits` is a deferred feature, reported at
-/// the operand and not as an invalid design.
+/// The bit-vector queries and `$countbits` read a fixed-size unpacked value
+/// of bit-stream types as one stream: the bits of each element of an array
+/// from the left bound of its outermost range on, and of each member of a
+/// struct as declared, through the aggregates among them (IEEE 1800-2017
+/// §20.9, §6.24.3). `$countones` counts the bits that are one, `$onehot` and
+/// `$onehot0` ask whether exactly one or at most one bit is, `$isunknown`
+/// whether any bit is `x` or `z`, and a bit that is `x` or `z` is not one.
+/// The result has the type it has of an integral operand.
 #[test]
-fn countbits_typing_reports_an_unpacked_operand_as_unsupported() {
-    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        eval_sv_diags(&scope, "$countbits(A, '1)", &mut diagnostics),
-        None
+fn bit_vector_queries_read_a_fixed_size_unpacked_value() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{1, 2}; \
+         localparam int O[2] = '{0, 4}; localparam int T[2] = '{1, 1}; \
+         localparam logic L[2] = '{1'b0, 1'bx}; localparam logic Z[2] = '{1'b1, 1'bz}; \
+         localparam logic [3:0] V[2] = '{4'b1x01, 4'bz0z1}; \
+         localparam byte B[3] = '{1, 0, 0}; \
+         localparam int M[2][2] = '{'{5, 6}, '{7, 8}}; \
+         typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+         localparam cell_t C[2] = '{8'hA5, 8'h3C}; \
+         typedef struct { byte a; bit [3:0] b; } s_t; \
+         localparam s_t S = '{a: 8'd5, b: 4'h3}; \
+         typedef struct { byte a; logic [3:0] b; } w_t; localparam w_t X = '{a: 8'd5, b: 4'bx010}; \
+         localparam s_t R[2] = '{'{0, 4'h1}, '{0, 4'h2}}; \
+         typedef struct { int i; bit b[2]; } u_t; localparam u_t U = '{3, '{1, 0}}; \
+         typedef enum logic [1:0] { e0, e1, e2 } e_t; localparam e_t E[2] = '{e1, e2};",
     );
-    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
-    let [unsupported] = diagnostics.unsupported_constructs() else {
-        panic!("{:?}", diagnostics.all());
-    };
-    assert_eq!(
-        unsupported.message,
-        "`$countbits` of an unpacked value is not supported yet"
-    );
-    // The range is the operand `A`, one character, and not the whole call.
-    let (start, end) = unsupported.range.as_usize();
-    assert_eq!(end - start, 1);
-}
-
-/// An unpacked operand of each bit-vector query is a form iapyx has yet to
-/// read, reported at the operand and not as an invalid design: as `$countbits`
-/// reads it, and as elaboration reports it.
-#[test]
-fn bit_query_typing_reports_an_unpacked_operand_as_unsupported() {
-    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
-    for (expression, name) in [
-        ("$countones(A)", "countones"),
-        ("$onehot(A)", "onehot"),
-        ("$onehot0(A)", "onehot0"),
-        ("$isunknown(A)", "isunknown"),
+    for (expression, ty) in [
+        ("$countones(A)", DataType::int()),
+        ("$countbits(A, '1)", DataType::int()),
+        ("$onehot(A)", DataType::vector(1, Sign::Unsigned)),
+        ("$onehot0(A)", DataType::vector(1, Sign::Unsigned)),
+        ("$isunknown(A)", DataType::vector(1, Sign::Unsigned)),
     ] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            eval_sv_diags(&scope, expression, &mut diagnostics),
-            None,
-            "{expression}"
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{expression}: {:?}",
-            diagnostics.all()
-        );
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{expression}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            unsupported.message,
-            format!("`${name}` of an unpacked value is not supported yet"),
-            "{expression}"
-        );
-        // The range is the operand `A`, one character, and not the whole call.
-        let (start, end) = unsupported.range.as_usize();
-        assert_eq!(end - start, 1, "{expression}");
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
+    }
+    for (expression, expected) in [
+        ("$countones(A)", 2),
+        ("$onehot(A)", 0),
+        ("$onehot0(A)", 0),
+        ("$isunknown(A)", 0),
+        ("$countbits(A, '1)", 2),
+        ("$countbits(A, '0)", 62),
+        ("$countbits(A, 'x, 'z)", 0),
+        ("$onehot(O)", 1),
+        ("$onehot0(O)", 1),
+        ("$onehot(T)", 0),
+        ("$onehot0(T)", 0),
+        ("$isunknown(L)", 1),
+        ("$isunknown(Z)", 1),
+        ("$countones(L)", 0),
+        ("$onehot0(L)", 1),
+        ("$countones(V)", 3),
+        ("$countbits(V, 'x)", 1),
+        ("$countbits(V, 'z)", 2),
+        ("$onehot0(V)", 0),
+        ("$onehot(B)", 1),
+        ("$onehot0(B)", 1),
+        ("$countbits(B, '1)", 1),
+        ("$countones(M)", 8),
+        ("$countones(M[1])", 4),
+        ("$countones(C)", 8),
+        ("$onehot0(C)", 0),
+        ("$countones(S)", 4),
+        ("$isunknown(S)", 0),
+        ("$countones(X)", 3),
+        ("$isunknown(X)", 1),
+        ("$countbits(X, 'x)", 1),
+        ("$countones(R)", 2),
+        ("$isunknown(R)", 0),
+        ("$countones(U)", 3),
+        ("$countones(E)", 2),
+        ("$onehot(E[0])", 1),
+        ("{$onehot(O), 1'b1}", 3),
+        ("$countones(A) + $countbits(A, '1)", 4),
+        ("($onehot(O) ? 5 : 6)", 5),
+        ("($isunknown(L) ? 5 : 6)", 5),
+    ] {
+        let value = eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
     }
 }
 
-/// An unpacked aggregate may be deferred only when all its elements and
-/// members have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
+/// In a constant function the queries read a local array, an argument, a
+/// local of two dimensions and a row of it, a struct local, an array of
+/// structs and a member of one of its elements, an array of enum elements,
+/// and a local array an assignment gives a value, as they read a constant
+/// of the scope (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_read_an_unpacked_value_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { byte a; bit [3:0] b[2]; } s_t; \
+         typedef enum logic [1:0] { e0, e1, e2 } e_t; \
+         function automatic int bq_local(); int L[3] = '{3, 5, 6}; return $countones(L); endfunction \
+         function automatic int bq_arg(input int a[2]); return $countbits(a, '0, '1); endfunction \
+         function automatic int bq_row(); int M[2][2] = '{'{5, 6}, '{7, 8}}; \
+             return $countones(M) * 10 + $countones(M[1]); endfunction \
+         function automatic int bq_struct(); s_t S = '{a: 8'h03, b: '{4'h1, 4'hF}}; \
+             return $countones(S) * 10 + $isunknown(S); endfunction \
+         function automatic int bq_logic(); logic L[2] = '{1'bx, 1'b0}; \
+             return $isunknown(L) * 10 + $onehot0(L); endfunction \
+         function automatic int bq_enum(); e_t E[2] = '{e1, e2}; \
+             return $countones(E) * 10 + $onehot(E); endfunction \
+         function automatic int bq_structs(); s_t R[2] = '{'{0, '{4'h1, 4'h2}}, '{0, '{4'h4, 4'h8}}}; \
+             return $isunknown(R) * 100 + $onehot(R[0].b[0]) * 10 + $countones(R); endfunction \
+         function automatic int bq_loop(); int L[4] = '{0, 0, 0, 0}; int n = 0; \
+             for (int i = 0; i < 4; i++) begin L[i] = i + 1; n = n * 10 + $countones(L); end \
+             return n; endfunction",
+    );
+    for (call, expected) in [
+        ("bq_local()", 6),
+        ("bq_arg('{10, 12})", 64),
+        ("bq_row()", 84),
+        ("bq_struct()", 70),
+        ("bq_logic()", 11),
+        ("bq_enum()", 20),
+        ("bq_structs()", 14),
+        ("bq_loop()", 1245),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The queries are typed where no value is read, as where one is: in a call
+/// a constant does not run and in the initializer of a runtime variable an
+/// unpacked operand gives the type of the result and no diagnostic, and an
+/// aggregate with a member that is of no bit-stream type is an error at the
+/// operand there too (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        (
+            "int R = $countones(N) + $onehot0(N) + $isunknown(N) + $countbits(N, '1);",
+            "R",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int L[2] = '{{1, 2}}; \
+             return $countones(L) + $isunknown(L); endfunction \
+             int N[2] = '{{1, 2}}; {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+    let source = "module m;\nstruct { real r; } A[2]; int R = $countones(A);\nendmodule\n";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for element in common::module_items(&parse) {
+        scope.add_item(&element, &mut diagnostics);
+    }
+    assert_eq!(
+        diagnostics.messages(),
+        ["`$countones` requires a bit-stream expression"]
+    );
+}
+
+/// An unpacked aggregate is read only when all its elements and members
+/// have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9); then
+/// each query gives its type as of an integral operand. Otherwise each of
+/// the five is an error at the operand.
 #[test]
 fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
     for (declaration, valid) in [
@@ -12471,47 +12590,50 @@ fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
         ("struct { int i[]; } A;", false),
     ] {
         let scope = scope_of_sv(declaration);
-        for (expression, name) in [
-            ("$countbits(A, '1)", "countbits"),
-            ("$countones(A)", "countones"),
-            ("$onehot(A)", "onehot"),
-            ("$onehot0(A)", "onehot0"),
-            ("$isunknown(A)", "isunknown"),
+        for (expression, name, read) in [
+            ("$countbits(A, '1)", "countbits", DataType::int()),
+            ("$countones(A)", "countones", DataType::int()),
+            ("$onehot(A)", "onehot", DataType::vector(1, Sign::Unsigned)),
+            (
+                "$onehot0(A)",
+                "onehot0",
+                DataType::vector(1, Sign::Unsigned),
+            ),
+            (
+                "$isunknown(A)",
+                "isunknown",
+                DataType::vector(1, Sign::Unsigned),
+            ),
         ] {
-            let node = expr_sv(expression);
             let mut diagnostics = Diagnostics::new();
-            assert_eq!(
-                typed_sv_diags(&scope, expression, &mut diagnostics),
-                DataType::Error,
-                "{declaration}: {expression}"
-            );
-            let diagnostic = if valid {
-                assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
-                let [unsupported] = diagnostics.unsupported_constructs() else {
-                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
-                };
-                assert_eq!(
-                    unsupported.message,
-                    format!("`${name}` of an unpacked value is not supported yet")
-                );
-                unsupported
-            } else {
+            let typed = typed_sv_diags(&scope, expression, &mut diagnostics);
+            if valid {
+                assert_eq!(typed, read, "{declaration}: {expression}");
                 assert!(
-                    diagnostics.unsupported_constructs().is_empty(),
+                    diagnostics.all().is_empty(),
                     "{declaration}: {expression}: {:?}",
                     diagnostics.all()
                 );
-                let [error] = diagnostics.errors() else {
-                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
-                };
-                assert_eq!(
-                    error.message,
-                    format!("`${name}` requires a bit-stream expression")
-                );
-                error
+                continue;
+            }
+            assert_eq!(typed, DataType::Error, "{declaration}: {expression}");
+            let node = expr_sv(expression);
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{declaration}: {expression}: {:?}",
+                diagnostics.all()
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{declaration}: {expression}: {:?}", diagnostics.all());
             };
+            assert_eq!(
+                error.message,
+                format!("`${name}` requires a bit-stream expression"),
+                "{declaration}: {expression}"
+            );
+            // The range is the operand `A`, and not the whole call.
             let offset = node.text_range().start.as_usize();
-            let (start, end) = diagnostic.range.as_usize();
+            let (start, end) = error.range.as_usize();
             let text = &node.text()[start - offset..end - offset];
             assert_eq!(text, "A", "{declaration}: {expression}");
         }

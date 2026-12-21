@@ -507,24 +507,58 @@ impl BitQuery {
         Ok(())
     }
 
-    pub(crate) fn evaluate(self, bits: &Vec4) -> (Vec4, Sign) {
-        // A known one belongs to the one plane alone. Exclude X
-        // (both planes) and Z (neither plane) from the count.
-        let ones = || -> u32 {
-            bits.one_plane()
-                .iter()
-                .zip(bits.zero_plane())
-                .map(|(one, zero)| (one & !zero).count_ones())
-                .sum()
-        };
+    /// The query over the parts of a bit-stream: one integral value, or the
+    /// elements and members of a fixed-size unpacked aggregate in the order
+    /// of the stream (IEEE 1800-2017 §20.9, §6.24.3).
+    pub(crate) fn evaluate_parts(self, parts: &[Vec4]) -> (Vec4, Sign) {
+        self.of_bits(
+            parts.iter().map(known_ones).sum(),
+            parts.iter().any(|part| !part.is_two_state()),
+        )
+    }
+
+    fn of_bits(self, ones: u64, unknown: bool) -> (Vec4, Sign) {
         let flag = match self {
-            Self::CountOnes => return (Vec4::from_u64(32, u64::from(ones())), Sign::Signed),
-            Self::OneHot => ones() == 1,
-            Self::OneHot0 => ones() <= 1,
-            Self::IsUnknown => !bits.is_two_state(),
+            Self::CountOnes => return (Vec4::from_u64(32, ones), Sign::Signed),
+            Self::OneHot => ones == 1,
+            Self::OneHot0 => ones <= 1,
+            Self::IsUnknown => unknown,
         };
         (Vec4::from_u64(1, u64::from(flag)), Sign::Unsigned)
     }
+}
+
+/// The bits that are one. A known one belongs to the one plane alone. X
+/// (both planes) and Z (neither plane) are none of them one.
+fn known_ones(bits: &Vec4) -> u64 {
+    bits.one_plane()
+        .iter()
+        .zip(bits.zero_plane())
+        .map(|(one, zero)| u64::from((one & !zero).count_ones()))
+        .sum()
+}
+
+/// The parts of the bit-stream of a fixed-size unpacked aggregate: the bits
+/// of each integral element or member, an array's from the left bound of its
+/// outermost range on and a struct's as declared, through the aggregates
+/// among them (IEEE 1800-2017 §6.24.3). `None` for a part that is no
+/// integral value.
+fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
+    fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
+        match value {
+            Value::Int(..) | Value::Str(..) => stream.push(integral_bits(value)?),
+            Value::Array(parts) | Value::Struct(parts) => {
+                for part in parts {
+                    collect(part, stream)?;
+                }
+            }
+            Value::Real(_) | Value::Assoc(_) => return None,
+        }
+        Some(())
+    }
+    let mut parts = Vec::new();
+    collect(value, &mut parts)?;
+    Some(parts)
 }
 
 /// The control bit a control argument of `$countbits` names: the least
@@ -1485,41 +1519,51 @@ impl Evaluator<'_> {
         }
     }
 
-    /// How a bit-vector query and `$countbits` read their value operand
-    /// (IEEE 1800-2017 §20.9): at the operand and in the words elaboration
-    /// reports. Only fixed-size bit-stream aggregates are deferred.
-    /// `false` after a diagnostic, and for an operand already reported.
-    fn bit_stream_operand(
+    /// The bits of the value operand of a bit-vector query and of
+    /// `$countbits`, as the parts of a bit-stream (IEEE 1800-2017 §20.9): the
+    /// one vector of an integral value, or the elements of a fixed-size
+    /// unpacked array from the left bound of its outermost range on and the
+    /// members of an unpacked struct as declared, of bit-stream types
+    /// (§6.24.3). The inner `None` where no value is read. The outer `None`
+    /// after a diagnostic, and for an operand already reported, in the words
+    /// elaboration reports.
+    fn bit_stream_parts(
         &mut self,
         name: &str,
         operand: &ast::Arg,
         evaluated: &Evaluated,
-    ) -> bool {
+    ) -> Option<Option<Vec<Vec4>>> {
         if evaluated.ty == DataType::Error {
-            return false;
+            return None;
         }
         if evaluated.is_type {
             self.error(
                 operand.syntax().text_range(),
                 format!("`${name}` requires a bit-stream expression"),
             );
-            return false;
+            return None;
         }
         if evaluated.ty.is_integral() {
-            return true;
+            return Some(
+                evaluated
+                    .value
+                    .as_ref()
+                    .and_then(|value| integral_bits(value).map(|bits| vec![bits])),
+            );
         }
         let at = operand.syntax().text_range();
-        if is_fixed_bit_stream(&evaluated.ty) {
-            self.unsupported(at, format!("`${name}` of an unpacked value"));
-        } else if evaluated.ty == DataType::String {
-            self.error(at, string_operand(name));
-        } else {
-            self.error(at, format!("`${name}` requires a bit-stream expression"));
+        if !is_fixed_bit_stream(&evaluated.ty) {
+            if evaluated.ty == DataType::String {
+                self.error(at, string_operand(name));
+            } else {
+                self.error(at, format!("`${name}` requires a bit-stream expression"));
+            }
+            return None;
         }
-        false
+        Some(evaluated.value.as_ref().and_then(stream_parts))
     }
 
-    /// A bit-vector query takes a self-determined integral argument.
+    /// A bit-vector query takes a self-determined bit-stream argument.
     fn bit_query(
         &mut self,
         call: Option<&ast::Call>,
@@ -1556,17 +1600,14 @@ impl Evaluator<'_> {
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
-        if !self.bit_stream_operand(name, &args[0], &evaluated) {
-            return Evaluated::error();
-        }
-        let Some(bits) = self.integral_argument(name, &evaluated, range) else {
+        let Some(parts) = self.bit_stream_parts(name, &args[0], &evaluated) else {
             return Evaluated::error();
         };
         let result_type = constant_result_type(name).expect("the type of a bit-vector query");
         Evaluated::new(
             result_type,
-            bits.map(|bits| {
-                let (bits, sign) = query.evaluate(&bits);
+            parts.map(|parts| {
+                let (bits, sign) = query.evaluate_parts(&parts);
                 Value::Int(bits, sign)
             }),
         )
@@ -1610,10 +1651,7 @@ impl Evaluator<'_> {
             return Evaluated::error();
         }
         let evaluated = self.argument(value, SELF, want);
-        if !self.bit_stream_operand("countbits", value, &evaluated) {
-            return Evaluated::error();
-        }
-        let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+        let Some(parts) = self.bit_stream_parts("countbits", value, &evaluated) else {
             return Evaluated::error();
         };
         let mut wanted = Vec::with_capacity(controls.len());
@@ -1638,12 +1676,12 @@ impl Evaluator<'_> {
         }
         Evaluated::new(
             DataType::int(),
-            bits.filter(|_| known).map(|bits| {
-                Value::int(
-                    i128::from(count_matching_bits(&bits, &wanted)),
-                    32,
-                    Sign::Signed,
-                )
+            parts.filter(|_| known).map(|parts| {
+                let count: u64 = parts
+                    .iter()
+                    .map(|part| u64::from(count_matching_bits(part, &wanted)))
+                    .sum();
+                Value::int(count as i128, 32, Sign::Signed)
             }),
         )
     }

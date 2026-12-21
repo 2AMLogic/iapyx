@@ -22586,6 +22586,13 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
         ("$countbits(V, P - 7, 'x)", "int", Const::int(4, 32, true)),
         ("$countbits(\"A\", '1, '0)", "int", Const::int(8, 32, true)),
         ("$countbits(4'bzzzz, 'z)", "int", Const::int(4, 32, true)),
+        // A fixed-size unpacked array of bit-stream types is one bit-stream
+        // (§6.24.3): the 128 bits of `{1, 2, 3, 4}`.
+        ("$countones(A)", "int", Const::int(5, 32, true)),
+        ("$onehot(A)", "logic", Const::int(0, 1, false)),
+        ("$onehot0(A)", "logic", Const::int(0, 1, false)),
+        ("$isunknown(A)", "logic", Const::int(0, 1, false)),
+        ("$countbits(A, '0)", "int", Const::int(123, 32, true)),
     ] {
         let declarations = format!(
             "{EVALUATOR_PROBE_DECLARATIONS}{}",

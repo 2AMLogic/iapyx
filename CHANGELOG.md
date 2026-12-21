@@ -11,6 +11,14 @@ The entry format and the release steps are in
 
 ### Added
 
+- The bit-vector queries `$countones`, `$onehot`, `$onehot0`, `$isunknown`
+  and `$countbits` read a fixed-size unpacked array or struct of bit-stream
+  types as one bit-stream, the bits of its elements and members in order, in
+  a constant expression and in a constant function (IEEE 1800-2017 §20.9,
+  §6.24.3), where they were reported as not supported yet. Verilator 5.054
+  reads `$isunknown` alone of such an operand and Icarus Verilog 13.0 reads
+  none of the five.
+
 - A `do` loop of SystemVerilog, `do statement while (condition);`, is
   elaborated as it is written: the design holds the statement and the
   condition tested after each pass, so the statement runs at least once
