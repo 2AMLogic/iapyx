@@ -11009,6 +11009,18 @@ fn interface_classes_agree_with_verilator() {
             &["`D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)"],
         ),
         (
+            "an_implemented_type_inherited_from_the_base",
+            "interface class I; endclass\nclass Base; typedef I Iface; endclass\nclass Derived extends Base implements Iface; endclass\nmodule top; Derived d; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_inherited_class_alias_shadowing_an_outer_interface_class",
+            "interface class Iface; endclass\nclass Plain; endclass\nclass Base; typedef Plain Iface; endclass\nclass Derived extends Base implements Iface; endclass\nmodule top; Derived d; endmodule\n",
+            &["Attempting to implement from non-interface class 'Plain'"],
+            &["`Iface` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)"],
+        ),
+        (
             "a_class_implementing_an_interface_class",
             "interface class A; pure virtual function int a(); endclass\nclass D implements A; function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
             &[],

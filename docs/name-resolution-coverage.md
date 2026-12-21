@@ -1506,6 +1506,8 @@ interface class nor one of a class names.
 | `class F extends A;` for an interface class `A` | A class or a virtual class may not extend an interface class, reported at the base. | Refuse, `Attempting to extend from interface class 'A'` |
 | `class G implements D;` for a class `D` | A class or a virtual class implements interface classes only, reported at the name. | Refuse, `Attempting to implement from non-interface class 'D'` |
 | `class D implements A; function int a(); return 1; endfunction endclass` for `interface class A; pure virtual function int a(); endclass`, and the type of a method written `A::t1_t` | A class implements an interface class, whose types it reaches through the class (§8.26.3). | Accept |
+| `class Derived extends Base implements Iface;` for `class Base; typedef I Iface; endclass` and `interface class I;` | An `implements` name is read through the types the base inherits before the enclosing scopes, as the reference at the name is. | Accept |
+| The same, with `typedef Plain Iface;` in `Base` and an outer `interface class Iface;` | The inherited typedef shadows the outer interface class, so the clause names the ordinary class `Plain`, reported at the name. | Refuse, `Attempting to implement from non-interface class 'Plain'` |
 | `interface class C extends B;` for `interface class B extends A;`, `v.a()` and `v.b()` | A member is read through the base of a base. | Accept |
 | `class Outer; interface class Inner; endclass endclass` | An interface class shall not be nested within another class, reported at the class. | Accept |
 | `class Inner; int z; endclass` and `function new(); endfunction` in `A` | A nested class is reported at the class, and a constructor as a method that is not pure virtual. | Accept |
@@ -1516,7 +1518,7 @@ interface class nor one of a class names.
 | `pure virtual local function int l();` in `A` | A method of an interface class takes no qualifier beside `pure virtual`, reported at its name (Syntax 8-3). | Accept |
 
 `interface_classes_agree_with_verilator` holds Verilator 5.054 and the
-resolver to the verdicts of the first fourteen rows, and
+resolver to the verdicts of the first sixteen rows, and
 `interface_class_disagreements_with_verilator_follow_the_standard` holds
 each to its own verdict on the last seven. Verilator reports methods
 inherited through later bases at one or more levels and accepts the other

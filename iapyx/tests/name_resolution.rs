@@ -23451,6 +23451,36 @@ fn an_interface_class_is_not_nested_within_another_class() {
 }
 
 #[test]
+fn an_implements_name_is_read_through_the_inherited_types_of_the_base() {
+    // The `implements` clause is read after `extends` has bound the base, so
+    // a typedef the base inherits is found before the enclosing scopes
+    // (§8.26.2, §8.13). Verilator 5.054 reads the same declaration.
+    let design = resolve(concat!(
+        "interface class I; endclass\n",
+        "class Base; typedef I Iface; endclass\n",
+        "class Derived extends Base implements Iface; endclass\n",
+        "module top; Derived d; endmodule\n",
+    ));
+    assert_eq!(rendered(&design), Vec::<String>::new(), "{design}");
+    // The inherited typedef shadows an outer interface class, and names an
+    // ordinary class here: that is the class the clause binds.
+    error_at(
+        concat!(
+            "interface class Iface; endclass\n",
+            "class Plain; endclass\n",
+            "class Base; typedef Plain Iface; endclass\n",
+            "class Derived extends Base implements Iface; endclass\n",
+            "module top; Derived d; endmodule\n",
+        ),
+        4,
+        "Iface;",
+        &[
+            "`Iface` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
+        ],
+    );
+}
+
+#[test]
 fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
     // An interface class may extend zero or more interface classes and may
     // not implement one; a class or a virtual class may implement zero or

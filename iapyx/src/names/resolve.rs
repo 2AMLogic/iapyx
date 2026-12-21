@@ -6517,14 +6517,23 @@ impl Builder {
             (named, scope_arguments)
         } else {
             let name = &last.text;
-            let symbol = match self.lookup(scope, name, self.used(file, path.syntax())) {
-                Ok(symbol) => symbol,
-                Err(miss) => {
-                    let reported = self.diagnostics.len();
-                    self.miss(file, path.syntax(), name, miss);
-                    self.base_reported_since(reported);
-                    return None;
-                }
+            // An `implements` name is read after the `extends` clause has
+            // bound the base, so a type the base class inherits is found
+            // before the enclosing scopes, as the reference walk finds it.
+            let inherited = (clause == Clause::Implements && parameter.is_none())
+                .then(|| self.tables().inherited_class_member(element, name))
+                .flatten();
+            let symbol = match inherited {
+                Some(symbol) => symbol,
+                None => match self.lookup(scope, name, self.used(file, path.syntax())) {
+                    Ok(symbol) => symbol,
+                    Err(miss) => {
+                        let reported = self.diagnostics.len();
+                        self.miss(file, path.syntax(), name, miss);
+                        self.base_reported_since(reported);
+                        return None;
+                    }
+                },
             };
             (self.base_named(symbol, &[]), Vec::new())
         };
