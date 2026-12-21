@@ -47,11 +47,13 @@ statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
 `if`, the three `case` kinds, the four loops, delay and event controls,
 `wait`, `disable`, event triggers, the procedural continuous assignments,
-the sequential and parallel blocks, and a call; the `do` loop of IEEE 1800
-(§12.7.5), `StmtKind::DoWhile`, with the statement run once before its
-condition is first tested; an `if` or a `case` statement carries the
-`unique`, `unique0` or `priority` written before it as its qualifier
-(§12.4.2, §12.5.3); or an unread statement.
+the sequential and parallel blocks, and a call; an item of an event
+control carries the `edge` keyword and the `iff` condition of IEEE 1800
+(§9.4.2, §9.4.2.3); the `do` loop of IEEE 1800 (§12.7.5),
+`StmtKind::DoWhile`, with the statement run once before its condition is
+first tested; an `if` or a `case` statement carries the `unique`,
+`unique0` or `priority` written before it as its qualifier (§12.4.2,
+§12.5.3); or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -627,6 +629,29 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   for a qualified `case` and refuses a qualified `if` with a syntax
   error. What each does with a claim that does not hold is in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+- **Event controls: `edge` and `iff`.** An item of an event control carries
+  the edge written before it and the condition written after it with `iff`
+  (IEEE 1800 §9.4.2, §9.4.2.3). `edge` is a third edge, `Edge::Both`,
+  detected whenever a posedge or a negedge is, on the least significant bit
+  of the expression. `Sensitivity::cond` is the condition, an expression of
+  the statement: the item triggers only while it is true, the condition is
+  evaluated when the expression it qualifies changes and is not waited on
+  itself, and `iff` has precedence over `or`, so it qualifies the item it
+  follows: `@(a or b iff c)` waits for a change of `a`, or of `b` while
+  `c` is true. The text of the control prints the keyword and the
+  condition as they are written. Whether an edge is detected and a
+  condition holds is for the kernel to check as the design runs, which it
+  does not yet. Both are of IEEE 1800: read as Verilog-2005, `edge` is a
+  keyword that opens no event and `iff` an identifier, and the control is
+  a syntax error. An `iff` belongs to the form in parentheses, an
+  unparenthesized `@` names one event, and the `edge [01]` of a timing
+  check is no form of an event control (A.9.3): each is a syntax error of
+  the parser, which read the last one before. With the pinned references,
+  both read `edge` as IEEE 1800 alike; Verilator 5.054 reads `iff` and
+  Icarus Verilog 13.0 refuses every `iff` with a syntax error, and read as
+  1364-2005 Icarus Verilog 13.0 refuses `edge` where Verilator 5.054 reads
+  it. [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records both.
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
   A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2

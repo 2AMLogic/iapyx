@@ -125,6 +125,13 @@
 //! `if`. What each reference does with a violated qualifier is pinned
 //! beside the qualifier elaboration holds, and both refuse the statements
 //! read as 1364-2005.
+//! A thirtieth holds the `edge` keyword and the `iff` qualifier of an event
+//! control (IEEE 1800 §9.4.2, §9.4.2.3): both references read `edge`
+//! alike, Verilator 5.054 reads `iff` and Icarus Verilog 13.0 refuses it
+//! with a syntax error, and both refuse `iff` read as 1364-2005 and the
+//! two forms the standard does not give, an `iff` after an unparenthesized
+//! `@` and the `edge [01]` of a timing check. Read as 1364-2005, Icarus
+//! Verilog 13.0 refuses `edge` and Verilator 5.054 reads it.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -5175,6 +5182,336 @@ fn a_qualified_statement_requires_systemverilog() {
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
+}
+
+/// `edge` in an event control is a posedge or a negedge, detected on the
+/// least significant bit of the expression (IEEE 1800 §9.4.2). Icarus
+/// Verilog 13.0 and Verilator 5.054 read it alike, and elaboration holds
+/// the item with its edge.
+#[test]
+fn edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "edge-events");
+    let program = concat!(
+        "module top;\n",
+        "  logic clk = 0;\n",
+        "  int n = 0, p = 0, c = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  always @(edge clk) n = n + 1;\n",
+        "  always @(posedge clk) p = p + 1;\n",
+        "  always @(clk) c = c + 1;\n",
+        "  initial begin\n",
+        "    #52 $display(\"edge=%0d posedge=%0d plain=%0d\", n, p, c);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let lowered = lowered_statements(program);
+    let controls: Vec<&str> = lowered
+        .iter()
+        .filter(|body| body.starts_with("@("))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        controls,
+        [
+            "@(edge clk) n = n + 1;",
+            "@(posedge clk) p = p + 1;",
+            "@(clk) c = c + 1;",
+        ]
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let printed = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["edge=10 posedge=5 plain=10"],
+            "{simulator} {version} reads `edge` otherwise than docs/elaboration-coverage.md \
+             records; make the record again"
+        );
+    }
+}
+
+/// The `iff` qualifier of an event control (IEEE 1800 §9.4.2.3): the
+/// expression triggers only while the expression after `iff` is true,
+/// which is evaluated when the qualified expression changes and not when
+/// it changes itself, and `iff` has precedence over `or`, qualifying the
+/// item it follows. Verilator 5.054 reads it so, and elaboration holds the
+/// condition on that item. Icarus Verilog 13.0 refuses every `iff` with a
+/// syntax error, which `elaboration-coverage.md` records.
+#[test]
+fn iff_qualifies_the_item_it_follows_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "iff-qualifier");
+    // A program, the control elaboration holds, and what Verilator 5.054 prints.
+    let programs: [(&str, &str, &[&str]); 3] = [
+        (
+            concat!(
+                "module top;\n",
+                "  logic [31:0] a = 0;\n",
+                "  logic enable = 0;\n",
+                "  logic [31:0] y = 0;\n",
+                "  int n = 0;\n",
+                "  always @(a iff enable == 1) begin y <= a; n = n + 1; end\n",
+                "  initial begin\n",
+                "    #5 a = 1;\n",
+                "    #5 enable = 1;\n",
+                "    #5 a = 2;\n",
+                "    #5 enable = 0;\n",
+                "    #5 a = 3;\n",
+                "    #5 $display(\"y=%0d n=%0d\", y, n);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "@(a iff enable == 1) begin y <= a; n = n + 1; end",
+            &["y=2 n=1"],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  logic clk = 0, en = 0;\n",
+                "  int n = 0;\n",
+                "  always #5 clk = ~clk;\n",
+                "  always @(posedge clk iff en) n = n + 1;\n",
+                "  initial begin\n",
+                "    #12 en = 1;\n",
+                "    #40 en = 0;\n",
+                "    #20 $display(\"n=%0d\", n);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "@(posedge clk iff en) n = n + 1;",
+            &["n=4"],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  logic a = 0, b = 0, c = 0;\n",
+                "  int n = 0;\n",
+                "  always @(a or b iff c) n = n + 1;\n",
+                "  initial begin\n",
+                "    #5 a = 1;\n",
+                "    #5 $display(\"t=%0t n=%0d\", $time, n);\n",
+                "    #5 b = 1;\n",
+                "    #5 $display(\"t=%0t n=%0d\", $time, n);\n",
+                "    #5 c = 1;\n",
+                "    #5 a = 0;\n",
+                "    #5 $display(\"t=%0t n=%0d\", $time, n);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "@(a or b iff c) n = n + 1;",
+            &["t=10 n=1", "t=20 n=1", "t=35 n=2"],
+        ),
+    ];
+    for (index, (program, held, expected)) in programs.iter().enumerate() {
+        let lowered = lowered_statements(program);
+        let controls: Vec<&str> = lowered
+            .iter()
+            .filter(|body| body.starts_with("@("))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            controls,
+            [*held],
+            "elaboration does not hold the control as it is written"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let read = || {
+                if *simulator == "iverilog" {
+                    run_iverilog(&source, work.path(), index)
+                } else {
+                    run_verilator(&source, work.path(), index)
+                }
+            };
+            if *simulator == "iverilog" {
+                let error = read().unwrap_err();
+                assert!(
+                    error.starts_with("iverilog rejected the program")
+                        && error.contains("syntax error"),
+                    "Icarus Verilog {version} reads an `iff` qualifier otherwise than \
+                     docs/elaboration-coverage.md records: {error}"
+                );
+                continue;
+            }
+            let printed = read().unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                *expected,
+                "{simulator} {version} reads an `iff` qualifier otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            );
+        }
+    }
+}
+
+/// `edge` in an event control and the `iff` qualifier are of IEEE 1800
+/// (§9.4.2; A.9.3), and two forms are of no event control: an `iff` after
+/// an unparenthesized `@`, which names one event, and the `edge [01]` of
+/// a timing check. Each is a syntax error here. Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse `iff` read as 1364-2005, and both misplaced
+/// forms read as IEEE 1800. Read as 1364-2005, `edge` is where the
+/// references disagree: Icarus Verilog 13.0 refuses it, `Edge event
+/// requires SystemVerilog.`, and Verilator 5.054 reads it, which
+/// `elaboration-coverage.md` records.
+#[test]
+fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them(
+) {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "edge-and-iff-syntax");
+    let mut failures = Vec::new();
+    // The language, the program, how it is written, the error iapyx
+    // reports, and what Icarus Verilog 13.0 and Verilator 5.054 print.
+    let cases = [
+        (
+            Language::Verilog2005,
+            concat!(
+                "module top;\n",
+                "  reg clk, en;\n",
+                "  integer n;\n",
+                "  initial clk = 0;\n",
+                "  always #5 clk = ~clk;\n",
+                "  always @(posedge clk iff en) n = n + 1;\n",
+                "  initial begin\n",
+                "    en = 0; n = 0;\n",
+                "    #12 en = 1;\n",
+                "    #40 en = 0;\n",
+                "    #20 $display(\"n=%0d\", n);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            "`@(posedge clk iff en)` read as Verilog-2005",
+            "top.sv:6:24: error: expected `)`, found `iff`",
+            "syntax error",
+            "syntax error, unexpected IDENTIFIER-for-type",
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  logic clk, en, x;\n",
+                "  always @clk iff en x = 1;\n",
+                "endmodule\n",
+            ),
+            "`@clk iff en`",
+            "top.sv:3:15: error: expected a statement, found `iff`",
+            "syntax error",
+            "syntax error, unexpected iff",
+        ),
+        (
+            Language::SystemVerilog,
+            concat!(
+                "module top;\n",
+                "  logic clk, x;\n",
+                "  always @(edge [01] clk) x = 1;\n",
+                "endmodule\n",
+            ),
+            "`@(edge [01] clk)`",
+            "top.sv:3:17: error: expected an expression, found `[`",
+            "syntax error",
+            "syntax error, unexpected '['",
+        ),
+    ];
+    for (index, (language, program, written, reported, icarus, verilator)) in
+        cases.into_iter().enumerate()
+    {
+        match ours(program, language) {
+            Err(error) if error.contains(reported) => {}
+            Err(error) => failures.push(format!("{written}: iapyx reports otherwise: {error}")),
+            Ok(lines) => failures.push(format!("{written}: iapyx accepted the program: {lines:?}")),
+        }
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let flags = generate_syntax_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted || !printed.contains(expected) {
+                failures.push(format!(
+                    "{written} read as {language:?}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects \
+                     `{expected}`; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+
+    // Read as 1364-2005, `edge` is where the references disagree.
+    let program = concat!(
+        "module top;\n",
+        "  reg clk;\n",
+        "  integer n;\n",
+        "  initial clk = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  always @(edge clk) n = n + 1;\n",
+        "  initial begin\n",
+        "    n = 0;\n",
+        "    #52 $display(\"n=%0d\", n);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    match ours(program, Language::Verilog2005) {
+        Err(error)
+            if error.contains("top.sv:6:12: error: expected an expression, found `edge`") => {}
+        Err(error) => failures.push(format!(
+            "`@(edge clk)` read as Verilog-2005: iapyx reports otherwise: {error}"
+        )),
+        Ok(lines) => failures.push(format!(
+            "`@(edge clk)` read as Verilog-2005: iapyx accepted the program: {lines:?}"
+        )),
+    }
+    let source = work.path().join("edge.v");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let model = work.path().join("edge.vvp");
+            let (accepted, printed) =
+                reference_stderr(simulator, &["-g2005", "-s", "top"], &source, &model);
+            if accepted || !printed.contains("Edge event requires SystemVerilog.") {
+                failures.push(format!(
+                    "`@(edge clk)` read as Verilog-2005: Icarus Verilog {version} reads it \
+                     otherwise than docs/elaboration-coverage.md records, which expects \
+                     `Edge event requires SystemVerilog.`; make the record again: {printed}"
+                ));
+            }
+        } else {
+            let printed = run_verilator_as(Some("1364-2005"), &source, work.path(), 7)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            if lines(&printed) != ["n=10"] {
+                failures.push(format!(
+                    "`@(edge clk)` read as Verilog-2005: verilator {version} reads it otherwise \
+                     than docs/elaboration-coverage.md records, which expects `n=10`; make the \
+                     record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A `for` header lists two or more assignments in its initialization and

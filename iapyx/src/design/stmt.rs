@@ -42,12 +42,26 @@ impl Qualifier {
     }
 }
 
-/// The edge an event control waits for; `None` is any change (IEEE
-/// 1364-2005 §9.7).
+/// The edge an event control waits for (IEEE 1364-2005 §9.7; IEEE 1800
+/// §9.4.2); `None` is any change in the value of the expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
     Posedge,
     Negedge,
+    /// `edge`: a posedge or a negedge, detected on the least significant
+    /// bit of the expression.
+    Both,
+}
+
+impl Edge {
+    /// The keyword as it is written before the expression.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Edge::Posedge => "posedge",
+            Edge::Negedge => "negedge",
+            Edge::Both => "edge",
+        }
+    }
 }
 
 /// One expression an event control is sensitive to.
@@ -55,6 +69,10 @@ pub enum Edge {
 pub struct Sensitivity {
     pub edge: Option<Edge>,
     pub expr: ExprId,
+    /// The condition after `iff`, when the item has one (IEEE 1800
+    /// §9.4.2.3): the expression triggers only while it is true. It is
+    /// evaluated when `expr` changes, and is not waited on itself.
+    pub cond: Option<ExprId>,
 }
 
 /// An event control, `@(...)`: the expressions it waits on, or, for `@*`
@@ -69,9 +87,12 @@ pub struct EventControl {
 
 impl EventControl {
     fn exprs(&self) -> impl Iterator<Item = ExprId> + '_ {
-        self.repeat
-            .into_iter()
-            .chain(self.items.iter().map(|item| item.expr))
+        self.repeat.into_iter().chain(
+            self.items
+                .iter()
+                .flat_map(|item| [Some(item.expr), item.cond])
+                .flatten(),
+        )
     }
 }
 

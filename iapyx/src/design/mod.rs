@@ -1509,12 +1509,14 @@ impl Design {
                 out.push_str(" or ");
             }
             if let Some(edge) = item.edge {
-                out.push_str(match edge {
-                    Edge::Posedge => "posedge ",
-                    Edge::Negedge => "negedge ",
-                });
+                out.push_str(edge.keyword());
+                out.push(' ');
             }
             out.push_str(&self.expr_text(item.expr));
+            if let Some(cond) = item.cond {
+                out.push_str(" iff ");
+                out.push_str(&self.expr_text(cond));
+            }
         }
         out.push(')');
     }

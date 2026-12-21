@@ -922,6 +922,9 @@ impl Elaborator<'_> {
 
     /// An event control: what it is sensitive to, or `@*`, which is
     /// sensitive to everything the statement reads (IEEE 1364-2005 §9.7).
+    /// An item waits for the edge written before it, `posedge`, `negedge`
+    /// or `edge`, and only while the condition written after it with `iff`
+    /// is true (IEEE 1800 §9.4.2, §9.4.2.3).
     pub(crate) fn event_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> EventControl {
         // The parser wraps the count and the actual @ control in an outer
         // EVENT_CONTROL for an intra-assignment repeat (IEEE 1364-2005 §9.7).
@@ -941,34 +944,16 @@ impl Elaborator<'_> {
         }
         let mut items = Vec::new();
         if let Some(event) = node.child_node(EVENT_EXPR).and_then(ast::EventExpr::cast) {
-            if event
-                .syntax()
-                .descendant_tokens()
-                .any(|token| matches!(token.kind(), KW_iff | KW_edge))
-            {
-                self.unsupported(
-                    Section::SvStatements,
-                    self.loc(event.syntax()),
-                    "an `iff` qualifier or an `edge` keyword",
-                );
-                return EventControl {
-                    repeat: None,
-                    items: items.into_boxed_slice(),
-                    implicit: false,
-                };
-            }
-            let expressions: Vec<SyntaxNode> = event.expressions().collect();
-            let edges: Vec<Option<&str>> = event.edges().collect();
-            for (expression, edge) in expressions.iter().zip(edges) {
-                let edge = match edge {
+            for item in event.items() {
+                let edge = match item.edge {
                     Some("posedge") => Some(Edge::Posedge),
                     Some("negedge") => Some(Edge::Negedge),
+                    Some("edge") => Some(Edge::Both),
                     _ => None,
                 };
-                items.push(Sensitivity {
-                    edge,
-                    expr: self.lower_expr(ctx, expression),
-                });
+                let expr = self.lower_expr(ctx, &item.expr);
+                let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
+                items.push(Sensitivity { edge, expr, cond });
             }
         }
         EventControl {

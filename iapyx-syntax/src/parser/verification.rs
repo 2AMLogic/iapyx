@@ -1992,7 +1992,7 @@ impl<'s> Parser<'s> {
             self.unpacked_dimensions();
             if self.eat(EQ) {
                 if event {
-                    self.event_expr(false, true);
+                    self.event_expr(false, true, true);
                 } else {
                     self.property_actual_arg();
                 }
@@ -2014,7 +2014,7 @@ impl<'s> Parser<'s> {
     /// A checker port default or an instance connection (§A.2.10).
     fn property_actual_arg(&mut self) {
         if self.actual_arg_has_edge() {
-            self.event_expr(false, true);
+            self.event_expr(false, true, true);
         } else {
             self.property_expr();
         }

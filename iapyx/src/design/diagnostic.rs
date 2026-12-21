@@ -322,7 +322,7 @@ impl Section {
             }
             Section::LocalDeclarations => "IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1",
             Section::SvStatements => {
-                "IEEE 1800 clause 12, clause 14, clause 15, clause 16, clause 18"
+                "IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18"
             }
             Section::TasksFunctions => "IEEE 1364-2005 clause 10; IEEE 1800 clause 13",
             Section::Gates => "IEEE 1364-2005 clause 7; IEEE 1800 clause 28",

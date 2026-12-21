@@ -6745,6 +6745,229 @@ fn a_qualified_if_or_case_holds_its_qualifier() {
     );
 }
 
+/// The `edge` keyword and the `iff` qualifier of an event control (IEEE
+/// 1800 §9.4.2, §9.4.2.3) are read into the design, where each was
+/// reported as not elaborated yet. An item waits for the edge written
+/// before it, `edge` being a posedge or a negedge, and only while the
+/// condition written after it is true. The condition belongs to the item
+/// it follows, as `iff` has precedence over `or`; it is an expression of
+/// the statement, lowered in the scope the control stands in, and the
+/// text of the control prints as it is written.
+#[test]
+fn an_event_control_item_holds_its_edge_and_its_iff_condition() {
+    let found = systemverilog(concat!(
+        "module top #(parameter W = 2);\n",
+        "  logic clk, rst, en, a, b, c, d, q;\n",
+        "  always_ff @(posedge clk iff en == W) q <= d;\n",
+        "  always @(a or b iff c) q = d;\n",
+        "  always @(edge clk iff en, negedge rst or d) q = d;\n",
+        "  always @(edge clk) q = d;\n",
+        "  initial begin : run\n",
+        "    logic on;\n",
+        "    q <= repeat (2) @(edge clk iff on) d;\n",
+        "    @(posedge clk) q = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let items = |control: &iapyx::design::EventControl| {
+        control
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.edge,
+                    found.design.expr_text(item.expr),
+                    item.cond.map(|cond| found.design.expr_text(cond)),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let control = |index: usize| match &stmt(&found, procedural(&found, "top", index).1).kind {
+        StmtKind::Event { control, .. } => control.clone(),
+        kind => panic!("process {index} opens with an event control, found {kind:?}"),
+    };
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::AlwaysFF);
+    assert_eq!(
+        items(&control(0)),
+        [(
+            Some(Edge::Posedge),
+            "clk".to_owned(),
+            Some("en == W".to_owned())
+        )]
+    );
+    assert_eq!(
+        found.design.stmt_text(body),
+        "@(posedge clk iff en == W) q <= d;"
+    );
+    // `iff` qualifies the item it follows, not the whole list.
+    assert_eq!(
+        items(&control(1)),
+        [
+            (None, "a".to_owned(), None),
+            (None, "b".to_owned(), Some("c".to_owned())),
+        ]
+    );
+    assert_eq!(
+        found.design.stmt_text(procedural(&found, "top", 1).1),
+        "@(a or b iff c) q = d;"
+    );
+    assert_eq!(
+        items(&control(2)),
+        [
+            (Some(Edge::Both), "clk".to_owned(), Some("en".to_owned())),
+            (Some(Edge::Negedge), "rst".to_owned(), None),
+            (None, "d".to_owned(), None),
+        ]
+    );
+    assert_eq!(
+        found.design.stmt_text(procedural(&found, "top", 2).1),
+        "@(edge clk iff en or negedge rst or d) q = d;"
+    );
+    assert_eq!(
+        items(&control(3)),
+        [(Some(Edge::Both), "clk".to_owned(), None)]
+    );
+    assert_eq!(
+        found.design.stmt_text(procedural(&found, "top", 3).1),
+        "@(edge clk) q = d;"
+    );
+    for edge in [
+        (Edge::Posedge, "posedge"),
+        (Edge::Negedge, "negedge"),
+        (Edge::Both, "edge"),
+    ] {
+        assert_eq!(edge.0.keyword(), edge.1);
+    }
+
+    // An intra-assignment control reads the same way, and its condition
+    // is an expression of the assignment, naming the variable of the block.
+    let (_, body) = procedural(&found, "top", 4);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin : run q <= repeat (2) @(edge clk iff on) d; @(posedge clk) q = 1; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [assign, wait, ..] = &stmts[..] else {
+        panic!("two statements, found {stmts:?}");
+    };
+    let StmtKind::Assign {
+        control: Some(iapyx::design::TimingControl::Event(event)),
+        ..
+    } = &stmt(&found, *assign).kind
+    else {
+        panic!("an assignment with an intra-assignment event control")
+    };
+    assert_eq!(
+        items(event),
+        [(Some(Edge::Both), "clk".to_owned(), Some("on".to_owned()))]
+    );
+    let cond = event.items[0].cond.expect("the condition");
+    let Ref(on) = expr(&found, cond).kind else {
+        panic!("the condition names the variable of the block")
+    };
+    assert_eq!(found.design.object_path(on), "top.run.on");
+    assert!(stmt(&found, *assign).exprs().contains(&cond));
+    let StmtKind::Event {
+        control: waited, ..
+    } = &stmt(&found, *wait).kind
+    else {
+        panic!("an event control")
+    };
+    assert_eq!(
+        items(waited),
+        [(Some(Edge::Posedge), "clk".to_owned(), None)]
+    );
+}
+
+/// `edge` in an event control and the `iff` qualifier are of IEEE 1800
+/// (§9.4.2): read as Verilog-2005, each is a syntax error of the parser,
+/// as both references refuse them read as 1364-2005, and `iff` is an
+/// identifier there. An `iff` after an unparenthesized `@`, which names
+/// one event (A.9.3), and the `edge [01]` of a timing check, which no
+/// event control takes, are syntax errors of IEEE 1800 as well.
+#[test]
+fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors() {
+    for (language, file, text, problem) in [
+        (
+            Language::Verilog2005,
+            "top.v",
+            concat!(
+                "module top;\n",
+                "  reg clk, x;\n",
+                "  always @(edge clk) x = 1;\n",
+                "endmodule\n",
+            ),
+            "top.v:3:12: error: expected an expression, found `edge`",
+        ),
+        (
+            Language::Verilog2005,
+            "top.v",
+            concat!(
+                "module top;\n",
+                "  reg a, b, x;\n",
+                "  always @(a iff b) x = 1;\n",
+                "endmodule\n",
+            ),
+            "top.v:3:14: error: expected `)`, found `iff`",
+        ),
+        (
+            Language::SystemVerilog,
+            "top.sv",
+            concat!(
+                "module top;\n",
+                "  logic clk, en, x;\n",
+                "  always @clk iff en x = 1;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:15: error: expected a statement, found `iff`",
+        ),
+        (
+            Language::SystemVerilog,
+            "top.sv",
+            concat!(
+                "module top;\n",
+                "  logic clk, x;\n",
+                "  always @(edge [01] clk) x = 1;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17: error: expected an expression, found `[`",
+        ),
+    ] {
+        let parsed = language.parse(text);
+        assert!(!parsed.is_ok(), "{text}");
+        let rendered = parsed.render(file);
+        assert!(
+            rendered
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains(problem)),
+            "{text}: the first error is not `{problem}`:\n{rendered}"
+        );
+    }
+
+    // `iff` is an identifier of Verilog-2005: an event named `iff` is read.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg x;\n",
+        "  event iff;\n",
+        "  always @(iff) x = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let StmtKind::Event { control, .. } = &stmt(&found, procedural(&found, "top", 0).1).kind else {
+        panic!("an event control")
+    };
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(refers(&found, control.items[0].expr), "iff");
+    assert_eq!(control.items[0].cond, None);
+}
+
 #[test]
 fn an_if_qualifier_in_an_else_if_chain_is_rejected_at_the_keyword() {
     for outer in ["", "unique "] {
@@ -6910,7 +7133,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  generate if (1) begin : g wire w; end endgenerate\n",
         "  import pk::*;\n",
         "  bind top other u();\n",
-        "  always_ff @(posedge x iff y) ;\n",
         "  initial assert (x) else $error(\"e\");\n",
         "  property pr; x |-> y; endproperty\n",
         "  clocking cb @(posedge x); endclocking\n",

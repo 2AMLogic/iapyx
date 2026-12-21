@@ -2701,33 +2701,55 @@ impl EventControl {
     }
 }
 
-impl EventExpr {
-    /// The expressions the control is sensitive to, in order.
-    pub fn expressions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
-        exprs(&self.0)
-    }
+/// One item of an event expression: the expression an event control is
+/// sensitive to, the edge written before it and the condition written
+/// after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventItem {
+    /// The edge before the expression: `posedge`, `negedge`, `edge`, or
+    /// `None`, any change in the value of the expression.
+    pub edge: Option<&'static str>,
+    /// The expression the control is sensitive to.
+    pub expr: SyntaxNode,
+    /// The condition after `iff`, when the item has one (IEEE 1800
+    /// §9.4.2.3): the item triggers only while it is true.
+    pub cond: Option<SyntaxNode>,
+}
 
-    /// The edge before each expression: `posedge`, `negedge` or none, in
-    /// the order the expressions come.
-    pub fn edges(&self) -> impl Iterator<Item = Option<&'static str>> {
+impl EventExpr {
+    /// The items of the expression, in order: each expression the control
+    /// is sensitive to, with the edge written before it and the `iff`
+    /// condition written after it, which qualifies that item alone.
+    pub fn items(&self) -> impl Iterator<Item = EventItem> + use<> {
         let mut edge = None;
-        let mut edges = Vec::new();
+        let mut iff = false;
+        let mut items: Vec<EventItem> = Vec::new();
         for element in self.0.children_with_tokens() {
             match element {
-                crate::syntax::SyntaxElement::Token(token) => {
-                    if matches!(token.kind(), KW_posedge | KW_negedge) {
-                        edge = Some(token.kind().name());
+                SyntaxElement::Token(token) => match token.kind() {
+                    KW_posedge | KW_negedge | KW_edge => edge = Some(token.kind().name()),
+                    KW_iff => iff = true,
+                    _ => {}
+                },
+                SyntaxElement::Node(node) if is_expr(&node) => {
+                    if iff {
+                        iff = false;
+                        if let Some(item) = items.last_mut() {
+                            item.cond = Some(node);
+                            continue;
+                        }
                     }
+                    items.push(EventItem {
+                        edge,
+                        expr: node,
+                        cond: None,
+                    });
+                    edge = None;
                 }
-                crate::syntax::SyntaxElement::Node(node) => {
-                    if expr_kind(node.clone()).is_some() {
-                        edges.push(edge);
-                        edge = None;
-                    }
-                }
+                SyntaxElement::Node(_) => {}
             }
         }
-        edges.into_iter()
+        items.into_iter()
     }
 }
 

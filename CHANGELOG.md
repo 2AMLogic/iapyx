@@ -21,6 +21,15 @@ The entry format and the release steps are in
   1800-2017 §12.4.2, §12.5.3), where they were reported as not elaborated
   yet; the statement is lowered as it is without one.
 
+- The `edge` keyword and the `iff` qualifier of an event control are
+  elaborated (IEEE 1800-2017 §9.4.2, §9.4.2.3), where each was reported
+  as not elaborated yet: an item of the control holds its edge, `edge`
+  being a posedge or a negedge, and the condition after `iff`, which
+  qualifies that item alone. Read as Verilog-2005, both are syntax
+  errors, and so are an `iff` after an unparenthesized `@` and the
+  `edge [01]` of a timing check in an event control, which the parser
+  read before.
+
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
   a subroutine call statement with the parentheses for the receiver
