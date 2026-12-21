@@ -1887,13 +1887,7 @@ impl Frame {
                 // A method of a string that writes it is called as a
                 // statement (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
                 if let Some(call) = task.call() {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
                     // A call of a function the scope knows is a statement
@@ -1949,13 +1943,7 @@ impl Frame {
                 // calls a function the scope knows: it runs and the value
                 // the cast does without is not read (A.6.10).
                 if let Some(call) = void_call(statement) {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
                     let callee = call.callee();
@@ -2012,15 +2000,18 @@ impl Frame {
         };
         let mut condition = None;
         let mut steps: Vec<SyntaxNode> = Vec::new();
-        let mut in_steps = false;
-        for child in spec.children() {
-            if child.kind() == SyntaxKind::EXPR && !in_steps {
-                condition = Some(child);
-                in_steps = true;
-            } else if in_steps {
-                steps.push(child);
-            } else {
-                self.step_of(evaluator, &child)?;
+        let mut clause = 0;
+        for element in spec.children_with_tokens() {
+            if element.kind() == SyntaxKind::SEMI {
+                clause += 1;
+            } else if let Some(child) = element.into_node() {
+                match clause {
+                    0 => {
+                        self.step_of(evaluator, &child)?;
+                    }
+                    1 => condition = Some(child),
+                    _ => steps.push(child),
+                }
             }
         }
         loop {
@@ -2043,8 +2034,8 @@ impl Frame {
         Ok(Flow::Next)
     }
 
-    /// A clause of a `for` header: an assignment, a declaration or an
-    /// increment.
+    /// A clause of a `for` header. In the step, a function can be called
+    /// for its side effects (IEEE 1800-2017 A.6.8).
     fn step_of(&mut self, evaluator: &mut Evaluator<'_>, clause: &SyntaxNode) -> Ran {
         match clause.kind() {
             SyntaxKind::BLOCKING_ASSIGN => {
@@ -2068,13 +2059,22 @@ impl Frame {
                 }
             }
             SyntaxKind::VAR_DECL => self.declare(evaluator, clause, FrameMode::Execute),
+            SyntaxKind::CALL | SyntaxKind::MEMBER_EXPR => {
+                if let Some(call) = ast::Call::cast(clause.clone()) {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                }
+                self.value_of(evaluator, clause, None)?;
+                Ok(Flow::Next)
+            }
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
             _ => fail(
                 evaluator,
                 clause.text_range(),
-                "a clause of a `for` header is an assignment, a declaration or an increment",
+                "unrecognized clause of a `for` header",
             ),
         }
     }
@@ -3075,6 +3075,21 @@ impl Frame {
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
         self.read(evaluator, |inner| inner.scope.function(&names))
+    }
+
+    /// Methods that update the frame when the result of the call is discarded.
+    fn method_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        if let Some(flow) = self.string_method(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        if let Some(flow) = self.array_write(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        self.iterator_statement(evaluator, call)
     }
 
     /// Reports a deferred or invalid method in a statement on a local
