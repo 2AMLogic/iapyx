@@ -16,7 +16,6 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
-use crate::typing::methods::key_before;
 use crate::typing::value::{convert_bits, Value};
 
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
@@ -502,10 +501,8 @@ impl BitQuery {
         Ok(())
     }
 
-    /// The query over the parts of a bit-stream: one integral value, or the
-    /// elements and members of an unpacked aggregate, of a fixed size or of
-    /// a dynamically sized one, in the order of the stream (IEEE 1800-2017
-    /// §20.9, §6.24.3).
+    /// Evaluate the query over all parts of a bit-stream, in any order
+    /// (IEEE 1800-2017 §20.9, §6.24.3).
     pub(crate) fn evaluate_parts(self, parts: &[Vec4]) -> (Vec4, Sign) {
         self.of_bits(
             parts.iter().map(known_ones).sum(),
@@ -534,13 +531,10 @@ fn known_ones(bits: &Vec4) -> u64 {
         .sum()
 }
 
-/// The parts of the bit-stream of an unpacked value: the bits of each
-/// integral element or member and the bytes of a string, eight bits each; a
-/// fixed-size array's from the left bound of its outermost range on, a
-/// dynamic array's or a queue's from index 0 on, an associative array's
-/// elements in the order of its index type and a struct's as declared,
-/// through the aggregates among them (IEEE 1800-2017 §6.24.3). `None` for
-/// a part that is no bit-stream value.
+/// Collect the integral parts and string bytes of a bit-stream value for
+/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3). Counts and predicates
+/// are independent of bit position, so associative array values can be
+/// visited in storage order. Returns `None` for a non-bit-stream part.
 fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
     fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
         match value {
@@ -551,10 +545,8 @@ fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
                 }
             }
             Value::Assoc(entries) => {
-                let mut order: Vec<usize> = (0..entries.len()).collect();
-                order.sort_by(|&a, &b| key_before(&entries[a].0, &entries[b].0));
-                for index in order {
-                    collect(&entries[index].1, stream)?;
+                for (_, part) in entries {
+                    collect(part, stream)?;
                 }
             }
             Value::Real(_) => return None,
@@ -1524,15 +1516,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The bits of the value operand of a bit-vector query and of
-    /// `$countbits`, as the parts of a bit-stream (IEEE 1800-2017 §20.9): the
-    /// one vector of an integral value, or the parts of an unpacked value of
-    /// bit-stream types (§6.24.3), a fixed-size array's from the left bound
-    /// of its outermost range on, a dynamic array's or a queue's from index
-    /// 0 on, a string's characters and an associative array's elements in
-    /// the order of its index type, and a struct's as declared. The inner
-    /// `None` where no value is read. The outer `None` after a diagnostic,
-    /// and for an operand already reported.
+    /// Check the value operand of a bit-vector query or `$countbits` and
+    /// collect its bit-stream parts (IEEE 1800-2017 §20.9, §6.24.3).
+    /// The inner `None` means no value was read. The outer `None` means
+    /// the operand has already been diagnosed.
     fn bit_stream_parts(
         &mut self,
         name: &str,

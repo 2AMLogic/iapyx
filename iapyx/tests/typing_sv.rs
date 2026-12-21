@@ -12706,8 +12706,8 @@ fn bit_predicates_return_a_two_state_bit_of_each_operand() {
 /// bit-stream as one stream, as they read a fixed-size unpacked value (IEEE
 /// 1800-2017 §20.9, §6.24.3): the characters of a value of the string type,
 /// eight bits each and the first the most significant; the elements of a
-/// dynamic array or a queue from index 0 on; the elements of an associative
-/// array in the order of its index type; and the parts of an aggregate that
+/// dynamic array or a queue from index 0 on; the stored values of an
+/// associative array, in any order; and the parts of an aggregate that
 /// holds any of them. An empty one holds no bit: `$onehot0` asks whether at
 /// most one bit is one, and answers 1 of it.
 #[test]
@@ -12716,7 +12716,8 @@ fn bit_vector_queries_read_a_dynamically_sized_value() {
         "localparam string S = \"A\"; localparam string E = \"\"; localparam string AB = \"ab\"; \
          localparam int Q[$] = '{1, 2}; localparam int O[$] = '{0, 4}; localparam int T[$] = '{1, 1}; \
          localparam int D[] = '{3, 5}; localparam byte D1[] = '{1}; \
-         localparam int A[int] = '{1: 1, 2: 2}; localparam int W[*] = '{1: 1, 2: 2}; \
+         localparam int A[int] = '{1: 1, 2: 2}; \
+         localparam logic [1:0] W[*] = '{8'shff: 2'b1x, 8'h01: 2'bz0}; \
          localparam logic LX[$] = '{1'bx, 1'b0}; \
          localparam string SA[2] = '{\"a\", \"A\"}; \
          typedef struct { string s; int i; } ss_t; localparam ss_t SS = '{s: \"A\", i: 1}; \
@@ -12761,7 +12762,11 @@ fn bit_vector_queries_read_a_dynamically_sized_value() {
         ("$onehot(D1)", 1),
         ("$onehot0(D1)", 1),
         ("$countones(A)", 2),
-        ("$countones(W)", 2),
+        ("$countones(W)", 1),
+        ("$countbits(W, 'x, 'z)", 2),
+        ("$onehot(W)", 1),
+        ("$onehot0(W)", 1),
+        ("$isunknown(W)", 1),
         ("$isunknown(LX)", 1),
         ("$countones(LX)", 0),
         ("$onehot0(LX)", 1),
