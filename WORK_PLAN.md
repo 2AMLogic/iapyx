@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T20:29:43Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T22:59:43Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,13 +51,17 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
-- **#691**: preproc: an escaped identifier is read as a design-element keyword, refusing a later `resetall`
+- **#699**: Route the remaining hand-written simulator calls in elaboration_differential.rs through its helpers
+- **#701**: Record the uncalled-subroutine divergence, and list generate-block subroutines in `--tree`
+- **#704**: A super.new() call that is not the first statement of a constructor is accepted
+- **#707**: Remove three uncalled methods of the elaborator's constant Value, including the superseded to_f64
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#705**: feat(elab): list generate and named blocks in elaborate --tree
+- **#709**: fix(names): report a super.new() that is not first in a constructor
 
 ## Approved (Awaiting Merge)
 
@@ -67,6 +71,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
 - **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
 - **#689**: fix(preproc): let an include find a path that is not a regular file — closes #687 *(held: champion critical-file hold)*
+- **#708**: refactor(elab): drop three uncalled methods of the constant Value — closes #707
 
 ## Proposed
 
@@ -75,7 +80,8 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#691**: preproc: an escaped identifier is read as a design-element keyword, refusing a later `resetall` *(curated)*
+- **#701**: Record the uncalled-subroutine divergence, and list generate-block subroutines in `--tree` *(curated)*
+- **#704**: A super.new() call that is not the first statement of a constructor is accepted *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -98,11 +104,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
+| In Progress (`loom:building`) | 11 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 4 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 5 |
+| Curated | 5 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
