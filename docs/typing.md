@@ -415,12 +415,13 @@ binding, through `declared_twice` in [`scope.rs`](../iapyx/src/typing/scope.rs);
 `function_body` in
 [`const_fn/validate.rs`](../iapyx/src/typing/const_fn/validate.rs) does the
 same for the arguments and the declarations of a constant function, when the
-function is first read. A block declares its names afresh, as each arm of a
-branch, a loop variable and the variable of a `foreach` do; the name of the
-function is no declaration a local repeats; and a port the body declares
-without a type, `input n;`, takes its type from the declaration of the same
-name that follows (IEEE 1364-2005 §10.3.1), where an argument of the header
-is complete on its own.
+function is first read. A named block declares its label in the enclosing
+scope and its locals in the block. A local can use the function's name.
+Each formal is a declaration, including a formal named after the function.
+A non-ANSI input with an implicit data type can take its type from a
+separate variable declaration (IEEE 1364-2005 §10.3.1). Any written packed
+bounds must agree. Ports in a comma list inherit the preceding base type,
+and a port declared in the header is complete.
 
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope where the function was declared. The

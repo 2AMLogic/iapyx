@@ -2238,6 +2238,9 @@ const NAMES_ANEW: Fixture = Fixture {
         begin if (n <= 1) na_fact = 1; else na_fact = n * na_fact(n - 1); end endfunction \
         function integer na_ports; input n, m; integer n; integer m; na_ports = n * 10 + m; \
         endfunction \
+        function automatic integer na_range; input [7:0] a, n; reg [7:0] n; na_range = a + n; endfunction \
+        function automatic integer na_signed; input signed n; reg signed n; na_signed = n; endfunction \
+        function automatic integer na_integer; input signed n; integer n; na_integer = n; endfunction \
         function automatic int na_own(); int na_own = 2; return na_own; endfunction \
         function automatic int na_block(); int x = 1; begin int x = 2; x = x + 1; end return x; \
         endfunction \
@@ -2264,6 +2267,9 @@ fn names_declared_afresh_in_a_function_match_both_references() {
         "na_fact(5)",
         "na_fact(0)",
         "na_ports(1, 2)",
+        "na_range(1, 7)",
+        "na_signed(1)",
+        "na_integer(7)",
         "na_own()",
         "na_block()",
         "na_arms()",

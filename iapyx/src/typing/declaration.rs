@@ -21,7 +21,7 @@ use crate::typing::evaluator::{
 use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{identifier_key, Binding, MapScope, Resolver};
+use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -42,14 +42,13 @@ struct TypeParts {
 }
 
 impl TypeParts {
-    /// Whether nothing of a type was written: the declaration is implicit.
+    /// An implicit base can still have explicit signing and packed dimensions.
+    fn implicit_base(&self) -> bool {
+        self.element.is_none() && self.record.is_none() && self.named.is_none() && !self.void
+    }
+
     fn is_empty(&self) -> bool {
-        self.element.is_none()
-            && self.record.is_none()
-            && self.named.is_none()
-            && !self.void
-            && self.signing.is_none()
-            && self.dims.is_empty()
+        self.implicit_base() && self.signing.is_none() && self.dims.is_empty()
     }
 }
 
@@ -84,10 +83,17 @@ const MAX_ENUM_RANGE: u128 = 1 << 16;
 pub(super) fn enum_member_names(
     identifier: &str,
     dimension: Option<SyntaxNode>,
-) -> Result<Vec<String>, (TextRange, String)> {
-    let Some(dimension) = dimension else {
-        return Ok(vec![identifier.to_owned()]);
-    };
+) -> Result<impl ExactSizeIterator<Item = String> + '_, (TextRange, String)> {
+    let sequence = dimension.map(enum_name_sequence).transpose()?;
+    let count = sequence.map_or(1, |(_, _, count)| count);
+    Ok((0..count).map(move |index| match sequence {
+        None => identifier.to_owned(),
+        Some((first, step, _)) => format!("{identifier}{}", first + step * index as i128),
+    }))
+}
+
+/// First suffix, increment and number of members in a written range.
+fn enum_name_sequence(dimension: SyntaxNode) -> Result<(i128, i128, usize), (TextRange, String)> {
     let bounds = ast::exprs(&dimension)
         .map(|bound| enum_name_number(&bound))
         .collect::<Result<Vec<_>, _>>()?;
@@ -111,16 +117,7 @@ pub(super) fn enum_member_names(
         );
         return Err((at, message));
     }
-    Ok((0..count as i128)
-        .map(|offset| {
-            let suffix = if first > last {
-                first - offset
-            } else {
-                first + offset
-            };
-            format!("{identifier}{suffix}")
-        })
-        .collect())
+    Ok((first, if first > last { -1 } else { 1 }, count as usize))
 }
 
 /// Annex A.2.2.1 requires an integral_number, excluding unbased unsized
@@ -205,6 +202,31 @@ impl Evaluator<'_> {
             return None;
         }
         Some(self.type_of_parts(parts, node.text_range()))
+    }
+
+    /// The base type started by this formal and whether it leaves the data
+    /// type implicit. A bare continuation inherits both from its predecessor.
+    pub(super) fn port_base_type(&mut self, port: &ast::TfPort) -> Option<(DataType, bool)> {
+        let node = port.syntax();
+        let (parts, _) = self.scan_type(
+            node.children_with_tokens()
+                .filter(|e| e.kind() != SyntaxKind::ATTRIBUTE),
+            SyntaxKind::APOSTROPHE,
+        );
+        let kind_written = node.children_with_tokens().any(|element| {
+            matches!(element.kind(), SyntaxKind::KW_var | SyntaxKind::NET_TYPE)
+                || element.kind().is_net_type()
+        });
+        let implicit = !kind_written && parts.implicit_base();
+        let ty = if parts.is_empty() {
+            if port.direction().is_none() && !kind_written {
+                return None;
+            }
+            DataType::logic()
+        } else {
+            self.type_of_parts(parts, node.text_range())
+        };
+        Some((ty, implicit))
     }
 
     /// The elements that are part of a type, up to the first that
@@ -1392,10 +1414,7 @@ impl MapScope {
                 };
                 // The names of an enum written as the type of the parameters
                 // are the scope's before a value reads them (§6.19).
-                if let Some(ty) = written
-                    .as_ref()
-                    .filter(|_| declares_enum(decl.syntax()).is_some())
-                {
+                if let Some(ty) = &written {
                     self.bind_enum(decl.syntax(), ty, diags);
                 }
                 for assign in decl.assignments() {
@@ -1422,14 +1441,18 @@ impl MapScope {
             }
             ast::Item::Typedef(decl) if !decl.is_forward() => {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
-                    let node = decl.syntax();
-                    bind_typedef(decl, &name, ty, |name, binding| {
-                        let at = enum_name_range(node, name).unwrap_or_else(|| name_range(node));
+                    bind_typedef(decl, &name, ty, |name, binding, at| {
                         self.declare(name, binding, at, diags);
                     });
                 }
             }
             ast::Item::Function(function) => {
+                // The names of an enum written as the return type are the
+                // scope's, where the function is declared (§6.19).
+                if declares_enum(function.syntax()).is_some() {
+                    let ty = Evaluator::new(self, diags).function_return_type(function);
+                    self.bind_enum(function.syntax(), &ty, diags);
+                }
                 if let Some(name) = function.name() {
                     self.declare(
                         name,
@@ -1437,12 +1460,6 @@ impl MapScope {
                         name_range(function.syntax()),
                         diags,
                     );
-                }
-                // The names of an enum written as the return type are the
-                // scope's, where the function is declared (§6.19).
-                if declares_enum(function.syntax()).is_some() {
-                    let ty = Evaluator::new(self, diags).function_return_type(function);
-                    self.bind_enum(function.syntax(), &ty, diags);
                 }
             }
             ast::Item::Class(class) => {
@@ -1506,9 +1523,7 @@ impl MapScope {
         }
         // The names of an enum written as the type of the variables are the
         // scope's before an initializer reads them (§6.19).
-        if declares_enum(node).is_some() {
-            self.bind_enum(node, &ty, diags);
-        }
+        self.bind_enum(node, &ty, diags);
         for item in names {
             let mut evaluator = Evaluator::new(self, diags);
             let item_type = evaluator.with_dimensions(&ty, &item);
@@ -1533,32 +1548,17 @@ impl MapScope {
 
     /// Binds the names of the enum that `ty` is, as a typedef binds them.
     fn bind_enum(&mut self, node: &SyntaxNode, ty: &DataType, diags: &mut Diagnostics) {
-        bind_enum_names(ty, |name, binding| {
-            let at = enum_name_range(node, name).unwrap_or_else(|| node.text_range());
-            self.declare(name, binding, at, diags);
+        bind_declared_enum_names(node, ty, |name, binding, at| {
+            self.declare(name, binding, at, diags)
         });
     }
 }
 
 /// The range of the name a `PARAM_ASSIGN` or a `DECL_ITEM` declares, or of
 /// the node when it names none.
-fn name_range(node: &SyntaxNode) -> TextRange {
+pub(super) fn name_range(node: &SyntaxNode) -> TextRange {
     node.child_node(SyntaxKind::NAME)
         .map_or_else(|| node.text_range(), |name| name.text_range())
-}
-
-/// The range of the name `name` where `node` declares it as a name of an
-/// enum, when it is written there.
-fn enum_name_range(node: &SyntaxNode, name: &str) -> Option<TextRange> {
-    let key = identifier_key(name);
-    node.descendants()
-        .filter(|member| member.kind() == SyntaxKind::ENUM_NAME)
-        .find(|member| {
-            member
-                .child_node(SyntaxKind::NAME)
-                .is_some_and(|declared| identifier_key(node.text_at(declared.text_range())) == key)
-        })
-        .map(|member| name_range(&member))
 }
 
 /// Enum member initializers can read members declared before them.
@@ -1647,17 +1647,43 @@ pub(super) fn bind_enum_names(ty: &DataType, mut insert: impl FnMut(&str, Bindin
     }
 }
 
+/// Pair the evaluated members with the identifier that introduced each one.
+/// A ranged identifier contributes one location for every expanded name.
+fn bind_declared_enum_names(
+    node: &SyntaxNode,
+    ty: &DataType,
+    mut insert: impl FnMut(&str, Binding, TextRange),
+) {
+    let Some(declaration) = declares_enum(node) else {
+        return;
+    };
+    let mut locations = declaration
+        .names()
+        .filter_map(|member| {
+            let written = member.syntax().child_node(SyntaxKind::NAME)?;
+            let count = enum_member_names(written.text(), member.range())
+                .ok()?
+                .len();
+            Some(std::iter::repeat_n(written.text_range(), count))
+        })
+        .flatten();
+    bind_enum_names(ty, |name, binding| {
+        let at = locations
+            .next()
+            .expect("a resolved enum has a source for every member");
+        insert(name, binding, at);
+    });
+}
+
 /// Bind the alias and any enum literals introduced by this declaration (§6.19).
 pub(super) fn bind_typedef(
     decl: &ast::TypedefDecl,
     name: &str,
     ty: DataType,
-    mut insert: impl FnMut(&str, Binding),
+    mut insert: impl FnMut(&str, Binding, TextRange),
 ) {
-    if declares_enum(decl.syntax()).is_some() {
-        bind_enum_names(&ty, |name, binding| insert(name, binding));
-    }
-    insert(name, Binding::Type(ty));
+    bind_declared_enum_names(decl.syntax(), &ty, &mut insert);
+    insert(name, Binding::Type(ty), name_range(decl.syntax()));
 }
 
 /// The type reference `type ( expression )` that stands as the operand

@@ -17350,6 +17350,48 @@ fn a_scope_reports_a_name_declared_twice_and_keeps_the_first() {
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
 }
 
+/// Expanded enum members point to their written identifier. A declarator
+/// following an inline enum has its own range even when it repeats a member.
+#[test]
+fn duplicate_enum_bindings_point_to_the_second_identifier() {
+    for (declaration, name, site) in [
+        ("int A0; typedef enum { A[2] } e;", "A0", "A[2]"),
+        ("int A1; enum { B, A[2:1] } e;", "A1", "A[2:1]"),
+        ("int A0; wire enum { A[2] } e;", "A0", "A[2]"),
+        ("int A0; parameter enum { A[2] } P = A1;", "A0", "A[2]"),
+        (
+            "int A0; function automatic enum { A[2] } f(); return A1; endfunction",
+            "A0",
+            "A[2]",
+        ),
+        ("typedef enum { T } T;", "T", "T;"),
+        (
+            "function automatic enum { X } X(); return X; endfunction",
+            "X",
+            "X()",
+        ),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declaration);
+        let [error] = diagnostics.errors() else {
+            panic!("{declaration}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            error.message,
+            format!("`{name}` is declared twice in this scope")
+        );
+        let start = source.find(site).unwrap();
+        let written = site.split(['[', ';', '(']).next().unwrap();
+        assert_eq!(
+            error.range.as_usize(),
+            (start, start + written.len()),
+            "{declaration}"
+        );
+        if name == "T" || name == "X" {
+            assert_eq!(eval_sv(&scope, name).to_i128(), Some(0), "{declaration}");
+        }
+    }
+}
+
 /// The body of a constant function reports a name declared twice in one
 /// scope, where it is written, when the function is first read, and in a
 /// call no value is read from alike: two locals, a local parameter and a
@@ -17403,6 +17445,47 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             scope_reporting(&format!("{function} localparam int R = {call};"));
         declared_twice_at_second(&diagnostics, &source, name);
     }
+    for (ports, declarations, call, site) in [
+        ("", "input integer a, b; integer b;", "f(1, 2)", "b; return"),
+        ("", "input reg [7:0] n; reg [7:0] n;", "f(1)", "n; return"),
+        ("", "input [7:0] a, b; reg [0:7] b;", "f(1, 2)", "b; return"),
+        ("", "input n; enum { n } e;", "f(1)", "n }"),
+        ("", "input n; typedef int n;", "f(1)", "n; return"),
+        ("", "input n; integer n; integer n;", "f(1)", "n; return"),
+        ("(input int f)", "int f;", "f(1)", "f; return"),
+        ("()", "int x; begin : x end", "f()", "x end"),
+        ("()", "begin : L end begin : L end", "f()", "L end return"),
+    ] {
+        for value in [call.to_owned(), format!("0 ? {call} : 1")] {
+            let (_, diagnostics, source) = scope_reporting(&format!(
+                "function automatic int f{ports}; {declarations} return 1; endfunction localparam int R = {value};"
+            ));
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.messages());
+            };
+            let at = source.find(site).unwrap();
+            assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+            assert_eq!(
+                error.message,
+                format!("`{}` is declared twice in this scope", &site[..1])
+            );
+        }
+    }
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); enum { A, A } e; return 1; endfunction localparam R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    assert_eq!(error.message, "enum name `A` is declared twice");
+    assert_eq!(error.range.as_usize().0, source.find("A }").unwrap());
+    let (_, diagnostics, _) = scope_reporting(
+        "function automatic int f(); begin : L end disable L; return 0; endfunction localparam R = f();"
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`disable` in a constant function must target an enclosing named block"]
+    );
     // The untaken arm of a conditional reads no value, and the body is
     // checked as where one is read.
     let (_, diagnostics, source) = scope_reporting(
@@ -17412,6 +17495,27 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
     declared_twice_at_second(&diagnostics, &source, "x");
     // What one scope does not declare twice.
     for (declarations, value) in [
+        (
+            "function automatic int f(); begin : outer begin : sibling end begin : inner \
+             disable outer.inner; return 0; end end return 1; endfunction localparam R = f();",
+            1,
+        ),
+        (
+            "function automatic integer f; input [7:0] n; reg [7:0] n; f = n; endfunction localparam R = f(7);",
+            7,
+        ),
+        (
+            "function automatic integer f; input signed n; reg signed n; f = n; endfunction localparam R = f(1);",
+            -1,
+        ),
+        (
+            "function automatic int f; input [2+5:0] a, b; reg [7:0] b; return b; endfunction localparam R = f(1, 7);",
+            7,
+        ),
+        (
+            "function automatic int f; input signed n; integer n; return n; endfunction localparam R = f(7);",
+            7,
+        ),
         (
             "function automatic int f(); int x = 1; begin int x = 2; x = x + 1; end return x; \
              endfunction localparam int R = f();",

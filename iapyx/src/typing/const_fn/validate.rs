@@ -7,7 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
-use crate::typing::declaration::{declares_enum, enum_member_names};
+use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
@@ -28,26 +28,14 @@ enum Local {
     Variable,
     ConstVariable,
     ConstantOrType,
+    Typedef,
     /// A forward typedef, which a later declaration of the same name
     /// defines rather than declares twice.
     ForwardType,
     FunctionResult,
     Block(TextRange),
-    /// A port the body declares without a type, `input n;`, whose type a
-    /// declaration of the same name gives it, `integer n;`.
-    OpenPort,
-}
-
-impl Local {
-    /// Whether the declaration counts for a name being declared twice in
-    /// one scope: the name of the function, a block's, a forward typedef's
-    /// and an untyped port's do not.
-    fn is_declared_twice(self) -> bool {
-        !matches!(
-            self,
-            Self::FunctionResult | Self::Block(_) | Self::ForwardType | Self::OpenPort
-        )
-    }
+    /// A formal. Signature typing checks whether a body variable can complete it.
+    Port,
 }
 
 enum Visit {
@@ -327,36 +315,19 @@ fn function_body(
     reads: Option<ReadSite<'_>>,
 ) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<(String, Local)> = Vec::new();
-    // The ports of the header declare their own types; one the body
-    // declares without a type, `input n;`, takes it from a declaration of
-    // the same name that follows (IEEE 1364-2005 §10.3.1).
-    let header = function
-        .syntax()
-        .child_node(ARG_LIST)
-        .map(|list| list.text_range());
     for port in function.ports() {
         // Two arguments of one name are declared twice in the scope of the
         // function, as two locals are.
         let Some(name) = port.name() else {
             continue;
         };
-        let at = port.syntax().text_range();
         if locals
             .iter()
             .any(|(seen, _)| identifier_key(seen) == identifier_key(name))
         {
             return Err(declared_twice(name, port_name_range(&port)));
         }
-        let open = !header.is_some_and(|header| header.start <= at.start && at.end <= header.end)
-            && writes_no_type(&port);
-        locals.push((
-            name.to_owned(),
-            if open {
-                Local::OpenPort
-            } else {
-                Local::Variable
-            },
-        ));
+        locals.push((name.to_owned(), Local::Port));
     }
     if let Some(name) = function.name() {
         locals.push((name.to_owned(), Local::FunctionResult));
@@ -391,29 +362,11 @@ fn walk(
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::Declare(name, kind, at) => {
-                // A name is declared once in a scope, so the second
-                // declaration of it is an error where it is written. The
-                // names of one enum are checked against the names declared
-                // before the enum alone: a name the enum declares twice is
-                // reported where the enum is read. A variable the function
-                // declares at the top of its body gives a port of the same
-                // name the port's type.
+                // An internal repeat is diagnosed by enum typing. Only compare
+                // members with declarations that precede this enum.
                 let base = blocks.last().copied().unwrap_or(0);
                 let before = enums.last().copied().unwrap_or(locals.len());
-                let found = locals[base..before]
-                    .iter()
-                    .rev()
-                    .find(|(seen, _)| identifier_key(seen) == identifier_key(&name));
-                let completes_port = base == 0
-                    && matches!(found, Some((_, Local::OpenPort)))
-                    && matches!(kind, Local::Variable | Local::ConstVariable);
-                if kind.is_declared_twice()
-                    && !completes_port
-                    && found.is_some_and(|(_, local)| local.is_declared_twice())
-                {
-                    return Err(declared_twice(&name, at));
-                }
-                locals.push((name, kind));
+                declare_local(&mut locals, base..before, name, kind, at)?;
                 continue;
             }
             Visit::LeaveScope(count) => {
@@ -458,11 +411,20 @@ fn walk(
             // A second value-only walk would reject legitimate skipped reads.
             CONDITIONAL_EXPR if access == Access::EvaluatedConstant => continue,
             SEQ_BLOCK => {
+                // The label belongs to the parent. Only the declarations
+                // inside the block are discarded on exit.
+                if let Some(label) = node.child_node(NAME) {
+                    let parent = blocks.last().copied().unwrap_or(0)..locals.len();
+                    declare_local(
+                        &mut locals,
+                        parent,
+                        label.text().to_owned(),
+                        Local::Block(node.text_range()),
+                        label.text_range(),
+                    )?;
+                }
                 pending.push(Visit::LeaveScope(locals.len()));
                 blocks.push(locals.len());
-                if let Some(name) = node.child_text(NAME) {
-                    locals.push((name.to_owned(), Local::Block(node.text_range())));
-                }
             }
             // The names of an enum a typedef or a data declaration writes as
             // its type stay in the enclosing scope (§6.19). Any other enum,
@@ -627,8 +589,8 @@ fn walk(
                 // A name one enum declares twice is reported where the enum
                 // is read, so its names are checked against the names the
                 // scope declared before the enum alone.
-                pending.push(Visit::LeaveEnum);
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
+                pending.push(Visit::LeaveEnum);
                 enums.push(locals.len());
             }
             TYPEDEF_DECL => {
@@ -645,7 +607,7 @@ fn walk(
                     let kind = if decl.is_forward() {
                         Local::ForwardType
                     } else {
-                        Local::ConstantOrType
+                        Local::Typedef
                     };
                     pending.push(Visit::Declare(
                         name.to_owned(),
@@ -661,12 +623,9 @@ fn walk(
                 }
                 if let Some(name) = member.name() {
                     // The initializer sees only the preceding members.
+                    let at = name_range(member.syntax());
                     for name in enum_member_names(name, member.range())? {
-                        pending.push(Visit::Declare(
-                            name,
-                            Local::ConstantOrType,
-                            name_range(member.syntax()),
-                        ));
+                        pending.push(Visit::Declare(name, Local::ConstantOrType, at));
                     }
                 }
             }
@@ -688,10 +647,14 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
     let Local::Block(mut target) = locals[index].1 else {
         return None;
     };
+    let site = path.syntax().text_range().start;
+    if !target.contains(site) {
+        return None;
+    }
     let mut nested = locals[index + 1..]
         .iter()
         .filter_map(|(name, local)| match local {
-            Local::Block(range) => Some((name, *range)),
+            Local::Block(range) if range.contains(site) => Some((name, *range)),
             _ => None,
         });
     for segment in segments {
@@ -736,17 +699,38 @@ fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
 }
 
 /// The error of a second declaration of `name` in one scope, at the name.
-fn declared_twice(name: &str, at: TextRange) -> BodyError {
+pub(super) fn declared_twice(name: &str, at: TextRange) -> BodyError {
     BodyError::Invalid(
         at,
         format!("`{}` is declared twice in this scope", identifier_key(name)),
     )
 }
 
-/// The range of the name `node` declares, or of `node` when it names none.
-fn name_range(node: &SyntaxNode) -> TextRange {
-    node.child_node(NAME)
-        .map_or_else(|| node.text_range(), |name| name.text_range())
+/// Insert a declaration after checking the real names in its lexical scope.
+fn declare_local(
+    locals: &mut Vec<(String, Local)>,
+    scope: std::ops::Range<usize>,
+    name: String,
+    kind: Local,
+    at: TextRange,
+) -> Result<(), BodyError> {
+    let previous = locals[scope].iter().rev().find(|(seen, local)| {
+        *local != Local::FunctionResult && identifier_key(seen) == identifier_key(&name)
+    });
+    if let Some((_, previous)) = previous {
+        let completes_port =
+            *previous == Local::Port && matches!(kind, Local::Variable | Local::ConstVariable);
+        let forward_typedef = matches!(
+            (previous, kind),
+            (Local::ForwardType, Local::ForwardType | Local::Typedef)
+                | (Local::Typedef, Local::ForwardType)
+        );
+        if !completes_port && !forward_typedef {
+            return Err(declared_twice(&name, at));
+        }
+    }
+    locals.push((name, kind));
+    Ok(())
 }
 
 /// The range of the name a port declares: in its declarator when it has
@@ -757,22 +741,6 @@ fn port_name_range(port: &ast::TfPort) -> TextRange {
         .and_then(|item| item.child_node(NAME))
         .or_else(|| port.syntax().child_node(NAME))
         .map_or_else(|| port.syntax().text_range(), |name| name.text_range())
-}
-
-/// Whether a port the body declares writes a direction and names alone, as
-/// `input n;` does and `input [7:0] n;` does not, so that a declaration of
-/// the same name gives the port its type.
-fn writes_no_type(port: &ast::TfPort) -> bool {
-    port.syntax().children().all(|item| match item.kind() {
-        NAME => true,
-        DECL_ITEM => item.children().all(|child| child.kind() == NAME),
-        _ => false,
-    }) && port
-        .syntax()
-        .children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .filter(|token| !token.is_trivia())
-        .all(|token| matches!(token.kind(), KW_input | KW_output | KW_inout | KW_ref))
 }
 
 fn call_children(
@@ -961,7 +929,7 @@ fn check_path(
     let local = local(locals, name);
     if matches!(
         local,
-        Some(Local::Variable | Local::OpenPort | Local::ConstVariable | Local::FunctionResult)
+        Some(Local::Variable | Local::Port | Local::ConstVariable | Local::FunctionResult)
     ) {
         if let Some((range, message)) = super::value_selections(node, 1).find_map(Result::err) {
             return Err(BodyError::Invalid(range, message.into()));
@@ -973,7 +941,7 @@ fn check_path(
             format!("cannot assign to const variable `{name}`")
         } else if !matches!(
             local,
-            Some(Local::Variable | Local::OpenPort | Local::FunctionResult)
+            Some(Local::Variable | Local::Port | Local::FunctionResult)
         ) {
             // A member of a constant or of a variable of the scope is not
             // the function's to assign either; a name the scope does not

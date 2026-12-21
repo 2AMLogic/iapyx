@@ -1619,16 +1619,19 @@ and the pinned Verilator 5.054 (`verilator --lint-only -Wno-fatal`, through
 | in `f`: `int x; int x;`, an argument `input int x` and `int x;`, `input int x` twice, `localparam P = 1; int P = 2;` | `'x' has already been declared in this scope.`, `It was declared here as a variable.` or `as a parameter.` | `Duplicate declaration of signal: 'x'` | reported at the second declaration, at the first read of `f` |
 | in `f`: `typedef int t; int t = 4;` | `syntax error`, `Syntax error in variable list.` | `Unsupported in C: TYPEDEF 't' has the same name as variable: 't'`, and `Data type used where a non-data type is expected: 't'` | reported at the second declaration, at the first read of `f` |
 | `function automatic int f(input n); integer n;`, a port of the header | `'n' has already been declared in this scope.` | `Duplicate declaration of signal: 'n'` | reported at the `n` of `integer n` |
-| `function automatic int f(); input [7:0] n; int n;`, a port the body declares with a type | `Vectored port ''n'' [7:0] has a scalar net declaration` | `Non-ANSI I/O declaration of signal conflicts with type declaration: 'n'` | reported at the `n` of `int n` |
+| `function automatic int f(); input [7:0] n; int n;`, a ranged port followed by a scalar declaration | `Vectored port ''n'' [7:0] has a scalar net declaration` | `Non-ANSI I/O declaration of signal conflicts with type declaration: 'n'` | reported at the `n` of `int n` |
 | `function integer fact; input n; integer n;`, a port the body declares without a type | `fact(5)` is 120 | the same | the same: the port takes its type from the declaration (IEEE 1364-2005 §10.3.1) |
+| in a function body, `input [7:0] a, n; reg [7:0] n;`, `input signed n; reg signed n;`, and `input signed n; integer n;` | the calls in `names_declared_afresh_in_a_function_match_both_references` return 8, −1 and 7 | the same | the compatible variable declaration completes the port |
+| `input integer a, b; integer b;` | rejected | rejected | reported at the second `b`, whose port declaration inherits `integer` |
+| `input [7:0] n; reg [0:7] n;` | rejected | accepted | reported at the second `n` because the declared packed bounds differ (IEEE 1364-2005 §12.3.3) |
 | `function automatic int f(); int f = 2; return f; endfunction` | `f()` is 2 | the same | the same: the name of the function is no declaration a local repeats |
-| a local `x` in a block, in each arm of a branch, a loop variable over a local `i`, the variable of a `foreach` over a local `s` | read alike | read alike | read alike: `names_declared_afresh_in_a_function_match_both_references` compares 9 calls, 18 comparisons with zero mismatches |
+| a local `x` in a block, in each arm of a branch, a loop variable over a local `i`, the variable of a `foreach` over a local `s` | read alike | read alike | read alike: `names_declared_afresh_in_a_function_match_both_references` compares 12 expressions, 24 comparisons with zero mismatches |
 
-The rows of a refusal are checked against the two references by hand alone:
-both refuse the program, and no differential test runs a program a
-reference refuses. The typing layer reads no body of a function that is
-called nowhere in a constant expression, so the initializer of a runtime
-variable reports no duplicate until a constant reads the function.
+The rejection cases were checked separately with each reference. The
+differential test compares values for programs both references accept.
+Port completion is checked when the signature is read. Duplicate names
+among body locals are checked when the function is read in a constant
+expression.
 
 ### The sign of a byte read from a string
 
