@@ -12,6 +12,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #668**: fix(syntax): read an edge control specifier in a timing check
+- **PR #671**: feat(names): resolve virtual interfaces and their modports
+- **PR #667**: feat(typing): read the bit-vector queries of an unpacked value
+- **PR #670**: feat(elab): read ->>, disable fork and wait fork into the design
+- **PR #669**: feat(names): read names after a held member in each specialization
+- **PR #665**: feat(elab): read edge and iff in an event control
+- **PR #664**: feat(typing): bind the names of an enum a declaration writes
+- **PR #663**: feat(names): read a chain in parentheses within a constant cast
+- **PR #662**: feat(names): read a member after a constant cast in its operand's type
+- **PR #661**: feat(typing): read a range after a name of an enum
+- **PR #658**: feat(elab): read unique, unique0 and priority before if and case
+- **PR #659**: feat(typing): match singular selectors against unpacked array elements in `inside` and `case ... inside`
+- **PR #657**: feat(names): report a range select past an interface array
+- **Issue #666** (closed): Parser: an edge_control_specifier in a system_timing_check is refused with a generic parse error
 - **PR #656**: feat(typing): read `==` and `!=` over two unpacked values
 - **PR #649**: feat(elab): read a do...while loop into the design
 - **PR #654**: fix(syntax): diagnose class new in returns and call arguments

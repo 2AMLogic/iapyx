@@ -629,6 +629,13 @@ pub enum SyntaxKind {
     PATH_DESC,
     /// The `posedge` or `negedge` of a path.
     PATH_EDGE,
+    /// The `edge [ descriptor {, descriptor} ]` before the event of a
+    /// timing check argument (A.7.5.3).
+    EDGE_CONTROL_SPECIFIER,
+    /// One `01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, `z1`, `1z` or `z0` of
+    /// an edge control specifier, a number and a name when it begins with a
+    /// digit.
+    EDGE_DESCRIPTOR,
     /// One end of a path: a name with an optional select.
     PATH_TERMINAL,
     /// `[min:typ:max]` of a path delay.
