@@ -17921,6 +17921,78 @@ fn a_for_initialization_assigns_with_equals_only() {
 }
 
 #[test]
+fn a_for_step_call_uses_function_call_lowering() {
+    let found = systemverilog(
+        r#"function automatic int other(); return 0; endfunction
+        module top;
+        function automatic int step(input int x = 0); return x + 1; endfunction
+        initial for (int i = 0; i < 2; step(i), i++, step) ;
+        initial for (;; $unit::other()) ;
+    endmodule"#,
+    );
+    let calls: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("a call of a function `step`"))
+        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
+        .collect();
+    assert_eq!(calls, ["step(i)", "step"], "{}", found.render());
+    assert!(found
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("a call of a function `$unit.other`")));
+    assert!(!found.design.is_complete());
+    let StmtKind::For {
+        step: Some(step), ..
+    } = stmt(&found, procedural(&found, "top", 0).1).kind
+    else {
+        panic!("missing for step")
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, step).kind else {
+        panic!("missing step list")
+    };
+    assert_eq!(stmts.len(), 3);
+    for (index, arity) in [(0, 1), (2, 0)] {
+        let StmtKind::Call { call } = stmt(&found, stmts[index]).kind else {
+            panic!("missing call")
+        };
+        let Call {
+            callee: iapyx::design::Callee::Function(name),
+            args,
+        } = &expr(&found, call).kind
+        else {
+            panic!("missing function")
+        };
+        assert_eq!(name, "step");
+        assert_eq!(args.len(), arity);
+        if let Some(arg) = args.first() {
+            assert_eq!(refers(&found, *arg), "i");
+        }
+    }
+}
+
+#[test]
+fn a_constant_function_runs_its_for_step_calls_after_the_body() {
+    let found = systemverilog(
+        r#"module top;
+        function automatic int square(input int n); return n * n; endfunction
+        function automatic int compute();
+            string s = "abc";
+            for (int i = 0; ; square(i), s.putc(i, "X"), i++) begin
+                if (i == 2) break;
+            end
+            return s == "XXc";
+        endfunction
+        localparam OK = compute();
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(
+        matches!(top_parameter(&found, "OK"), Some(Const::Int { value, .. }) if value == Vec4::from_u64(32, 1))
+    );
+}
+
+#[test]
 fn a_for_step_list_with_a_trailing_comma_is_an_error() {
     let found = systemverilog(concat!(
         "module top;\n",
