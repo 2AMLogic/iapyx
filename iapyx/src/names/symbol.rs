@@ -124,6 +124,20 @@ pub struct Element {
     /// What the `extends` clause gives the type parameters of the base
     /// class (§8.25.1, §8.26): the specialization its members are read in.
     pub(super) base_arguments: ClassBindings,
+    /// The interface classes an interface class extends after the first
+    /// (§8.26), each with what the clause gives its type parameters.
+    pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
+    /// Whether the class is an `interface class` (§8.26).
+    pub interface_class: bool,
+}
+
+impl Element {
+    /// The direct bases of a class, in the order of its `extends` clause.
+    pub(super) fn bases(&self) -> impl DoubleEndedIterator<Item = ElementId> + '_ {
+        self.base
+            .into_iter()
+            .chain(self.further_bases.iter().map(|&(base, _)| base))
+    }
 }
 
 /// What a scope belongs to.

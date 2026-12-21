@@ -17891,9 +17891,12 @@ fn an_interface_class_checks_every_extends_target_for_cycles() {
 
 #[test]
 fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization() {
-    // T is the formal of I (§8.25, §8.26), including when a class named
-    // T in the enclosing scope would close a cycle. Its default can be
-    // overridden, so it supplies no fixed base of the generic declaration.
+    // T is the formal of I (§8.25), including when a class named T in the
+    // enclosing scope would close a cycle. Its default can be overridden, so
+    // it supplies no fixed base of the generic declaration. An interface
+    // class shall not extend a type parameter, even if it resolves to an
+    // interface class (§8.26.4), which is reported at the name; Verilator
+    // 5.054 accepts the program.
     for outer in ["interface class T extends I#(Extra); endclass", ""] {
         for (bases, first_base) in [("Root, T", Some("Root")), ("T, Root", None)] {
             let design = resolve(&format!(
@@ -17905,7 +17908,15 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
                  I#(Extra) h;\n\
                  endmodule\n"
             ));
-            clean(&design);
+            let header = format!("interface class I #(type T = Extra) extends {bases}; endclass");
+            let column = header.find("extends ").unwrap() + 8 + bases.find('T').unwrap() + 1;
+            one_error(
+                &design,
+                &[
+                    &format!("t.sv:4:{column}: error:"),
+                    "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)",
+                ],
+            );
             let class = design.element_by_id(named_element(&design, "I"));
             assert_eq!(
                 target(&design, "T"),
@@ -18071,6 +18082,7 @@ fn each_set_of_classes_that_extend_one_another_is_reported_once() {
     assert_eq!(
         rendered(&design),
         [
+            "t.sv:3:22: error: `A` is a second base class of `A`; a class or a virtual class extends at most one other class (§8.26.2)",
             "t.sv:3:22: error: `A` extends itself: a class cannot be its own base class; `B` is in the same cycle",
             "t.sv:6:29: error: `E` extends `F`, which extends `E`: a class cannot extend a class derived from it",
             "t.sv:9:31: error: `p::C` extends `q::C`, which extends `p::C`: a class cannot extend a class derived from it",
@@ -23280,4 +23292,328 @@ fn a_virtual_interface_is_not_connected_to_an_interface_port() {
             "`vif` is a variable; the port `p` of `leaf` is an interface port (vif)",
         ],
     );
+}
+
+// ---- interface classes (§8.26)
+
+#[test]
+fn an_interface_class_contains_only_pure_virtual_methods_types_and_parameters() {
+    // An interface class shall only contain pure virtual methods, type
+    // declarations and parameter declarations (§8.26, Syntax 8-3): a
+    // typedef, a local parameter, a parameter, a pure virtual function and
+    // task and an empty item are read. A property, a method that is not pure
+    // virtual, a constraint block, a covergroup, a nested class and a package
+    // import are each reported at the item. Verilator 5.054 reports a
+    // property, a method that is not pure virtual, a constraint block and a
+    // covergroup, and reads a nested class. An event is a data type (§6.17),
+    // so a declaration of one is a property, and an item of no class, a net
+    // or a process, is reported as the item it is. A method is `pure virtual
+    // method_prototype ;`: `pure` alone, a constructor, another qualifier
+    // and the keywords in another order are each reported at the name.
+    // Verilator 5.054 refuses each of them but a `local` or `protected`
+    // method.
+    let legal = concat!(
+        "interface class A;\n",
+        "  typedef int U;\n",
+        "  localparam int L = 2;\n",
+        "  parameter P = 3;\n",
+        "  pure virtual function int get();\n",
+        "  pure virtual task set(U v);\n",
+        "  ;\n",
+        "endclass\n",
+        "module top; A a; initial begin A::U u; int y; y = A::L + A::P; u = y; end endmodule\n",
+    );
+    let design = resolve(legal);
+    clean(&design);
+    let members = design.symbols_of(body(&design, "A"));
+    for (written, name) in [("A::L", "L"), ("A::P", "P"), ("A::U", "U")] {
+        assert_eq!(target(&design, written), Target::Symbol(members[name]));
+    }
+    let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let no_item =
+        format!("an item of interface class `A` that an interface class may not contain; {only}");
+    for (item, at, expected) in [
+        (
+            "int prop;",
+            "int prop;",
+            format!("a property of interface class `A`; {only}"),
+        ),
+        (
+            "event ev;",
+            "event ev;",
+            format!("a property of interface class `A`; {only}"),
+        ),
+        ("wire w;", "wire w;", no_item.clone()),
+        ("initial ;", "initial ;", no_item.clone()),
+        ("export p::*;", "export", no_item.clone()),
+        (
+            "pure function int f();",
+            "f()",
+            format!("`f` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure task t();",
+            "t()",
+            format!("`t` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "extern function int x();",
+            "x()",
+            format!("`x` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure virtual function new();",
+            "new()",
+            format!("`new` is a constructor of interface class `A`; a constructor is not the prototype of a function or a task, and {method}"),
+        ),
+        (
+            "pure virtual static function int s();",
+            "s()",
+            format!("`s` is a method of interface class `A` written `pure virtual static`; {method}"),
+        ),
+        (
+            "pure virtual local function int l();",
+            "l()",
+            format!("`l` is a method of interface class `A` written `pure virtual local`; {method}"),
+        ),
+        (
+            "pure virtual protected task k();",
+            "k()",
+            format!("`k` is a method of interface class `A` written `pure virtual protected`; {method}"),
+        ),
+        (
+            "virtual pure function int o();",
+            "o()",
+            format!("`o` is a method of interface class `A` written `virtual pure`; {method}"),
+        ),
+        (
+            "function int f(); return 1; endfunction",
+            "f()",
+            format!("`f` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "virtual function int g(); return 2; endfunction",
+            "g()",
+            format!("`g` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "function new(); endfunction",
+            "new()",
+            format!("`new` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "class Inner; int z; endclass",
+            "Inner",
+            "`Inner` is a class nested in interface class `A`; a nested class shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "constraint c { 1; }",
+            "c {",
+            "`c` is a constraint block of interface class `A`; a constraint block shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "covergroup cg; endgroup",
+            "cg;",
+            "`cg` is a covergroup of interface class `A`; a covergroup shall not be declared in an interface class (§8.26)".to_owned(),
+        ),
+        (
+            "import p::*;",
+            "import",
+            format!("an import declaration in interface class `A`; {only}"),
+        ),
+    ] {
+        let program = format!(
+            "package p; int q; endpackage\ninterface class A;\n  typedef int U;\n  {item}\nendclass\nmodule top; A a; endmodule\n"
+        );
+        error_at(&program, 4, at, &[&expected]);
+    }
+}
+
+#[test]
+fn an_interface_class_is_not_nested_within_another_class() {
+    // An interface class shall not be nested within another class (§8.26).
+    // Verilator 5.054 accepts the program.
+    error_at(
+        concat!(
+            "class Outer;\n",
+            "  interface class Inner; endclass\n",
+            "endclass\n",
+            "module top; Outer o; endmodule\n",
+        ),
+        2,
+        "Inner",
+        &[
+            "interface class `Inner` is nested in class `Outer`; an interface class shall not be nested within another class (§8.26)",
+        ],
+    );
+}
+
+#[test]
+fn an_implements_name_is_read_through_the_inherited_types_of_the_base() {
+    // The `implements` clause is read after `extends` has bound the base, so
+    // a typedef the base inherits is found before the enclosing scopes
+    // (§8.26.2, §8.13). Verilator 5.054 reads the same declaration.
+    let design = resolve(concat!(
+        "interface class I; endclass\n",
+        "class Base; typedef I Iface; endclass\n",
+        "class Derived extends Base implements Iface; endclass\n",
+        "module top; Derived d; endmodule\n",
+    ));
+    assert_eq!(rendered(&design), Vec::<String>::new(), "{design}");
+    // The inherited typedef shadows an outer interface class, and names an
+    // ordinary class here: that is the class the clause binds.
+    error_at(
+        concat!(
+            "interface class Iface; endclass\n",
+            "class Plain; endclass\n",
+            "class Base; typedef Plain Iface; endclass\n",
+            "class Derived extends Base implements Iface; endclass\n",
+            "module top; Derived d; endmodule\n",
+        ),
+        4,
+        "Iface;",
+        &[
+            "`Iface` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
+        ],
+    );
+}
+
+#[test]
+fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
+    // An interface class may extend zero or more interface classes and may
+    // not implement one; a class or a virtual class may implement zero or
+    // more interface classes, may not extend one, and extends at most one
+    // other class (§8.26.2). Verilator 5.054 refuses a class that extends an
+    // interface class and one that implements a class, and reads an
+    // interface class that extends a class and one that implements another.
+    let design = resolve(concat!(
+        "class D; int d; endclass\n",
+        "interface class A; pure virtual function int a(); endclass\n",
+        "interface class E extends D; endclass\n",
+        "class F extends A; endclass\n",
+        "class G extends D, A; endclass\n",
+        "class H implements D; endclass\n",
+        "interface class I implements A; endclass\n",
+        "class J implements A; virtual function int a(); return 1; endfunction endclass\n",
+        "virtual class V implements A; endclass\n",
+        "module top; E e; F f; G g; H h; I i; J j; V v; endmodule\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)",
+            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
+            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)",
+            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
+            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
+            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)",
+        ],
+        "{design}"
+    );
+    // A class shall not implement a type parameter, nor shall an interface
+    // class extend one, even if it resolves to an interface class
+    // (§8.26.4). Verilator 5.054 reads both.
+    let parameter = "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)";
+    error_at(
+        "interface class A; endclass\nclass D #(type T = A) implements T; endclass\nmodule top; D d; endmodule\n",
+        2,
+        "T;",
+        &[parameter],
+    );
+    error_at(
+        "interface class A; endclass\ninterface class E #(type T = A) extends T; endclass\nmodule top; E e; endmodule\n",
+        2,
+        "T;",
+        &[parameter],
+    );
+}
+
+#[test]
+fn an_interface_class_inherits_what_every_interface_class_it_extends_declares() {
+    // An interface class inherits all the member types, pure virtual methods
+    // and parameters of the interface classes it extends (§8.26, §8.26.3):
+    // after the first, through a base of a base, and as they are named
+    // unqualified in its body. A name none of them declares is reported at
+    // the member. Verilator 5.054 reads the types and the parameters of a
+    // later base and reports its methods.
+    let program = concat!(
+        "interface class A #(parameter P = 1); typedef int TA; pure virtual function int a(); endclass\n",
+        "interface class B #(type U = logic); parameter Q = 2; typedef logic TB; pure virtual function int b(); endclass\n",
+        "interface class M extends A; pure virtual function int m(); endclass\n",
+        "interface class C extends A #(3), B #(bit), M; pure virtual function int c(int x = b() + m()); endclass\n",
+        "module top; C c; int y; initial begin y = c.a() + c.b() + c.m() + c.c(); end C::TB tb; C::TA ta; int p = C::P; int q = C::Q; endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    // A method read through a handle is a member of its value; the same
+    // method read unqualified, or through its class, is its declaration.
+    for (written, owner, name, handle) in [
+        ("c.a", "A", "a", true),
+        ("c.b", "B", "b", true),
+        ("c.m", "M", "m", true),
+        ("c.c", "C", "c", true),
+        ("b", "B", "b", false),
+        ("m", "M", "m", false),
+    ] {
+        let members = design.symbols_of(body(&design, owner));
+        let declared = members[name];
+        let expected = if handle {
+            Target::Member(declared)
+        } else {
+            Target::Symbol(declared)
+        };
+        assert_eq!(target(&design, written), expected, "{written}");
+    }
+    for (written, owner, name) in [
+        ("C::TB", "B", "TB"),
+        ("C::TA", "A", "TA"),
+        ("C::P", "A", "P"),
+        ("C::Q", "B", "Q"),
+    ] {
+        let members = design.symbols_of(body(&design, owner));
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(members[name]),
+            "{written}"
+        );
+    }
+    member_reported(
+        &program.replace("c.c()", "c.zz()"),
+        5,
+        "c.zz",
+        "zz",
+        "`c` is a variable and has no member `zz` (c.zz)".to_owned(),
+    );
+}
+
+#[test]
+fn an_interface_class_inherits_through_later_bases_at_each_level() {
+    // B2 is reachable only through the second base of C and the second
+    // base of M (§8.26, §8.26.3).
+    let design = resolve(concat!(
+        "interface class B1; pure virtual function int b1(); endclass\n",
+        "interface class B2; typedef int T; parameter P = 2; pure virtual function int b2(); endclass\n",
+        "interface class M extends B1, B2; endclass\n",
+        "interface class A0; pure virtual function int a0(); endclass\n",
+        "interface class C extends A0, M; pure virtual function T c(int x = b2() + P); endclass\n",
+        "module top; C c; C::T value; int y = C::P; initial y = c.b2(); endmodule\n",
+    ));
+    clean(&design);
+    let members = design.symbols_of(body(&design, "B2"));
+    for (written, member) in [
+        ("T", "T"),
+        ("P", "P"),
+        ("b2", "b2"),
+        ("C::T", "T"),
+        ("C::P", "P"),
+    ] {
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(members[member]),
+            "{written}"
+        );
+    }
+    assert_eq!(target(&design, "c.b2"), Target::Member(members["b2"]));
 }

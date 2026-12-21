@@ -10942,3 +10942,239 @@ fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
     ];
     check_with_verilator("virtual-interface-disagreements", programs);
 }
+
+#[test]
+fn interface_classes_agree_with_verilator() {
+    // An interface class shall only contain pure virtual methods, type
+    // declarations and parameter declarations (§8.26, Syntax 8-3). A class
+    // or a virtual class may not extend an interface class and implements
+    // interface classes only (§8.26.2). An event is a property (§6.17), a
+    // net and a process are items of no class, and a method is `pure
+    // virtual method_prototype ;`, which `pure` alone, a constructor and a
+    // `static` method are not. Verilator 5.054 gives the same verdicts, the
+    // forms its grammar does not read as syntax errors; Icarus Verilog 13.0
+    // reads no class.
+    let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let no_item =
+        format!("an item of interface class `A` that an interface class may not contain; {only}");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "the_items_an_interface_class_may_contain",
+            "interface class A; typedef int T; parameter P = 3; localparam int L = 2; pure virtual function int get(); pure virtual task set(T v); endclass\nmodule top; A a; initial $display(A::P, A::L); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_property",
+            "interface class A; int prop; endclass\nmodule top; A a; endmodule\n",
+            &["Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'prop'"],
+            &[&format!("a property of interface class `A`; {only}")],
+        ),
+        (
+            "a_method_that_is_not_virtual",
+            "interface class A; function int f(); return 1; endfunction endclass\nmodule top; A a; endmodule\n",
+            &["Interface class functions must be pure virtual (IEEE 1800-2023 8.26): 'f'"],
+            &[&format!("`f` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_method_that_is_virtual_and_not_pure",
+            "interface class A; virtual function int g(); return 2; endfunction endclass\nmodule top; A a; endmodule\n",
+            &["Interface class functions must be pure virtual (IEEE 1800-2023 8.26): 'g'"],
+            &[&format!("`g` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_constraint_block",
+            "interface class A; constraint c { 1; } endclass\nmodule top; A a; endmodule\n",
+            &["Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'constraint'"],
+            &["`c` is a constraint block of interface class `A`; a constraint block shall not be declared in an interface class (§8.26)"],
+        ),
+        (
+            "a_covergroup",
+            "interface class A; covergroup cg; endgroup endclass\nmodule top; A a; endmodule\n",
+            &["Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'cg'"],
+            &["`cg` is a covergroup of interface class `A`; a covergroup shall not be declared in an interface class (§8.26)"],
+        ),
+        (
+            "a_class_extending_an_interface_class",
+            "interface class A; endclass\nclass F extends A; endclass\nmodule top; F f; endmodule\n",
+            &["Attempting to extend from interface class 'A'"],
+            &["`A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)"],
+        ),
+        (
+            "a_class_implementing_a_class",
+            "class D; int d; endclass\nclass G implements D; endclass\nmodule top; G g; endmodule\n",
+            &["Attempting to implement from non-interface class 'D'"],
+            &["`D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)"],
+        ),
+        (
+            "an_implemented_type_inherited_from_the_base",
+            "interface class I; endclass\nclass Base; typedef I Iface; endclass\nclass Derived extends Base implements Iface; endclass\nmodule top; Derived d; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_inherited_class_alias_shadowing_an_outer_interface_class",
+            "interface class Iface; endclass\nclass Plain; endclass\nclass Base; typedef Plain Iface; endclass\nclass Derived extends Base implements Iface; endclass\nmodule top; Derived d; endmodule\n",
+            &["Attempting to implement from non-interface class 'Plain'"],
+            &["`Iface` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)"],
+        ),
+        (
+            "a_class_implementing_an_interface_class",
+            "interface class A; pure virtual function int a(); endclass\nclass D implements A; function int a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_of_an_implemented_interface_class_names_its_class",
+            "interface class A; typedef int t1_t; pure virtual function t1_t a(); endclass\nclass D implements A; function A::t1_t a(); return 1; endfunction endclass\nmodule top; D d; int y; initial y = d.a(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_interface_class_extending_a_base_of_its_base",
+            "interface class A; pure virtual function int a(); endclass\ninterface class B extends A; pure virtual function int b(); endclass\ninterface class C extends B; endclass\nmodule top; C v; int y; initial y = v.a() + v.b(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_empty_item",
+            "interface class A; ; pure virtual function int get(); ; endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_event_property",
+            "interface class A; event ev; endclass\nmodule top; A a; endmodule\n",
+            &["Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'ev'"],
+            &[&format!("a property of interface class `A`; {only}")],
+        ),
+        (
+            "a_net",
+            "interface class A; wire w; endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected wire"],
+            &[&no_item],
+        ),
+        (
+            "a_process",
+            "interface class A; initial ; endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected initial"],
+            &[&no_item],
+        ),
+        (
+            "a_pure_function_that_is_not_virtual",
+            "interface class A; pure function int f(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected function, expecting constraint"],
+            &[&format!("`f` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_pure_task_that_is_not_virtual",
+            "interface class A; pure task t(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected task, expecting constraint"],
+            &[&format!("`t` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_pure_virtual_constructor",
+            "interface class A; pure virtual function new(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected new-then-paren"],
+            &[&format!("`new` is a constructor of interface class `A`; a constructor is not the prototype of a function or a task, and {method}")],
+        ),
+        (
+            "a_pure_virtual_static_method",
+            "interface class A; pure virtual static function int s(); endclass\nmodule top; A a; endmodule\n",
+            &["Static methods cannot be virtual"],
+            &[&format!("`s` is a method of interface class `A` written `pure virtual static`; {method}")],
+        ),
+    ];
+    check_with_verilator("interface-classes", programs);
+}
+
+#[test]
+fn interface_class_disagreements_with_verilator_follow_the_standard() {
+    // An interface class shall not be nested within another class, and a
+    // nested class and a method that is not pure virtual shall not be
+    // declared in it (§8.26), which Verilator 5.054 reads. An interface
+    // class inherits the members of every interface class it extends
+    // (§8.26), where Verilator reports a method of a later base. An
+    // interface class may not extend a class or implement an interface
+    // class (§8.26.2), and neither an interface class nor a class extends or
+    // implements a type parameter (§8.26.4), which Verilator reads. A method
+    // of an interface class is `pure virtual method_prototype ;` with no
+    // qualifier of a class item (§8.26, Syntax 8-3), where Verilator reads
+    // `local`.
+    let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let parameter = "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "an_interface_class_nested_in_a_class",
+            "class Outer; interface class Inner; endclass endclass\nmodule top; Outer o; endmodule\n",
+            &[],
+            &["interface class `Inner` is nested in class `Outer`; an interface class shall not be nested within another class (§8.26)"],
+        ),
+        (
+            "a_class_nested_in_an_interface_class",
+            "interface class A; class Inner; int z; endclass endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &["`Inner` is a class nested in interface class `A`; a nested class shall not be declared in an interface class (§8.26)"],
+        ),
+        (
+            "a_constructor_of_an_interface_class",
+            "interface class A; function new(); endfunction endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &[&format!("`new` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_method_of_a_later_base",
+            "interface class A; pure virtual function int a(); endclass\ninterface class B; pure virtual function int b(); endclass\ninterface class C extends A, B; endclass\nmodule top; C c; int y; initial y = c.a() + c.b(); endmodule\n",
+            &["Class method 'b' not found in class 'C'"],
+            &[],
+        ),
+        (
+            "a_method_inherited_through_two_later_bases",
+            concat!(
+                "interface class B1; pure virtual function int b1(); endclass\n",
+                "interface class B2; pure virtual function int b2(); endclass\n",
+                "interface class M extends B1, B2; endclass\n",
+                "interface class A0; pure virtual function int a0(); endclass\n",
+                "interface class C extends A0, M; endclass\n",
+                "module top; C c; int y; initial y = c.b2(); endmodule\n",
+            ),
+            &["Class method 'b2' not found in class 'C'"],
+            &[],
+        ),
+        (
+            "an_interface_class_extending_a_class",
+            "class D; int d; endclass\ninterface class E extends D; endclass\nmodule top; E e; endmodule\n",
+            &[],
+            &["`D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)"],
+        ),
+        (
+            "an_interface_class_implementing_an_interface_class",
+            "interface class A; endclass\ninterface class F implements A; endclass\nmodule top; F f; endmodule\n",
+            &[],
+            &["interface class `F` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)"],
+        ),
+        (
+            "a_class_implementing_a_type_parameter",
+            "interface class A; endclass\nclass D #(type T = A) implements T; endclass\nmodule top; D d; endmodule\n",
+            &[],
+            &[parameter],
+        ),
+        (
+            "an_interface_class_extending_a_type_parameter",
+            "interface class A; endclass\ninterface class E #(type T = A) extends T; endclass\nmodule top; E e; endmodule\n",
+            &[],
+            &[parameter],
+        ),
+        (
+            "a_pure_virtual_method_with_a_visibility",
+            "interface class A; pure virtual local function int l(); endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &[&format!("`l` is a method of interface class `A` written `pure virtual local`; {method}")],
+        ),
+    ];
+    check_with_verilator("interface-class-disagreements", programs);
+}
