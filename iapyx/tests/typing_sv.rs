@@ -10503,7 +10503,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     );
     for (text, construct) in [
         ("'{1, 2} == '0", "'{1, 2}"),
-        ("f('{1, 2})", "'{1, 2}"),
+        ("'{1, 2} + a", "'{1, 2}"),
         ("a ? '{1} : a", "'{1}"),
     ] {
         let node = expr_sv(text);
@@ -12999,9 +12999,9 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         ),
         (
             "string s = \"abc\";",
-            "nothing();",
-            "nothing();",
-            "a call of `nothing` in a constant function",
+            "missing(s);",
+            "missing",
+            "`missing` is not a function this scope knows",
         ),
     ] {
         for (open, close) in [("", ""), ("begin", "end")] {
@@ -13030,9 +13030,9 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         }
     }
 
-    // A statement that is an expression of another kind is still not read,
-    // and a call that gives no value in a context that needs none is typed.
-    let source = "module m; function automatic int f(); string s = \"ab\"; void'(nothing()); return s.len(); endfunction \
+    // A statement that is an expression of any other kind is still not
+    // read: a cast to `void` of what is no call.
+    let source = "module m; function automatic int f(); string s = \"ab\"; void'(s); return s.len(); endfunction \
                   function void nothing(); endfunction localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
@@ -13049,7 +13049,579 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
         unsupported.message,
         "an expression as a statement of a constant function is not supported yet"
     );
+    assert_eq!(
+        &parse.source()[unsupported.range.start.as_usize()..unsupported.range.end.as_usize()],
+        "void'(s);"
+    );
     assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
+/// A call of a function is a statement of a constant function (IEEE
+/// 1800-2017 §13.4, A.6.10): `f(x);`, `void'(f(x));` and `f;` run the
+/// function as a call read for a value runs, and the value it gives is done
+/// without. A function declared `void` is called this way alone: read for
+/// a value, its call is an error at the call. The arguments are read in the
+/// types of the ports, and what the callee reports is reported where it
+/// stands.
+#[test]
+fn a_call_of_a_function_is_a_statement_of_a_constant_function() {
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic void check(input int a); int y = 1 / a; endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int twice(input int a = 4); return a * 2; endfunction \
+         function automatic int statements(); \
+           int s = 0; bump(); void'(check(5)); give(1); void'(give(2)); return s + 7; \
+         endfunction \
+         function automatic int named(); bump; twice; return 1; endfunction \
+         function automatic int looped(); \
+           int s = 0; for (int i = 0; i < 3; i++) begin void'(give(i)); s = s + i; end \
+           return s; \
+         endfunction \
+         function automatic int branch(input int c); \
+           if (c) bump(); else void'(give(1)); return 2; \
+         endfunction \
+         function automatic int popped(); \
+           int q[$] = '{3, 7, 9}; q.pop_front(); void'(q.pop_back()); return q.size() * 10 + q[0]; \
+         endfunction \
+         function automatic int nested(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int through(); nested('{1, 2}); return 5; endfunction \
+         localparam int S = statements(); localparam int N = named(); localparam int L = looped(); \
+         localparam int T = twice(); localparam int B1 = branch(1); localparam int B0 = branch(0); \
+         localparam int P = popped(); localparam int R = through();",
+    );
+    for (name, expected) in [
+        ("S", 7),
+        ("N", 1),
+        ("L", 3),
+        ("T", 8),
+        ("B1", 2),
+        ("B0", 2),
+        ("P", 17),
+        ("R", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    // The name of a function declared `void` has the type `void`, and no
+    // value, where a statement calls it; a value read of its call is an
+    // error at the call.
+    assert_eq!(typed_sv(&scope, "void'(bump())"), DataType::Void);
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "bump()", &mut diagnostics),
+        DataType::Void
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+#[test]
+fn function_call_statements_require_systemverilog() {
+    let source = "module m;
+        function integer g(input integer x); g = x + 1; endfunction
+        function integer f(input integer x); begin g(x); f = x; end endfunction
+        localparam integer R = f(7); endmodule";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parse = language.parse(source);
+        assert!(parse.is_ok(), "{}", parse.render("m.v"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let result = scope.get("R").and_then(Binding::value);
+        if language.is_systemverilog() {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            assert_eq!(result.and_then(Value::to_i128), Some(7));
+        } else {
+            assert!(result.is_none());
+            let [error] = diagnostics.errors() else {
+                panic!("{diagnostics:?}");
+            };
+            assert!(error
+                .message
+                .contains("a call of `g` in a constant function"));
+            assert_eq!(
+                &source[error.range.start.as_usize()..error.range.end.as_usize()],
+                "g(x);"
+            );
+        }
+    }
+}
+
+fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {diagnostics:?}");
+    };
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{diagnostics:?}"
+    );
+    assert!(error.message.contains(message), "{source}: {error:?}");
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        at
+    );
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+}
+
+#[test]
+fn untaken_call_statements_check_the_callee_body_without_running_it() {
+    for call in ["sink;", "sink();"] {
+        let source = format!(
+            "module m;
+            function automatic int sink(); return absent; endfunction
+            function automatic int f(input int c); if (c) {call} return 7; endfunction
+            localparam int R = f(0); endmodule"
+        );
+        assert_call_diagnostic(&source, "absent", "`absent` is not a name this scope knows");
+        let scope = scope_of_sv(&format!(
+            "function automatic int sink(); return sink(); endfunction
+             function automatic int f(input int c); if (c) {call} return 7; endfunction
+             localparam int R = f(0);"
+        ));
+        assert_eq!(eval_sv(&scope, "R").to_i128(), Some(7));
+    }
+}
+
+#[test]
+fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
+    for (decl, stmt) in [
+        ("int", "void'(sink('{1}));"),
+        ("int", "if (sink('{1}) + 1) return 8;"),
+        ("localparam int", "if (0) sink('{1});"),
+        ("localparam int", "repeat (0) void'(sink('{1}));"),
+        (
+            "localparam int",
+            "if (0) begin int local_value; return local_value + sink('{1}); end",
+        ),
+    ] {
+        let source = format!(
+            "module m;
+            function automatic int sink(input int a[2]); return a[0]; endfunction
+            function automatic int f(); {stmt} return 7; endfunction
+            {decl} R = f(); endmodule"
+        );
+        assert_call_diagnostic(
+            &source,
+            "'{1}",
+            "the assignment pattern has 1 value, and `int $ [0:1]` has 2 elements",
+        );
+    }
+}
+
+/// What a call of a function as a statement of a constant function reports,
+/// and where (IEEE 1800-2017 §13.4, A.6.10): a task and a system task are
+/// not called from a constant function, the arguments are checked as those
+/// of any call, a function declared `void` gives no value, a statement that
+/// is not a call of a function is not read, and recursion has an end.
+#[test]
+fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
+    let decls = "task automatic t(input int a); endtask";
+    for (locals, statement, target, kind, message) in [
+        (
+            "string s = \"a\";",
+            "give(s);",
+            "s",
+            "error",
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "string s = \"a\";",
+            "void'(give(s));",
+            "s",
+            "error",
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+        (
+            "int x = 0;",
+            "give(1, 2);",
+            "give(1, 2)",
+            "error",
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0;",
+            "t(x);",
+            "t",
+            "error",
+            "`t` is not a function this scope knows",
+        ),
+        (
+            "int x = 0;",
+            "$display(x);",
+            "$display(x);",
+            "error",
+            "a call of `$display` in a constant function",
+        ),
+        (
+            "int x = 0;",
+            "x = bump();",
+            "bump()",
+            "error",
+            "`bump()` is a value of type `void`, and the target has type `int`",
+        ),
+        (
+            "int x = 0;",
+            "void'(x);",
+            "void'(x);",
+            "unsupported",
+            "an expression as a statement of a constant function is not supported yet",
+        ),
+        (
+            "int x = 0;",
+            "void'($clog2(3));",
+            "void'($clog2(3));",
+            "unsupported",
+            "an expression as a statement of a constant function is not supported yet",
+        ),
+        (
+            "int x = 0;",
+            "again();",
+            "again()",
+            "error",
+            "constant functions call one another deeper than",
+        ),
+        (
+            "int x = 0;",
+            "again;",
+            "again()",
+            "error",
+            "constant functions call one another deeper than",
+        ),
+        (
+            "int x = 0;",
+            "check(V);",
+            "V",
+            "error",
+            "`V` is a variable: a constant expression may only read parameters",
+        ),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; {decls} int V; \
+                 function automatic void bump(); endfunction \
+                 function automatic void check(input int a); endfunction \
+                 function automatic int give(input int a); return a + 1; endfunction \
+                 function automatic void again(); again(); endfunction \
+                 function automatic int f(); {open} {locals} {statement} return 1; {close} endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let text = |range: &iapyx_syntax::TextRange| {
+                &parse.source()[range.start.as_usize()..range.end.as_usize()]
+            };
+            let reported = match kind {
+                "error" => diagnostics
+                    .errors()
+                    .first()
+                    .unwrap_or_else(|| panic!("{source}: {:?}", diagnostics.all())),
+                _ => diagnostics
+                    .unsupported_constructs()
+                    .first()
+                    .unwrap_or_else(|| panic!("{source}: {:?}", diagnostics.all())),
+            };
+            assert!(
+                reported.message.contains(message),
+                "{source}: {:?}",
+                diagnostics.all()
+            );
+            assert_eq!(text(&reported.range), target, "{source}: {reported:?}");
+            match kind {
+                "error" => assert!(diagnostics.unsupported_constructs().is_empty(), "{source}"),
+                _ => assert!(diagnostics.errors().is_empty(), "{source}"),
+            }
+        }
+    }
+}
+
+/// A call of a function as a statement of a constant function is typed
+/// where no value is read (IEEE 1800-2017 §13.4): in the untaken arm of a
+/// branch of a constant call, with its arguments checked in the types of
+/// the ports, and in the initializer of a variable that is not a constant.
+#[test]
+fn call_statements_are_typed_where_no_value_is_read() {
+    // A call statement is checked as a call read for a value is: what the
+    // body declares is reported whether or not the arm runs, and the type of
+    // an argument where the statement runs.
+    for (locals, arms, taken, message) in [
+        (
+            "int x = 0;",
+            "if (c) begin give(1, 2); end",
+            1,
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0;",
+            "if (c) begin give(1, 2); end",
+            0,
+            "`give` takes at most 1 argument",
+        ),
+        (
+            "int x = 0; string s = \"a\";",
+            "if (c) begin void'(give(s)); end",
+            1,
+            "the argument `a` of `give` is a value of type `string`, and the port has type `int`",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int give(input int a); return a + 1; endfunction \
+             function automatic int f(input int c); {locals} {arms} return x + 7; endfunction \
+             localparam int U = f({taken}); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("U").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(error.message.contains(message), "{source}: {error:?}");
+    }
+    // The initializer of a variable that is not a constant types the
+    // statements of the call without running them.
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int g(); int x = 0; if (x) begin bump(); void'(give(1)); end return 3; endfunction \
+         int uninitialized = g();",
+    );
+    assert!(scope.get("uninitialized").is_some());
+    // A statement of an arm that is not run is read as a call too.
+    let scope = scope_of_sv(
+        "function automatic void bump(); endfunction \
+         function automatic int give(input int a); return a + 1; endfunction \
+         function automatic int f(input int c); int x = 0; \
+           if (c) begin bump(); void'(give(1)); end return 7; endfunction \
+         localparam int T = f(1); localparam int V = f(0);",
+    );
+    assert_eq!(eval_sv(&scope, "T").to_i128(), Some(7));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "V", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(7)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// An assignment pattern as an actual argument of a call takes the type of
+/// the formal argument it is passed to (IEEE 1800-2017 §10.9, §13.5), as an
+/// initializer takes the type of what it initializes: one value per
+/// element or member, each converted to its type, a keyed, a replicated, a
+/// nested and a `default` pattern, a pattern for a dynamic array, a queue,
+/// an associative array and a packed value, and the default value of an
+/// omitted argument.
+#[test]
+fn an_assignment_pattern_is_read_as_an_argument_of_a_call() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t; \
+         function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int record(input pair_t p); return p.x * 10 + p.y; endfunction \
+         function automatic int dynamic(input int a[]); \
+           int t = 0; foreach (a[i]) t = t * 10 + a[i]; return t + 1000 * a.size(); \
+         endfunction \
+         function automatic int line(input int q[$]); \
+           int t = 0; foreach (q[i]) t = t * 10 + q[i]; return t + 1000 * q.size(); \
+         endfunction \
+         function automatic int lookup(input int a[string]); return a.num() * 100 + a[\"x\"]; endfunction \
+         function automatic int by_default(input int a[2] = '{3, 4}); return a[0] * 10 + a[1]; endfunction \
+         function automatic int keyed_default(input int a[2] = '{0: 5, default: 1}); return a[0] * 10 + a[1]; endfunction \
+         function automatic int rows(input int a[2][2]); \
+           return a[0][0] * 1000 + a[0][1] * 100 + a[1][0] * 10 + a[1][1]; \
+         endfunction \
+         function automatic int inner(); return fixed('{3, 4}); endfunction \
+         function automatic int twice(input int a[2]); return fixed(a) + 100 * fixed('{7, 8}); endfunction \
+         function automatic int method(); \
+           int q[$][2]; q.push_back('{5, 6}); \
+           return q.size() * 100 + q[0][0] * 10 + q[0][1]; \
+         endfunction \
+         function automatic int nibble(input logic [3:0] v); return v; endfunction \
+         function automatic int bits_of(input bit b[2]); return b[0] * 10 + b[1]; endfunction \
+         localparam int A = fixed('{1, 2}); localparam int B = fixed('{1: 8, default: 7}); \
+         localparam int C = record('{y: 6, x: 5}); localparam int D = dynamic('{1, 2, 3}); \
+         localparam int E = line('{1, 2}); localparam int F = lookup('{\"x\": 5}); \
+         localparam int G = by_default(); localparam int H = keyed_default(); \
+         localparam int I = inner(); localparam int J = twice('{1, 2}); localparam int K = method(); \
+         localparam int L = rows('{'{1, 2}, '{3, 4}}); localparam int M = rows('{default: 0, 1: '{5, 6}}); \
+         localparam int N = nibble('{1'b1, 1'b0, 1'b1, 1'b1}); localparam int O = bits_of('{1, 1}); \
+         localparam int P = fixed('{2{9}}); localparam int Q = fixed('{1.9, 8'h12}); \
+         localparam int R = fixed(.a('{4, 5}));",
+    );
+    for (name, expected) in [
+        ("A", 12),
+        ("B", 78),
+        ("C", 56),
+        ("D", 3123),
+        ("E", 2012),
+        ("F", 105),
+        ("G", 34),
+        ("H", 51),
+        ("I", 34),
+        ("J", 7812),
+        ("K", 156),
+        ("L", 1234),
+        ("M", 56),
+        ("N", 0b1011),
+        ("O", 11),
+        ("P", 99),
+        ("Q", 38),
+        ("R", 45),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// An assignment pattern as an actual argument of a call reports what
+/// breaks a rule where it is written (IEEE 1800-2017 §10.9): a wrong count
+/// at the pattern, an unknown member at the member and a pattern for a type
+/// that has no parts at the pattern.
+#[test]
+fn an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t; \
+         function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+         function automatic int record(input pair_t p); return p.x * 10 + p.y; endfunction \
+         function automatic int scalar(input int a); return a; endfunction",
+    );
+    for (text, construct, message) in [
+        (
+            "fixed('{1, 2, 3})",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "fixed('{2: 1})",
+            "2",
+            "the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
+        ),
+        (
+            "record('{x: 1, z: 2})",
+            "z",
+            "`z` does not name a member of",
+        ),
+        (
+            "record('{1, 2, 3})",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and",
+        ),
+        (
+            "scalar('{1})",
+            "'{1}",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
+        ),
+    ] {
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{text}");
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all());
+        };
+        assert!(error.message.contains(message), "{text}: {error:?}");
+        let offset = node.text_range().start.as_usize();
+        assert_eq!(
+            &node.text()
+                [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset],
+            construct,
+            "{text}: {error:?}"
+        );
+    }
+    // The default value of an omitted argument is a pattern read in the
+    // type of the port, and what breaks a rule in it is reported there.
+    let source =
+        "module m; function automatic int give(input int a = '{1}); return a; endfunction \
+                  localparam int R = give(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").and_then(Binding::value).is_none());
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert!(
+        error
+            .message
+            .contains("the assignment pattern has 1 value, and `int` has 32 elements"),
+        "{error:?}"
+    );
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        "'{1}"
+    );
+    assert!(diagnostics.unsupported_constructs().is_empty());
+}
+
+/// An assignment pattern as an actual argument of a call is typed where no
+/// value is read (IEEE 1800-2017 §10.9, §13.4): in a call of an untaken arm
+/// of a constant call and in the initializer of a variable that is not a
+/// constant, each value in the type of its element or member.
+#[test]
+fn an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read() {
+    let source = "module m; typedef struct { int x; int y; } pair_t; \
+                  function automatic int fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction \
+                  function automatic int member(input pair_t p); return p.y; endfunction \
+                  function automatic int f(input int c); int x = 0; \
+                    if (c) begin x = fixed('{1, 2}); x = x + member('{1, 2}); end \
+                    return x + 7; \
+                  endfunction \
+                  int k; int V = fixed('{1, k}); int Y = member('{k, 2}); \
+                  localparam int U = f(0); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(
+        scope
+            .get("U")
+            .and_then(Binding::value)
+            .and_then(|value| value.to_i128()),
+        Some(7)
+    );
+    for name in ["V", "Y"] {
+        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
+        assert!(scope.get(name).is_some(), "{name}");
+    }
+    assert_eq!(typed_sv(&scope, "V"), DataType::int());
+    assert_eq!(typed_sv(&scope, "Y"), DataType::int());
 }
 
 /// A method that writes its string gives no value (IEEE 1800-2017 §6.16.2,
