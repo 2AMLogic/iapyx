@@ -47,7 +47,9 @@ statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
 `if`, the three `case` kinds, the four loops, delay and event controls,
 `wait`, `disable`, event triggers, the procedural continuous assignments,
-the sequential and parallel blocks, and a call; or an unread statement.
+the sequential and parallel blocks, and a call; the `do` loop of IEEE 1800
+(§12.7.5), `StmtKind::DoWhile`, with the statement run once before its
+condition is first tested; or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -586,6 +588,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
+- **The `do` loop.** `do statement while (condition);` is held as it is
+  written, `StmtKind::DoWhile` with its statement and its condition: the
+  statement runs once, and again while the condition holds (IEEE 1800
+  §12.7.5). The statement is lowered once, as it stands, and the condition
+  after it, outside the scope a block of the statement opens, so a name the
+  statement declares is no name in the condition. A label before `do` names
+  an enclosing block, as a label before any statement does. The loop is of
+  IEEE 1800 alone: read as Verilog-2005, `do` is an identifier and the
+  statement is a syntax error. Icarus Verilog 13.0 and Verilator 5.054 print
+  the same for a `do` loop and for the block it stands for,
+  `begin statement; while (condition) statement; end`.
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
   A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2

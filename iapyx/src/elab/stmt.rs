@@ -49,6 +49,7 @@ impl Elaborator<'_> {
                 cond: self.condition(ctx, statement.syntax()),
                 body: self.body(ctx, statement.syntax()),
             },
+            WrittenKind::DoWhile(statement) => self.do_while(ctx, statement.syntax()),
             WrittenKind::Repeat(statement) => StmtKind::Repeat {
                 count: self.condition(ctx, statement.syntax()),
                 body: self.body(ctx, statement.syntax()),
@@ -95,6 +96,21 @@ impl Elaborator<'_> {
             }
         };
         self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// A `do` loop (IEEE 1800 §12.7.5): its statement, and the condition
+    /// tested after each pass, so that the statement runs at least once.
+    /// The statement is lowered first, as it is written first: the
+    /// condition stands outside the statement, so a name a block of the
+    /// statement declares is no name in it.
+    fn do_while(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::DoWhileStmt::from_syntax(node.clone());
+        let body = self.body(ctx, node);
+        let cond = match statement.condition() {
+            Some(condition) => self.lower_expr(ctx, &condition),
+            None => self.unread_expr(self.loc(node)),
+        };
+        StmtKind::DoWhile { cond, body }
     }
 
     /// A statement elaboration could not read; the caller reports it.
@@ -996,7 +1012,6 @@ impl Elaborator<'_> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::DoWhile(_) => (Section::SvStatements, "a `do` statement"),
         WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
         WrittenKind::Break => (Section::SvStatements, "a `break` statement"),
         WrittenKind::Continue => (Section::SvStatements, "a `continue` statement"),
