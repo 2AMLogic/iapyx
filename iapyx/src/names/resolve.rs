@@ -1873,6 +1873,56 @@ fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
         .map(|token| token.text_range())
 }
 
+/// The `super.new( ... )` a statement is, when the statement is that call.
+fn super_new_call(statement: SyntaxNode) -> Option<SyntaxNode> {
+    let call = statement.child_node(TASK_ENABLE)?.child_node(CALL)?;
+    let path = path::parse(&call.child_node(PATH_EXPR)?);
+    let constructor = path
+        .segments
+        .get(1)
+        .and_then(|new| new.node.first_token())
+        .is_some_and(|token| token.kind() == KW_new);
+    (path.segments.len() == 2
+        && path.links == [Link::Member]
+        && path.segments[0].keyword == Some("super")
+        && constructor)
+        .then_some(call)
+}
+
+/// The `super.new( ... )` calls of `statement` and of the statements within
+/// it.
+fn super_new_calls_in(statement: &SyntaxNode) -> Vec<SyntaxNode> {
+    std::iter::once(statement.clone())
+        .chain(statement.descendants().filter(|node| node.kind() == STMT))
+        .filter_map(super_new_call)
+        .collect()
+}
+
+/// The `super.new( ... )` calls of a constructor's `statements` that are
+/// not the first statement it executes (IEEE 1800 §8.15): the first
+/// statement is the call, or a sequential block, whose first statement is
+/// read the same way because a sequential block only executes its own
+/// statements in order. A call in any later statement is late, and so is
+/// one within a first statement that is neither the call nor a sequential
+/// block.
+fn late_super_new_calls(statements: &[SyntaxNode], calls: &mut Vec<SyntaxNode>) {
+    let Some((first, rest)) = statements.split_first() else {
+        return;
+    };
+    for statement in rest {
+        calls.extend(super_new_calls_in(statement));
+    }
+    let block = ast::Stmt::cast(first.clone()).and_then(|statement| match statement.kind() {
+        ast::StmtKind::Seq(block) => Some(block.syntax().child_nodes(STMT).collect::<Vec<_>>()),
+        _ => None,
+    });
+    if let Some(inner) = block {
+        late_super_new_calls(&inner, calls);
+    } else if super_new_call(first.clone()).is_none() {
+        calls.extend(super_new_calls_in(first));
+    }
+}
+
 /// Each set of classes that extend one another around a cycle: the
 /// strongly connected components of the resolved `extends` edges that have
 /// a cycle, a class that extends itself or two or more classes. `classes`
@@ -2086,6 +2136,7 @@ impl Builder {
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
+        self.check_super_new_placement();
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
         // the instance it binds into, any instance of the design (§23.11).
@@ -10477,6 +10528,53 @@ impl Builder {
                 at,
                 format!(
                     "`{name}` is a method of the class `{class}`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it ({name})"
+                ),
+            );
+        }
+    }
+
+    /// A `super.new()` call is the first statement executed in a
+    /// constructor (IEEE 1800 §8.15), after its declarations. A call a
+    /// statement precedes is reported at the call, in a constructor declared
+    /// in its class and in one whose body is declared outside it (§8.24).
+    fn check_super_new_placement(&mut self) {
+        let mut reports = Vec::new();
+        for symbol in 0..self.symbols.len() {
+            let declared = &self.symbols[symbol];
+            if !self.is_constructor(symbol) {
+                continue;
+            }
+            let Some(class) = self.scopes[declared.scope]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                continue;
+            };
+            let class = self.elements[class].name.clone();
+            let mut bodies = vec![(declared.node.clone(), declared.file)];
+            if let Some((body, file, _)) = declared
+                .members
+                .and_then(|inner| self.out_of_block_bodies.get(&inner))
+            {
+                bodies.push((body.clone(), *file));
+            }
+            for (body, file) in bodies {
+                let statements: Vec<SyntaxNode> = body.child_nodes(STMT).collect();
+                let mut calls = Vec::new();
+                late_super_new_calls(&statements, &mut calls);
+                reports.extend(
+                    calls
+                        .into_iter()
+                        .map(|call| (file, call.text_range(), class.clone())),
+                );
+            }
+        }
+        for (file, at, class) in reports {
+            self.error(
+                file,
+                at,
+                format!(
+                    "`super.new()` shall be the first statement executed in the constructor of the class `{class}`, after its declarations, and a statement is executed before this one (§8.15)"
                 ),
             );
         }

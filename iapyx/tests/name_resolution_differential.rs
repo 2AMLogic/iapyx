@@ -206,6 +206,19 @@
 //! `super_new_after_a_parameterized_base_agrees_with_verilator` holds to
 //! accepting the call.
 //!
+//! A `super.new()` call is the first statement executed in a constructor
+//! (IEEE 1800 §8.15), after its declarations. Both references refuse a
+//! call a statement precedes, in the body of the constructor as in a
+//! block of it, and accept one after the declarations; those programs are
+//! among `REJECTED` and `ACCEPTED`. Icarus Verilog 13.0 reads no
+//! constructor declared outside its class, so Verilator 5.054 is the one
+//! reference of those. Where the references disagree, in
+//! `super_new_placement_disagreements_follow_the_standard`, the resolver
+//! follows the standard: a sequential block holds the first statement
+//! executed, which Verilator 5.054 refuses as a statement before the
+//! call, and a call under a condition is not executed first, which Icarus
+//! Verilog 13.0 accepts.
+//!
 //! The programs with a class that extends itself (IEEE 1800 §8.13) have
 //! Verilator 5.054 as their one reference as well. It refuses the class at
 //! the name in its `extends` clause, as the resolver does, and both accept
@@ -665,6 +678,28 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; Derived d = new; initial $display(d.get()); endmodule\n",
         ),
     ),
+    // A `super.new()` call is the first statement executed in a
+    // constructor (§8.15), after its declarations: one that follows them is
+    // accepted, with a constructor the base declares and without one.
+    (
+        "super_new_after_the_declarations_of_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y; super.new(); x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_after_the_declarations_of_a_constructor_the_base_declares",
+        concat!(
+            "class Base; int id; function new(); id = 3; endfunction\n",
+            "  function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y = 0; super.new(); x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
     // A member is read through `.` after an instance or a value (IEEE 1800
     // §23.6, §7.2): through a value of a typedef of a typedef, and through
     // an instance named as its module and as the top-level instance, which
@@ -970,6 +1005,39 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; Derived d = new; initial $display(d.f()); endmodule\n",
         ),
         &["`missing` is not declared in class `Base`"],
+    ),
+    // A `super.new()` call is the first statement executed in a
+    // constructor (§8.15): a call a statement precedes is reported at the
+    // call, in the body of the constructor as in a block of it.
+    (
+        "a_super_new_after_a_statement_in_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_block_of_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
     ),
     // A hierarchical name starts with an instance (IEEE 1800 §23.6, §23.8):
     // the name of an interface, of a module or of a program names its
@@ -4104,6 +4172,90 @@ fn super_new_after_a_parameterized_base_agrees_with_verilator() {
             ),
         ],
     );
+}
+
+/// A `super.new()` call is the first statement executed in a constructor
+/// (IEEE 1800 §8.15), after its declarations. Icarus Verilog 13.0 reads no
+/// constructor declared outside its class, so Verilator 5.054 is the one
+/// reference of those programs: it refuses a call a statement precedes and
+/// accepts one after the declarations. Where the references disagree, the
+/// resolver follows the standard: a sequential block holds the first
+/// statement executed, so the call first in a block that is the first
+/// statement is the first statement executed, which Verilator 5.054
+/// refuses; and a call under a condition is not executed first, which
+/// Icarus Verilog 13.0 accepts.
+#[test]
+fn super_new_placement_disagreements_follow_the_standard() {
+    const PLACEMENT: &str = "`super.new()` shall be the first statement executed";
+    const NOT_FIRST: &str = "'super.new' not first statement";
+    const OUTSIDE: &str = "External constructors are not yet supported";
+    let programs = [
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_constructor_outside_its_class",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function new(); endclass\n",
+                "function D::new();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endfunction\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE,
+            ours: &[PLACEMENT],
+        },
+        Typed {
+            name: "a_super_new_after_the_declarations_of_a_constructor_outside_its_class",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function new(); endclass\n",
+                "function D::new();\n",
+                "  int y;\n",
+                "  super.new();\n",
+                "  x = y;\n",
+                "endfunction\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: OUTSIDE,
+            ours: &[],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_block_that_is_the_first_statement",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function new();\n",
+                "    begin\n",
+                "      super.new();\n",
+                "      x = 1;\n",
+                "    end\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_super_new_under_a_condition",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function new();\n",
+                "    if (x) super.new();\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[PLACEMENT],
+        },
+    ];
+    check_typed("super-new-placement", &programs);
 }
 
 /// Any type can be supplied as a type parameter (IEEE 1800 §8.25), an

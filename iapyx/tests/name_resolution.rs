@@ -14315,6 +14315,131 @@ fn a_member_the_base_lacks_is_reported_after_super() {
     );
 }
 
+// A `super.new()` call is the first statement executed in a constructor
+// (§8.15), after its declarations. A call a statement precedes is reported
+// at the call, in the body of the constructor as in a block of it; a
+// statement that is neither the call nor a sequential block is executed
+// first, so a call within it is reported as well.
+#[test]
+fn a_super_new_after_a_statement_is_reported_at_the_call() {
+    let constructor = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  function new();\n",
+                "    int y;\n",
+                "{statements}",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    let reported = [
+        "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+    ];
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new();\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        8,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor("    if (x) super.new();\n"),
+        6,
+        "super.new",
+        &reported,
+    );
+}
+
+// The first statement of a constructor is the call after its
+// declarations, and the first statement of a sequential block that is the
+// first statement: each is read, and the call names the constructor of the
+// base, an implicit one included.
+#[test]
+fn a_super_new_after_the_declarations_of_a_constructor_is_read() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class D extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    int y = 0;\n",
+        "    super.new();\n",
+        "    x = y;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "class E extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    begin\n",
+        "      super.new();\n",
+        "      x = 1;\n",
+        "    end\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; D d = new; E e = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..2 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 2), None);
+}
+
+// A constructor whose body is declared outside its class (§8.24) is read
+// the same way: a call a statement precedes is reported at the call, and
+// one after the declarations is not.
+#[test]
+fn a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported() {
+    let outside = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  extern function new();\n",
+                "endclass\n",
+                "function D::new();\n",
+                "{statements}",
+                "endfunction\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    error_at(
+        &outside(concat!("  x = 1;\n", "  super.new();\n",)),
+        8,
+        "super.new",
+        &[
+            "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+        ],
+    );
+    clean(&resolve(&outside(concat!(
+        "  int y;\n",
+        "  super.new();\n",
+        "  x = y;\n",
+    ))));
+}
+
 #[test]
 fn scoped_outer_method_needs_an_outer_object() {
     let program = |qualifier: &str| {
