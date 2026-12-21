@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 30] = [
+const PROBES: [Probe; 29] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -79,11 +79,6 @@ const PROBES: [Probe; 30] = [
         section: "§7.3",
         construct: "tagged",
         source: "typedef union tagged { int a; bit b; } u_t;",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "type key with a select",
-        source: "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
     },
     Probe {
         section: "§10.9",

@@ -7913,6 +7913,295 @@ fn a_type_key_no_element_takes_is_not_read() {
     }
 }
 
+/// A type key written as a type identifier followed by dimensions,
+/// `'{T[1:0]: value}`, names the data type that `type ( T[1:0] )` names
+/// (IEEE 1800-2017 §10.9.2, §6.23): of the keys whose type matches a slot's
+/// type under §6.22.1, the last written gives the slot its value as a whole,
+/// read in the type of the key, beside index keys and a `default`, for an
+/// element of an array, a member of a struct and an unnamed member reached
+/// into. A key whose type no slot has is not read.
+#[test]
+fn type_keys_written_with_dimensions_give_slots_of_that_type_their_values() {
+    let scope = scope_of_sv(
+        "typedef int T; typedef T [1:0] pair_t; typedef bit K; typedef K [1:0] kpair_t; \
+         typedef byte B_t; typedef B_t [1:0] bytes_t; \
+         typedef struct { pair_t p; int q; } s_t; \
+         typedef struct { pair_t p; byte b; } inner_t; typedef struct { inner_t in; int q; } outer_t; \
+         int i; \
+         localparam pair_t A[2] = '{T[1:0]: '{5, 6}, default: '{0, 0}}; \
+         localparam pair_t B[2] = '{0: '{7, 8}, T[1:0]: '{1, 2}}; \
+         localparam pair_t C[2] = '{T[3:0]: '{9, 9}, T[1:0]: '{1, 2}}; \
+         localparam pair_t D[2] = '{T[1:0]: '{1, 2}, T[1:0]: '{5, 6}}; \
+         localparam pair_t E[2] = '{T[0:1]: '{1, 2}, default: '{3, 4}}; \
+         localparam int G[2] = '{T[1:0]: i, int: 1}; \
+         localparam int H[2] = '{T[1:0]: 1, default: 0}; \
+         localparam s_t S = '{T[1:0]: '{5, 6}, default: 1}; \
+         localparam s_t U = '{q: 3, T[1:0]: '{9, 10}}; \
+         localparam outer_t O = '{T[1:0]: '{5, 6}, default: 0}; \
+         localparam N = 1; localparam pair_t W[2] = '{T[N:0]: '{5, 6}, default: '{0, 0}}; \
+         localparam kpair_t X[2] = '{K[1:0]: '{1'b1, 1'bx}, default: '{1'b0, 1'b0}}; \
+         localparam bytes_t Y[2] = '{B_t[1:0]: '{300, -1}, default: '{0, 0}}; \
+         localparam pair_t Z[2] = '{T[1:0]: 7};",
+    );
+    let typedef = |name: &str| match iapyx::typing::Resolver::lookup(&scope, &[name]) {
+        Some(Binding::Type(ty)) => ty,
+        _ => unreachable!("`{name}` is a typedef"),
+    };
+    // The key names the data type that `type ( T[1:0] )` names.
+    assert_eq!(typedef("pair_t").to_string(), "int [1:0]");
+    assert_eq!(typedef("pair_t").bit_width(), Some(64));
+    assert_eq!(
+        typedef("kpair_t"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(1, 0)])
+    );
+    assert_eq!(typed_sv(&scope, "A[0]"), typedef("pair_t"));
+    assert_eq!(typed_sv(&scope, "S.p"), typedef("pair_t"));
+    assert_eq!(typed_sv(&scope, "X[0]"), typedef("kpair_t"));
+    for (expression, expected) in [
+        ("A[0][1]", 5),
+        ("A[0][0]", 6),
+        ("A[1][1]", 5),
+        ("A[1][0]", 6),
+        // An index names its element first.
+        ("B[0][1]", 7),
+        ("B[0][0]", 8),
+        ("B[1][1]", 1),
+        ("B[1][0]", 2),
+        // Of the keys whose type matches, the last written wins.
+        ("C[0][1]", 1),
+        ("C[0][0]", 2),
+        ("C[1][1]", 1),
+        ("C[1][0]", 2),
+        ("D[0][1]", 5),
+        ("D[0][0]", 6),
+        ("D[1][1]", 5),
+        ("D[1][0]", 6),
+        // The bounds are part of the type (§6.22.1).
+        ("E[0][1]", 3),
+        ("E[0][0]", 4),
+        ("E[1][1]", 3),
+        // A key no slot takes is not read, even where its value is no
+        // constant.
+        ("G[0]", 1),
+        ("G[1]", 1),
+        ("H[0]", 0),
+        ("H[1]", 0),
+        ("S.p[1]", 5),
+        ("S.p[0]", 6),
+        ("S.q", 1),
+        ("U.p[1]", 9),
+        ("U.p[0]", 10),
+        ("U.q", 3),
+        // Reaching into an unnamed member.
+        ("O.in.p[1]", 5),
+        ("O.in.p[0]", 6),
+        ("O.in.b", 0),
+        ("O.q", 0),
+        // A constant bound.
+        ("W[0][1]", 5),
+        ("W[1][1]", 5),
+        // The conversion of each element of the key's type.
+        ("X[0][1]", 1),
+        ("X[0][0]", 0),
+        ("X[1][1]", 1),
+        ("X[1][0]", 0),
+        ("Y[0][1]", 44),
+        ("Y[0][0]", -1),
+        // An integral value read in the type of the key takes the conversion
+        // of an assignment (§10.8).
+        ("Z[0][1]", 0),
+        ("Z[0][0]", 7),
+        ("Z[1][0]", 7),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "X[0]").to_string(), "2'b10");
+}
+
+/// A type key written with dimensions is read in the initializer of a
+/// variable, typed and not evaluated, and in a local of a constant
+/// function, by an initializer and by an assignment, where the nearest
+/// declaration of the name is the one the key names.
+#[test]
+fn type_keys_written_with_dimensions_are_read_in_variables_and_constant_functions() {
+    let scope = scope_of_sv(
+        "typedef int T; typedef T [1:0] pair_t; \
+         typedef struct { pair_t p; int q; } s_t; \
+         int i; \
+         pair_t V[2] = '{T[1:0]: '{i, 6}, default: '{0, 0}}; \
+         s_t SV = '{T[1:0]: '{5, 6}, default: 1}; \
+         pair_t W[2] = '{T[0:1]: '{1, 2}, default: '{3, 4}}; \
+         function automatic int f(); \
+           pair_t a[2]; a = '{T[1:0]: '{5, 6}, default: '{0, 0}}; return a[0][1] * 10 + a[1][0]; \
+           endfunction \
+         function automatic int g(); s_t s = '{T[1:0]: '{9, 10}, default: 1}; \
+           return s.p[1] * 10 + s.p[0] + s.q; endfunction \
+         function automatic int k(); pair_t a[2]; a = '{0: '{7, 8}, T[1:0]: '{1, 2}}; \
+           return a[0][1] * 10 + a[1][0]; endfunction \
+         typedef int slot_t; \
+         function automatic int h(); typedef byte slot_t; typedef slot_t [1:0] bpair_t; \
+           typedef struct { bpair_t b; int q; } local_t; \
+           local_t L = '{slot_t[1:0]: '{7, 8}, default: 0}; return L.b[1] * 10 + L.b[0] + L.q; \
+           endfunction \
+         localparam int F = f(); localparam int G = g(); localparam int K = k(); \
+         localparam int H = h();",
+    );
+    assert_eq!(typed_sv(&scope, "V[1]"), typed_sv(&scope, "SV.p"));
+    assert_eq!(typed_sv(&scope, "W[0]"), typed_sv(&scope, "V[0]"));
+    for (expression, expected) in [("F", 56), ("G", 101), ("K", 72), ("H", 78)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// A type key written with dimensions reports what breaks a rule where it
+/// is written (IEEE 1800-2017 §10.9, §6.22.1): a select that is no constant
+/// range at the select, a value that cannot take the type of the key at the
+/// value, and a slot left without a value at the pattern. A data type as the
+/// key of a pattern for an associative array stays unsupported at the key.
+#[test]
+fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_written() {
+    let types = "typedef int T; typedef T [1:0] pair_t; typedef struct { pair_t p; int q; } s_t; ";
+    for (declarations, reported, message) in [
+        (
+            "localparam int A[2] = '{T[2]: 1, default: 0};",
+            "[2]",
+            "a range is `[msb:lsb]`",
+        ),
+        (
+            "int n; localparam int A[2] = '{T[n:0]: 1, default: 0};",
+            "n",
+            "`n` is a variable",
+        ),
+        (
+            "typedef real R; localparam int A[2] = '{R[1:0]: 1, default: 0};",
+            "R[1:0]",
+            "has no bits to sign or to repeat in a dimension",
+        ),
+        (
+            "localparam int R[2] = '{5, 6}; localparam pair_t A[2] = '{T[1:0]: R, default: '{0, 0}};",
+            "R",
+            "`R` is a value of type `int $ [0:1]`, and this element of the assignment pattern has \
+             type `int [1:0]`",
+        ),
+        (
+            "localparam pair_t A[2] = '{T[3:0]: '{5, 6}};",
+            "'{T[3:0]: '{5, 6}}",
+            "the assignment pattern gives no value to element `[0][1]` of `int [1:0] $ [0:1]` and \
+             has no `default`",
+        ),
+        (
+            "localparam s_t S = '{T[1:0]: '{5, 6}};",
+            "'{T[1:0]: '{5, 6}}",
+            "the assignment pattern gives no value to member `q` of",
+        ),
+        (
+            "typedef struct { int q; } only_t; localparam only_t S = '{T[1:0]: '{5, 6}};",
+            "'{T[1:0]: '{5, 6}}",
+            "the assignment pattern gives no value to member `q` of",
+        ),
+    ] {
+        let source = format!("module m;\n{types}{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold.
+    let source = format!(
+        "module m;\n{types}\
+         function automatic int f(); pair_t a[2]; a = '{{T[2]: 1}}; return a[0][1]; endfunction\n\
+         localparam P = f();\nendmodule\n"
+    );
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("P").is_none());
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        diagnostics.errors().len(),
+        1,
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.errors()[0]
+            .message
+            .contains("a range is `[msb:lsb]`"),
+        "{}",
+        diagnostics.errors()[0].message
+    );
+    // A data type as the key of a pattern for an associative array.
+    let source =
+        "module m;\n typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};\nendmodule\n";
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
+    assert!(
+        unsupported[0]
+            .message
+            .contains("a data type as the key of an entry of an assignment pattern for an"),
+        "{}",
+        unsupported[0].message
+    );
+    assert_eq!(
+        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+        "T[1:0]"
+    );
+}
+
 #[test]
 fn array_pattern_defaults_convert_to_whole_elements() {
     let scope = scope_of_sv(
@@ -10380,10 +10669,12 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 }
 
 /// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a type key written with a select,
-/// a pattern for a value of a type that has no parts, as a `real`, an enum
-/// or a scalar of one bit, and a pattern with no type from its context.
-/// Each is reported as unsupported where it is written.
+/// values with no key and keyed entries, a keyed pattern for a dynamic
+/// array or a queue, a `default` entry or a data type as the key of a
+/// pattern for an associative array, a pattern for a value of a type that
+/// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
+/// a union, and a pattern with no type from its context. Each is reported
+/// as unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
@@ -10416,11 +10707,6 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
             "3",
             "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
-            "T[1:0]",
-            "a type as the key of an assignment pattern, written with a select or a qualifier",
         ),
         (
             "localparam int A[string] = '{\"x\": 1, default: 0};",

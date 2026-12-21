@@ -6279,7 +6279,6 @@ fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for()
         "    x += y;\n",
         "    x++;\n",
         "    for (i = 0; i < 4; i++) x--;\n",
-        "    for (++i; i > 0; --i) x++;\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -6295,8 +6294,8 @@ fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for()
     let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
         panic!("a sequential block");
     };
-    let [sum, bump, r#loop, prefix, ..] = &stmts[..] else {
-        panic!("four statements, found {stmts:?}")
+    let [sum, bump, r#loop, ..] = &stmts[..] else {
+        panic!("three statements, found {stmts:?}")
     };
 
     let StmtKind::Assign {
@@ -6359,16 +6358,41 @@ fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for()
     assert_eq!(found.design.stmt_text(*step), "i = i + 1;");
     assert_eq!(found.design.stmt_text(*body), "x = x - 1;");
 
+    // The initialization of a `for` header assigns with `=` alone: `++i`
+    // there is an error at its operator, which is not lowered (IEEE 1800
+    // Annex A.6.8). The step still takes `--i`.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x, i;\n",
+        "  initial for (++i; i > 0; --i) x++;\n",
+        "endmodule\n",
+    ));
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Syntax);
+    assert_eq!(diagnostic.severity, Severity::Error);
+    assert_eq!(
+        found
+            .design
+            .position(diagnostic.loc.unwrap())
+            .unwrap()
+            .to_string(),
+        "top.sv:3:16"
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("++")
+    );
     let StmtKind::For {
-        init: Some(init),
+        init: None,
         step: Some(step),
         body,
         ..
-    } = &stmt(&found, *prefix).kind
+    } = &stmt(&found, procedural(&found, "top", 0).1).kind
     else {
-        panic!("a `for` statement");
+        panic!("a `for` statement: {}", found.render());
     };
-    assert_eq!(found.design.stmt_text(*init), "i = i + 1;");
     assert_eq!(found.design.stmt_text(*step), "i = i - 1;");
     assert_eq!(found.design.stmt_text(*body), "x = x + 1;");
 
@@ -17878,8 +17902,10 @@ fn a_for_header_with_two_assignments_in_a_clause_lowers_each() {
     assert_eq!(written, ["i", "j", "k", "i", "i", "j", "j", "k", "k"]);
 }
 
-/// Every variable assignment in a comma-separated initializer list uses
-/// `=` (IEEE 1800 Annex A.6.8). Step lists still allow the other operators.
+/// Every variable assignment in the initialization of a `for` header uses
+/// `=`, alone or in a comma-separated list (IEEE 1800 Annex A.6.8): an
+/// increment, a decrement or an operator assignment there is an error at
+/// its operator. The step takes them still.
 #[test]
 fn a_for_initialization_assigns_with_equals_only() {
     let found = systemverilog(concat!(
@@ -17892,7 +17918,12 @@ fn a_for_initialization_assigns_with_equals_only() {
         "    for (i += 1, j = 0; i < 1; i++) ;\n",
         "    for (--i, j--; i < 1; i++) ;\n",
         "    for (i = 0, j = 0; i < 1; i++, j += 1) ;\n",
-        "    for (++i; i > 0; --i, j++) ;\n",
+        "    for (++i; i < 1; i = i + 1) ;\n",
+        "    for (i++; i < 1; i = i + 1) ;\n",
+        "    for (--i; i < 1; i = i + 1) ;\n",
+        "    for (i--; i < 1; i = i + 1) ;\n",
+        "    for (i += 1; i < 1; i = i + 1) ;\n",
+        "    for (i = 0; i < 1; i = i + 1) ;\n",
         "  end\n",
         "endmodule\n",
     ));
@@ -17908,6 +17939,11 @@ fn a_for_initialization_assigns_with_equals_only() {
         ("top.sv:7:12", "+="),
         ("top.sv:8:10", "--"),
         ("top.sv:8:16", "--"),
+        ("top.sv:10:10", "++"),
+        ("top.sv:11:11", "++"),
+        ("top.sv:12:10", "--"),
+        ("top.sv:13:11", "--"),
+        ("top.sv:14:12", "+="),
     ];
     assert_eq!(errors.len(), expected.len(), "{}", found.render());
     for (error, (position, operator)) in errors.iter().zip(expected) {
@@ -17918,6 +17954,108 @@ fn a_for_initialization_assigns_with_equals_only() {
         let message = format!("uses `=`, not `{operator}`");
         assert!(error.message.contains(&message), "{}", found.render());
     }
+}
+
+#[test]
+fn a_constant_function_for_initialization_requires_equals() {
+    let call = |initializer: &str, step: &str| {
+        systemverilog(&format!(
+            "module top;
+  function automatic int f();
+    int i = 4;
+    for ({initializer}; i < 2; {step}) ;
+    return i;
+  endfunction
+  localparam int P = f();
+endmodule"
+        ))
+    };
+    for (initializer, operator, column) in [
+        ("++i", "++", 10),
+        ("i++", "++", 11),
+        ("--i", "--", 10),
+        ("i--", "--", 11),
+        ("i += 1", "+=", 12),
+        ("i = 0, i++", "++", 18),
+    ] {
+        let found = call(initializer, "i = i + 1");
+        let syntax: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Code::Syntax && d.severity == Severity::Error)
+            .collect();
+        let [diagnostic] = syntax.as_slice() else {
+            panic!(
+                "expected a syntax error for `{initializer}`: {}",
+                found.render()
+            );
+        };
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            format!("top.sv:4:{column}")
+        );
+        assert_eq!(found.design.sources().text(loc), Some(operator));
+        assert!(
+            top_parameter(&found, "P").is_none(),
+            "`{initializer}` produced a value"
+        );
+    }
+
+    let control = call("i = 0", "i++");
+    assert!(control.diagnostics.is_empty(), "{}", control.render());
+    assert!(
+        matches!(top_parameter(&control, "P"), Some(Const::Int { value, .. }) if value == Vec4::from_u64(32, 2))
+    );
+}
+
+/// Read as Verilog-2005, an increment, a decrement or an operator
+/// assignment in the initialization of a `for` header is a syntax error at
+/// the first character of its operator, as it is in IEEE 1800 (Annex
+/// A.6.8), and a header that assigns with `=` is read.
+#[test]
+fn a_for_initialization_with_an_increment_is_a_syntax_error_as_verilog_2005() {
+    // Each initializer with the column of the first character of its
+    // operator in the line below.
+    let initializers = [
+        ("++i", 16),
+        ("i++", 17),
+        ("--i", 16),
+        ("i--", 17),
+        ("i += 1", 18),
+    ];
+    for (initializer, column) in initializers {
+        let found = plain(&format!(
+            "module top;\n  integer i;\n  initial for ({initializer}; i < 1; i = i + 1) ;\nendmodule\n"
+        ));
+        let syntax: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.severity == Severity::Error && diagnostic.code == Code::Syntax
+            })
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        let at_operator = format!("top.v:3:{column} ");
+        assert!(
+            syntax
+                .iter()
+                .any(|reported| reported.starts_with(&at_operator)),
+            "`{initializer}` as Verilog-2005 reports no syntax error at {at_operator}: {syntax:#?}"
+        );
+    }
+    let found =
+        plain("module top;\n  integer i;\n  initial for (i = 0; i < 1; i = i + 1) ;\nendmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
 }
 
 #[test]
