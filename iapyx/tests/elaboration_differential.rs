@@ -150,6 +150,16 @@
 //! IEEE 1800 and refused as 1364-2005, Icarus Verilog refusing it in both
 //! and Verilator reading it in both, as it reads upper case (derivable),
 //! and both refuse a descriptor split by white space or none at all.
+//! A thirty-fourth holds `break` and `continue` (IEEE 1800 §12.8): both
+//! references print the same for loops with each as for the loops written
+//! without them, and Verilator 5.054 reads each wherever it stands in its
+//! loop, where Icarus Verilog 13.0 prints the statement after the loop
+//! twice for a `break` in a block of the body and stops with a fault of the
+//! tool for a `case` item. Both refuse the statements outside a loop and
+//! read as 1364-2005, where each is a call of a task nothing declares. A
+//! `break` inside a fork-join block to control the loop outside it is an
+//! error here, as the standard gives; Verilator breaks the loop and Icarus
+//! Verilog ends the branch alone.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -10047,4 +10057,640 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Each fixture pairs a loop with a `break` or a `continue` (IEEE 1800
+/// §12.8) with the same loop written without it: a named block a `disable`
+/// leaves, for a `continue`, a condition of the loop or a block around it,
+/// for a `break`. A `disable` of the body of a loop leaves that pass and
+/// lets the loop go on, so it stands for a `continue` alone.
+fn jump_loop_forms() -> [(&'static str, &'static str); 8] {
+    [
+        (
+            "for (i = 0; i < 6; i = i + 1) begin if (i == 2) continue; n = n + 1; end",
+            "for (i = 0; i < 6; i = i + 1) begin : pass_a if (i == 2) disable pass_a; n = n + 1; end",
+        ),
+        (
+            "for (i = 0; i < 6; i = i + 1) begin if (i == 3) break; n = n + 1; end",
+            "for (i = 0; i < 6 && n < 3; i = i + 1) begin n = n + 1; end",
+        ),
+        (
+            "while (i < 6) begin i = i + 1; if (i % 2 == 0) continue; n = n + 1; end",
+            "while (i < 6) begin : pass_c i = i + 1; if (i % 2 == 0) disable pass_c; n = n + 1; end",
+        ),
+        (
+            "do begin i = i + 1; n = n + 1; if (i == 4) break; end while (i < 6);",
+            "do begin i = i + 1; n = n + 1; end while (i < 4);",
+        ),
+        (
+            "repeat (4) begin i = i + 1; if (i == 2) continue; n = n + 1; end",
+            "repeat (4) begin : pass_e i = i + 1; if (i == 2) disable pass_e; n = n + 1; end",
+        ),
+        (
+            "forever begin i = i + 1; if (i == 3) break; end",
+            "begin : exit_f forever begin i = i + 1; if (i == 3) disable exit_f; end end",
+        ),
+        (
+            "for (i = 0; i < 3; i = i + 1) begin \
+             for (j = 0; j < 3; j = j + 1) begin if (j == 1) break; n = n + 1; end \
+             if (i == 1) continue; n = n + 10; end",
+            "for (i = 0; i < 3; i = i + 1) begin : outer \
+             begin : inner_exit for (j = 0; j < 3; j = j + 1) begin \
+             if (j == 1) disable inner_exit; n = n + 1; end end \
+             if (i == 1) disable outer; n = n + 10; end",
+        ),
+        (
+            "for (int k = 0; k < 10; k++) begin if (k % 2) continue; n = n + k; end",
+            "for (int k = 0; k < 10; k++) begin : pass_h if (k % 2) disable pass_h; n = n + k; end",
+        ),
+    ]
+}
+
+/// What both references print for `jump_loop_program`, in either writing.
+const JUMP_LOOP_LINES: [&str; 9] = [
+    "a n=5 i=6",
+    "b n=3 i=3",
+    "c n=3 i=6",
+    "d n=4 i=4",
+    "e n=3 i=4",
+    "f n=0 i=3",
+    "g n=23 i=3",
+    "h n=20 i=3",
+    "i n=4 i=3",
+];
+
+/// Builds the program of the `jump_loop_forms` pairs. With `call`, a
+/// function with a loop that a `break` ends is called too: elaboration
+/// reports a call of a function in a process as not elaborated yet, so
+/// the program elaboration reads omits it.
+fn jump_loop_program(written_out: bool, call: bool) -> String {
+    let forms = jump_loop_forms();
+    let pick = |index: usize| {
+        if written_out {
+            forms[index].1
+        } else {
+            forms[index].0
+        }
+    };
+    let mut text = format!(
+        concat!(
+            "module top;\n",
+            "  int i, n, j;\n",
+            "  initial begin\n",
+            "    n = 0; i = 0;\n",
+            "    {a}\n",
+            "    $display(\"a n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0;\n",
+            "    {b}\n",
+            "    $display(\"b n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0;\n",
+            "    {c}\n",
+            "    $display(\"c n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0;\n",
+            "    {d}\n",
+            "    $display(\"d n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0;\n",
+            "    {e}\n",
+            "    $display(\"e n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0;\n",
+            "    {f}\n",
+            "    $display(\"f n=%0d i=%0d\", n, i);\n",
+            "    n = 0; i = 0; j = 0;\n",
+            "    {g}\n",
+            "    $display(\"g n=%0d i=%0d\", n, i);\n",
+            "    n = 0;\n",
+            "    {h}\n",
+            "    $display(\"h n=%0d i=%0d\", n, i);\n",
+        ),
+        a = pick(0),
+        b = pick(1),
+        c = pick(2),
+        d = pick(3),
+        e = pick(4),
+        f = pick(5),
+        g = pick(6),
+        h = pick(7),
+    );
+    if call {
+        let body = if written_out {
+            "begin : exit\n\
+             for (int q = 0; q < 10; q++) begin if (q == a) disable exit; c = c + 1; end\n\
+             end\n"
+        } else {
+            "for (int q = 0; q < 10; q++) begin if (q == a) break; c = c + 1; end\n"
+        };
+        text.push_str(
+            "    n = f(4);\n    $display(\"i n=%0d i=%0d\", n, i);\n  end\n\
+             function automatic int f(int a);\n    int c;\n",
+        );
+        text.push_str(body);
+        text.push_str("    return c;\n  endfunction\n");
+    } else {
+        text.push_str("  end\n");
+    }
+    text.push_str("endmodule\n");
+    text
+}
+
+/// `break` jumps out of the enclosing loop, and `continue` to the end of
+/// its statement and on to the control of the loop (IEEE 1800 §12.8).
+/// Icarus Verilog 13.0 and Verilator 5.054 print the same for each loop
+/// with its jump as for the loop written without it, in a `for`, a `while`,
+/// a `do` loop, a `repeat` and a `forever`, in loops one inside another
+/// and in a function. Elaboration holds each statement as it is written.
+#[test]
+fn break_and_continue_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "jump-loops");
+    let sources = [false, true].map(|written_out| {
+        let source = jump_loop_program(written_out, true);
+        let path = work
+            .path()
+            .join(format!("case{}.sv", usize::from(written_out)));
+        fs::write(&path, &source).expect("the source");
+        path
+    });
+    let lowered = lowered_statements(&jump_loop_program(false, false));
+    let [init, ..] = lowered.as_slice() else {
+        panic!("one process, found {lowered:?}")
+    };
+    // What the design holds for each fixture: a header that declares and
+    // an increment are lowered to the assignments they stand for.
+    for (r#loop, _) in jump_loop_forms() {
+        let held = if r#loop.starts_with("for (int k") {
+            "for (k = 0; k < 10; k = k + 1) begin if (k % 2) continue; n = n + k; end"
+        } else {
+            r#loop
+        };
+        assert!(
+            init.contains(held),
+            "the design does not hold `{held}` as written: {init}"
+        );
+    }
+    for (simulator, _path, version) in &references {
+        let read = |index: usize| {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&sources[index], work.path(), index)
+            } else {
+                run_verilator(&sources[index], work.path(), index)
+            };
+            lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")))
+        };
+        let jump = read(0);
+        let written_out = read(1);
+        assert_eq!(jump, written_out, "{simulator} {version}");
+        assert_eq!(
+            jump, JUMP_LOOP_LINES,
+            "{simulator} {version} reads a `break` or a `continue` otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
+}
+
+/// A program of the jump comparisons: its text, the statements elaboration
+/// holds in it, what Verilator prints and what Icarus Verilog prints,
+/// `None` where `vvp` stops with a fault of the tool.
+type JumpProgram<'a> = (&'a str, &'a [&'a str], &'a [&'a str], Option<&'a [&'a str]>);
+
+/// A `break` and a `continue` as items of a `case` that is the body of a
+/// loop, `for (...) case (i) 2: continue; 5: break; default: ...; endcase`.
+const CASE_BODY: &str = concat!(
+    "module top;\n",
+    "  int i, n;\n",
+    "  initial begin\n",
+    "    n = 0;\n",
+    "    for (i = 0; i < 10; i = i + 1)\n",
+    "      case (i)\n",
+    "        2: continue;\n",
+    "        5: break;\n",
+    "        default: n = n + 1;\n",
+    "      endcase\n",
+    "    $display(\"case-body n=%0d i=%0d\", n, i);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// A `break` inside a block of the body of a loop, beside a statement
+/// that follows the block.
+const NESTED_BLOCK: &str = concat!(
+    "module top;\n",
+    "  int i, n;\n",
+    "  initial begin\n",
+    "    n = 0;\n",
+    "    for (i = 0; i < 10; i = i + 1) begin\n",
+    "      begin int k; k = i; if (k == 5) break; n = n + 1; end\n",
+    "      n = n + 100;\n",
+    "    end\n",
+    "    $display(\"b n=%0d i=%0d\", n, i);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// A `continue` and a `break` in a block that is the branch of an `if`
+/// in the body of a loop.
+const IF_BLOCK: &str = concat!(
+    "module top;\n",
+    "  int i, n;\n",
+    "  initial begin\n",
+    "    n = 0;\n",
+    "    for (i = 0; i < 10; i = i + 1) begin\n",
+    "      if (i == 2) begin continue; end\n",
+    "      if (i == 5) begin break; end\n",
+    "      n = n + 1;\n",
+    "    end\n",
+    "    $display(\"if-block n=%0d i=%0d\", n, i);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// A `break` and a `continue` read as the standard says wherever they
+/// stand in the loop that encloses them (IEEE 1800 §12.8). Verilator 5.054
+/// reads a `case` item, a block of the body and a branch of an `if` alike.
+/// Icarus Verilog 13.0 reads the branch of an `if`, prints the statement
+/// after the loop at the jump and again at the end for a `break` in a block
+/// of the body, as the loop goes on to its end, and stops with a fault of
+/// the tool, an assertion of `vvp`, for a `case` item. Elaboration holds
+/// each statement as it is written.
+#[test]
+fn a_jump_in_a_case_item_or_a_nested_block_is_read_where_icarus_faults() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "jump-blocks");
+    // A program, the statements elaboration holds in it, what Verilator
+    // prints and what Icarus Verilog prints, `None` where `vvp` stops.
+    let programs: [JumpProgram<'_>; 3] = [
+        (
+            CASE_BODY,
+            &["case (i) 2: continue; 5: break; default: n = n + 1; endcase"],
+            &["case-body n=4 i=5"],
+            None,
+        ),
+        (
+            NESTED_BLOCK,
+            &["begin k = i; if (k == 5) break; n = n + 1; end n = n + 100;"],
+            &["b n=505 i=5"],
+            Some(&["b n=1009 i=10", "b n=505 i=5"]),
+        ),
+        (
+            IF_BLOCK,
+            &[
+                "if (i == 2) begin continue; end",
+                "if (i == 5) begin break; end",
+            ],
+            &["if-block n=4 i=5"],
+            Some(&["if-block n=4 i=5"]),
+        ),
+    ];
+    for (index, (program, held, verilator, icarus)) in programs.iter().enumerate() {
+        let lowered = lowered_statements(program);
+        let text = lowered.join("\n");
+        for statement in held.iter() {
+            assert!(
+                text.contains(statement),
+                "elaboration does not hold `{statement}` as it is written: {text}"
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let expected = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                Some(*verilator)
+            };
+            match (expected, ran) {
+                (Some(expected), Ok(printed)) => assert_eq!(
+                    lines(&printed),
+                    expected,
+                    "{simulator} {version} reads a jump in a loop otherwise than \
+                     docs/elaboration-coverage.md records; make the record again: {printed}"
+                ),
+                (None, Err(error)) => assert!(
+                    error.contains("vthread.cc"),
+                    "{simulator} {version} does not stop with the fault of the tool \
+                     docs/elaboration-coverage.md records: {error}"
+                ),
+                (expected, ran) => {
+                    panic!("{simulator} {version}: expected {expected:?}, got {ran:?}")
+                }
+            }
+        }
+    }
+}
+
+/// A `break` inside a fork-join block, written to end the loop the block
+/// stands in.
+const BREAK_ACROSS_A_FORK: &str = concat!(
+    "module top;\n",
+    "  int i, n;\n",
+    "  initial begin\n",
+    "    n = 0;\n",
+    "    for (i = 0; i < 5; i = i + 1) begin\n",
+    "      fork\n",
+    "        if (i == 3) break;\n",
+    "        n = n + 1;\n",
+    "      join\n",
+    "      n = n + 100;\n",
+    "    end\n",
+    "    $display(\"fork-in-loop n=%0d i=%0d\", n, i);\n",
+    "  end\n",
+    "  initial #50 $display(\"done t=%0t\", $time);\n",
+    "endmodule\n",
+);
+
+/// A loop inside a fork-join block, with a `break` in the loop.
+const BREAK_INSIDE_A_FORK: &str = concat!(
+    "module top;\n",
+    "  int i, n;\n",
+    "  initial begin\n",
+    "    fork\n",
+    "      begin\n",
+    "        for (i = 0; i < 10; i = i + 1) begin\n",
+    "          if (i == 3) break;\n",
+    "          n = n + 1;\n",
+    "        end\n",
+    "        $display(\"in-block n=%0d i=%0d\", n, i);\n",
+    "      end\n",
+    "    join\n",
+    "    $display(\"after n=%0d i=%0d\", n, i);\n",
+    "  end\n",
+    "  initial #50 $display(\"done t=%0t\", $time);\n",
+    "endmodule\n",
+);
+
+/// The continue and break statements cannot be used inside a fork-join
+/// block to control a loop outside the block (IEEE 1800 §12.8): a `break`
+/// written so is an error at the keyword, and the design holds it where it
+/// stands. Neither reference refuses it. Verilator 5.054 breaks the loop,
+/// which the standard does not allow; Icarus Verilog 13.0 ends the branch
+/// alone and prints the statement after the loop twice. A loop inside the
+/// block is controlled from inside it, and the three read it alike.
+#[test]
+fn a_break_inside_a_fork_join_block_may_not_control_the_loop_outside() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "jump-fork");
+    let parsed = Language::SystemVerilog.parse(BREAK_ACROSS_A_FORK);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.sv")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let errors: Vec<String> = elaborated
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| {
+            let position = diagnostic
+                .loc
+                .and_then(|loc| elaborated.design.position(loc));
+            format!(
+                "{}: {}",
+                position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                diagnostic.message
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        ["top.sv:7:21: `break` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)"],
+        "{}",
+        elaborated.render()
+    );
+    assert!(elaborated.has_errors());
+    assert!(elaborated.design.is_complete());
+    let [root] = elaborated.design.roots() else {
+        panic!(
+            "one top-level instance, found {:?}",
+            elaborated.design.roots()
+        )
+    };
+    let held: Vec<String> = elaborated
+        .design
+        .processes_of(*root)
+        .filter_map(|process| match &elaborated.design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => Some(elaborated.design.stmt_text(*body)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        held.iter()
+            .any(|body| body.contains("fork if (i == 3) break; n = n + 1; join n = n + 100;")),
+        "the design does not hold the `break` as it is written: {held:?}"
+    );
+
+    // A program, and what Icarus Verilog and Verilator print, sorted.
+    let programs: [(&str, &[&str], &[&str]); 2] = [
+        (
+            BREAK_ACROSS_A_FORK,
+            &[
+                "done t=50",
+                "fork-in-loop n=304 i=3",
+                "fork-in-loop n=505 i=5",
+            ],
+            &["done t=50", "fork-in-loop n=303 i=3"],
+        ),
+        (
+            BREAK_INSIDE_A_FORK,
+            &["after n=3 i=3", "done t=50", "in-block n=3 i=3"],
+            &["after n=3 i=3", "done t=50", "in-block n=3 i=3"],
+        ),
+    ];
+    for (index, (program, icarus, verilator)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let printed = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            let expected = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                *verilator
+            };
+            assert_eq!(
+                lines(&printed),
+                expected,
+                "{simulator} {version} runs a `break` beside a fork-join block otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+    let text = lowered_statements(BREAK_INSIDE_A_FORK).join("\n");
+    assert!(
+        text.contains("for (i = 0; i < 10; i = i + 1) begin if (i == 3) break; n = n + 1; end"),
+        "elaboration does not hold the `break` inside the block as it is written: {text}"
+    );
+}
+
+/// The continue and break statements can only be used in a loop (IEEE 1800
+/// §12.8). Outside one, each is an error at the keyword, and both
+/// references refuse the program: Icarus Verilog 13.0 with ``'break' not
+/// in a loop?!`` and Verilator 5.054 with `break isn't underneath a loop`.
+/// Read as Verilog-2005, `break` and `continue` are identifiers, and each
+/// statement a call of a task nothing declares: Icarus Verilog 13.0
+/// refuses ``Enable of unknown task ``break``.`` and Verilator 5.054
+/// `Can't find definition of task/function: 'break'`; elaboration reports
+/// the call of a task as not elaborated yet.
+#[test]
+fn a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "jump-outside");
+    let outside = concat!(
+        "module top;\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    break;\n",
+        "    n = 1;\n",
+        "  end\n",
+        "  initial begin\n",
+        "    continue;\n",
+        "    n = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(outside);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.sv")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let errors: Vec<String> = elaborated
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| {
+            let position = diagnostic
+                .loc
+                .and_then(|loc| elaborated.design.position(loc));
+            format!(
+                "{}: {}",
+                position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                diagnostic.message
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "top.sv:4:5: `break` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:8:5: `continue` can only be used in a loop (IEEE 1800 §12.8)",
+        ],
+        "{}",
+        elaborated.render()
+    );
+    assert!(elaborated.design.is_complete());
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, outside).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2012", "-s", "top"].as_slice(),
+            _ => [
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ]
+            .as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let refused: &[&str] = match *simulator {
+            "iverilog" => &["'break' not in a loop?!"],
+            _ => &[
+                "break isn't underneath a loop",
+                "continue isn't underneath a loop",
+            ],
+        };
+        assert!(
+            !accepted && refused.iter().all(|message| printed.contains(message)),
+            "{simulator} {version} reads a `break` outside a loop otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+
+    // Read as Verilog-2005, each is a call of a task nothing declares.
+    let verilog = concat!(
+        "module top;\n",
+        "  integer i, n;\n",
+        "  initial begin\n",
+        "    n = 0;\n",
+        "    for (i = 0; i < 10; i = i + 1) begin\n",
+        "      if (i == 6) break;\n",
+        "      n = n + 1;\n",
+        "    end\n",
+        "    n = 0;\n",
+        "    for (i = 0; i < 10; i = i + 1) begin\n",
+        "      if (i == 6) continue;\n",
+        "      n = n + 1;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(
+        parsed.is_ok(),
+        "read as Verilog-2005, `break;` and `continue;` are calls of tasks: {}",
+        parsed.render("top.v")
+    );
+    let unit = iapyx::design::SourceUnit::file("top.v", std::sync::Arc::from(verilog));
+    let found = elaborate(vec![SourceFile::with_source(parsed, unit)], None);
+    assert!(found.has_errors(), "{}", found.render());
+    let errors: Vec<&str> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
+            "a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
+        ],
+        "{}",
+        found.render()
+    );
+    let source = work.path().join("verilog0.v");
+    let model = work.path().join("verilog0.vvp");
+    fs::write(&source, verilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
+            _ => [
+                "--lint-only",
+                "--default-language",
+                "1364-2005",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ]
+            .as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let refused: &[&str] = match *simulator {
+            "iverilog" => &[
+                "Enable of unknown task ``break''.",
+                "Enable of unknown task ``continue''.",
+            ],
+            _ => &[
+                "Can't find definition of task/function: 'break'",
+                "Can't find definition of task/function: 'continue'",
+            ],
+        };
+        assert!(
+            !accepted && refused.iter().all(|message| printed.contains(message)),
+            "{simulator} {version} reads a `break` as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
 }
