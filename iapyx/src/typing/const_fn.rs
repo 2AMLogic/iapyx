@@ -2003,6 +2003,8 @@ impl Frame {
                 clause += 1;
             } else if let Some(child) = element.into_node() {
                 match clause {
+                    // The parser diagnosed this initializer at its operator.
+                    0 if child.kind() == SyntaxKind::ERROR => return Err(()),
                     0 => {
                         self.step_of(evaluator, &child)?;
                     }
