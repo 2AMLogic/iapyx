@@ -172,6 +172,12 @@ impl Builder {
             .any(|class| !self.class_parameters(class).is_empty())
     }
 
+    /// Whether `scope` is written in a class, a method of one or a class
+    /// nested in one: a generic base class included, a module excluded.
+    pub(super) fn in_class(&self, scope: ScopeId) -> bool {
+        self.lexical_classes(scope).next().is_some()
+    }
+
     fn lexical_classes(&self, scope: ScopeId) -> impl Iterator<Item = ElementId> + '_ {
         std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
             .filter(|&id| self.scopes[id].kind == super::ScopeKind::Class)
@@ -417,8 +423,89 @@ impl Builder {
                 self.named_arguments(member.scope, member.file, &arguments, &callees);
             }
             if let Some(tail) = member.tail {
-                self.read_result_steps(member.scope, member.file, receivers, tail);
+                // The names a dotted path holds are read after the member
+                // in each specialization; the path is the one reference the
+                // ordinary walk recorded, so it resolves to what its last
+                // name denotes in the first of them that resolves. A chain
+                // that follows the path is read on from there, as a chain
+                // after a call is.
+                let dotted = tail.dotted.min(tail.steps.len());
+                let (path, chain): (Option<ResultTail>, Option<ResultTail>) = if dotted == 0 {
+                    (None, Some(tail))
+                } else if dotted == tail.steps.len() {
+                    (Some(tail), None)
+                } else {
+                    let (path, chain) = tail.steps.split_at(dotted);
+                    (
+                        Some(ResultTail {
+                            text: tail.text.clone(),
+                            steps: path.to_vec(),
+                            path_node: None,
+                            dotted,
+                        }),
+                        Some(ResultTail {
+                            text: tail.text,
+                            steps: chain.to_vec(),
+                            path_node: None,
+                            dotted: 0,
+                        }),
+                    )
+                };
+                let before = self.diagnostics.len();
+                let receivers = match path {
+                    Some(path) => {
+                        let last = path
+                            .steps
+                            .last()
+                            .map(|step| Use::at(member.file, &step.segment.node));
+                        let (resolved, receivers) =
+                            self.read_result_steps(member.scope, member.file, receivers, path);
+                        if let Some(last) = last {
+                            let sites = receivers
+                                .iter()
+                                .filter_map(|receiver| receiver.site)
+                                .collect();
+                            targets.insert(last, (resolved, Some(sites)));
+                            // A `new` assigned through the path constructs
+                            // the class the type of its last name names in
+                            // each specialization (§8.7).
+                            let seen = self.member_bindings.entry(last).or_default();
+                            for receiver in &receivers {
+                                if let Some(Cursor::Member(symbol)) = receiver.value {
+                                    let target = (symbol, receiver.bindings.clone());
+                                    if !seen.contains(&target) {
+                                        seen.push(target);
+                                    }
+                                }
+                            }
+                        }
+                        receivers
+                    }
+                    None => receivers,
+                };
+                if let Some(chain) = chain {
+                    self.read_result_steps(member.scope, member.file, receivers, chain);
+                }
+                // Each specialization the names of the path are read in
+                // reports the same member it lacks: the report is made once.
+                if dotted > 0 {
+                    let mut seen: Vec<crate::names::Diagnostic> = Vec::new();
+                    let reported: Vec<_> = self.diagnostics.drain(before..).collect();
+                    self.diagnostics
+                        .extend(reported.into_iter().filter(|diagnostic| {
+                            let first = !seen.contains(diagnostic);
+                            if first {
+                                seen.push(diagnostic.clone());
+                            }
+                            first
+                        }));
+                }
             }
+        }
+        // A `new` assigned through a held path is read once that path
+        // names a declaration in each specialization.
+        for (scope, file, context) in std::mem::take(&mut self.held_news) {
+            self.check_new(scope, file, &context);
         }
         if !targets.is_empty() {
             for reference in &mut self.references {
