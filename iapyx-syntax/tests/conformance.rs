@@ -45,7 +45,13 @@
 //! at syntax, as `docs/syntax.md` records. Nor one of a member or a method
 //! call written after a parenthesized expression or after a cast, which the
 //! fifth test probes by hand ([`PAREN_AND_CAST_PROBES`]) to the same
-//! verdict.
+//! verdict. Nor one of a statement that opens with `(`: the sixth test
+//! probes a method called on a receiver in parentheses by hand
+//! ([`PAREN_STATEMENT_PROBES`]) to that verdict again, and the seventh
+//! probes an assignment to the expression in parentheses or to a member of
+//! it ([`PAREN_LVALUE_PROBES`]), which Annex A derives no left-hand side
+//! for: refused here and by Icarus Verilog, and read by Verilator when the
+//! left-hand side is a member, as `docs/syntax.md` records.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -1538,6 +1544,204 @@ fn every_probe_of_a_member_after_parentheses_or_a_cast_is_read_as_the_references
     assert!(
         moved.is_empty(),
         "the references no longer part on a member after parentheses or a cast as \
+         `docs/syntax.md` records:\n{}",
+        moved.join("\n")
+    );
+}
+
+// ---- a statement that opens with a parenthesis (A.6.2, A.6.9) ---
+//
+// The suite holds no test of a statement that opens with `(` either, so its
+// forms are probed by hand. A method called on a receiver in parentheses is
+// a subroutine call statement, whose argument list is optional: every probe
+// parses here, Verilator reads it and Icarus Verilog refuses it at syntax,
+// as for a member after parentheses in an expression. An assignment to the
+// expression in parentheses or to a member of it has no left-hand side
+// Annex A derives, a `variable_lvalue` (A.8.5), so this parser refuses it
+// with a diagnostic, as Icarus Verilog does; Verilator reads the two forms
+// whose left-hand side is a member and refuses the third, the disagreement
+// `docs/syntax.md` records with the production that decides it.
+
+/// Probes of a method called on a receiver in parentheses at the start of
+/// a statement (A.6.9 `subroutine_call_statement`, A.8.2 `method_call`),
+/// each with what it exercises.
+const PAREN_STATEMENT_PROBES: &[(&str, &str)] = &[
+    (
+        "a method called on a parenthesized handle as a statement, with \
+         an argument, with an empty list and without one",
+        "class C; int x; function void m(); endfunction\n\
+         function void n(int i); endfunction endclass\n\
+         module top;\n\
+         C c;\n\
+         initial begin\n\
+         (c).n(1);\n\
+         ((c)).n(2);\n\
+         (c).m();\n\
+         (c).m;\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on the result of a call in parentheses as a \
+         statement, and a randomization of it with an inline constraint",
+        "class C; int x; function void m(); endfunction endclass\n\
+         function C make(); make = new; endfunction\n\
+         module top;\n\
+         initial begin\n\
+         (make()).m();\n\
+         (make()).randomize() with { x == 1; };\n\
+         end\n\
+         endmodule\n",
+    ),
+    (
+        "a method called on a parenthesized min:typ:max expression",
+        "class C; function void m(); endfunction endclass\n\
+         module top; C a, b, c;\n\
+         initial (a:b:c).m();\n\
+         endmodule\n",
+    ),
+    (
+        "a member of a parenthesized variable as a statement, which syntax \
+         reads as a call and the reference refuses after parsing",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         initial (v).a;\n\
+         endmodule\n",
+    ),
+];
+
+/// Probes of an assignment to the expression in parentheses or to a member
+/// of it at the start of a statement, each with whether Verilator reads it.
+const PAREN_LVALUE_PROBES: &[(&str, &str, bool)] = &[
+    (
+        "an assignment to a member of a parenthesized variable",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         s_t v;\n\
+         initial (v).a = 1;\n\
+         endmodule\n",
+        true,
+    ),
+    (
+        "an assignment to a member of a parenthesized call result",
+        "typedef struct packed {int a; int b;} s_t;\n\
+         module top;\n\
+         function s_t make(); s_t r; return r; endfunction\n\
+         initial (make()).a = 1;\n\
+         endmodule\n",
+        true,
+    ),
+    (
+        "an assignment to a parenthesized variable",
+        "module top;\n\
+         int a;\n\
+         initial (a) = 1;\n\
+         endmodule\n",
+        false,
+    ),
+];
+
+#[test]
+fn a_method_called_on_a_parenthesized_receiver_is_read_as_the_references_part() {
+    let mut unread = Vec::new();
+    for &(name, source) in PAREN_STATEMENT_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "probes of a method called on a receiver in parentheses as a statement that this parser \
+         does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-statement");
+    let mut moved = Vec::new();
+    for (index, (name, source)) in PAREN_STATEMENT_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if !verilator.parsed() {
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?} and does not read the form"
+            ));
+        }
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on a method called on a receiver in parentheses as a \
+         statement as `docs/syntax.md` records:\n{}",
+        moved.join("\n")
+    );
+}
+
+#[test]
+fn an_assignment_to_a_left_hand_side_in_parentheses_is_refused_as_the_references_part() {
+    let mut read = Vec::new();
+    for &(name, source, _) in PAREN_LVALUE_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed
+            .render("probe.sv")
+            .contains("is not a left-hand side")
+        {
+            read.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        read.is_empty(),
+        "assignments to the expression in parentheses or to a member of it that this parser \
+         does not report as having no left-hand side, which Annex A derives (A.8.5):\n{}",
+        read.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "paren-lvalue");
+    let mut moved = Vec::new();
+    for (index, (name, source, verilator_reads)) in PAREN_LVALUE_PROBES.iter().enumerate() {
+        let file = scratch.path().join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = probe_icarus(&iverilog, scratch.path(), &file);
+        let verilator = probe_verilator(&verilator, scratch.path(), &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if icarus.parsed() {
+            moved.push(format!(
+                "{name}: Icarus Verilog reports {icarus:?} and reads the form"
+            ));
+        }
+        if verilator.parsed() != *verilator_reads {
+            let recorded = if *verilator_reads {
+                "reads the form"
+            } else {
+                "refuses the form"
+            };
+            moved.push(format!(
+                "{name}: Verilator reports {verilator:?}, and `docs/syntax.md` records that it \
+                 {recorded}"
+            ));
+        }
+    }
+    assert!(
+        moved.is_empty(),
+        "the references no longer part on an assignment to a left-hand side in parentheses as \
          `docs/syntax.md` records:\n{}",
         moved.join("\n")
     );
