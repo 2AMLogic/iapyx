@@ -432,6 +432,26 @@ struct ValueMembers {
     bindings: ClassBindings,
     unpacked_rank: usize,
     packed_rank: usize,
+    /// The virtual interface the type of the value is (§25.9), when it is
+    /// one: its members are the components of its interface that the
+    /// modport its type selects reaches (§25.5).
+    virtual_interface: Option<VirtualInterface>,
+}
+
+/// Whether the modport `declaration` lets a name reach the interface member
+/// `symbol` (IEEE 1800 §25.5): a net, a variable or a port shall be one of
+/// its ports, a task or a function one it imports or exports, and a
+/// clocking block one it names; any other member of the interface is
+/// reached.
+fn modport_reaches(declaration: &super::Modport, kind: &SymbolKind, name: &str) -> bool {
+    match kind {
+        SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => {
+            declaration.ports.contains_key(name)
+        }
+        SymbolKind::Function | SymbolKind::Task => declaration.subprograms.contains(name),
+        SymbolKind::Clocking => declaration.clocking.contains(name),
+        _ => true,
+    }
 }
 
 impl ValueMembers {
@@ -822,6 +842,25 @@ struct Denoted {
     what: &'static str,
     /// Where it lets a hierarchical name go, for the index an array needs.
     cursor: Cursor,
+}
+
+/// A virtual interface type (IEEE 1800 §25.9): the interface a variable
+/// represents an instance of, and the modport its type selects, which is
+/// part of its type and restricts the members reached through it (§25.5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct VirtualInterface {
+    pub interface: ElementId,
+    pub modport: Option<String>,
+}
+
+/// What a name denotes in the interface a virtual interface is of.
+enum VirtualMember {
+    /// A member the modport its type selects reaches, or an alias the
+    /// modport declares, or an instance the interface declares, read by
+    /// its definition.
+    Found(Cursor),
+    /// A member the interface declares that the modport does not reach.
+    Hidden,
 }
 
 /// A name between the first and the last of a hierarchical reference
@@ -3106,59 +3145,32 @@ impl Builder {
                     SymbolKind::Element(element)
                         if self.elements[element].kind == ElementKind::Interface =>
                     {
-                        for &declared in &pending.symbols {
-                            let current = self.symbols[declared].kind.clone();
-                            match &current {
-                                SymbolKind::Var
-                                    if self.scopes[self.symbols[declared].scope].kind
-                                        != ScopeKind::Struct =>
-                                {
-                                    self.symbols[declared].kind =
-                                        if self.port_slots.contains_key(&declared) {
-                                            SymbolKind::InterfacePort {
-                                                interface: Some(element),
-                                                modport: None,
-                                                generic: false,
-                                            }
-                                        } else {
-                                            SymbolKind::Instance {
-                                                target: Some(element),
-                                                gate: false,
-                                            }
-                                        };
-                                }
-                                SymbolKind::Port { .. } if pending.interface_candidate => {
-                                    self.symbols[declared].kind = SymbolKind::InterfacePort {
-                                        interface: Some(element),
-                                        modport: None,
-                                        generic: false,
-                                    };
-                                }
-                                SymbolKind::InterfacePort { modport, .. } => {
-                                    self.symbols[declared].kind = SymbolKind::InterfacePort {
-                                        interface: Some(element),
-                                        modport: modport.clone(),
-                                        generic: false,
-                                    };
-                                    if let Some(modport) = &modport {
-                                        if !self.elements[element].modports.contains_key(modport) {
-                                            let node = self.symbols[declared].node.clone();
-                                            let interface = self.elements[element].name.clone();
-                                            self.error(
-                                                    file,
-                                                    node.text_range(),
-                                                    format!("interface `{interface}` has no modport `{modport}`"),
-                                                );
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
+                        if let Some(class) = Self::virtual_type(pending.data_type.as_ref()) {
+                            self.declare_virtual_interfaces(
+                                scope, file, element, symbol, &class, &pending,
+                            );
+                        } else {
+                            self.declare_interface(element, file, &pending);
                         }
                     }
                     SymbolKind::Element(element)
                         if self.elements[element].kind == ElementKind::Class =>
                     {
+                        // `virtual C` names a virtual interface, whose name
+                        // shall be an interface's (A.2.2.1, §25.9); a class
+                        // is not one.
+                        if let Some(range) = Self::virtual_type(pending.data_type.as_ref())
+                            .and_then(|class| class.syntax().child_node(PATH_EXPR))
+                            .map(|path| path.text_range())
+                        {
+                            self.error(
+                                file,
+                                range,
+                                format!(
+                                    "`{name}` is a class, not an interface; a virtual interface names an interface (§25.9)"
+                                ),
+                            );
+                        }
                         for &declared in &pending.symbols {
                             self.type_bindings.insert(declared, symbol);
                         }
@@ -3208,6 +3220,25 @@ impl Builder {
                         }
                     }
                     SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
+                        // A virtual interface names an interface (§25.9), not
+                        // a typedef or a type parameter.
+                        if let Some(class) = Self::virtual_type(pending.data_type.as_ref()) {
+                            let what = match self.symbols[symbol].kind {
+                                SymbolKind::Typedef { .. } => "a typedef",
+                                _ => "a type parameter",
+                            };
+                            let range = class.syntax().child_node(PATH_EXPR).map_or_else(
+                                || pending.node.text_range(),
+                                |path| path.text_range(),
+                            );
+                            self.error(
+                                file,
+                                range,
+                                format!(
+                                    "`{name}` is {what}, not an interface; a virtual interface names an interface (§25.9)"
+                                ),
+                            );
+                        }
                         for &declared in &pending.symbols {
                             self.type_bindings.insert(declared, symbol);
                             // `C#(D)::t` is `t` read in the specialization
@@ -3250,7 +3281,32 @@ impl Builder {
                 }
             }
             Err(miss) => {
-                if (is_port || pending.interface_candidate) && miss == Miss::NotFound {
+                // A virtual interface names an interface (§25.9): a module,
+                // a program or another element of that name is not one.
+                let not_an_interface = Self::virtual_type(pending.data_type.as_ref())
+                    .and_then(|class| class.syntax().child_node(PATH_EXPR))
+                    .map(|path| path.text_range())
+                    .filter(|_| {
+                        matches!(
+                            self.definitions.get(&name).map(|&definition| &self.symbols[definition].kind),
+                            Some(SymbolKind::Element(element))
+                                if self.elements[*element].kind != ElementKind::Interface
+                        )
+                    });
+                if let Some(range) = not_an_interface {
+                    let SymbolKind::Element(element) = self.symbols[self.definitions[&name]].kind
+                    else {
+                        unreachable!("filtered above")
+                    };
+                    self.error(
+                        file,
+                        range,
+                        format!(
+                            "`{name}` is {}, not an interface; a virtual interface names an interface (§25.9)",
+                            self.elements[element].kind.with_article()
+                        ),
+                    );
+                } else if (is_port || pending.interface_candidate) && miss == Miss::NotFound {
                     self.error(
                         file,
                         pending.node.text_range(),
@@ -3270,6 +3326,148 @@ impl Builder {
             instance: None,
             sites: Vec::new(),
         });
+    }
+
+    /// The type a declaration writes as a virtual interface (IEEE 1800
+    /// §25.9), `virtual [interface] bus [. m]`: its `class_type`, which a
+    /// class written `virtual C` has too, the class being told from the
+    /// interface by what its name denotes.
+    fn virtual_type(data_type: Option<&DataType>) -> Option<ast::ClassType> {
+        data_type
+            .and_then(DataType::class_type)
+            .filter(|class| class.is_virtual())
+    }
+
+    /// A declaration whose type names an interface declares an instance of
+    /// it, or an interface port (IEEE 1800 §25.3), except in a struct.
+    fn declare_interface(&mut self, element: ElementId, file: FileId, pending: &PendingType) {
+        for &declared in &pending.symbols {
+            let current = self.symbols[declared].kind.clone();
+            match &current {
+                SymbolKind::Var
+                    if self.scopes[self.symbols[declared].scope].kind != ScopeKind::Struct =>
+                {
+                    self.symbols[declared].kind = if self.port_slots.contains_key(&declared) {
+                        SymbolKind::InterfacePort {
+                            interface: Some(element),
+                            modport: None,
+                            generic: false,
+                        }
+                    } else {
+                        SymbolKind::Instance {
+                            target: Some(element),
+                            gate: false,
+                        }
+                    };
+                }
+                SymbolKind::Port { .. } if pending.interface_candidate => {
+                    self.symbols[declared].kind = SymbolKind::InterfacePort {
+                        interface: Some(element),
+                        modport: None,
+                        generic: false,
+                    };
+                }
+                SymbolKind::InterfacePort { modport, .. } => {
+                    self.symbols[declared].kind = SymbolKind::InterfacePort {
+                        interface: Some(element),
+                        modport: modport.clone(),
+                        generic: false,
+                    };
+                    if let Some(modport) = &modport {
+                        if !self.elements[element].modports.contains_key(modport) {
+                            let node = self.symbols[declared].node.clone();
+                            let interface = self.elements[element].name.clone();
+                            self.error(
+                                file,
+                                node.text_range(),
+                                format!("interface `{interface}` has no modport `{modport}`"),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A declaration whose written type is a virtual interface (IEEE 1800
+    /// §25.9): `virtual [interface] bus [. m] name`. A virtual interface is
+    /// a variable that represents an interface instance, so what the
+    /// declaration declares keeps the components of `interface` as its
+    /// members and is no instance of it; a typedef names the type and a
+    /// function returns it. The modport the type selects is part of the
+    /// type (§25.5), so it is kept with the declaration, and one the
+    /// interface does not declare is reported at its name. A virtual
+    /// interface shall not be used as a port, as an interface item or as a
+    /// member of a union, which is reported at the declaration.
+    fn declare_virtual_interfaces(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        interface: ElementId,
+        symbol: SymbolId,
+        class: &ast::ClassType,
+        pending: &PendingType,
+    ) {
+        let interface_name = self.elements[interface].name.clone();
+        let modport = class.modport().map(str::to_owned);
+        if let Some(modport) = &modport {
+            if !self.elements[interface].modports.contains_key(modport) {
+                let at = class
+                    .syntax()
+                    .child_node(NAME)
+                    .map_or_else(|| pending.node.text_range(), |name| name.text_range());
+                self.error(
+                    file,
+                    at,
+                    format!("interface `{interface_name}` has no modport `{modport}`"),
+                );
+            }
+        }
+        let reference = TypeRef {
+            shape: pending
+                .data_type
+                .as_ref()
+                .map(|ty| ArrayShape::of_type(scope, ty))
+                .unwrap_or_default(),
+            name: TypeName::Symbol(symbol),
+            arguments: Vec::new(),
+        };
+        for &declared in &pending.symbols {
+            let name = self.symbols[declared].name.clone();
+            let at = self.symbols[declared].node.text_range();
+            let declared_in = self.symbols[declared].scope;
+            let used_as = if matches!(
+                self.symbols[declared].kind,
+                SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
+            ) || self.port_slots.contains_key(&declared)
+            {
+                Some("as a port")
+            } else if self.scopes[declared_in].kind == ScopeKind::Interface {
+                Some("as an item of an interface")
+            } else if self.union_members.contains(&declared_in) {
+                Some("as a member of a union")
+            } else {
+                None
+            };
+            if let Some(used_as) = used_as {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{name}` is a virtual interface of `{interface_name}`; a virtual interface shall not be used {used_as} (§25.9)"
+                    ),
+                );
+            }
+            self.virtual_interfaces.insert(
+                declared,
+                VirtualInterface {
+                    interface,
+                    modport: modport.clone(),
+                },
+            );
+            self.named_types.insert(declared, reference.clone());
+        }
     }
 
     fn backing_port(&self, formal: SymbolId) -> SymbolId {
@@ -7770,6 +7968,10 @@ impl Builder {
         let (scope, bindings) = self.denoted(ty, enclosing).unzip();
         ValueMembers {
             declaration: ty.symbol(),
+            virtual_interface: ty
+                .symbol()
+                .and_then(|symbol| self.virtual_interface_of(symbol))
+                .cloned(),
             scope,
             bindings: bindings.unwrap_or_default(),
             packed_rank: shape.packed.len(),
@@ -13926,17 +14128,7 @@ impl Builder {
                 };
                 if let (Some(modport), Some(declaration)) = (&modport, declaration) {
                     let name = segment.text.as_str();
-                    let reachable = match self.symbols[symbol].kind {
-                        SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => {
-                            declaration.ports.contains_key(name)
-                        }
-                        SymbolKind::Function | SymbolKind::Task => {
-                            declaration.subprograms.contains(name)
-                        }
-                        SymbolKind::Clocking => declaration.clocking.contains(name),
-                        _ => true,
-                    };
-                    if !reachable {
+                    if !modport_reaches(declaration, &self.symbols[symbol].kind, name) {
                         self.error(
                             file,
                             segment.node.text_range(),
@@ -14235,6 +14427,13 @@ impl Builder {
                 self.bind_base_parameters(*element, &mut bindings, depth);
                 Some((self.elements[*element].scope, bindings))
             }
+            // The components of the interface a virtual interface is of
+            // are the members of a value of that type (§25.9).
+            SymbolKind::Element(element)
+                if self.elements[*element].kind == ElementKind::Interface =>
+            {
+                Some((self.elements[*element].scope, Vec::new()))
+            }
             SymbolKind::Typedef { .. } => {
                 let scoped = self.typedef_scope(reference, enclosing, depth);
                 self.named_types.get(&named).and_then(|own| {
@@ -14513,7 +14712,20 @@ impl Builder {
             Err(members) => members,
         };
         let name = &segment.text;
-        let message = if let Some(enumeration) =
+        // A virtual interface gives the components of its interface that
+        // the modport its type selects reaches (§25.9, §25.5): one it does
+        // not declare and one the modport does not reach are named so. A
+        // range of an array of them is a subarray, which has no member.
+        let interface_message = if selects.indices < ty.unpacked_rank {
+            None
+        } else {
+            ty.virtual_interface.as_ref().map(|virtual_interface| {
+                self.virtual_interface_problem(virtual_interface, name, &owner, text)
+            })
+        };
+        let message = if let Some(message) = interface_message {
+            message
+        } else if let Some(enumeration) =
             members.filter(|&id| self.scopes[id].kind == ScopeKind::Enum)
         {
             let guidance =
@@ -14527,6 +14739,30 @@ impl Builder {
         };
         self.error(file, segment.node.text_range(), message);
         None
+    }
+
+    /// Why `name` is not read through the virtual interface `owner` is
+    /// (IEEE 1800 §25.9, §25.5): the interface does not declare it, or the
+    /// modport its type selects does not reach it.
+    fn virtual_interface_problem(
+        &self,
+        virtual_interface: &VirtualInterface,
+        name: &str,
+        owner: &str,
+        text: &str,
+    ) -> String {
+        let interface = &self.elements[virtual_interface.interface];
+        let declared = self.scopes[interface.scope].symbols.contains_key(name);
+        match (&virtual_interface.modport, declared) {
+            (Some(modport), true) => format!(
+                "`{name}` is not declared in modport `{modport}` of interface `{}`, the type of `{owner}` names ({text})",
+                interface.name
+            ),
+            _ => format!(
+                "`{name}` is not declared in interface `{}`, of which `{owner}` is a virtual interface ({text})",
+                interface.name
+            ),
+        }
     }
 
     /// A member read after a range select of the bits of its receiver (IEEE
@@ -14628,11 +14864,69 @@ impl Builder {
         let (scope, bindings) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
         ValueMembers {
             declaration: Some(handle),
+            virtual_interface: self.virtual_interface_of(handle).cloned(),
             scope,
             bindings: bindings.unwrap_or_default(),
             unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(handle),
             packed_rank: shape.packed.len(),
         }
+    }
+
+    /// The virtual interface the declared type of `symbol` is (IEEE 1800
+    /// §25.9), through the typedefs its type names.
+    fn virtual_interface_of(&self, symbol: SymbolId) -> Option<&VirtualInterface> {
+        let mut symbol = symbol;
+        for _ in 0..32 {
+            if let Some(virtual_interface) = self.virtual_interfaces.get(&symbol) {
+                return Some(virtual_interface);
+            }
+            let next = self.named_types.get(&symbol)?.symbol()?;
+            if next == symbol {
+                return None;
+            }
+            symbol = next;
+        }
+        None
+    }
+
+    /// What `name` denotes in the interface a virtual interface is of
+    /// (IEEE 1800 §25.9): a component the modport its type selects reaches,
+    /// an alias the modport declares (§25.5), or an instance the interface
+    /// declares, read by its definition as no one instance is denoted.
+    /// `None` when the interface does not declare the name.
+    fn virtual_member(
+        &self,
+        virtual_interface: &VirtualInterface,
+        name: &str,
+    ) -> Option<VirtualMember> {
+        let element = &self.elements[virtual_interface.interface];
+        let declaration = virtual_interface
+            .modport
+            .as_ref()
+            .and_then(|modport| element.modports.get(modport));
+        if let Some(&alias) = declaration
+            .and_then(|declaration| declaration.aliases)
+            .and_then(|scope| self.scopes[scope].symbols.get(name))
+        {
+            return Some(VirtualMember::Found(Cursor::Symbol(alias)));
+        }
+        let symbol = self.scopes[element.scope].symbols.get(name).copied()?;
+        if declaration.is_some_and(|declaration| {
+            !modport_reaches(declaration, &self.symbols[symbol].kind, name)
+        }) {
+            return Some(VirtualMember::Hidden);
+        }
+        let found = match &self.symbols[symbol].kind {
+            // An instance the interface declares is read by its definition,
+            // as a virtual interface denotes no one instance of it; an
+            // instance array has no instance to index.
+            SymbolKind::Instance {
+                target: Some(target),
+                gate: false,
+            } if !self.symbols[symbol].array => Cursor::Scope(self.elements[*target].scope, None),
+            _ => self.cursor_of(symbol, None)?,
+        };
+        Some(VirtualMember::Found(found))
     }
 
     /// An associative array's index has the type of its selected key.
@@ -14651,6 +14945,7 @@ impl Builder {
         let (scope, bindings) = self.denoted(&key, bindings).unzip();
         ValueMembers {
             declaration: None,
+            virtual_interface: None,
             scope,
             bindings: bindings.unwrap_or_default(),
             unpacked_rank: key.shape.unpacked.len(),
@@ -14708,6 +15003,16 @@ impl Builder {
         let enum_method = ENUM_METHODS.contains(&name);
         if enum_method && members.is_some_and(|scope| self.scopes[scope].kind == ScopeKind::Enum) {
             return Ok(Cursor::Builtin);
+        }
+        // The components of the interface a virtual interface is of, as
+        // its modport reaches them (§25.9, §25.5). One the modport does not
+        // reach is not read, as one the interface does not declare is not.
+        if let Some(virtual_interface) = &ty.virtual_interface {
+            match self.virtual_member(virtual_interface, name) {
+                Some(VirtualMember::Found(cursor)) => return Ok(cursor),
+                Some(VirtualMember::Hidden) => return Err(members),
+                None => {}
+            }
         }
         if let Some(member) = members.and_then(|scope| self.member_in(ty.declaration, scope, name))
         {
@@ -14877,6 +15182,11 @@ impl Builder {
                     .and_then(|instance| self.instance_children.get(&(instance, symbol)).copied())
                     .map_or(Cursor::Symbol(symbol), Cursor::Instance),
             ),
+            // A port written with a virtual interface type is the variable
+            // its type declares (§25.9), reported where it is declared.
+            SymbolKind::InterfacePort { .. } if self.virtual_interfaces.contains_key(&symbol) => {
+                Some(Cursor::Symbol(symbol))
+            }
             SymbolKind::InterfacePort { .. } => Some(Cursor::Interface {
                 port: symbol,
                 site: instance,

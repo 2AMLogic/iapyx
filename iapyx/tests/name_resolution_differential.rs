@@ -307,6 +307,29 @@
 //! `a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator`
 //! holds to refusing a constructor declared `local` (§8.7, §8.18).
 //!
+//! The programs with a virtual interface (IEEE 1800 §25.9, §25.5) have
+//! Verilator 5.054 for their one reference as well, Icarus Verilog 13.0
+//! reading no virtual interface. A virtual interface is a variable that
+//! represents an interface instance: the components of the interface are
+//! reached through it by name, in a module, in a class, as a subprogram
+//! argument and as the result of a function, and the modport its type
+//! selects is part of its type, so a member outside it is refused and one
+//! the interface lacks is refused too. A modport the interface does not
+//! declare is refused, so is a virtual interface connected to an interface
+//! port (§25.3), and a type that names a module, a class or a typedef. A
+//! port of a virtual interface type is refused by Verilator as unsupported,
+//! whatever its type, and by the resolver under §25.9; the resolver agrees
+//! on each verdict, which `virtual_interfaces_agree_with_verilator` holds
+//! both to. Where they differ, in
+//! `virtual_interface_disagreements_with_verilator_follow_the_standard`, the
+//! resolver follows the standard: Verilator accepts a virtual interface as
+//! an item of an interface and as a member of an unpacked union, which
+//! §25.9 forbids, reads no alias of the modport (§25.5.4), and loses the
+//! modport a typedef of a virtual interface names. An instance the
+//! interface declares is reached through a virtual interface by its
+//! definition, which Verilator reads for an instance and not for an array
+//! of them; the array has a rule test only.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -10632,4 +10655,290 @@ fn array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An interface with the signals `x` and `y` and a modport `m` that reaches
+/// `x` alone.
+const VIRTUAL_BUS: &str = "interface bus; logic x, y; modport m(input x); endinterface\n";
+
+#[test]
+fn virtual_interfaces_agree_with_verilator() {
+    // A virtual interface is a variable that represents an interface
+    // instance (§25.9): the components of the interface are reached through
+    // it by name, and the modport its type selects is part of its type, so
+    // a member outside it is refused (§25.5) as one the interface lacks. A
+    // modport the interface does not declare, a virtual interface
+    // connected to an interface port (§25.3) and a type naming a module, a
+    // class or a typedef are refused. A port of a virtual interface type is
+    // refused by Verilator as unsupported, whatever its type.
+    let class = |body: &str| {
+        format!(
+            "{VIRTUAL_BUS}class C;\n  virtual bus.m h;\n  task run(); {body} endtask\nendclass\nmodule top; bus b(); C c; initial begin c = new(); c.run(); end endmodule\n"
+        )
+    };
+    let task = |read: &str| {
+        format!(
+            "{VIRTUAL_BUS}module top; bus b(); task automatic t(virtual bus.m v); {read} endtask initial t(b); endmodule\n"
+        )
+    };
+    let result = |read: &str| {
+        format!(
+            "{VIRTUAL_BUS}module top; bus b(); function virtual bus.m f(); return b; endfunction initial $display({read}); endmodule\n"
+        )
+    };
+    let packages = |read: &str| {
+        format!(
+            "{VIRTUAL_BUS}package p; virtual bus.m v; function void f(); {read} endfunction endpackage\nmodule top; import p::*; initial p::f(); endmodule\n"
+        )
+    };
+    let elements = |read: &str| {
+        format!(
+            "{VIRTUAL_BUS}module top; bus b[2](); virtual bus.m v[2]; initial begin v[0] = b[0]; {read} end endmodule\n"
+        )
+    };
+    let outside = "found in interface 'bus' but not in modport 'm' (IEEE 1800-2023 25.5)";
+    let ports: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_member_through_a_virtual_interface",
+            &format!("{VIRTUAL_BUS}module top; virtual bus vif; initial $display(vif.x, vif.y); endmodule\n"),
+            &[],
+            &[],
+        ),
+        (
+            "the_interface_keyword_is_written",
+            &format!("{VIRTUAL_BUS}module top; virtual interface bus vif; initial $display(vif.x); endmodule\n"),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_interface_lacks",
+            &format!("{VIRTUAL_BUS}module top; virtual bus vif; initial $display(vif.zz); endmodule\n"),
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `vif` is a virtual interface (vif.zz)"],
+        ),
+        (
+            "a_member_the_modport_reaches",
+            &format!("{VIRTUAL_BUS}module top; virtual bus.m vif; initial $display(vif.x); endmodule\n"),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_outside_the_modport",
+            &format!("{VIRTUAL_BUS}module top; virtual bus.m vif; initial $display(vif.y); endmodule\n"),
+            &[&format!("Member 'y' {outside}")],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.y)"],
+        ),
+        (
+            "a_modport_the_interface_does_not_declare",
+            "interface bus; logic x; endinterface\nmodule top; virtual bus.nobody vif; initial $display(vif.x); endmodule\n",
+            &["Modport not found under interface 'bus': 'nobody'"],
+            &["interface `bus` has no modport `nobody`"],
+        ),
+        (
+            "a_task_and_a_function_the_modport_imports",
+            "interface bus; logic x; function void f(); endfunction task t(); endtask modport m(import task t, import f); endinterface\nmodule top; virtual bus.m vif; initial begin vif.t(); vif.f(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_signal_outside_a_modport_of_subprograms",
+            "interface bus; logic x; function void f(); endfunction task t(); endtask modport m(import task t, import f); endinterface\nmodule top; virtual bus.m vif; initial $display(vif.x); endmodule\n",
+            &["Member 'x' found in interface 'bus' but not in modport 'm'"],
+            &["`x` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.x)"],
+        ),
+        (
+            "a_clocking_block_the_modport_names",
+            "interface bus; logic clk; logic x; clocking cb @(posedge clk); input x; endclocking modport m(clocking cb); endinterface\nmodule top; virtual bus.m vif; initial $display(vif.cb); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_property",
+            &class("$display(h.x);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_class_property_outside_the_modport",
+            &class("$display(h.y);"),
+            &[&format!("Member 'y' {outside}")],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `h` names (h.y)"],
+        ),
+        (
+            "a_subprogram_argument",
+            &task("$display(v.x);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_subprogram_argument_outside_the_modport",
+            &task("$display(v.y);"),
+            &[&format!("Member 'y' {outside}")],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)"],
+        ),
+        (
+            "a_constructor_argument",
+            "interface bus; logic x; modport m(input x); endinterface\nclass C; virtual bus.m h; function new(virtual bus.m b); h = b; endfunction endclass\nmodule top; bus b(); C c = new(b); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_function_returning_a_virtual_interface",
+            &result("f().x"),
+            &[],
+            &[],
+        ),
+        (
+            "a_function_result_outside_the_modport",
+            &result("f().y"),
+            &[&format!("Member 'y' {outside}")],
+            &["`f()` returns `bus`, which has no member `y` (f().y)"],
+        ),
+        (
+            "a_typedef_without_a_modport",
+            "interface bus; logic x, y; endinterface\ntypedef virtual bus v1_t;\nmodule top; v1_t v; initial $display(v.x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_member_the_interface_lacks",
+            "interface bus; logic x, y; endinterface\ntypedef virtual bus v1_t;\nmodule top; v1_t v; initial $display(v.zz); endmodule\n",
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `v` is a virtual interface (v.zz)"],
+        ),
+        (
+            "an_array_of_virtual_interfaces",
+            &elements("$display(v[1].x);"),
+            &[],
+            &[],
+        ),
+        (
+            "an_element_outside_the_modport",
+            &elements("$display(v[1].y);"),
+            &[&format!("Member 'y' {outside}")],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v[1].y)"],
+        ),
+        (
+            "a_variable_of_a_package",
+            &packages("$display(v.x);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_of_a_package_outside_the_modport",
+            &packages("$display(v.y);"),
+            &[&format!("Member 'y' {outside}")],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)"],
+        ),
+        (
+            "a_parameter_of_the_interface",
+            "interface bus #(parameter W = 2); logic x; modport m(input x); endinterface\nmodule top; virtual bus.m vif; initial $display(vif.W); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_generate_block",
+            &format!("{VIRTUAL_BUS}module top; if (1) begin : g virtual bus.m v; initial $display(v.x); end endmodule\n"),
+            &[],
+            &[],
+        ),
+        (
+            "an_instance_the_interface_declares",
+            "interface inner; logic x; endinterface\ninterface outer; inner sub(); endinterface\nmodule top; virtual outer vo; initial $display(vo.sub.x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_instance_member_the_definition_lacks",
+            "interface inner; logic x; endinterface\ninterface outer; inner sub(); endinterface\nmodule top; virtual outer vo; initial $display(vo.sub.zz); endmodule\n",
+            &["Member 'zz' not found in interface 'inner'"],
+            &["`zz` is not declared in interface `inner` (vo.sub.zz)"],
+        ),
+        (
+            "a_member_of_a_struct",
+            &format!("{VIRTUAL_BUS}module top; typedef struct {{ virtual bus.m v; int i; }} s_t; s_t s; initial $display(s.v.x); endmodule\n"),
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_interface_connected_to_an_interface_port",
+            "interface bus; logic x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; virtual bus vif; leaf u(.p(vif)); endmodule\n",
+            &["Illegal port connection 'p', interface port connected to a virtual interface"],
+            &["`vif` is a variable; the port `p` of `leaf` is an interface port (vif)"],
+        ),
+        (
+            "a_virtual_interface_as_a_port",
+            "interface bus; logic x; endinterface\nmodule top(virtual bus vif); endmodule\n",
+            &["Unsupported: Cannot detect changes on expression of complex type 'virtual interface bus'"],
+            &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as a port (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_as_a_port_with_a_direction",
+            "interface bus; logic x; endinterface\nmodule top(input virtual bus vif); endmodule\n",
+            &["Unsupported: Cannot detect changes on expression of complex type 'virtual interface bus'"],
+            &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as a port (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_as_a_port_with_a_modport",
+            "interface bus; logic x; modport m(input x); endinterface\nmodule top(virtual bus.m vif); endmodule\n",
+            &["Unsupported: Cannot detect changes on expression of complex type 'virtual interface bus.m'"],
+            &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as a port (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_names_a_module",
+            "module m; endmodule\nmodule top; virtual m vm; endmodule\n",
+            &["Non-interface used as an interface: 'm'"],
+            &["`m` is a module, not an interface; a virtual interface names an interface (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_names_a_class",
+            "class C; endclass\nmodule top; virtual C vc; endmodule\n",
+            &["Cannot find file containing interface: 'C'"],
+            &["`C` is a class, not an interface; a virtual interface names an interface (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_names_a_typedef",
+            "typedef int T;\nmodule top; virtual T v; endmodule\n",
+            &["Cannot find file containing interface: 'T'"],
+            &["`T` is a typedef, not an interface; a virtual interface names an interface (§25.9)"],
+        ),
+    ];
+    check_with_verilator("virtual-interfaces", ports);
+}
+
+#[test]
+fn virtual_interface_disagreements_with_verilator_follow_the_standard() {
+    // A virtual interface shall not be used as an interface item or as a
+    // member of a union (§25.9), which Verilator 5.054 accepts. An alias of
+    // the modport is a name the modport declares (§25.5.4), which Verilator
+    // does not read through a virtual interface. A typedef names the type
+    // a virtual interface declaration selects, the modport included
+    // (§6.18, §25.9), which Verilator loses.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_virtual_interface_as_an_interface_item",
+            "interface bus; logic x; endinterface\ninterface other; virtual bus vif; logic y; assign y = vif.x; endinterface\nmodule top; other o(); initial $display(o.y); endmodule\n",
+            &[],
+            &["`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)"],
+        ),
+        (
+            "a_virtual_interface_as_a_member_of_an_unpacked_union",
+            "interface bus; logic x; endinterface\nmodule top; typedef union { virtual bus v; int i; } u_t; u_t u; initial $display(u.i); endmodule\n",
+            &[],
+            &["`v` is a virtual interface of `bus`; a virtual interface shall not be used as a member of a union (§25.9)"],
+        ),
+        (
+            "an_alias_of_the_modport",
+            "interface bus; logic x, y; modport m(input .v(x)); endinterface\nmodule top; virtual bus.m vif; initial $display(vif.v); endmodule\n",
+            &["Member 'v' not found in interface 'bus'"],
+            &[],
+        ),
+        (
+            "a_modport_kept_through_a_typedef",
+            &format!("{VIRTUAL_BUS}typedef virtual bus.m v1_t;\nmodule top; v1_t v; initial $display(v.x, v.y); endmodule\n"),
+            &[],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)"],
+        ),
+    ];
+    check_with_verilator("virtual-interface-disagreements", programs);
 }
