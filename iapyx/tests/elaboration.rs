@@ -26790,11 +26790,13 @@ fn a_call_binds_its_named_arguments_and_a_return_ends_the_body() {
         panic!("the body returns a value");
     };
     assert_eq!(design.expr_text(value.unwrap()), "x + y");
+    assert_eq!(stmt(&found, add.body.unwrap()).exprs(), [value.unwrap()]);
     let StmtKind::Block { stmts, .. } = &stmt(&found, task.body.unwrap()).kind else {
         panic!("the body is a block");
     };
     assert_eq!(stmt(&found, stmts[1]).kind, StmtKind::Return(None));
     assert_eq!(design.stmt_text(stmts[1]), "return;");
+    assert!(stmt(&found, stmts[1]).exprs().is_empty());
     // A named argument binds to the argument of its name, and the call
     // holds its actuals in the order the subroutine declares them.
     let (construct, body) = procedural(&found, "top", 0);
