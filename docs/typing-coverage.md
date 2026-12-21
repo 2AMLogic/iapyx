@@ -2686,8 +2686,10 @@ an array of a fixed size, which Verilator at 5.050 does not read as this
 crate does. Those forms are checked against the standard by the rule
 tests in `tests/typing_sv.rs`.
 
-The rows of a `default` entry were measured on 2026-12-21 in the same
-way, with Verilator 5.050.
+The 5.050 column records the historical measurements from 2026-12-21.
+Separate probes with the pinned Verilator 5.054 returned 77 for both
+scalar-default examples, a row of two integers and a struct of two integers.
+Icarus Verilog 13.0 rejected both declarations.
 `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
 matches Verilator 5.054 on 29 calls, including popping the first element
 of a default queue and assigning its last element. No function asks how
