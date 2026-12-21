@@ -21,7 +21,7 @@ use crate::typing::evaluator::{
 use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::scope::{identifier_key, Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -1371,7 +1371,8 @@ impl MapScope {
     /// parameters with their values, a typedef and the names of its enum, a
     /// function, the genvars, the events, and the variables and nets with
     /// their types. The items of a scope are added in order, as a parameter
-    /// may use the ones before it.
+    /// may use the ones before it. A name the scope declares already is
+    /// reported at the second declaration of it, and the first stands.
     pub fn add_item(&mut self, item: &ast::Item, diags: &mut Diagnostics) {
         if let ast::Item::Timeunit(declaration) = item {
             let current = self.declared_time_scale().unwrap_or(TimeScale::DEFAULT);
@@ -1395,14 +1396,14 @@ impl MapScope {
                     .as_ref()
                     .filter(|_| declares_enum(decl.syntax()).is_some())
                 {
-                    self.bind_enum(ty);
+                    self.bind_enum(decl.syntax(), ty, diags);
                 }
                 for assign in decl.assignments() {
                     let mut evaluator = Evaluator::new(self, diags);
                     if let Some((name, binding)) =
                         evaluator.parameter(&assign, written.as_ref(), signing)
                     {
-                        self.insert(&name, binding);
+                        self.declare(&name, binding, name_range(assign.syntax()), diags);
                     }
                 }
             }
@@ -1415,33 +1416,45 @@ impl MapScope {
                     if let Some((name, binding)) =
                         Evaluator::new(self, diags).specparam_with_type(&assign, written.as_ref())
                     {
-                        self.insert(&name, binding);
+                        self.declare(&name, binding, name_range(assign.syntax()), diags);
                     }
                 }
             }
             ast::Item::Typedef(decl) if !decl.is_forward() => {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
+                    let node = decl.syntax();
                     bind_typedef(decl, &name, ty, |name, binding| {
-                        self.insert(name, binding);
+                        let at = enum_name_range(node, name).unwrap_or_else(|| name_range(node));
+                        self.declare(name, binding, at, diags);
                     });
                 }
             }
             ast::Item::Function(function) => {
                 if let Some(name) = function.name() {
-                    self.insert(name, Binding::Function(function.clone()));
+                    self.declare(
+                        name,
+                        Binding::Function(function.clone()),
+                        name_range(function.syntax()),
+                        diags,
+                    );
                 }
                 // The names of an enum written as the return type are the
                 // scope's, where the function is declared (§6.19).
                 if declares_enum(function.syntax()).is_some() {
                     let ty = Evaluator::new(self, diags).function_return_type(function);
-                    self.bind_enum(&ty);
+                    self.bind_enum(function.syntax(), &ty, diags);
                 }
             }
             ast::Item::Class(class) => {
                 // Bind the class type so its use does not also report an unknown name.
                 diags.unsupported(class.syntax().text_range(), "a class declaration");
                 if let Some(name) = class.name() {
-                    self.insert(name, Binding::Type(DataType::Named(vec![name.to_owned()])));
+                    self.declare(
+                        name,
+                        Binding::Type(DataType::Named(vec![name.to_owned()])),
+                        name_range(class.syntax()),
+                        diags,
+                    );
                 }
             }
             ast::Item::Genvar(node) | ast::Item::Event(node) => {
@@ -1452,7 +1465,12 @@ impl MapScope {
                 };
                 for name in node.child_nodes(SyntaxKind::DECL_ITEM) {
                     if let Some(text) = name_of(&name) {
-                        self.insert(&text, Binding::variable(ty.clone()));
+                        self.declare(
+                            &text,
+                            Binding::variable(ty.clone()),
+                            name_range(&name),
+                            diags,
+                        );
                     }
                 }
             }
@@ -1489,7 +1507,7 @@ impl MapScope {
         // The names of an enum written as the type of the variables are the
         // scope's before an initializer reads them (§6.19).
         if declares_enum(node).is_some() {
-            self.bind_enum(&ty);
+            self.bind_enum(node, &ty, diags);
         }
         for item in names {
             let mut evaluator = Evaluator::new(self, diags);
@@ -1498,6 +1516,10 @@ impl MapScope {
                 evaluator.check_variable_initializer(&value, &item_type);
             }
             if let Some(text) = name_of(item.syntax()) {
+                let at = name_range(item.syntax());
+                if self.declared_twice(&text, at, diags) {
+                    continue;
+                }
                 match kind {
                     Kind::Const => self.insert_const_variable(&text, item_type),
                     Kind::Net => self.insert_net(&text, item_type),
@@ -1510,11 +1532,33 @@ impl MapScope {
     }
 
     /// Binds the names of the enum that `ty` is, as a typedef binds them.
-    fn bind_enum(&mut self, ty: &DataType) {
+    fn bind_enum(&mut self, node: &SyntaxNode, ty: &DataType, diags: &mut Diagnostics) {
         bind_enum_names(ty, |name, binding| {
-            self.insert(name, binding);
+            let at = enum_name_range(node, name).unwrap_or_else(|| node.text_range());
+            self.declare(name, binding, at, diags);
         });
     }
+}
+
+/// The range of the name a `PARAM_ASSIGN` or a `DECL_ITEM` declares, or of
+/// the node when it names none.
+fn name_range(node: &SyntaxNode) -> TextRange {
+    node.child_node(SyntaxKind::NAME)
+        .map_or_else(|| node.text_range(), |name| name.text_range())
+}
+
+/// The range of the name `name` where `node` declares it as a name of an
+/// enum, when it is written there.
+fn enum_name_range(node: &SyntaxNode, name: &str) -> Option<TextRange> {
+    let key = identifier_key(name);
+    node.descendants()
+        .filter(|member| member.kind() == SyntaxKind::ENUM_NAME)
+        .find(|member| {
+            member
+                .child_node(SyntaxKind::NAME)
+                .is_some_and(|declared| identifier_key(node.text_at(declared.text_range())) == key)
+        })
+        .map(|member| name_range(&member))
 }
 
 /// Enum member initializers can read members declared before them.

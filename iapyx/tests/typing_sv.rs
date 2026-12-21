@@ -17216,6 +17216,246 @@ fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
+/// Builds the scope of a module body with what it reports.
+fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m;\n{declarations}\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (scope, diagnostics, source)
+}
+
+/// That `diagnostics` reports `name` declared twice, once, at the name as
+/// it is written the second time in `source`.
+fn declared_twice_at_second(diagnostics: &Diagnostics, source: &str, name: &str) {
+    let first = source.find(name).expect("the first declaration");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].message,
+        format!("`{name}` is declared twice in this scope")
+    );
+    let (start, end) = (
+        errors[0].range.start.as_usize(),
+        errors[0].range.end.as_usize(),
+    );
+    assert_eq!(&source[start..end], name, "{source}");
+    assert!(start > first, "{source}: the first declaration is reported");
+}
+
+/// A flat scope reports a name it declares twice, at the second
+/// declaration, and the first declaration stands, as elaboration and name
+/// resolution report it: two variables, two nets, a parameter and a
+/// localparam, a specparam and a parameter, a typedef and a net, the names
+/// of two enums and of a variable and an enum, a function and a variable,
+/// two genvars and two events. An escaped identifier is the simple
+/// identifier it spells (IEEE 1364-2005 §2.7.1). The name of a function's
+/// argument is the function's own, and a port is no item of a flat scope.
+#[test]
+fn a_scope_reports_a_name_declared_twice_and_keeps_the_first() {
+    for (declarations, name) in [
+        ("int a; int a;", "a"),
+        ("wire a; wire a;", "a"),
+        ("wire a; int a;", "a"),
+        ("wire \\a ; int a;", "a"),
+        ("parameter T = 1; localparam T = 2;", "T"),
+        ("localparam int U = 1; parameter U = 2;", "U"),
+        ("specparam S = 1; parameter S = 2;", "S"),
+        ("typedef int T; wire T = 1;", "T"),
+        ("wire W; typedef logic W;", "W"),
+        ("int A; enum { A, B } e;", "A"),
+        ("enum { A, B } e; int A;", "A"),
+        (
+            "function automatic int f(); return 1; endfunction int f;",
+            "f",
+        ),
+        (
+            "int g; function automatic int g(); return 1; endfunction",
+            "g",
+        ),
+        ("genvar i; genvar i;", "i"),
+        ("event e; event e;", "e"),
+        ("const int c = 1; int c;", "c"),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declarations);
+        declared_twice_at_second(&diagnostics, &source, name);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}"
+        );
+        match declarations {
+            "parameter T = 1; localparam T = 2;" => {
+                assert_eq!(eval_sv(&scope, "T").to_i128(), Some(1))
+            }
+            "localparam int U = 1; parameter U = 2;" => {
+                assert_eq!(eval_sv(&scope, "U").to_i128(), Some(1))
+            }
+            "wire W; typedef logic W;" => {
+                assert_eq!(scope.get("W"), Some(&Binding::variable(DataType::logic())))
+            }
+            "enum { A, B } e; int A;" => assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0)),
+            "int A; enum { A, B } e;" => {
+                assert_eq!(scope.get("A"), Some(&Binding::variable(DataType::int())))
+            }
+            _ => {}
+        }
+    }
+    // The names of the second of two enums are each reported.
+    let (_, diagnostics, source) = scope_reporting("enum { A, B } e1; enum { A, B } e2;");
+    assert_eq!(
+        diagnostics
+            .errors()
+            .iter()
+            .map(|error| (error.message.as_str(), error.range.start.as_usize()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "`A` is declared twice in this scope",
+                source.rfind("A").unwrap()
+            ),
+            (
+                "`B` is declared twice in this scope",
+                source.rfind("B").unwrap()
+            ),
+        ]
+    );
+    // A name the scope does not declare twice is one of another scope, a
+    // port completed by a net, or the name a forward typedef defines.
+    for (declarations, read, value) in [
+        (
+            "int x; function automatic int f(int x); return x + 1; endfunction \
+             localparam int R = f(1);",
+            "R",
+            Some(2),
+        ),
+        (
+            "typedef t; typedef int t; t v; localparam int B = $bits(v);",
+            "B",
+            Some(32),
+        ),
+    ] {
+        let (scope, diagnostics, _) = scope_reporting(declarations);
+        assert!(
+            diagnostics.is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, read).to_i128(), value, "{declarations}");
+    }
+    let (_, diagnostics, _) = scope_reporting("input a; wire a;");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+/// The body of a constant function reports a name declared twice in one
+/// scope, where it is written, when the function is first read, and in a
+/// call no value is read from alike: two locals, a local parameter and a
+/// local, a typedef and a local, two typedefs, the names of two enums and
+/// of a variable and an enum, an argument and a local, two arguments, and a
+/// declaration that gives a type to an argument the header declares. A
+/// block of its own declares its names afresh, as each arm of a branch, a
+/// loop variable and the variable of a `foreach` do; the name of the
+/// function is no declaration for a local; and a port the body declares
+/// without a type takes its type from a declaration of the same name (IEEE
+/// 1364-2005 §10.3.1).
+#[test]
+fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
+    for (body, name) in [
+        ("int x; int x; return x;", "x"),
+        ("localparam P = 1; int P = 2; return P;", "P"),
+        ("typedef int t; int t = 4; return t;", "t"),
+        ("typedef int t; typedef byte t; return 1;", "t"),
+        ("enum { A, B } e1; enum { A, B } e2; return int'(e1);", "A"),
+        ("int A; enum { A, B } e; return A;", "A"),
+        ("enum { A, B } e1; int A; return A;", "A"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "function automatic int f(); {body} endfunction localparam int R = f();"
+        ));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    for (function, call, name) in [
+        (
+            "function automatic int f(input int x); int x; return x; endfunction",
+            "f(1)",
+            "x",
+        ),
+        (
+            "function automatic int f(input int x, input int x); return x; endfunction",
+            "f(1, 2)",
+            "x",
+        ),
+        (
+            "function automatic int f(input n); integer n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+        (
+            "function automatic int f(); input [7:0] n; int n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+    ] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{function} localparam int R = {call};"));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    // The untaken arm of a conditional reads no value, and the body is
+    // checked as where one is read.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); int x; int x; return x; endfunction \
+         localparam int R = 0 ? f() : 1;",
+    );
+    declared_twice_at_second(&diagnostics, &source, "x");
+    // What one scope does not declare twice.
+    for (declarations, value) in [
+        (
+            "function automatic int f(); int x = 1; begin int x = 2; x = x + 1; end return x; \
+             endfunction localparam int R = f();",
+            1,
+        ),
+        (
+            "function automatic int f(); int x; if (1) begin int x; x = 2; end else begin int x; \
+             x = 3; end return x; endfunction localparam int R = f();",
+            0,
+        ),
+        (
+            "function automatic int f(); int i = 5; for (int i = 0; i < 2; i++) i = 1; return i; \
+             endfunction localparam int R = f();",
+            5,
+        ),
+        (
+            "function automatic int f(); int s = 3; int q[$] = '{1, 2}; foreach (q[s]) s += q[s]; \
+             return s; endfunction localparam int R = f();",
+            3,
+        ),
+        (
+            "function automatic int f(); int f = 2; return f; endfunction localparam int R = f();",
+            2,
+        ),
+        (
+            "function automatic int f(); input n, m; integer n; integer m; return n + m; \
+             endfunction localparam int R = f(1, 2);",
+            3,
+        ),
+        (
+            "function automatic int f(); input n; integer n; return n; endfunction \
+             localparam int R = f(1);",
+            1,
+        ),
+    ] {
+        let scope = scope_of_sv(declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
 #[test]
 fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     let scope = MapScope::new();
@@ -20245,13 +20485,13 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             false,
         ),
         (
-            "string s = \"a\"; q.push_back(s);",
+            "string t = \"a\"; q.push_back(t);",
             "the argument of `push_back` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
         ),
         (
-            "string s = \"a\"; q.insert(0, s);",
+            "string t = \"a\"; q.insert(0, t);",
             "the argument of `insert` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
@@ -23793,48 +24033,48 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; return b.exists(s);",
+            "string s = \"a\"; return b.exists(s);",
             "s",
             "the argument of `exists` is a value of type `string`, and the method takes an \
              index of type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; int x; x = b[s];",
+            "string s = \"a\"; int x; x = b[s];",
             "s",
             "`s` is a value of type `string`, and the target has type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; b.delete(s);",
+            "string s = \"a\"; b.delete(s);",
             "s",
             "the argument of `delete` is a value of type `string`, and the method takes an \
              index of type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int w[*]; return w.exists(s);",
+            "string s = \"a\"; return w.exists(s);",
             "s",
             "the argument of `exists` is a value of type `string`, and the method takes an \
              integral index",
             false,
         ),
         (
-            "int w[*]; return w.exists(1.5);",
+            "return w.exists(1.5);",
             "1.5",
             "the argument of `exists` is a value of type `real`, and the method takes an \
              integral index",
             false,
         ),
         (
-            "string s = \"a\"; int w[*]; return w[s];",
+            "string s = \"a\"; return w[s];",
             "s",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `string`",
             false,
         ),
         (
-            "int w[*]; w[2.5] = 1;",
+            "w[2.5] = 1;",
             "2.5",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `real`",
@@ -23929,7 +24169,7 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "int b[int]; string s; a.prev(s); b.next(s);",
+            "string s; a.prev(s); b.next(s);",
             "s",
             "the argument of `next` is a value of type `string`, and the method takes an \
              index of type `int`",
