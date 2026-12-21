@@ -400,5 +400,8 @@ mod tests {
         assert_eq!(pow(&[0xff], 8, s, &[0b1111], 4, s), Some(vec![0xff]));
         assert_eq!(pow(&[0xff], 8, s, &[0b1110], 4, s), Some(vec![1]));
         assert_eq!(pow(&[0xff], 8, u, &[0b1111], 4, s), Some(vec![0]));
+        // A zero-width base has no limbs, and so no low limb to hold the one.
+        assert_eq!(pow(&[], 0, u, &[5], 4, u), Some(vec![]));
+        assert_eq!(pow(&[], 0, u, &[0b1111], 4, s), None);
     }
 }
