@@ -11478,3 +11478,207 @@ fn interface_class_disagreements_with_verilator_follow_the_standard() {
     ];
     check_with_verilator("interface-class-disagreements", programs);
 }
+
+/// An object of an abstract class shall not be constructed directly
+/// (IEEE 1800 §8.21), and an object of an interface class neither
+/// (§8.26.5): by a `new` and a `new(...)` without a class name, which
+/// construct an object of the class their context names (§8.7), and by a
+/// typed constructor call `C::new`, which constructs an object of the
+/// class its scope names (§8.8). Verilator 5.054 refuses the same forms
+/// wherever the abstract class is named, in a generic class for each
+/// specialization that gives one, and reads a class derived from an
+/// abstract class constructed, its constructor calling `super.new()`, an
+/// array allocation, a shallow copy and a typed call of a class that is
+/// not abstract. Icarus Verilog 13.0 reads no class.
+#[test]
+fn objects_of_abstract_classes_are_not_constructed_as_verilator_refuses_them() {
+    let virtual_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) ({text})"
+        )
+    };
+    let interface_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5) ({text})"
+        )
+    };
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_virtual_class_in_a_declaration",
+            "virtual class V; endclass\nmodule top; V v = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "an_interface_class_in_an_assignment",
+            "interface class I; endclass\nmodule top; I i; initial i = new(); endmodule\n",
+            &[refused],
+            &[&interface_problem("i = new()")],
+        ),
+        (
+            "a_virtual_class_through_a_typedef",
+            "virtual class V; endclass\ntypedef V T;\nmodule top; T t = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("t = new")],
+        ),
+        (
+            "an_interface_class_through_a_member_of_a_handle",
+            "interface class I; endclass\nclass H; I i; endclass\nmodule top; H h; initial h.i = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("h.i = new")],
+        ),
+        (
+            "a_virtual_class_through_an_element_of_an_array",
+            "virtual class V; endclass\nmodule top; V v[2]; initial v[1] = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v[1] = new")],
+        ),
+        (
+            "an_interface_class_through_its_package",
+            "package pk; interface class I; endclass endpackage\nmodule top; pk::I i = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("i = new")],
+        ),
+        (
+            "a_parameterized_virtual_class",
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_virtual_class_extending_a_virtual_class",
+            "virtual class A; endclass\nvirtual class B extends A; endclass\nmodule top; B b = new; endmodule\n",
+            &[refused],
+            &[
+                "`new` constructs an object of the virtual class `B`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) (b = new)",
+            ],
+        ),
+        (
+            "a_nested_virtual_class",
+            "class Outer; virtual class Inner; endclass endclass\nmodule top; Outer::Inner i = new; endmodule\n",
+            &[refused],
+            &[
+                "`new` constructs an object of the virtual class `Inner`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) (i = new)",
+            ],
+        ),
+        (
+            "a_virtual_class_with_a_local_constructor",
+            "virtual class V; local function new(); endfunction endclass\nmodule top; V v = new; endmodule\n",
+            &["'new' is hidden as 'local' within this context", refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_typed_constructor_call_of_a_virtual_class",
+            "virtual class V; endclass\nmodule top; V v; initial v = V::new; endmodule\n",
+            &[refused],
+            &[&typed_virtual("V::new")],
+        ),
+        (
+            "a_typed_constructor_call_of_an_interface_class",
+            "interface class I; endclass\nmodule top; I i; initial i = I::new(); endmodule\n",
+            &[refused],
+            &[&typed_interface("I::new")],
+        ),
+        (
+            "a_typed_constructor_call_through_a_typedef",
+            "package pk; interface class I; endclass endpackage\ntypedef pk::I T;\nmodule top; T t; initial t = T::new(); endmodule\n",
+            &[refused],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "a_typed_constructor_call_through_its_package",
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v; initial v = pk::V::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("pk::V::new")],
+        ),
+        (
+            "a_typed_constructor_call_of_a_parameterized_virtual_class",
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v; initial v = V#(2)::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("V#(2)::new")],
+        ),
+        (
+            "a_virtual_class_given_to_a_type_parameter",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); T item = new; endclass\nmodule top; Box#(V) b = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("item = new")],
+        ),
+        (
+            "an_interface_class_given_to_a_type_parameter_by_default",
+            "interface class I; endclass\nclass Box #(type T = I); T item = new; endclass\nmodule top; Box b = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("item = new")],
+        ),
+        (
+            "a_class_derived_from_a_virtual_class",
+            "virtual class V; function new(); endfunction endclass\nclass D extends V; function new(); super.new(); endfunction endclass\nmodule top; D d = new; V v; initial begin v = d; d = D::new(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_a_virtual_class_with_implicit_constructors",
+            "virtual class V; endclass\nclass D extends V; endclass\nmodule top; D d = new; initial $display(d); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_array_allocation_and_a_shallow_copy",
+            "virtual class V; endclass\ninterface class I; endclass\nmodule top; V v[]; V a; V b = new a; I i[]; initial begin v = new[3]; a = new b; i = new[2]; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_of_a_class_that_is_not_abstract",
+            "class C; function new(); endfunction endclass\nmodule top; C c = C::new; initial c = C::new(); endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("abstract-class-construction", programs);
+}
+
+#[test]
+fn an_abstract_class_constructed_in_its_class_follows_the_standard() {
+    // An object of an abstract class shall not be constructed directly
+    // (IEEE 1800 §8.21): also by a `new` written in the abstract class
+    // itself and in a class derived from it, which Verilator 5.054 reads.
+    let virtual_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) ({text})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_new_in_the_abstract_class",
+            "virtual class V; function V make(); V v = new; return v; endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_new_in_a_class_derived_from_the_abstract_class",
+            "virtual class V; endclass\nclass D extends V; function void f(); V v; v = new; endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_typed_constructor_call_in_a_class_derived_from_the_abstract_class",
+            "virtual class V; endclass\nclass D extends V; function void f(); V v; v = V::new(); endfunction endclass\nmodule top; D d = new; endmodule\n",
+            &[],
+            &[
+                "`V::new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) (V::new)",
+            ],
+        ),
+    ];
+    check_with_verilator("abstract-class-construction-disagreements", programs);
+}
