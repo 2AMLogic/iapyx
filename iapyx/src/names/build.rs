@@ -271,6 +271,13 @@ fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
         .is_some_and(|part| part.kind() == KW_static)
 }
 
+/// Where a declaration names what it declares, or where it starts.
+fn named_range(declaration: &SyntaxNode) -> TextRange {
+    declaration
+        .child_node(NAME)
+        .map_or_else(|| declaration.text_range(), |name| name.text_range())
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -797,6 +804,9 @@ impl Builder {
             exports: Vec::new(),
             base: None,
             base_arguments: Vec::new(),
+            further_bases: Vec::new(),
+            interface_class: kind == ElementKind::Class
+                && ClassDecl::from_syntax(node.clone()).is_interface(),
         });
         if let Some(symbol) = self.declare(parent, name, SymbolKind::Element(id), node, file) {
             self.symbols[symbol].members = Some(scope);
@@ -2151,11 +2161,32 @@ impl Builder {
 
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
         let file = self.scopes[scope].file;
+        // An interface class shall not be nested within another class
+        // (§8.26).
+        if class.is_interface() {
+            let outer = self.scopes[scope]
+                .parent
+                .filter(|&outer| self.scopes[outer].kind == ScopeKind::Class);
+            if let Some(outer) = outer {
+                self.error(
+                    file,
+                    named_range(class.syntax()),
+                    format!(
+                        "interface class `{}` is nested in class `{}`; an interface class shall not be nested within another class (§8.26)",
+                        class.name().unwrap_or_default(),
+                        self.scopes[outer].name.clone().unwrap_or_default()
+                    ),
+                );
+            }
+        }
 
         if let Some(params) = class.parameters() {
             self.declare_params(scope, file, &params, false);
         }
         for item in class.items().collect::<Vec<_>>() {
+            if class.is_interface() {
+                self.check_interface_class_item(file, class.name().unwrap_or_default(), &item);
+            }
             match item.kind() {
                 ast::ClassItemKind::Method(method) => {
                     if let Some(body) = method.body() {
@@ -2205,6 +2236,71 @@ impl Builder {
                 ast::ClassItemKind::Error(_) => {}
             }
         }
+    }
+
+    /// What an interface class may contain (IEEE 1800 §8.26, Syntax 8-3):
+    /// type declarations, pure virtual methods and parameter declarations.
+    /// A property, a method that is not pure virtual, a constraint block, a
+    /// covergroup, a nested class and an import declaration are each
+    /// reported at the item.
+    fn check_interface_class_item(&mut self, file: FileId, class: &str, item: &ast::ClassItem) {
+        const ONLY: &str =
+            "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+        let (range, message) = match item.kind() {
+            ast::ClassItemKind::Method(method) if !method.is_pure() => {
+                let named = method
+                    .body()
+                    .and_then(|body| body.syntax().child_node(NAME));
+                let name = named.as_ref().and_then(path::identifier).unwrap_or_default();
+                let range = named.as_ref().map_or_else(
+                    || item.syntax().text_range(),
+                    SyntaxNode::text_range,
+                );
+                (
+                    range,
+                    format!("`{name}` is a method of interface class `{class}` that is not pure virtual; {ONLY}"),
+                )
+            }
+            ast::ClassItemKind::Property(property) => (
+                named_range(property.syntax()),
+                format!("a property of interface class `{class}`; {ONLY}"),
+            ),
+            ast::ClassItemKind::Constraint(constraint) => (
+                named_range(constraint.syntax()),
+                format!(
+                    "`{}` is a constraint block of interface class `{class}`; a constraint block shall not be declared in an interface class (§8.26)",
+                    constraint.name().unwrap_or_default()
+                ),
+            ),
+            ast::ClassItemKind::Class(nested) => (
+                named_range(nested.syntax()),
+                format!(
+                    "`{}` is a class nested in interface class `{class}`; a nested class shall not be declared in an interface class (§8.26)",
+                    nested.name().unwrap_or_default()
+                ),
+            ),
+            ast::ClassItemKind::Covergroup(covergroup) => (
+                named_range(covergroup.syntax()),
+                format!(
+                    "`{}` is a covergroup of interface class `{class}`; a covergroup shall not be declared in an interface class (§8.26)",
+                    covergroup.name().unwrap_or_default()
+                ),
+            ),
+            ast::ClassItemKind::Import(import) => {
+                // A package import names its package; a DPI import the
+                // parser reads whole names none here.
+                if import.items().any(|imported| imported.package().is_some()) {
+                    (
+                        item.syntax().text_range(),
+                        format!("an import declaration in interface class `{class}`; {ONLY}"),
+                    )
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        self.error(file, range, message);
     }
 
     fn declare_generate(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {

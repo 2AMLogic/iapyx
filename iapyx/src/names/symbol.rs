@@ -124,6 +124,11 @@ pub struct Element {
     /// What the `extends` clause gives the type parameters of the base
     /// class (§8.25.1, §8.26): the specialization its members are read in.
     pub(super) base_arguments: ClassBindings,
+    /// The interface classes an interface class extends after the first
+    /// (§8.26), each with what the clause gives its type parameters.
+    pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
+    /// Whether the class is an `interface class` (§8.26).
+    pub interface_class: bool,
 }
 
 /// What a scope belongs to.
