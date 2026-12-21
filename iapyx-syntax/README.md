@@ -218,7 +218,9 @@ is made for it beyond these numbers.
   against Icarus Verilog, the SystemVerilog set of the covered directories
   against both references, the probes of the checker (§17), of a suffix
   after a call and of a member after parentheses or a cast against both,
-  and the round trip of every file of the suite
+  the probes of a statement that opens with `(`, a method called on the
+  parentheses and an assignment to them or to a member of them, against
+  both, and the round trip of every file of the suite
   in each language. The tests skip when a simulator is missing or the
   suite has not been fetched. The `pinned-oracles` CI job sets
   `IAPYX_REQUIRE_ORACLES` to fail in either case and to check the selected
