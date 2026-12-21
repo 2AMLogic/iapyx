@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #646**: fix(elab): require equals in every for initialization assignment
+- **PR #648**: feat(typing): read assignment pattern type keys with dimensions
+- **PR #634**: feat(names): read a member of an element's body per instantiation
+- **PR #644**: refactor(typing): remove the evaluator's dead elaboration hooks
+- **PR #643**: fix: resolve upward member reads in the declaring instance
+- **Issue #635** (closed): A single increment or operator assignment in a `for` initialization is accepted, where both references refuse it
+- **Issue #639** (closed): Remove the typing evaluator's dead elaboration adapter hooks (ConstantOperands, StandaloneOperands)
+- **Issue #640** (closed): names: read a member of an upward-found value of an enclosing type-parameter module in each instance
 - **PR #641**: fix(names): read a plain dotted name in each module instance
 - **PR #630**: feat(typing): read call statements and pattern arguments of constant functions
 - **PR #638**: feat(elab): support function calls in procedural for-loop steps
