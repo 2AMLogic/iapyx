@@ -1261,6 +1261,51 @@ fn two_parents(p1: &str, p2: &str) -> String {
     )
 }
 
+fn check_upward_field(design: &Design, path: &str, good: &str, bad: &str) {
+    let sites = &reference(design, path).sites;
+    assert_eq!(sites.len(), 2);
+    for (reader, target) in [(good, Some(field(design, "a"))), (bad, None)] {
+        let expected = Site {
+            instance: instance_at(design, reader),
+            target,
+            descended: None,
+        };
+        assert!(sites.contains(&expected), "{reader}: {sites:?}");
+    }
+}
+
+#[test]
+fn an_upward_value_uses_the_type_of_each_enclosing_instance() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); T x; leaf l(); endmodule\n",
+        "module leaf; int y = x.a; endmodule\n",
+        "module top; mid bad(); mid #(s_t) good(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is a variable and has no member `a` (x.a in the instance `top.bad.l`)"],
+    );
+    check_upward_field(&design, "x.a", "top.good.l", "top.bad.l");
+}
+
+#[test]
+fn an_upward_value_uses_the_type_forwarded_to_the_declaring_instance() {
+    let design = resolve(concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); leaf #(T) l(); endmodule\n",
+        "module leaf #(type T = int); T v; relay r(); endmodule\n",
+        "module relay; reader u(); endmodule\n",
+        "module reader; int y = v.a; endmodule\n",
+        "module top; mid #(s_t) good(); mid bad(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`v` is a variable and has no member `a` (v.a in the instance `top.bad.l.r.u`)"],
+    );
+    check_upward_field(&design, "v.a", "top.good.l.r.u", "top.bad.l.r.u");
+}
+
 #[test]
 fn an_upward_name_is_searched_through_every_instance_of_its_element() {
     let design = resolve("module leaf; wire q; endmodule module p1; leaf l(); child c(); endmodule module p2; leaf l(); child c(); endmodule module top; p1 a(); p2 b(); endmodule module child; wire z; assign z = l.q; endmodule");

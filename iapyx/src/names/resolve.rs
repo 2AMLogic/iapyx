@@ -622,10 +622,33 @@ struct ReadIn<'a> {
 /// the group that said it first, in which it is read again.
 struct Failure {
     reported: Vec<super::Diagnostic>,
-    cursor: Cursor,
+    start: PathStart,
     covered: Vec<usize>,
     sites: Vec<InstanceId>,
 }
+
+/// A symbol found above the reader can take its type from the instance
+/// that declares it (§6.20.3, §23.8). Keep that instance with the first
+/// name so readers can share a lookup only when they found the same value.
+type PathStart = (Cursor, Option<InstanceId>);
+
+/// The reader and the instance supplying its first name’s type, if found upward.
+#[derive(Clone, Copy, Debug)]
+struct LookupSite {
+    reader: InstanceId,
+    upward_owner: Option<InstanceId>,
+}
+
+impl From<InstanceId> for LookupSite {
+    fn from(reader: InstanceId) -> Self {
+        Self {
+            reader,
+            upward_owner: None,
+        }
+    }
+}
+
+type SiteStarts = Vec<(LookupSite, Option<Cursor>)>;
 
 /// Where the first name of a hierarchical name got to.
 #[derive(Clone, Debug)]
@@ -636,10 +659,10 @@ enum Head {
     /// Read in each instance of the element the name is written in, by an
     /// upward search (§23.8) or through a generic interface port (§25.3.3):
     /// what each instance found, in the order of the instance tree.
-    Each(Vec<(InstanceId, Option<Cursor>)>),
+    Each(SiteStarts),
     /// A lexical path read in several instances. Its target can vary with
     /// a port binding or with the value of an index.
-    Downward(Vec<(InstanceId, Option<Cursor>)>),
+    Downward(SiteStarts),
 }
 
 /// One port binding on the recursion stack. A cycle marks a single actual
@@ -9931,11 +9954,12 @@ impl Builder {
                                     let cursor = self
                                         .cursor_of(symbol, Some(reading))
                                         .unwrap_or(Cursor::Symbol(symbol));
-                                    (reading, Some(cursor))
+                                    (reading.into(), Some(cursor))
                                 })
                                 .collect();
                             resolved = self
-                                .follow_each(found, &text, true, |this, cursor, text, sites| {
+                                .follow_each(found, &text, true, |this, start, text, sites| {
+                                    let (cursor, _) = start;
                                     let read_in = ReadIn {
                                         scope,
                                         sites,
@@ -10065,7 +10089,7 @@ impl Builder {
                 head = Head::Downward(
                     sites
                         .iter()
-                        .map(|&site| (site, Some(cursor.clone())))
+                        .map(|&site| (site.into(), Some(cursor.clone())))
                         .collect(),
                 );
             }
@@ -10082,7 +10106,7 @@ impl Builder {
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => read(self, cursor, &text, &sites),
+            Head::Lexical(Some(cursor)) => read(self, (cursor, None), &text, &sites),
             Head::Each(found) => self.follow_each(found, &text, indexed, read),
             Head::Downward(found) => self
                 .follow_each(found, &text, indexed, read)
@@ -10123,7 +10147,7 @@ impl Builder {
     /// there, in each instance that reads the name.
     fn follow(
         &mut self,
-        head: Cursor,
+        (head, upward_owner): PathStart,
         parsed: &Path,
         file: FileId,
         text: &str,
@@ -10133,8 +10157,8 @@ impl Builder {
         let mut cursor = Some(head);
         let mut array_receiver = None;
         // What the type parameters of the type of the value a member is
-        // read through denote (§8.25); nothing for the first name, whose
-        // declared type is read as written.
+        // read through denote (§8.25). A module value takes its initial
+        // bindings from the instance that supplied its declaration.
         let mut bindings = Vec::new();
         let mut scope_arguments = Vec::new();
         // Preserve the declarations along a handle path. A generic method's
@@ -10146,7 +10170,7 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut iterations: Vec<Iteration> = Vec::new();
-        let specialized = usage.retains_receiver()
+        let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
         for index in 1..parsed.segments.len() {
@@ -10244,7 +10268,7 @@ impl Builder {
                             descended: last_instance,
                             target: Some(Target::Symbol(symbol)),
                         }),
-                        callee_instance: last_instance,
+                        callee_instance: last_instance.or(upward_owner),
                         bindings: bindings.clone(),
                         ..ResultReceiver::default()
                     };
@@ -10484,7 +10508,7 @@ impl Builder {
                 value: Some(value),
                 bindings,
                 qualifier,
-                callee_instance: instance,
+                callee_instance: instance.or(upward_owner),
                 ..ResultReceiver::default()
             }]
         } else {
@@ -10654,22 +10678,23 @@ impl Builder {
     }
 
     /// Reads the path from what each instance found. Readers with the same
-    /// cursor can share a result when they supply no indices. A diagnostic
-    /// shared by only some of the readers names those instances.
+    /// cursor and declaring instance can share a result when they supply no
+    /// indices. A diagnostic shared by only some readers names those instances.
     fn follow_each(
         &mut self,
-        found: Vec<(InstanceId, Option<Cursor>)>,
+        found: SiteStarts,
         text: &str,
         indexed: bool,
-        resolve: impl Fn(&mut Self, Cursor, &str, &[InstanceId]) -> Resolved,
+        resolve: impl Fn(&mut Self, PathStart, &str, &[InstanceId]) -> Resolved,
     ) -> Resolved {
         let total = found.len();
-        let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
+        let mut groups = Vec::new();
         let mut by_cursor = HashMap::new();
         for (index, (site, cursor)) in found.iter().enumerate() {
-            let own = indexed.then_some(*site);
-            let group = by_cursor.entry((cursor.clone(), own)).or_insert_with(|| {
-                groups.push((cursor.clone(), Vec::new()));
+            let own = indexed.then_some(site.reader);
+            let start = cursor.clone().map(|cursor| (cursor, site.upward_owner));
+            let group = by_cursor.entry((start.clone(), own)).or_insert_with(|| {
+                groups.push((start, Vec::new()));
                 groups.len() - 1
             });
             groups[*group].1.push(index);
@@ -10685,12 +10710,13 @@ impl Builder {
         // instance; keep those of the first reading for a type reference.
         let mut scope_arguments = Vec::new();
         let mut failures: Vec<Failure> = Vec::new();
-        for (cursor, indices) in groups {
-            let Some(cursor) = cursor else {
+        for (start, indices) in groups {
+            let Some(start) = start else {
                 continue;
             };
             // The instances this group reads the name in.
-            let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
+            let sites: Vec<InstanceId> =
+                indices.iter().map(|&index| found[index].0.reader).collect();
             let before = self.diagnostics.len();
             let Resolved {
                 target,
@@ -10700,7 +10726,7 @@ impl Builder {
                 array: found_array,
                 scope_arguments: found_arguments,
                 ..
-            } = resolve(self, cursor.clone(), text, &sites);
+            } = resolve(self, start.clone(), text, &sites);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some((target, instance));
@@ -10726,7 +10752,7 @@ impl Builder {
                 Some(failure) => failure.covered.extend(indices),
                 None => failures.push(Failure {
                     reported,
-                    cursor,
+                    start,
                     covered: indices,
                     sites,
                 }),
@@ -10734,7 +10760,7 @@ impl Builder {
         }
         for Failure {
             reported,
-            cursor,
+            start,
             mut covered,
             sites,
         } in failures
@@ -10744,9 +10770,10 @@ impl Builder {
                 continue;
             }
             covered.sort_unstable();
-            let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
+            let instances: Vec<InstanceId> =
+                covered.iter().map(|&index| found[index].0.reader).collect();
             let named = format!("{text} {}", self.among(&instances));
-            resolve(self, cursor, &named, &sites);
+            resolve(self, start, &named, &sites);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites: Vec<Site> = found
@@ -10755,7 +10782,7 @@ impl Builder {
             .map(|((instance, _), read)| {
                 let (target, descended) = read.unwrap_or((None, None));
                 Site {
-                    instance,
+                    instance: instance.reader,
                     target,
                     descended,
                 }
@@ -11249,13 +11276,14 @@ impl Builder {
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
                 for &reader in self.reference_sites(scope, &site) {
-                    let cursor = self
-                        .cursor_of(symbol, Some(reader))
-                        .or_else(|| self.search_upward(reader, &first.text, used));
+                    let (start, cursor) = match self.cursor_of(symbol, Some(reader)) {
+                        Some(cursor) => (reader.into(), Some(cursor)),
+                        None => self.search_upward(reader, &first.text, used),
+                    };
                     if cursor.is_none() {
                         missing.push(reader);
                     }
-                    found.push((reader, cursor));
+                    found.push((start, cursor));
                 }
                 if !missing.is_empty() {
                     self.error(
@@ -11319,7 +11347,12 @@ impl Builder {
     ) -> Head {
         let sites = self.sites(scope);
         if site.is_none() && sites.len() > 1 {
-            return Head::Downward(sites.iter().map(|&id| (id, cursor(Some(id)))).collect());
+            return Head::Downward(
+                sites
+                    .iter()
+                    .map(|&id| (id.into(), cursor(Some(id))))
+                    .collect(),
+            );
         }
         Head::Lexical(cursor(site.or_else(|| self.site(scope))))
     }
@@ -11370,7 +11403,7 @@ impl Builder {
         first: &Segment,
         port: SymbolId,
         site: Option<InstanceId>,
-    ) -> Vec<(InstanceId, Option<Cursor>)> {
+    ) -> SiteStarts {
         if self.sites_of.is_empty() {
             return Vec::new();
         }
@@ -11393,7 +11426,7 @@ impl Builder {
                 }
                 _ => None,
             };
-            found.push((site, cursor));
+            found.push((site.into(), cursor));
         }
         self.unconnected(file, &first.node, text, port, &open, found.len());
         found
@@ -12337,22 +12370,17 @@ impl Builder {
         first: &Segment,
         miss: &Miss,
         site: Option<InstanceId>,
-    ) -> Vec<(InstanceId, Option<Cursor>)> {
+    ) -> SiteStarts {
         let name = first.text.as_str();
         let sites = self.reference_sites(scope, &site);
-        let found: Vec<(InstanceId, Option<Cursor>)> = sites
+        let found: SiteStarts = sites
             .iter()
-            .map(|&site| {
-                (
-                    site,
-                    self.search_upward(site, name, self.used(file, &first.node)),
-                )
-            })
+            .map(|&site| self.search_upward(site, name, self.used(file, &first.node)))
             .collect();
         let missing: Vec<InstanceId> = found
             .iter()
             .filter(|(_, found)| found.is_none())
-            .map(|(site, _)| *site)
+            .map(|(site, _)| site.reader)
             .collect();
         let reason = if self.in_bind == InBind::Instance {
             BIND_TARGET
@@ -12384,7 +12412,12 @@ impl Builder {
     /// itself the search is over the scopes the name is written in, so a
     /// declaration that follows the use at `used` is not visible there
     /// either (§6.5, §23.7).
-    fn search_upward(&self, site: InstanceId, name: &str, used: Option<Use>) -> Option<Cursor> {
+    fn search_upward(
+        &self,
+        site: InstanceId,
+        name: &str,
+        used: Option<Use>,
+    ) -> (LookupSite, Option<Cursor>) {
         let mut current = site;
         while current != ROOT {
             let instance = &self.instances[current];
@@ -12393,7 +12426,7 @@ impl Builder {
                     .element
                     .is_some_and(|id| self.elements[id].name == name)
             {
-                return Some(Cursor::Instance(current));
+                return (site.into(), Some(Cursor::Instance(current)));
             }
             let mut lexical = Some(instance.scope);
             while let Some(id) = lexical {
@@ -12401,7 +12434,19 @@ impl Builder {
                     current != site || declared_before(&self.tables(), id, *symbol, used)
                 }) {
                     if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
-                        return Some(cursor);
+                        let upward_owner = instance.parent.filter(|&owner| {
+                            matches!(cursor, Cursor::Symbol(_))
+                                && self.instances[owner].element.is_some_and(|el| {
+                                    self.modules_with_type_parameters.contains(&el)
+                                })
+                        });
+                        return (
+                            LookupSite {
+                                reader: site,
+                                upward_owner,
+                            },
+                            Some(cursor),
+                        );
                     }
                 }
                 if self.scopes[id].element.is_some() {
@@ -12411,7 +12456,10 @@ impl Builder {
             }
             current = instance.parent.unwrap_or(ROOT);
         }
-        self.children_of_root(name).map(Cursor::Instance)
+        (
+            site.into(),
+            self.children_of_root(name).map(Cursor::Instance),
+        )
     }
 
     /// The instance directly under `$root` named `name`.

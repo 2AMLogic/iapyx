@@ -59,6 +59,9 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A hierarchical read such as `x.a` now uses the type of `x` in the
+  enclosing module instance where lookup finds it. If only some instances
+  lack the field, the diagnostic names the readers in those instances.
 - A statement that opens with `(`, such as `(v).a = 1;`, `(c).m();` or
   `(a) = 1;`, is reported once, at its `(`, by a diagnostic that names the
   form. One error node covers the whole statement, including semicolons in
