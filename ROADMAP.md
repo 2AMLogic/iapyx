@@ -36,6 +36,9 @@ Done and on `main`:
   SystemVerilog grammar ([`docs/grammar-coverage.md`](docs/grammar-coverage.md)).
 - **Elaborated design representation** (#181,
   [`docs/elaborated-design.md`](docs/elaborated-design.md)).
+- **Constant evaluation during elaboration** now uses the typing evaluator in
+  the scope of each instance. #526 removed the elaborator's evaluator. All
+  15 sub-issues of #481 are closed ([`docs/constant-evaluators.md`](docs/constant-evaluators.md)).
 - **Kernel groundwork** (epic #17, phase 1, two of three): the four-state value
   library `iapyx-value` (#19) and the scheduling specification (#20,
   [`docs/specs/scheduling.md`](docs/specs/scheduling.md)).
@@ -84,9 +87,6 @@ Not done:
   dumping. Done when corpus designs with Verilog testbenches match the
   references under the comparator and start-up on the largest corpus design is
   measured in seconds. These items have no issues yet.
-- **Retire the elaborator's second constant-expression evaluator** in favour
-  of the typing evaluator, one construct family at a time, starting with a
-  measurement issue (operator ruling of 2026-12-19 on #481).
 
 ## Later
 
