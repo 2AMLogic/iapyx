@@ -59,11 +59,16 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
         source: "specparam PATHPULSE$ = (1, 2);",
+    },
+    Probe {
+        section: "§5.6.3, §20.6.2, §20.9",
+        construct: "dynamically sized operand of a bit-vector query",
+        source: "function automatic int f(); int q[$] = '{1, 2}; return $countones(q); endfunction localparam N = f();",
     },
     Probe {
         section: "§7.3",

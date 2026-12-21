@@ -27,14 +27,14 @@ fn int(number: i128) -> Evaluated {
 /// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
 /// the array query functions, `$countones` and `$countbits` (IEEE
 /// 1800-2017 §20.6, §20.7, §20.8, §20.9; IEEE 1364-2005 §17.11), one
-/// `logic` bit for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
+/// `bit` for `$onehot`, `$onehot0` and `$isunknown` (§20.9), an
 /// `integer` for `$rtoi` and a `time` for `$realtobits` (IEEE 1364-2005
 /// §17.4; IEEE 1800-2017 §20.4). `name` is the function's without its `$`.
 /// `None` for a function the typing layer types another way or not at all.
 pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
     Some(match name {
         "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
-        "onehot" | "onehot0" | "isunknown" => DataType::logic(),
+        "onehot" | "onehot0" | "isunknown" => DataType::bit(),
         "size"
         | "left"
         | "right"
@@ -398,6 +398,27 @@ fn is_fixed_bit_stream(ty: &DataType) -> bool {
             .all(|member| is_fixed_bit_stream(&member.ty)),
         _ => ty.is_integral(),
     }
+}
+
+/// Whether a type is a bit-stream type of no fixed size: an unpacked array
+/// with a dynamic or queue dimension whose elements are bit-stream types
+/// (IEEE 1800-2017 §6.24.3). The string type is read as it was.
+fn is_dynamic_bit_stream(ty: &DataType) -> bool {
+    let DataType::Array(array) = ty else {
+        return false;
+    };
+    let dimensions = array.dims.iter().all(|dim| {
+        matches!(
+            dim,
+            ArrayDimension::Fixed(_) | ArrayDimension::Dynamic | ArrayDimension::Queue { .. }
+        )
+    });
+    dimensions
+        && array
+            .dims
+            .iter()
+            .any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
+        && (is_fixed_bit_stream(&array.element) || is_dynamic_bit_stream(&array.element))
 }
 
 /// `$clog2` of an integral value, read as unsigned over its whole width
@@ -1552,6 +1573,11 @@ impl Evaluator<'_> {
             );
         }
         let at = operand.syntax().text_range();
+        if is_dynamic_bit_stream(&evaluated.ty) {
+            // A legal operand (§6.24.3) this crate does not read yet.
+            self.unsupported(at, format!("`${name}` of a dynamically sized array"));
+            return None;
+        }
         if !is_fixed_bit_stream(&evaluated.ty) {
             if evaluated.ty == DataType::String {
                 self.error(at, string_operand(name));

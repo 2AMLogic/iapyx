@@ -2788,6 +2788,7 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{$clog2(B), B}[40+:8]", "8'b00000000"),
         ("{$countones(A), B}[40+:8]", "8'b00000000"),
         ("{mask(), B}[9+:8]", "8'b00101101"),
+        ("{$onehot(A), B}[8+:2]", "2'b00"),
     ] {
         let ty = typed_sv(&scope, expression);
         assert!(ty.is_two_state(), "{expression}: {ty}");
@@ -2803,7 +2804,6 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{signed'(8'h5A), B}[9+:8]", "8'bx0101101"),
         ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "8'bx0101101"),
         ("{signed'(A + C), B}[9+:8]", "8'bx1011010"),
-        ("{$onehot(A), B}[8+:2]", "2'bx0"),
         ("{wide(), B}[9+:8]", "8'bx0101101"),
     ] {
         let ty = typed_sv(&scope, expression);
@@ -11974,10 +11974,7 @@ fn a_deferred_array_query_dimension_is_not_dimension_one() {
 fn bit_query_functions() {
     let scope = scope_of_sv("");
     assert_eq!(typed_sv(&scope, "$countones(4'hF)"), DataType::int());
-    assert_eq!(
-        typed_sv(&scope, "$onehot(4'h1)"),
-        DataType::vector(1, Sign::Unsigned)
-    );
+    assert_eq!(typed_sv(&scope, "$onehot(4'h1)"), DataType::bit());
     for (expression, expected) in [
         ("$countones(4'b1011)", 3),
         ("$countones(16'h0000)", 0),
@@ -12415,9 +12412,9 @@ fn bit_vector_queries_read_a_fixed_size_unpacked_value() {
     for (expression, ty) in [
         ("$countones(A)", DataType::int()),
         ("$countbits(A, '1)", DataType::int()),
-        ("$onehot(A)", DataType::vector(1, Sign::Unsigned)),
-        ("$onehot0(A)", DataType::vector(1, Sign::Unsigned)),
-        ("$isunknown(A)", DataType::vector(1, Sign::Unsigned)),
+        ("$onehot(A)", DataType::bit()),
+        ("$onehot0(A)", DataType::bit()),
+        ("$isunknown(A)", DataType::bit()),
     ] {
         assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
     }
@@ -12584,8 +12581,6 @@ fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
         ("int A[2][2];", true),
         ("union packed { int i; int j; } A[2];", true),
         ("union { int i; int j; } A;", false),
-        ("int A[];", false),
-        ("int A[$];", false),
         ("int A[int];", false),
         ("struct { int i[]; } A;", false),
     ] {
@@ -12593,17 +12588,9 @@ fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
         for (expression, name, read) in [
             ("$countbits(A, '1)", "countbits", DataType::int()),
             ("$countones(A)", "countones", DataType::int()),
-            ("$onehot(A)", "onehot", DataType::vector(1, Sign::Unsigned)),
-            (
-                "$onehot0(A)",
-                "onehot0",
-                DataType::vector(1, Sign::Unsigned),
-            ),
-            (
-                "$isunknown(A)",
-                "isunknown",
-                DataType::vector(1, Sign::Unsigned),
-            ),
+            ("$onehot(A)", "onehot", DataType::bit()),
+            ("$onehot0(A)", "onehot0", DataType::bit()),
+            ("$isunknown(A)", "isunknown", DataType::bit()),
         ] {
             let mut diagnostics = Diagnostics::new();
             let typed = typed_sv_diags(&scope, expression, &mut diagnostics);
@@ -12680,6 +12667,59 @@ fn bit_query_typing_reports_a_real_operand_at_the_operand() {
         let text = &node.text()
             [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
         assert_eq!(text, operand, "{expression}");
+    }
+}
+
+/// `$onehot`, `$onehot0` and `$isunknown` return a `bit` (IEEE 1800-2017
+/// §20.9) of a packed and of an unpacked operand alike.
+#[test]
+fn bit_predicates_return_a_two_state_bit_of_each_operand() {
+    let scope = scope_of_sv("localparam int A[2] = '{1, 2}; localparam logic [3:0] V = 4'b1x01;");
+    for operand in ["A", "V", "4'b0001"] {
+        for name in ["onehot", "onehot0", "isunknown"] {
+            let call = format!("${name}({operand})");
+            assert_eq!(typed_sv(&scope, &call), DataType::bit(), "{call}");
+            assert_eq!(
+                eval_sv(&scope, &format!("type({call}) == type(bit)")),
+                bit_value(true),
+                "{call}"
+            );
+            assert_eq!(
+                eval_sv(&scope, &format!("type({call}) == type(logic)")),
+                bit_value(false),
+                "{call}"
+            );
+        }
+    }
+}
+
+/// A dynamic array or a queue is a bit-stream type of no fixed size (IEEE
+/// 1800-2017 §6.24.3), a legal operand the queries do not read yet: each is
+/// unsupported at the operand and no error.
+#[test]
+fn bit_queries_report_a_dynamically_sized_operand_as_unsupported() {
+    for declaration in ["int A[$];", "int A[];", "bit [3:0] A[$];", "int A[$][2];"] {
+        let scope = scope_of_sv(declaration);
+        for call in [
+            "$countbits(A, '1)",
+            "$countones(A)",
+            "$onehot(A)",
+            "$onehot0(A)",
+            "$isunknown(A)",
+        ] {
+            let mut diagnostics = Diagnostics::new();
+            typed_sv_diags(&scope, call, &mut diagnostics);
+            assert!(
+                diagnostics.errors().is_empty(),
+                "{declaration} {call}: {:?}",
+                diagnostics.all()
+            );
+            assert_eq!(
+                diagnostics.unsupported_constructs().len(),
+                1,
+                "{declaration} {call}"
+            );
+        }
     }
 }
 
