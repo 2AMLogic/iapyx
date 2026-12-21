@@ -3982,21 +3982,28 @@ impl<'s> Parser<'s> {
         self.flush_trivia();
         let inner = self.events.len();
         self.expr();
-        // A sequence with match items begins with an expression too, but the
-        // comma keeps it from being the sole value inside the parentheses.
-        let value_receiver = self.at(RPAREN)
-            && matches!(
-                self.events.get(inner),
-                Some(Event::Start(EXPR | CONDITIONAL_EXPR))
-            );
+        let mut value_receiver = matches!(
+            self.events.get(inner),
+            Some(Event::Start(EXPR | CONDITIONAL_EXPR | BINARY_EXPR))
+        );
         if self.assertion_context.is_some() && self.at(COMMA) {
+            // The match items mean the parentheses hold a sequence.
             self.sequence_match_items();
+            value_receiver = false;
         } else if self.at(COLON) {
+            // A min:typ:max primary (A.8.4) can be a receiver when all
+            // three arms are expressions, rather than assertion sequences.
             self.open_before(inner, MIN_TYP_MAX);
-            self.bump();
-            self.expr();
-            self.expect(COLON);
-            self.expr();
+            for _ in 0..2 {
+                self.expect(COLON);
+                self.flush_trivia();
+                let arm = self.events.len();
+                self.expr();
+                value_receiver &= matches!(
+                    self.events.get(arm),
+                    Some(Event::Start(EXPR | CONDITIONAL_EXPR | BINARY_EXPR))
+                );
+            }
             self.complete(inner);
         } else if self.is_sv() && (self.at(EQ) || is_compound_assignment(self.kind())) {
             // `(lvalue = expression)`: an assignment within an
@@ -4006,10 +4013,11 @@ impl<'s> Parser<'s> {
             self.bump();
             self.expr();
             self.complete(inner);
+            value_receiver = false;
         }
-        self.expect(RPAREN);
+        let closed = self.expect(RPAREN);
         self.complete(mark);
-        if self.is_sv() && value_receiver && self.at(DOT) {
+        if self.is_sv() && value_receiver && closed && self.at(DOT) {
             self.call_suffixes(mark);
             return true;
         }

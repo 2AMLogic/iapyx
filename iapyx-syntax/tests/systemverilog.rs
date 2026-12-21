@@ -1714,7 +1714,7 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         ("(a) (b);", "expected a statement, found `(`"),
         ("(a;", "expected a statement, found `(`"),
         ("(v)[3:0] = 1;", "expected a statement, found `(`"),
-        ("(a : a : a).m();", "expected a statement, found `(`"),
+        ("(a : a : a).m = 1;", member),
         ("((a) = 1).m();", "expected a statement, found `(`"),
         ("(v ? v : v).a = 1;", member),
     ];
@@ -1761,6 +1761,12 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
     );
     assert_eq!(node(&parsed, ERROR).text(), "(a) = 1;");
     assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "a = 2;");
+    let source = "module m; initial (v).a = 1; endmodule";
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:1:19: error: expected a statement, found `(`\n"
+    );
     // A label, an attribute instance and a statement header come before it,
     // and without its `;` the statement ends at the closer that follows.
     for (body, after) in [
@@ -1883,10 +1889,12 @@ fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
         "class C; int x; function void m(); endfunction endclass\n",
         "function C make(); make = new; endfunction\n",
         "module top;\n",
-        "  C c, d; bit p;\n",
+        "  C a, b, c, d; bit p;\n",
         "  initial begin\n",
         "    (c).m();\n",
         "    (p ? c : d).m();\n",
+        "    (a:b:c).m();\n",
+        "    (p ? a : b : c : d).m();\n",
         "    ((c)).m();\n",
         "    (make()).m();\n",
         "    (c).m;\n",
@@ -1900,6 +1908,14 @@ fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
     let forms = [
         ("(c).m();", "(c)", "m", true, false),
         ("(p ? c : d).m();", "(p ? c : d)", "m", true, false),
+        ("(a:b:c).m();", "(a:b:c)", "m", true, false),
+        (
+            "(p ? a : b : c : d).m();",
+            "(p ? a : b : c : d)",
+            "m",
+            true,
+            false,
+        ),
         ("((c)).m();", "((c))", "m", true, false),
         ("(make()).m();", "(make())", "m", true, false),
         ("(c).m;", "(c)", "m", false, false),
@@ -1932,6 +1948,10 @@ fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
         let value = member.receiver().unwrap();
         assert_eq!(value.text(), receiver, "{text}");
         assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        if receiver == "(a:b:c)" {
+            let mintypmax = value.node().unwrap().child_node(MIN_TYP_MAX).unwrap();
+            assert_eq!(mintypmax.text(), "a:b:c");
+        }
         assert_eq!(member.name(), Some(name), "{text}");
         assert_eq!(member.args().is_some(), args, "{text}");
         assert_eq!(
@@ -8451,7 +8471,7 @@ fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
         "  s_t v;\n",
         "  int y;\n",
         "  s_t arr[4];\n",
-        "  C c;\n",
+        "  C a, b, c;\n",
         "  int out;\n",
         "  wire [31:0] w = (v).b;\n",
         "  wire [31:0] z = s_t'(y).b;\n",
@@ -8460,6 +8480,7 @@ fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
         "    out = ((v)).b;\n",
         "    out = (arr[0]).a;\n",
         "    out = (c).f(1).x;\n",
+        "    out = (a:b:c).f(1).x;\n",
         "    out = (make()).x;\n",
         "    out = s_t'(y).a;\n",
         "    out = (s_t'(y)).a;\n",
@@ -8521,6 +8542,18 @@ fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
     assert_eq!(method.name(), Some("f"));
     assert_eq!(method.args().unwrap().exprs().count(), 1);
     assert_eq!(method.receiver().unwrap().text(), "(c)");
+    let method = member("(a:b:c).f(1)");
+    let receiver = method.receiver().unwrap();
+    assert_eq!(receiver.text(), "(a:b:c)");
+    assert_eq!(
+        receiver
+            .node()
+            .unwrap()
+            .child_node(MIN_TYP_MAX)
+            .unwrap()
+            .text(),
+        "a:b:c"
+    );
 
     // A cast is the receiver of a member of a value of the type it names,
     // written before its apostrophe; the parentheses of its operand are its
@@ -8648,7 +8681,13 @@ fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
     assert_eq!(item.receiver().unwrap().text(), "(h)");
     assert_eq!(item.name(), Some("t"));
     assert_eq!(found(&parsed, "(s).a", MEMBER_EXPR).text(), "(s).a");
-    for sequence in ["a ##1 b", "a ? b : a, f()"] {
+    for sequence in [
+        "a ##1 b",
+        "a ? b : a, f()",
+        "a ##1 b : a : b",
+        "a : a ##1 b : b",
+        "a : b : a ##1 b",
+    ] {
         let source = format!(
             "module m(input clk, a, b);\n  assert property (@(posedge clk) ({sequence}).matched |-> b);\nendmodule\n"
         );

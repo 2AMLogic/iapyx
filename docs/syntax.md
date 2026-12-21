@@ -453,12 +453,14 @@ the file still parses.
   `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an `inc_or_dec_expression`
   (§11.4.1) that A.6.2 admits as a `blocking_assignment` over a
   `variable_lvalue`, nor `(v).a = 1;` and `(make()).x = 1;`. This parser
-  reports `a parenthesized expression is not a left-hand side` for the
-  first and `a member of a parenthesized expression is not a left-hand
-  side` for the others, in Verilog-2005 as in IEEE 1800. The references
-  agree on the first: Verilator 5.054 refuses each of its forms at its
-  operator ("syntax error, unexpected `=`") and so does Icarus Verilog
-  13.0 (`-g2012`). They part on the others: Verilator 5.054 reads
+  reports `a parenthesized expression is not a left-hand side` for a
+  bare parenthesized target in either dialect. For a member of that target,
+  IEEE 1800 reports `a member of a parenthesized expression is not a
+  left-hand side`; Verilog-2005 reports an unexpected opening parenthesis.
+  The references agree on a bare parenthesized target: Verilator 5.054
+  refuses each form at its operator ("syntax error, unexpected `=`") and
+  so does Icarus Verilog 13.0 (`-g2012`). For a member of that target,
+  the references part: Verilator 5.054 reads
   `(v).a = 1;` and `(make()).x = 1;`, the latter up to the member the
   struct does not have ("Member 'x' not found in structure"), and
   `(make()).a = 1;` with a member it has without a diagnostic, while
@@ -492,6 +494,10 @@ the file still parses.
   in parentheses also supplies a `primary`, so this parser reads
   `(p ? c : d).m();`. Verilator 5.054 rejects the conditional when
   resolving the member, and Icarus Verilog 13.0 reports a syntax error.
+  A parenthesized `mintypmax_expression` is also a `primary` (A.8.4),
+  so `(a:b:c).m();` is read with a `MIN_TYP_MAX` inside the receiver.
+  Verilator 5.054 reads it and warns that it selects the typical arm;
+  Icarus Verilog 13.0 reports a syntax error.
   Read as Verilog-2005, which has no member access, `(c).m();` is reported as
   `expected a statement, found `(``.
 - Two transcriptions of Annex A were read for this, the grammar of slang at

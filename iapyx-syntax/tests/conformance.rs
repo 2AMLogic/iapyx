@@ -1594,6 +1594,13 @@ const PAREN_STATEMENT_PROBES: &[(&str, &str)] = &[
          endmodule\n",
     ),
     (
+        "a method called on a parenthesized min:typ:max expression",
+        "class C; function void m(); endfunction endclass\n\
+         module top; C a, b, c;\n\
+         initial (a:b:c).m();\n\
+         endmodule\n",
+    ),
+    (
         "a member of a parenthesized variable as a statement, which syntax \
          reads as a call and the reference refuses after parsing",
         "typedef struct packed {int a; int b;} s_t;\n\
