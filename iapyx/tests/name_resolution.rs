@@ -22629,3 +22629,296 @@ fn a_new_in_the_body_of_an_element_with_a_type_parameter_constructs_the_class_of
         &["`new` is `local` in the class `Hidden`"],
     );
 }
+
+#[test]
+fn a_member_read_through_a_member_a_type_parameter_gives_is_read_in_each_specialization() {
+    // A member of a value whose type a type parameter of the generic class
+    // gives is read in each specialization the design uses (§8.25), and so
+    // is a member read through one of its members: `item.inner.y` reads `y`
+    // after `inner`, in the type `inner` has in each specialization. Before,
+    // the names after `inner` were read once, in the type the default gives:
+    // a member the default's type declares hid one the used type lacks, and
+    // one the default's type lacks was reported where the used type
+    // declares it. The path stays one reference, to what its last name
+    // denotes in the first specialization that resolves.
+    let classes = |read: &str| {
+        format!(
+            "class I1; int x; int z; endclass\nclass I2; int x; int y; endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void f(); $display({read}); endfunction\nendclass\n"
+        )
+    };
+    let top = |uses: &str| format!("module top; {uses} initial g.f(); endmodule\n");
+    let design = resolve(&format!("{}{}", classes("item.inner.y"), top("G #(C) g;")));
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.inner.y"),
+        Target::Member(symbol_of(&design, "I2", "y"))
+    );
+    // A member the used type lacks is reported at the member, once for each
+    // distinct report, whether the default's type declares it or not.
+    member_reported(
+        &format!("{}{}", classes("item.inner.z"), top("G #(C) g;")),
+        7,
+        "item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+    member_reported(
+        &format!(
+            "{}{}",
+            classes("item.inner.x, item.inner.z"),
+            top("G g; G #(C) c;")
+        ),
+        7,
+        "item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+    // A member every type lacks is reported once.
+    member_reported(
+        &format!(
+            "{}{}",
+            classes("item.inner.x, item.inner.x.w"),
+            top("G g; G #(C) c;")
+        ),
+        7,
+        "item.inner.x.w",
+        "w",
+        "`x` is a variable and has no member `w` (item.inner.x.w)".to_owned(),
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&format!(
+        "{}module top; initial $display(1); endmodule\n",
+        classes("item.inner.nosuch")
+    )));
+    // Through a typedef of the type parameter, and an element of an array
+    // the type declares.
+    let typedef = concat!(
+        "class X; int a; endclass\n",
+        "typedef X arr_t[2];\n",
+        "class D; int inner; endclass\n",
+        "class C; arr_t inner; endclass\n",
+        "class G #(type T = D);\n",
+        "  typedef T TT;\n",
+        "  TT item;\n",
+        "  function void f(); $display(item.inner[0].a); endfunction\n",
+        "endclass\n",
+        "module top; G #(C) g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(typedef);
+    clean(&design);
+    assert_eq!(
+        target(&design, "item.inner[0].a"),
+        Target::Member(symbol_of(&design, "X", "a"))
+    );
+    member_reported(
+        &typedef.replace("item.inner[0].a", "item.inner[0].nosuch"),
+        8,
+        "item.inner[0].nosuch",
+        "nosuch",
+        "`inner` is a variable and has no member `nosuch` (item.inner[0].nosuch)".to_owned(),
+    );
+    // A class derived from the generic one reads the member in the
+    // specialization its `extends` clause supplies, as it reads a member of
+    // the value itself.
+    let derived = concat!(
+        "class I1; int z; endclass\n",
+        "class I2; int y; endclass\n",
+        "class D; I1 inner; endclass\n",
+        "class C; I2 inner; endclass\n",
+        "class G #(type T = D); T item; endclass\n",
+        "class H extends G #(C);\n",
+        "  function void f(); $display(item.inner.y, item.inner.z); endfunction\n",
+        "endclass\n",
+        "module top; H h; initial h.f(); endmodule\n"
+    );
+    let design = resolve(derived);
+    assert_eq!(
+        target(&design, "item.inner.y"),
+        Target::Member(symbol_of(&design, "I2", "y"))
+    );
+    member_reported(
+        derived,
+        7,
+        "item.inner.y, item.inner.z",
+        "z",
+        "`inner` is a variable and has no member `z` (item.inner.z)".to_owned(),
+    );
+}
+
+#[test]
+fn a_member_read_through_a_handle_written_with_a_type_parameter_is_read_in_each_specialization() {
+    // A handle declared with a specialization written with a type parameter
+    // of the generic class, `Box #(T) b`, has that specialization in each
+    // one of the class (§8.25): a member of a member of the handle,
+    // `b.item.x`, is read after `item` in the type it has there. Before, it
+    // was read once, in the default's type. A module reads it in each
+    // instance, as it reads any member of a value of the instance.
+    let classes = |read: &str| {
+        format!(
+            "class C; int x; endclass\nclass Box #(type U = int); U item; endclass\nclass G #(type T = int);\n  Box #(T) b;\n  function void f(); $display({read}); endfunction\nendclass\n"
+        )
+    };
+    let top = |uses: &str| format!("module top; {uses} initial g.f(); endmodule\n");
+    let design = resolve(&format!("{}{}", classes("b.item.x"), top("G #(C) g;")));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    for uses in ["G g;", "G #(C) c; G g;"] {
+        member_reported(
+            &format!("{}{}", classes("b.item.x"), top(uses)),
+            5,
+            "b.item.x",
+            "x",
+            "`item` is a variable and has no member `x` where `U` is `int` (b.item.x)".to_owned(),
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&format!(
+        "{}module top; initial $display(1); endmodule\n",
+        classes("b.item.x")
+    )));
+    // The default of the type parameter is a class: the default
+    // specialization reads the member there.
+    let default = concat!(
+        "class C; int x; endclass\n",
+        "class Box #(type U = int); U item; endclass\n",
+        "class G #(type T = C);\n",
+        "  Box #(T) b;\n",
+        "  function void f(); $display(b.item.x, b.item.nosuch); endfunction\n",
+        "endclass\n",
+        "module top; G g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(&default.replace(", b.item.nosuch", ""));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.x"),
+        Target::Member(symbol_of(&design, "C", "x"))
+    );
+    member_reported(
+        default,
+        5,
+        "b.item.nosuch",
+        "nosuch",
+        "`item` is a variable and has no member `nosuch` where `U` is `C` (b.item.nosuch)"
+            .to_owned(),
+    );
+    // A longer path: a member of a member of the member.
+    let longer = concat!(
+        "class X; int q; endclass\n",
+        "class I2; int y; endclass\n",
+        "class C; X inner; endclass\n",
+        "class D; I2 inner; endclass\n",
+        "class Box #(type U = int); U item; endclass\n",
+        "class G #(type T = int);\n",
+        "  Box #(T) b;\n",
+        "  function void f(); $display(b.item.inner.q, b.item.inner.nosuch); endfunction\n",
+        "endclass\n",
+        "module top; G #(C) g; initial g.f(); endmodule\n"
+    );
+    let design = resolve(&longer.replace(", b.item.inner.nosuch", ""));
+    clean(&design);
+    assert_eq!(
+        target(&design, "b.item.inner.q"),
+        Target::Member(symbol_of(&design, "X", "q"))
+    );
+    member_reported(
+        longer,
+        8,
+        "b.item.inner.q, b.item.inner.nosuch",
+        "nosuch",
+        "`inner` is a variable and has no member `nosuch` (b.item.inner.nosuch)".to_owned(),
+    );
+}
+
+#[test]
+fn a_call_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization() {
+    // A method called through a member a dotted path holds for the
+    // specializations of a generic class is found in each of them, its named
+    // arguments name its formals there (§13.5.2.1), and a member or a method
+    // after the call is read in the type it returns there (§13.4.1).
+    let classes = |calls: &str| {
+        format!(
+            "class K; function void g(); endfunction endclass\nclass I1; int x; endclass\nclass I2; function K f(int a); endfunction endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void h(); {calls} endfunction\nendclass\nmodule top; G #(C) g; initial g.h(); endmodule\n"
+        )
+    };
+    let program = classes("item.inner.f(1).g();");
+    let design = resolve(&program);
+    clean(&design);
+    // The path names the method called, and the member after the call is a
+    // reference of its own, to the method it names in the type returned.
+    assert_eq!(
+        target(&design, "item.inner.f"),
+        Target::Member(symbol_of(&design, "I2", "f"))
+    );
+    assert_eq!(
+        after_call(&program, &design, "item.inner.f(1).g"),
+        Some(Target::Member(symbol_of(&design, "K", "g")))
+    );
+    error_at(
+        &classes("item.inner.f(1).nosuch();"),
+        8,
+        "nosuch",
+        &["`f()` returns `K`, which has no member `nosuch` (item.inner.f(1).nosuch())"],
+    );
+    error_at(
+        &classes("item.inner.f(.a(1), .b(2));"),
+        8,
+        "b(2)",
+        &["argument `b` is not declared by `f`"],
+    );
+    error_at(
+        &classes("item.inner.f(1).g(.p(1));"),
+        8,
+        "p(1)",
+        &["argument `p` is not declared by `g`"],
+    );
+}
+
+#[test]
+fn a_new_assigned_through_a_held_member_of_a_dotted_path_constructs_the_class_of_each_specialization(
+) {
+    // A `new` assigned through the path constructs, in each specialization,
+    // the class the type of its last name names there, and calls its
+    // constructor under §8.18 as the specialization's class allows (§8.7).
+    let classes = |handle: &str| {
+        format!(
+            "class Public; function new(); endfunction endclass\nclass Hidden; local function new(); endfunction endclass\nclass I1; Public handle; endclass\nclass I2; {handle} handle; endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\nclass G #(type T = D);\n  T item;\n  function void g(); item.inner.handle = new; endfunction\nendclass\nmodule top; G #(C) g; initial g.g(); endmodule\n"
+        )
+    };
+    clean(&resolve(&classes("Public")));
+    error_at(
+        &classes("Hidden"),
+        9,
+        "new;",
+        &[
+            "`new` is `local` in the class `Hidden`, so it is called in that class alone",
+            "(item.inner.handle = new)",
+        ],
+    );
+}
+
+#[test]
+fn a_locator_predicate_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization() {
+    // The iterator of a locator called through a member a dotted path holds
+    // for the specializations of a generic class denotes an element of the
+    // array in each of them: its fields are read in that element type
+    // (§7.12.1).
+    let program = concat!(
+        "class E; int b; endclass\n",
+        "class D; E inner[]; endclass\n",
+        "class G #(type T = int);\n",
+        "  T item;\n",
+        "  function void g(); item.inner = item.inner.find(x) with (x.b > 0); endfunction\n",
+        "endclass\n",
+        "module top; G #(D) g; initial g.g(); endmodule\n"
+    );
+    clean(&resolve(program));
+    error_at(
+        &program.replace("x.b > 0", "x.a > 0"),
+        5,
+        "a > 0",
+        &["`inner` is a variable and has no member `a` (x.a)"],
+    );
+}

@@ -9335,6 +9335,251 @@ fn members_after_a_constant_cast_of_a_chain_in_parentheses_agree_with_verilator(
     check_with_verilator("member-after-constant-cast-in-parentheses", programs);
 }
 
+#[test]
+fn members_of_a_dotted_path_a_generic_class_holds_agree_with_verilator() {
+    // A member read through a member of a value whose type a type parameter
+    // of a generic class gives, and one read through a handle declared with
+    // a specialization written with that parameter, is read in each
+    // specialization the design uses (§8.25): a member the type of one
+    // lacks is reported for it alone, and one every used type declares is
+    // read. So are a method called there, its named arguments (§13.5.2.1),
+    // a member after the call (§13.4.1), a `new` assigned through the path
+    // (§8.7, §8.18) and the iterator of a locator (§7.12.1). Icarus
+    // Verilog 13.0 reads no class. Before, the names after the held member
+    // were read once, in the type the default gives.
+    let classes = "class I1; int x; int z; endclass\nclass I2; int x; int y; endclass\nclass D; I1 inner; endclass\nclass C; I2 inner; endclass\n";
+    let program = |read: &str, uses: &str| {
+        format!(
+            "{classes}class G #(type T = D);\n  T item;\n  function void f(); $display({read}); endfunction\nendclass\nmodule top; {uses} endmodule\n"
+        )
+    };
+    let used = program("item.inner.y", "G #(C) g; initial g.f();");
+    let lacking = program("item.inner.z", "G #(C) g; initial g.f();");
+    let both = program(
+        "item.inner.z",
+        "G g; G #(C) c; initial g.f(); initial c.f();",
+    );
+    let default = program("item.inner.y", "G g; initial g.f();");
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_member_through_a_member_the_used_type_declares",
+            &used,
+            &[],
+            &[],
+        ),
+        (
+            "a_member_through_a_member_the_used_type_lacks",
+            &lacking,
+            &["Member 'z' not found in class 'I2'"],
+            &["`inner` is a variable and has no member `z` (item.inner.z)"],
+        ),
+        (
+            "two_specializations_the_one_lacking_it_alone_is_reported",
+            &both,
+            &["Member 'z' not found in class 'I2'"],
+            &["`inner` is a variable and has no member `z` (item.inner.z)"],
+        ),
+        (
+            "a_member_through_a_member_the_default_lacks",
+            &default,
+            &["Member 'y' not found in class 'I1'"],
+            &["`inner` is a variable and has no member `y` (item.inner.y)"],
+        ),
+        (
+            "a_member_through_a_handle_the_used_type_declares",
+            concat!(
+                "class C; int x; endclass\n",
+                "class Box #(type U = int); U item; endclass\n",
+                "class G #(type T = int);\n",
+                "  Box #(T) b;\n",
+                "  function void f(); $display(b.item.x); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.f(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_through_a_handle_the_default_lacks",
+            concat!(
+                "class C; int x; endclass\n",
+                "class Box #(type U = int); U item; endclass\n",
+                "class G #(type T = int);\n",
+                "  Box #(T) b;\n",
+                "  function void f(); $display(b.item.x); endfunction\n",
+                "endclass\n",
+                "module top; G g; initial g.f(); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["`item` is a variable and has no member `x` where `U` is `int` (b.item.x)"],
+        ),
+        (
+            "a_member_through_a_member_of_a_handle",
+            concat!(
+                "class X; int q; endclass\n",
+                "class I2; int y; endclass\n",
+                "class C; X inner; endclass\n",
+                "class D; I2 inner; endclass\n",
+                "class Box #(type U = int); U item; endclass\n",
+                "class G #(type T = int);\n",
+                "  Box #(T) b;\n",
+                "  function void f(); $display(b.item.inner.q, b.item.inner.nosuch); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.f(); endmodule\n",
+            ),
+            &["Member 'nosuch' not found in class 'X'"],
+            &["`inner` is a variable and has no member `nosuch` (b.item.inner.nosuch)"],
+        ),
+        (
+            "a_class_derived_from_the_generic_one",
+            concat!(
+                "class I1; int x; int z; endclass\n",
+                "class I2; int x; int y; endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D); T item; endclass\n",
+                "class H extends G #(C);\n",
+                "  function void f(); $display(item.inner.y, item.inner.z); endfunction\n",
+                "endclass\n",
+                "module top; H h; initial h.f(); endmodule\n",
+            ),
+            &["Member 'z' not found in class 'I2'"],
+            &["`inner` is a variable and has no member `z` (item.inner.z)"],
+        ),
+        (
+            "a_handle_written_with_an_inherited_parameter",
+            concat!(
+                "class C; int x; endclass\n",
+                "class Box #(type U = int); U item; endclass\n",
+                "class G #(type T = int);\n",
+                "  Box #(T) b;\n",
+                "endclass\n",
+                "class H extends G #(C);\n",
+                "  function void f(); $display(b.item.x, b.item.nosuch); endfunction\n",
+                "endclass\n",
+                "module top; H h; initial h.f(); endmodule\n",
+            ),
+            &["Member 'nosuch' not found in class 'C'"],
+            &["`item` is a variable and has no member `nosuch` where `U` is `C` (b.item.nosuch)"],
+        ),
+        (
+            "an_element_of_an_array_the_type_declares",
+            concat!(
+                "class X; int a; endclass\n",
+                "typedef X arr_t[2];\n",
+                "class D; int inner; endclass\n",
+                "class C; arr_t inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  typedef T TT;\n",
+                "  TT item;\n",
+                "  function void f(); $display(item.inner[0].a, item.inner[0].nosuch); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.f(); endmodule\n",
+            ),
+            &["Member 'nosuch' not found in class 'X'"],
+            &["`inner` is a variable and has no member `nosuch` (item.inner[0].nosuch)"],
+        ),
+        (
+            "a_method_called_through_the_member",
+            concat!(
+                "class I1; int x; endclass\n",
+                "class I2; function void f(int a); endfunction endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  T item;\n",
+                "  function void g(); item.inner.f(1); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.g(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_named_argument_of_a_method_called_through_the_member",
+            concat!(
+                "class I1; int x; endclass\n",
+                "class I2; function void f(int a); endfunction endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  T item;\n",
+                "  function void g(); item.inner.f(.a(1), .b(2)); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.g(); endmodule\n",
+            ),
+            &["No such argument 'b' in call to task 'f'"],
+            &["argument `b` is not declared by `f`"],
+        ),
+        (
+            "a_member_after_a_call_through_the_member",
+            concat!(
+                "class K; function void g(); endfunction endclass\n",
+                "class I1; int x; endclass\n",
+                "class I2; function K f(int a); endfunction endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  T item;\n",
+                "  function void h(); item.inner.f(1).g(); item.inner.f(1).nosuch(); endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.h(); endmodule\n",
+            ),
+            &["Class method 'nosuch' not found in class 'K'"],
+            &["`f()` returns `K`, which has no member `nosuch` (item.inner.f(1).nosuch())"],
+        ),
+        (
+            "a_new_assigned_through_the_path",
+            concat!(
+                "class Hidden; local function new(); endfunction endclass\n",
+                "class I1; int x; endclass\n",
+                "class I2; Hidden handle; endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  T item;\n",
+                "  function void g(); item.inner.handle = new; endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.g(); endmodule\n",
+            ),
+            &["'new' is hidden as 'local' within this context"],
+            &["`new` is `local` in the class `Hidden`"],
+        ),
+        (
+            "a_new_assigned_through_the_path_to_a_public_constructor",
+            concat!(
+                "class Public; function new(); endfunction endclass\n",
+                "class I1; int x; endclass\n",
+                "class I2; Public handle; endclass\n",
+                "class D; I1 inner; endclass\n",
+                "class C; I2 inner; endclass\n",
+                "class G #(type T = D);\n",
+                "  T item;\n",
+                "  function void g(); item.inner.handle = new; endfunction\n",
+                "endclass\n",
+                "module top; G #(C) g; initial g.g(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "the_iterator_of_a_locator_called_through_the_member",
+            concat!(
+                "class E; int b; endclass\n",
+                "class D; E inner[]; endclass\n",
+                "class G #(type T = int);\n",
+                "  T item;\n",
+                "  function void g(); item.inner = item.inner.find(x) with (x.a > 0); endfunction\n",
+                "endclass\n",
+                "module top; G #(D) g; initial g.g(); endmodule\n",
+            ),
+            &["Member 'a' not found in class 'E'"],
+            &["`inner` is a variable and has no member `a` (x.a)"],
+        ),
+    ];
+    check_with_verilator("members-of-a-held-dotted-path", programs);
+}
+
 /// Runs each program through name resolution and Verilator and collects
 /// what is not as expected of them: name resolution reports one diagnostic
 /// per fragment expected of it, and Verilator elaborates a program nothing

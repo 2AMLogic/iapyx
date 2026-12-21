@@ -362,8 +362,15 @@ struct ResultTail {
     steps: Vec<ResultStep>,
     /// A dotted iterator path is one reference, even when its lookup is deferred.
     path_node: Option<SyntaxNode>,
+    /// How many of the first steps are the names after a member a dotted
+    /// path held for the specializations of a generic class: the ordinary
+    /// walk recorded the reference of the whole path, so they add none and
+    /// only tell what it resolves to. The steps after them are a chain that
+    /// follows the path, each recorded as a chain's are.
+    dotted: usize,
 }
 
+#[derive(Clone)]
 struct ResultStep {
     segment: Segment,
     /// Restart the diagnostic spelling when parentheses enclose the preceding steps.
@@ -6753,19 +6760,37 @@ impl Builder {
                     if system {
                         self.system_type_operand(scope, file, &inner);
                     }
-                    let held = callee.and_then(|path| {
-                        let last = path.child_nodes(PATH_NAME).last()?;
-                        self.dependent_members.get_mut(&Use::at(file, &last))
-                    });
-                    if let Some(member) = held {
-                        member.arguments = Some(inner.clone());
-                    } else {
-                        self.named_arguments(
+                    let written = callee.as_ref().map(compact);
+                    let held = match callee
+                        .and_then(|path| path.child_nodes(PATH_NAME).last())
+                        .map(|last| Use::at(file, &last))
+                    {
+                        Some(at) if self.dependent_members.contains_key(&at) => Some((at, false)),
+                        Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
+                        None => None,
+                    };
+                    match held.map(|(at, through)| (self.dependent_members.get_mut(&at), through)) {
+                        // A method called through a member held for the
+                        // specializations of a generic class has its named
+                        // arguments read in each of them.
+                        Some((
+                            Some(DependentMember {
+                                tail: Some(held), ..
+                            }),
+                            true,
+                        )) => {
+                            held.text = written.unwrap_or_default();
+                            if let Some(step) = held.steps.last_mut() {
+                                step.arguments = Some(inner.clone());
+                            }
+                        }
+                        Some((Some(member), false)) => member.arguments = Some(inner.clone()),
+                        _ => self.named_arguments(
                             scope,
                             file,
                             &inner,
                             &Callees::from_receivers(&receivers),
-                        );
+                        ),
                     }
                 }
                 self.walk(scope, file, &inner);
@@ -6905,12 +6930,56 @@ impl Builder {
             text,
             steps,
             path_node: None,
+            dotted: 0,
         };
-        if let Some(member) = deferred.and_then(|at| self.dependent_members.get_mut(&at)) {
-            member.tail = Some(tail);
-        } else {
-            self.read_result_steps(scope, file, receivers, tail);
+        let held = match deferred {
+            Some(at) if self.dependent_members.contains_key(&at) => Some((at, false)),
+            Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
+            None => None,
+        };
+        match held {
+            Some((at, false)) => {
+                if let Some(member) = self.dependent_members.get_mut(&at) {
+                    member.tail = Some(tail);
+                }
+            }
+            // The chain follows a name a held member of its path leads to:
+            // it is read after that member in each specialization, as the
+            // names before it are.
+            Some((at, true)) => {
+                let Some(member) = self.dependent_members.get_mut(&at) else {
+                    return;
+                };
+                let Some(held) = member.tail.as_mut() else {
+                    member.tail = Some(tail);
+                    return;
+                };
+                held.text = tail.text;
+                held.steps.extend(tail.steps);
+            }
+            None => {
+                self.read_result_steps(scope, file, receivers, tail);
+            }
         }
+    }
+
+    /// The member a dotted path held for the specializations of a generic
+    /// class whose remaining names end at `last`: the name is read after
+    /// that member in each specialization.
+    fn held_ending_at(&self, last: &Use) -> Option<Use> {
+        self.dependent_members.iter().find_map(|(at, member)| {
+            member
+                .tail
+                .as_ref()
+                .filter(|tail| {
+                    tail.dotted > 0
+                        && tail
+                            .steps
+                            .last()
+                            .is_some_and(|step| &Use::at(member.file, &step.segment.node) == last)
+                })
+                .map(|_| *at)
+        })
     }
 
     /// The call a chain of members follows, `make()` or `(make())`: read
@@ -7229,9 +7298,11 @@ impl Builder {
             mut text,
             steps,
             path_node,
+            dotted,
         } = tail;
         let mut steps = steps.into_iter();
         let mut target = None;
+        let mut index = 0;
         while let Some(step) = steps.next() {
             if let Some(paren) = &step.parenthesized {
                 text.clone_from(paren);
@@ -7275,7 +7346,10 @@ impl Builder {
                 };
                 sites
             };
-            if path_node.is_none() || steps.len() == 0 {
+            // The names of a dotted path itself add no reference: the
+            // ordinary walk recorded the path as one. A chain after them
+            // records each of its names, as a chain does.
+            if (path_node.is_none() || steps.len() == 0 || dotted > 0) && index >= dotted {
                 self.references.push(Reference {
                     node: path_node.clone().unwrap_or_else(|| name.clone()),
                     scope,
@@ -7292,6 +7366,7 @@ impl Builder {
                         text,
                         steps: steps.collect(),
                         path_node,
+                        dotted: dotted.saturating_sub(index + 1),
                     });
                 }
                 return (target, receivers);
@@ -7304,6 +7379,7 @@ impl Builder {
                     &Callees::from_receivers(&receivers),
                 );
             }
+            index += 1;
         }
         (target, receivers)
     }
@@ -7836,6 +7912,18 @@ impl Builder {
             return;
         };
         if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
+            return;
+        }
+        // A path whose names are held for the specializations of a generic
+        // class names a declaration in each of them: the `new` is read
+        // once they do.
+        let assigned = context
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
+            .and_then(|path| path::parse(&path).segments.pop())
+            .map(|last| Use::at(file, &last.node));
+        if assigned.is_some_and(|last| self.held_ending_at(&last).is_some()) {
+            self.held_news.push((scope, file, context.clone()));
             return;
         }
         let read_in = self.enclosing_classes(scope, file, &allocated);
@@ -9784,6 +9872,7 @@ impl Builder {
                     text,
                     steps,
                     path_node: Some(node),
+                    dotted: 0,
                 };
                 return self.read_result_steps(scope, file, iterator.receivers, tail);
             }
@@ -9860,6 +9949,30 @@ impl Builder {
             sites,
         });
         if let Some((filter, iterator)) = predicate {
+            // A locator called through a member held for the
+            // specializations of a generic class reads its predicate in
+            // each of them, after the member.
+            let held = if calls.is_empty() {
+                parsed
+                    .segments
+                    .last()
+                    .map(|last| Use::at(file, &last.node))
+                    .and_then(|last| self.held_ending_at(&last))
+            } else {
+                None
+            };
+            if let Some(held) = held {
+                let predicate = Some((filter, iterator));
+                if let Some(step) = self
+                    .dependent_members
+                    .get_mut(&held)
+                    .and_then(|member| member.tail.as_mut())
+                    .and_then(|tail| tail.steps.last_mut())
+                {
+                    step.filter = predicate;
+                }
+                return (target, Vec::new());
+            }
             let dimension = parsed.segments.iter().rev().nth(1).map_or(0, |receiver| {
                 receiver
                     .selects
@@ -10497,6 +10610,29 @@ impl Builder {
                     {
                         return Resolved::single(None, last_instance);
                     }
+                    // A member read through a handle whose type a type
+                    // parameter of the generic class gives, `Box#(T) b;
+                    // b.item.x`, is held for the specializations of the
+                    // class, as a member of a value of that type is.
+                    if self.wildcard_uses.is_none()
+                        && self.in_class(read_in.scope)
+                        && self.held_through_handle(
+                            &current,
+                            &bindings,
+                            &handles,
+                            &handle_arguments,
+                            segment,
+                            previous,
+                            read_in.scope,
+                            file,
+                            text,
+                        )
+                    {
+                        if index + 1 < parsed.segments.len() {
+                            self.hold_path_tail(parsed, index, usage, text, file, &segment.node);
+                        }
+                        return Resolved::single(None, last_instance);
+                    }
                     self.step_member(
                         current.clone(),
                         segment,
@@ -10509,6 +10645,18 @@ impl Builder {
                     )
                 }
             };
+            // A member held for the specializations of a generic class, one
+            // of a value whose type a type parameter gives, ends the read
+            // of the path here: the names after it are read in each
+            // specialization, after the member resolves there (§8.25). A
+            // module reads the names after it in each instance itself.
+            if index + 1 < parsed.segments.len()
+                && self.wildcard_uses.is_none()
+                && self.held_for_class(&Use::at(file, &segment.node))
+            {
+                self.hold_path_tail(parsed, index, usage, text, file, &segment.node);
+                return Resolved::single(None, last_instance);
+            }
             match (link, &current, &stepped) {
                 (
                     Link::Member,
@@ -10651,6 +10799,116 @@ impl Builder {
             through,
             array,
             scope_arguments,
+        }
+    }
+
+    /// Whether the member a dotted path holds at `at` is held for the
+    /// specializations of a generic class, which a base class of the one
+    /// the path is written in may be (§8.25), and not for the instantiations
+    /// of a module, whose body reads the names after it in each instance.
+    fn held_for_class(&self, at: &Use) -> bool {
+        self.dependent_members.get(at).is_some_and(|member| {
+            member.parameters.iter().any(|&parameter| {
+                self.scopes[self.symbols[parameter].scope].kind == ScopeKind::Class
+            })
+        })
+    }
+
+    /// Whether the member `segment` of the value `cursor` is read through
+    /// a handle whose type is written with a type parameter of the generic
+    /// class the path is written in, or of a base class of it (IEEE 1800
+    /// §8.25), `Box #(T) b; b.item.x`: the read is held until the
+    /// specializations of the class the design uses are known. A value
+    /// whose own type reads a type parameter is held where the member is
+    /// read.
+    #[allow(clippy::too_many_arguments)]
+    fn held_through_handle(
+        &mut self,
+        cursor: &Cursor,
+        bindings: &[(SymbolId, ClassArgument)],
+        handles: &[SymbolId],
+        handle_arguments: &[(SymbolId, ClassArgument)],
+        segment: &Segment,
+        previous: &Segment,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+    ) -> bool {
+        let symbol = match cursor {
+            Cursor::Symbol(symbol) | Cursor::Member(symbol) | Cursor::Modport(symbol, _) => *symbol,
+            _ => return false,
+        };
+        let reads = self.named_types.get(&symbol).is_some_and(|reference| {
+            !self
+                .type_parameters_read(reference, bindings, scope, 0)
+                .is_empty()
+        });
+        if reads {
+            return false;
+        }
+        let receiver = ResultReceiver {
+            value: Some(cursor.clone()),
+            bindings: bindings.to_vec(),
+            qualifier: Some(HandlePath {
+                handles: handles.to_vec(),
+                arguments: handle_arguments.to_vec(),
+            }),
+            ..ResultReceiver::default()
+        };
+        let step = ResultStep {
+            segment: segment.clone(),
+            parenthesized: None,
+            selects: ReceiverSelects::after(&previous.text, &previous.selects),
+            call: false,
+            written: String::new(),
+            arguments: None,
+            filter: None,
+        };
+        self.defer_result_member(symbol, &receiver, &step, scope, file, text)
+    }
+
+    /// The names after the one at `from` in the dotted path `parsed` are
+    /// what is read after the member held there: in each specialization of
+    /// the generic class, after that member resolves in it (§8.25). The
+    /// path is one reference, which the ordinary walk recorded.
+    fn hold_path_tail(
+        &mut self,
+        parsed: &Path,
+        from: usize,
+        usage: PathUse,
+        text: &str,
+        file: FileId,
+        held: &SyntaxNode,
+    ) {
+        let steps: Vec<ResultStep> = parsed
+            .segments
+            .iter()
+            .enumerate()
+            .skip(from + 1)
+            .map(|(index, segment)| {
+                let previous = &parsed.segments[index - 1];
+                ResultStep {
+                    segment: segment.clone(),
+                    parenthesized: None,
+                    selects: ReceiverSelects::after(&previous.text, &previous.selects),
+                    call: matches!(usage, PathUse::Call | PathUse::ArrayMethod)
+                        && index + 1 == parsed.segments.len(),
+                    written: String::new(),
+                    arguments: None,
+                    filter: None,
+                }
+            })
+            .collect();
+        if steps.is_empty() {
+            return;
+        }
+        if let Some(member) = self.dependent_members.get_mut(&Use::at(file, held)) {
+            member.tail = Some(ResultTail {
+                text: text.to_owned(),
+                dotted: steps.len(),
+                steps,
+                path_node: None,
+            });
         }
     }
 
