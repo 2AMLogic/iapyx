@@ -12560,29 +12560,26 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
     );
 }
 
-/// An unpacked aggregate is read only when all its elements and members
-/// have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9); then
-/// each query gives its type as of an integral operand. Otherwise each of
-/// the five is an error at the operand.
+/// A fixed-size bit-stream aggregate gives the same result types as an
+/// integral operand. An aggregate containing a non-bit-stream element or
+/// member is an error at the operand (IEEE 1800-2017 §6.24.3, §20.9).
 #[test]
 fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
     for (declaration, valid) in [
         ("localparam int A[2] = '{1, 2};", true),
         ("localparam real A[2] = '{1.5, 3.0};", false),
-        (r#"localparam string A[2] = '{"a", "bc"};"#, false),
         ("typedef real row_t[2]; row_t A[2];", false),
         ("chandle A[2];", false),
         ("event A[2];", false),
         ("struct { real r; } A;", false),
         ("struct { real r; } A[2];", false),
-        ("struct { string s[2]; int i; } A;", false),
         ("struct { int i; bit b[2]; } A;", true),
         ("struct { int i; bit b[2]; } A[2];", true),
         ("int A[2][2];", true),
         ("union packed { int i; int j; } A[2];", true),
         ("union { int i; int j; } A;", false),
-        ("int A[int];", false),
-        ("struct { int i[]; } A;", false),
+        ("real A[$];", false),
+        ("struct { string s; real r; } A;", false),
     ] {
         let scope = scope_of_sv(declaration);
         for (expression, name, read) in [
@@ -12693,19 +12690,32 @@ fn bit_predicates_return_a_two_state_bit_of_each_operand() {
     }
 }
 
-/// A dynamic array or a queue is a bit-stream type of no fixed size (IEEE
-/// 1800-2017 §6.24.3), a legal operand the queries do not read yet: each is
-/// unsupported at the operand and no error.
+/// Strings and arrays with a variable number of elements are dynamically
+/// sized bit-stream types, including when nested in an aggregate of
+/// bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
 #[test]
 fn bit_queries_report_a_dynamically_sized_operand_as_unsupported() {
-    for declaration in ["int A[$];", "int A[];", "bit [3:0] A[$];", "int A[$][2];"] {
+    for declaration in [
+        "localparam string A = \"ab\";",
+        r#"localparam string A[2] = '{"a", "bc"};"#,
+        "int A[$];",
+        "int A[];",
+        "bit [3:0] A[$];",
+        "int A[$][2];",
+        "int A[int];",
+        "int A[*];",
+        "struct { string s[2]; int i; } A;",
+        "struct { int i[]; } A;",
+        "struct { int q[$]; } A[2];",
+        "typedef int queue_t[$]; queue_t A[2];",
+    ] {
         let scope = scope_of_sv(declaration);
-        for call in [
-            "$countbits(A, '1)",
-            "$countones(A)",
-            "$onehot(A)",
-            "$onehot0(A)",
-            "$isunknown(A)",
+        for (call, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
         ] {
             let mut diagnostics = Diagnostics::new();
             typed_sv_diags(&scope, call, &mut diagnostics);
@@ -12714,57 +12724,29 @@ fn bit_queries_report_a_dynamically_sized_operand_as_unsupported() {
                 "{declaration} {call}: {:?}",
                 diagnostics.all()
             );
+            let [diagnostic] = diagnostics.unsupported_constructs() else {
+                panic!("{declaration} {call}: {:?}", diagnostics.all());
+            };
             assert_eq!(
-                diagnostics.unsupported_constructs().len(),
-                1,
+                diagnostic.message,
+                format!("a dynamically sized bit-stream operand of `${name}` is not supported yet"),
                 "{declaration} {call}"
             );
+            let node = expr_sv(call);
+            let offset = node.text_range().start.as_usize();
+            let (start, end) = diagnostic.range.as_usize();
+            assert_eq!(&node.text()[start - offset..end - offset], "A");
         }
     }
 }
 
-/// A parameter of the string type given to a bit-vector query is an error of
-/// the design at the operand (IEEE 1800-2017 §20.9, §11.4.14): the operand
-/// shall be of a fixed-size bit-stream type, and `string` is not one. A
-/// string literal stands for the unsigned constant it is (§5.9), and is
-/// read. Icarus Verilog 13.0 refuses each query and Verilator four of the
-/// five, as `docs/elaboration-coverage.md` records.
+/// A string literal is an unsigned integral constant (§5.9).
 #[test]
-fn bit_query_typing_reports_a_string_operand_at_the_operand() {
-    let scope = scope_of_sv("localparam string S = \"ab\";");
-    for (expression, name) in [
-        ("$countbits(S, '1)", "countbits"),
-        ("$countones(S)", "countones"),
-        ("$onehot(S)", "onehot"),
-        ("$onehot0(S)", "onehot0"),
-        ("$isunknown(S)", "isunknown"),
-    ] {
-        let node = expr_sv(expression);
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
-        assert!(
-            diagnostics.unsupported_constructs().is_empty(),
-            "{expression}: {:?}",
-            diagnostics.all()
-        );
-        let [error] = diagnostics.errors() else {
-            panic!("{expression}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            error.message,
-            format!("`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"),
-            "{expression}"
-        );
-        let offset = node.text_range().start.as_usize();
-        let text = &node.text()
-            [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
-        assert_eq!(text, "S", "{expression}");
-    }
-    assert_eq!(eval_sv(&scope, "$countones(\"ab\")").to_i128(), Some(6));
+fn bit_queries_read_a_string_literal_as_an_integral_value() {
+    assert_eq!(
+        eval_sv(&MapScope::new(), "$countones(\"ab\")").to_i128(),
+        Some(6)
+    );
 }
 
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------

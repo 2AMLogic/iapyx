@@ -15268,14 +15268,11 @@ endmodule"#,
     }
 }
 
-/// A bit-vector query of a parameter of the string type in a process
-/// expression reports its operand, as the constant evaluators do, instead of
-/// elaborating silently: in a continuous assignment and in the initializer
-/// of a declaration, for a name in parentheses and for a variable of the
-/// string type too. An integral operand, a string literal and a character of
-/// a string are still read (IEEE 1800-2017 §20.9, §5.9, §6.16).
+/// A string or an array of strings in a process expression is reported as
+/// unsupported at the operand. An integral operand, a string literal and a
+/// character of a string are still read (IEEE 1800-2017 §20.9, §5.9, §6.16).
 #[test]
-fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_process_expression() {
+fn bit_queries_report_string_operands_as_unsupported_in_process_expressions() {
     for (call, name) in [
         ("$countbits(S, '1)", "countbits"),
         ("$countones(S)", "countones"),
@@ -15283,9 +15280,7 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_pr
         ("$onehot0(S)", "onehot0"),
         ("$isunknown(S)", "isunknown"),
     ] {
-        let expected = format!(
-            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
-        );
+        let expected = format!("a dynamically sized bit-stream operand of `${name}`");
         for source in [
             format!(
                 "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = {call};\nendmodule"
@@ -15300,17 +15295,21 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_pr
             };
             assert_eq!(
                 diagnostic.code,
-                Code::Parameter,
+                Code::Unsupported,
                 "{call}: {}",
                 found.render()
             );
             assert_eq!(
                 diagnostic.section,
-                None,
+                Some(Section::Typing),
                 "{call}: {}",
                 found.render()
             );
-            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
+            assert!(
+                diagnostic.message.starts_with(&expected),
+                "{call}: {}",
+                found.render()
+            );
             assert_eq!(
                 found.design.sources().text(diagnostic.loc.unwrap()),
                 Some("S"),
@@ -15322,15 +15321,17 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_pr
     for source in [
         "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = $countones((S));\nendmodule",
         "module top;\n  string S = \"ab\";\n  logic y;\n  assign y = $countones(S);\nendmodule",
+        "module top;\n  string S[2];\n  logic y;\n  assign y = $countones(S);\nendmodule",
     ] {
         let found = systemverilog(source);
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{}", found.render());
         };
-        assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
-        assert_eq!(
-            diagnostic.message,
-            "`$countones` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string",
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert!(
+            diagnostic
+                .message
+                .starts_with("a dynamically sized bit-stream operand of `$countones`"),
             "{}",
             found.render()
         );
@@ -15352,6 +15353,40 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_pr
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// Legal dynamically sized bit-streams still need an unsupported diagnostic
+/// when elaboration evaluates the query (IEEE 1800-2017 §6.24.3, §20.9).
+#[test]
+fn bit_queries_report_dynamically_sized_operands_in_constant_expressions() {
+    for body in [
+        "localparam string operand = \"A\"; localparam N = $countones(operand);",
+        "function automatic int f();\n\
+         struct { int q[$]; } operand; operand.q = '{1, 2};\n\
+         return $countones(operand); endfunction localparam N = f();",
+        "function automatic int f();\n\
+         int operand[int]; operand[5] = 3;\n\
+         return $countones(operand); endfunction localparam N = f();",
+    ] {
+        let found = systemverilog(&format!("module top;\n{body}\nendmodule"));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{body}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert!(
+            diagnostic
+                .message
+                .contains("a dynamically sized bit-stream operand of `$countones`"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("operand"),
+            "{}",
+            found.render()
+        );
+    }
 }
 
 /// The callee of a doubled-dollar call is a name with a further dollar

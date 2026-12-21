@@ -208,16 +208,9 @@ pub(crate) const COUNTBITS_ARGUMENTS: &str =
 /// What a control argument of `$countbits` shall be (IEEE 1800-2017 §20.9).
 const CONTROL_BIT: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
 
-/// What a bit-vector query reports of an operand of the string type: an
-/// error of the design at the operand, because the operand shall be a
-/// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
-/// §20.9, §11.4.14). Elaboration, the typing evaluator and the lowering of
-/// a process expression report the same words. `name` is the query's name
-/// without the `$`.
-pub(crate) fn string_operand(name: &str) -> String {
-    format!(
-        "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
-    )
+/// The unsupported construct reported by typing and process elaboration.
+pub(crate) fn dynamic_bit_stream_operand(name: &str) -> String {
+    format!("a dynamically sized bit-stream operand of `${name}`")
 }
 
 /// The functions a constant expression may call.
@@ -379,46 +372,41 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
     }
 }
 
-/// Whether a type is a fixed-size bit-stream type (IEEE 1800-2017
-/// §6.24.3, §20.9). Test the types of the parts without computing their
-/// widths: an aggregate can qualify even if its total width exceeds a
-/// representable bit count.
-fn is_fixed_bit_stream(ty: &DataType) -> bool {
-    match ty {
-        DataType::Array(array) => {
-            array
-                .dims
-                .iter()
-                .all(|dim| matches!(dim, ArrayDimension::Fixed(_)))
-                && is_fixed_bit_stream(&array.element)
-        }
-        DataType::Struct(record) if !record.union => record
-            .members
-            .iter()
-            .all(|member| is_fixed_bit_stream(&member.ty)),
-        _ => ty.is_integral(),
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitStreamSize {
+    Fixed,
+    Dynamic,
 }
 
-/// Whether a type is a bit-stream type of no fixed size: an unpacked array
-/// with a dynamic or queue dimension whose elements are bit-stream types
-/// (IEEE 1800-2017 §6.24.3). The string type is read as it was.
-fn is_dynamic_bit_stream(ty: &DataType) -> bool {
-    let DataType::Array(array) = ty else {
-        return false;
-    };
-    let dimensions = array.dims.iter().all(|dim| {
-        matches!(
-            dim,
-            ArrayDimension::Fixed(_) | ArrayDimension::Dynamic | ArrayDimension::Queue { .. }
-        )
-    });
-    dimensions
-        && array
-            .dims
-            .iter()
-            .any(|dim| !matches!(dim, ArrayDimension::Fixed(_)))
-        && (is_fixed_bit_stream(&array.element) || is_dynamic_bit_stream(&array.element))
+/// Classify a bit-stream type without computing its width (IEEE 1800-2017
+/// §6.24.3, §20.9). An array or unpacked struct qualifies if all its parts
+/// qualify. Their sizes and the array's dimensions determine its size class.
+fn bit_stream_size(ty: &DataType) -> Option<BitStreamSize> {
+    use BitStreamSize::{Dynamic, Fixed};
+
+    match ty {
+        DataType::Array(array) => {
+            let element = bit_stream_size(&array.element)?;
+            let fixed_length = array
+                .dims
+                .iter()
+                .all(|dim| matches!(dim, ArrayDimension::Fixed(_)));
+            Some(if fixed_length { element } else { Dynamic })
+        }
+        DataType::Struct(record) if !record.packed && !record.union => {
+            record.members.iter().try_fold(Fixed, |size, member| {
+                let member = bit_stream_size(&member.ty)?;
+                Some(if size == Dynamic || member == Dynamic {
+                    Dynamic
+                } else {
+                    Fixed
+                })
+            })
+        }
+        DataType::String => Some(Dynamic),
+        _ if ty.is_integral() => Some(Fixed),
+        _ => None,
+    }
 }
 
 /// `$clog2` of an integral value, read as unsigned over its whole width
@@ -1573,20 +1561,17 @@ impl Evaluator<'_> {
             );
         }
         let at = operand.syntax().text_range();
-        if is_dynamic_bit_stream(&evaluated.ty) {
-            // A legal operand (§6.24.3) this crate does not read yet.
-            self.unsupported(at, format!("`${name}` of a dynamically sized array"));
-            return None;
-        }
-        if !is_fixed_bit_stream(&evaluated.ty) {
-            if evaluated.ty == DataType::String {
-                self.error(at, string_operand(name));
-            } else {
-                self.error(at, format!("`${name}` requires a bit-stream expression"));
+        match bit_stream_size(&evaluated.ty) {
+            Some(BitStreamSize::Fixed) => Some(evaluated.value.as_ref().and_then(stream_parts)),
+            Some(BitStreamSize::Dynamic) => {
+                self.unsupported(at, dynamic_bit_stream_operand(name));
+                None
             }
-            return None;
+            None => {
+                self.error(at, format!("`${name}` requires a bit-stream expression"));
+                None
+            }
         }
-        Some(evaluated.value.as_ref().and_then(stream_parts))
     }
 
     /// A bit-vector query takes a self-determined bit-stream argument.
