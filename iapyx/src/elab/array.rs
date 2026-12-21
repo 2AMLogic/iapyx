@@ -126,7 +126,7 @@ impl Elaborator<'_> {
                 let ty = self.with_array_operand_site(ctx, |site| {
                     plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, &operand, site)
                 });
-                if !ty.is_integral() {
+                if !ty.is_ok_and(|ty| ty.is_integral()) {
                     self.error(
                         Code::Connection,
                         self.loc(&operand),

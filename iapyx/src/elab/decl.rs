@@ -1492,21 +1492,17 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
-impl RangeConstants<'_, '_> {
-    fn is_defining(&self, name: &str) -> bool {
-        self.defining.as_deref() == Some(identifier_key(name))
-    }
-
-    /// The type of a variable already lowered in a procedural scope, or the
-    /// enclosing hierarchy. Resolve it at the range's source position.
-    fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
-        self.reference_position()?;
-        if self.is_defining(name) {
-            return Some(super::plan::Declaration::DefiningParameter);
-        }
-        match self.declaration(name)? {
+impl Elaborator<'_> {
+    /// The declaration visible to the typing evaluator at a procedural use site.
+    pub(super) fn procedural_declaration(
+        &self,
+        ctx: Ctx,
+        name: &str,
+        at: Loc,
+    ) -> Option<super::plan::Declaration> {
+        match self.visible_declaration(ctx, name, at).0? {
             LexicalDeclaration::Object(id) => {
-                let design = self.elaborator.design();
+                let design = self.design();
                 let object = design.object(id);
                 if matches!(object.kind, ObjKind::Param { .. }) {
                     // A parameter of a block hides the module's of the same
@@ -1527,6 +1523,20 @@ impl RangeConstants<'_, '_> {
                 Some(super::plan::Declaration::NoValue(kind.value_error(name)))
             }
         }
+    }
+}
+
+impl RangeConstants<'_, '_> {
+    fn is_defining(&self, name: &str) -> bool {
+        self.defining.as_deref() == Some(identifier_key(name))
+    }
+
+    fn site_declaration(&self, name: &str) -> Option<super::plan::Declaration> {
+        let at = self.reference_position()?;
+        if self.is_defining(name) {
+            return Some(super::plan::Declaration::DefiningParameter);
+        }
+        self.elaborator.procedural_declaration(self.ctx, name, at)
     }
 
     fn reference_position(&self) -> Option<Loc> {
@@ -1569,12 +1579,6 @@ impl RangeConstants<'_, '_> {
             value: result.value,
             two_state: result.two_state,
         }
-    }
-
-    fn declaration(&self, name: &str) -> Option<LexicalDeclaration> {
-        self.elaborator
-            .visible_declaration(self.ctx, name, self.at)
-            .0
     }
 }
 

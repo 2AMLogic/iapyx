@@ -633,7 +633,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the edge written before it and the condition written after it with `iff`
   (IEEE 1800 §9.4.2, §9.4.2.3). `edge` is a third edge, `Edge::Both`,
   detected whenever a posedge or a negedge is, on the least significant bit
-  of the expression. `Sensitivity::cond` is the condition, an expression of
+  of the expression. All three edge keywords require an integral result.
+  A change of a real variable can trigger `@(r)`, and a comparison such as
+  `@(edge (r > 0.0))` supplies a single bit. `@(edge r)` reports an error
+  at `r` (IEEE 1800 §6.12.1, §9.4.2).
+  `Sensitivity::cond` is the condition, an expression of
   the statement: the item triggers only while it is true, the condition is
   evaluated when the expression it qualifies changes and is not waited on
   itself, and `iff` has precedence over `or`, so it qualifies the item it

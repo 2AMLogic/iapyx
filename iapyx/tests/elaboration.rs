@@ -6884,6 +6884,61 @@ fn an_event_control_item_holds_its_edge_and_its_iff_condition() {
     );
 }
 
+#[test]
+fn an_edge_requires_an_integral_result_at_the_event_operand() {
+    for (edge, operand, qualifier) in [
+        ("edge", "r", ""),
+        ("edge", "(r + 1.0)", ""),
+        ("posedge", "r", " iff en"),
+        ("negedge", "r", " iff en"),
+        ("edge", "ev", ""),
+    ] {
+        let source = format!(
+            "module top; real r; event ev; logic en, q;\n\
+             always @({edge} {operand}{qualifier}) q = 1; endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = &found.diagnostics[..] else {
+            panic!("expected one error for {source}: {}", found.render());
+        };
+        assert_eq!(error.severity, Severity::Error);
+        assert_eq!(error.code, Code::EventControl);
+        assert!(error.message.contains("integral"), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(error.loc.unwrap()),
+            Some(operand)
+        );
+    }
+
+    let valid = systemverilog(concat!(
+        "module top; real r; event ev; logic q;\n",
+        "  always @(r or ev or edge (r > 0.0)) q = 1;\n",
+        "  initial begin : local_clock\n",
+        "    logic [3:0] r;\n",
+        "    q <= repeat (2) @(posedge r) 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(valid.diagnostics.is_empty(), "{}", valid.render());
+}
+
+#[test]
+fn an_ill_typed_edge_operand_reports_its_underlying_error_once() {
+    for (operand, code, message) in [
+        ("r & 1'b1", Code::EventControl, "integral operands"),
+        ("missing", Code::Undeclared, "nothing declares"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; real r; logic q; always @(edge ({operand})) q = 1; endmodule"
+        ));
+        let [error] = &found.diagnostics[..] else {
+            panic!("expected one error for {operand}: {}", found.render());
+        };
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(message), "{}", found.render());
+    }
+}
+
 /// `edge` in an event control and the `iff` qualifier are of IEEE 1800
 /// (§9.4.2): read as Verilog-2005, each is a syntax error of the parser,
 /// as both references refuse them read as 1364-2005, and `iff` is an

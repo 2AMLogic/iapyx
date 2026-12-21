@@ -5238,6 +5238,35 @@ fn edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do() {
     }
 }
 
+/// Both references distinguish a real edge operand (IEEE 1800 §6.12.1)
+/// from a change of a real variable or an edge on a comparison result.
+#[test]
+fn edge_controls_agree_with_the_references_on_real_expressions() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "real-edge-operands");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    for (event, valid) in [
+        ("edge r", false),
+        ("edge (r + 1.0)", false),
+        ("r", true),
+        ("edge (r > 0.0)", true),
+    ] {
+        let program = format!("module top; real r; logic q; always @({event}) q = 1; endmodule");
+        let result = ours(&program, Language::SystemVerilog);
+        assert_eq!(result.is_ok(), valid, "@({event}): {result:?}");
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
+            assert_eq!(
+                accepted, valid,
+                "{simulator} {version}: @({event}): {stderr}"
+            );
+        }
+    }
+}
+
 /// The `iff` qualifier of an event control (IEEE 1800 §9.4.2.3): the
 /// expression triggers only while the expression after `iff` is true,
 /// which is evaluated when the qualified expression changes and not when
