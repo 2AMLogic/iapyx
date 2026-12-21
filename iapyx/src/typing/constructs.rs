@@ -127,6 +127,24 @@ impl Evaluator<'_> {
         }
     }
 
+    /// [`Self::argument`] for a formal argument of type `target`: an
+    /// assignment pattern at the top of the argument takes that type, as an
+    /// initializer takes the type of what it initializes (IEEE 1800-2017
+    /// §10.9).
+    pub(crate) fn argument_typed(
+        &mut self,
+        argument: &ast::Arg,
+        target: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        if let Some(ast::Expr::Node(kind)) = argument.expr() {
+            if let Some(evaluated) = self.assignment_pattern(kind.syntax(), Some(target), want) {
+                return evaluated;
+            }
+        }
+        self.argument(argument, Context::of_target(target), want)
+    }
+
     /// A cast `type'(expression)`: the operand is self-determined and its
     /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
     /// `L(casting_type)`).
