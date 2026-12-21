@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["verilog", "systemverilog", "simulation", "eda", "hdl"]
 categories = ["science", "simulation"]
 
+[[bin]]
+name = "iapyx"
+path = "src/bin/iapyx.rs"
+
 [dependencies]
 iapyx-syntax.workspace = true
 iapyx-preproc.workspace = true

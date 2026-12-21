@@ -11,6 +11,23 @@ The entry format and the release steps are in
 
 ### Added
 
+- The `iapyx` command runs the front end over the files of its command
+  line, read as one design: preprocessing, parsing and elaboration, with
+  `-I` and `-D` as `iapyx-preproc` takes them, `--top` for the module to
+  elaborate from, `--verilog` for Verilog-2005 and `--stop-after` for the
+  last stage to run, `parsing` or `elaboration`. A run asked to simulate is
+  refused, because the kernel is not built. Each diagnostic is printed with
+  its file, line and column, and the exit status is 0 for a design that is
+  accepted, 1 for one that is rejected and 3 when at least one error is a
+  construct iapyx does not read yet, whatever other errors come with it.
+
+- `tools/conformance/conformance run` takes `--unsupported-exit STATUS`: a
+  step that exits with that status is unsupported whatever it printed, so a
+  simulator that keeps an exit status for what it does not support yet needs
+  no `--unsupported-regex`. The results record the status under `options`.
+  With it the suite's `parsing` and `elaboration` tests run through the
+  `iapyx` command; `tools/conformance/README.md` has both invocations.
+
 - A task or a function declared in a module is held in the design (IEEE
   1364-2005 clause 10; IEEE 1800 clause 13): its name in the scope of the
   module, its arguments, the variable a function returns its result
@@ -189,3 +206,9 @@ The entry format and the release steps are in
   `Z` as specified by A.7.5.3's `z_or_x` production. Icarus Verilog 13.0
   rejects those upper-case spellings, and Verilator 5.054 accepts them with
   its warning that it ignores specify constructs.
+- `Vec2`, the two-state vector of `iapyx-value`, gives what `Vec4` gives for
+  `/`, `%` and `**` at a context narrower than an operand: the operand is no
+  longer narrowed to the context before the operator runs, so `9'd256 / 9'd2`
+  at 8 bits is `8'b10000000`, where it was `8'b00000000`. Both types now run
+  one signed-division kernel and one power kernel, `limbs::divmod_signed` and
+  `limbs::pow`.

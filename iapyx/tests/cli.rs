@@ -1,0 +1,394 @@
+//! The `iapyx` command, run as a process: the exit status that tells an
+//! accepted design from a rejected one and from one that waits on a
+//! construct iapyx does not read yet, the options that reach the
+//! preprocessor and the elaborator, and the stage a run stops after.
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use std::fs;
+use std::process::Command;
+
+use oracle_scratch::Scratch;
+
+/// No error.
+const ACCEPTED: i32 = 0;
+/// Errors, none of them a construct iapyx does not read yet.
+const REJECTED: i32 = 1;
+/// A command line the command cannot read.
+const USAGE: i32 = 2;
+/// At least one error is a construct iapyx does not read yet.
+const UNSUPPORTED: i32 = 3;
+
+const EMPTY_MODULE: &str = "module top;\nendmodule\n";
+/// Nothing declares `x`, and a procedural assignment declares no net
+/// (IEEE 1364-2005 §4.5).
+const UNDECLARED: &str = "module top;\n  initial x = 1;\nendmodule\n";
+/// A covergroup (IEEE 1800 clause 19), which elaboration does not read.
+const COVERGROUP: &str = "module top;\n  covergroup cg;\n  endgroup\nendmodule\n";
+
+/// What one run of the command did.
+struct Run {
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn lines(&self) -> Vec<&str> {
+        self.stderr.lines().collect()
+    }
+}
+
+/// The source files of one test, in a directory of their own.
+struct Sources(Scratch);
+
+impl Sources {
+    fn new(tag: &str) -> Sources {
+        Sources(Scratch::new("iapyx-cli", tag))
+    }
+
+    fn write(&self, name: &str, text: &str) -> &Sources {
+        let path = self.0.path().join(name);
+        fs::create_dir_all(path.parent().expect("a file has a directory"))
+            .expect("the directory is created");
+        fs::write(&path, text).expect("the file is written");
+        self
+    }
+
+    /// Runs the command in the directory, so a diagnostic names a file as
+    /// the command line does.
+    fn iapyx(&self, arguments: &[&str]) -> Run {
+        let output = Command::new(env!("CARGO_BIN_EXE_iapyx"))
+            .args(arguments)
+            .current_dir(self.0.path())
+            .output()
+            .expect("the command runs");
+        Run {
+            status: output.status.code().expect("the command exits"),
+            stdout: String::from_utf8(output.stdout).expect("stdout is UTF-8"),
+            stderr: String::from_utf8(output.stderr).expect("stderr is UTF-8"),
+        }
+    }
+}
+
+#[test]
+fn a_design_without_an_error_is_accepted_and_nothing_is_printed() {
+    let sources = Sources::new("accepted");
+    sources.write("top.sv", "module top;\n  wire w;\nendmodule\n");
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(
+        (run.status, run.stdout.as_str(), run.stderr.as_str()),
+        (ACCEPTED, "", "")
+    );
+}
+
+#[test]
+fn an_error_in_the_source_is_rejected_at_its_file_line_and_column() {
+    let sources = Sources::new("rejected");
+    sources.write("top.sv", UNDECLARED);
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert_eq!(run.stderr, "top.sv:2:11: error: nothing declares `x`\n");
+    assert_eq!(run.stdout, "");
+}
+
+#[test]
+fn a_construct_that_is_not_read_yet_is_unsupported_under_its_section() {
+    let sources = Sources::new("unsupported");
+    sources.write("top.sv", COVERGROUP);
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+    let lines = run.lines();
+    assert_eq!(lines.len(), 1, "{}", run.stderr);
+    assert!(lines[0].starts_with("top.sv:2:3: error: "), "{}", lines[0]);
+    assert!(lines[0].ends_with(" [coverage]"), "{}", lines[0]);
+}
+
+/// The rule of the unsupported status: one unread construct is enough,
+/// whatever other errors come with it. The name of a clocking block is its
+/// clocking event (IEEE 1800 §14.10), so the design is legal, and the
+/// second error follows from the first: elaboration does not read the
+/// clocking block that declares `cb`.
+#[test]
+fn an_unread_construct_is_unsupported_whatever_error_follows_from_it() {
+    let sources = Sources::new("unsupported-then-error");
+    sources.write(
+        "top.sv",
+        "module top;\n  bit clk;\n  bit d;\n  clocking cb @(posedge clk);\n    input d;\n  endclocking\n  initial @(cb) $display(\"tick\");\nendmodule\n",
+    );
+    let run = sources.iapyx(&["top.sv"]);
+    assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+    let lines = run.lines();
+    assert_eq!(lines.len(), 2, "{}", run.stderr);
+    assert!(lines[0].starts_with("top.sv:4:3: error: "), "{}", lines[0]);
+    assert!(lines[0].ends_with(" [clocking]"), "{}", lines[0]);
+    assert_eq!(lines[1], "top.sv:7:13: error: nothing declares `cb`");
+}
+
+#[test]
+fn an_include_directory_and_a_define_reach_the_preprocessor() {
+    let sources = Sources::new("options");
+    sources.write("lib/names.vh", "`define REG r\n").write(
+        "top.sv",
+        "`include \"names.vh\"\nmodule top;\n  reg `REG;\n`ifdef TARGET\n  initial `TARGET = 1'b0;\n`else\n  initial undeclared = 1'b0;\n`endif\nendmodule\n",
+    );
+    for arguments in [
+        ["-I", "lib", "-D", "TARGET=r"].as_slice(),
+        &["-Ilib", "-DTARGET=r"],
+        &["--include", "lib", "--define", "TARGET=r"],
+    ] {
+        let run = sources.iapyx(&[arguments, &["top.sv"]].concat());
+        assert_eq!(
+            (run.status, run.stderr.as_str()),
+            (ACCEPTED, ""),
+            "{arguments:?}"
+        );
+    }
+
+    let no_directory = sources.iapyx(&["-DTARGET=r", "top.sv"]);
+    assert_eq!(no_directory.status, REJECTED, "{}", no_directory.stderr);
+    assert!(
+        no_directory.stderr.contains("names.vh"),
+        "{}",
+        no_directory.stderr
+    );
+
+    let no_define = sources.iapyx(&["-Ilib", "top.sv"]);
+    assert_eq!(no_define.status, REJECTED, "{}", no_define.stderr);
+    assert_eq!(
+        no_define.stderr,
+        "top.sv:7:11: error: nothing declares `undeclared`\n"
+    );
+
+    // The value of the define arrives too, not its name alone, and the
+    // diagnostic about it names the use of the macro in the file.
+    let another_value = sources.iapyx(&["-Ilib", "-DTARGET=q", "top.sv"]);
+    assert_eq!(another_value.status, REJECTED, "{}", another_value.stderr);
+    let lines = another_value.lines();
+    assert!(
+        lines[0].ends_with(": error: nothing declares `q`"),
+        "{}",
+        another_value.stderr
+    );
+    assert_eq!(
+        lines[1],
+        "top.sv:5:11: note: in this expansion of macro `TARGET`"
+    );
+}
+
+#[test]
+fn several_files_are_read_as_one_design() {
+    let sources = Sources::new("files");
+    sources
+        .write(
+            "top.sv",
+            "module top;\n  wire a;\n  leaf u(a);\nendmodule\n",
+        )
+        .write("leaf.sv", "module leaf(input wire a);\nendmodule\n");
+    let both = sources.iapyx(&["top.sv", "leaf.sv"]);
+    assert_eq!((both.status, both.stderr.as_str()), (ACCEPTED, ""));
+    let top_alone = sources.iapyx(&["top.sv"]);
+    assert_eq!(top_alone.status, REJECTED, "{}", top_alone.stderr);
+    assert!(
+        top_alone.stderr.starts_with("top.sv:3:3: error: "),
+        "{}",
+        top_alone.stderr
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_rejected() {
+    let sources = Sources::new("unreadable");
+    let run = sources.iapyx(&["missing.sv"]);
+    assert_eq!(run.status, REJECTED, "{}", run.stderr);
+    assert!(
+        run.stderr.starts_with("missing.sv: error: "),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_named_top_module_is_where_elaboration_starts() {
+    let sources = Sources::new("top");
+    sources.write(
+        "design.sv",
+        "module a;\n  initial x = 1;\nendmodule\nmodule b;\nendmodule\n",
+    );
+    // With no top named, every module nothing instantiates is one.
+    let every_root = sources.iapyx(&["design.sv"]);
+    assert_eq!(every_root.status, REJECTED, "{}", every_root.stderr);
+    assert_eq!(
+        every_root.stderr,
+        "design.sv:2:11: error: nothing declares `x`\n"
+    );
+
+    let named = sources.iapyx(&["--top", "b", "design.sv"]);
+    assert_eq!((named.status, named.stderr.as_str()), (ACCEPTED, ""));
+
+    let absent = sources.iapyx(&["--top", "c", "design.sv"]);
+    assert_eq!(absent.status, REJECTED, "{}", absent.stderr);
+    assert!(absent.stderr.contains("`c`"), "{}", absent.stderr);
+}
+
+#[test]
+fn verilog_reads_a_word_ieee_1800_reserves_as_a_name() {
+    let sources = Sources::new("verilog");
+    sources.write("top.v", "module top;\n  wire logic;\nendmodule\n");
+    let systemverilog = sources.iapyx(&["top.v"]);
+    assert_eq!(systemverilog.status, REJECTED, "{}", systemverilog.stderr);
+    assert!(
+        systemverilog.stderr.starts_with("top.v:2:"),
+        "{}",
+        systemverilog.stderr
+    );
+    let verilog = sources.iapyx(&["--verilog", "top.v"]);
+    assert_eq!((verilog.status, verilog.stderr.as_str()), (ACCEPTED, ""));
+}
+
+#[test]
+fn a_run_stopped_after_parsing_does_not_elaborate() {
+    let sources = Sources::new("parsing");
+    sources
+        .write("undeclared.sv", UNDECLARED)
+        .write("covergroup.sv", COVERGROUP);
+    for file in ["undeclared.sv", "covergroup.sv"] {
+        let run = sources.iapyx(&["--stop-after", "parsing", file]);
+        assert_eq!(
+            (run.status, run.stdout.as_str(), run.stderr.as_str()),
+            (ACCEPTED, "", ""),
+            "{file}"
+        );
+    }
+    // Elaboration is the stage a run stops after when none is named.
+    for (file, status) in [("undeclared.sv", REJECTED), ("covergroup.sv", UNSUPPORTED)] {
+        let named = sources.iapyx(&["--stop-after", "elaboration", file]);
+        let default = sources.iapyx(&[file]);
+        assert_eq!(named.status, status, "{file}: {}", named.stderr);
+        assert_eq!(
+            (default.status, &default.stderr),
+            (named.status, &named.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_run_stopped_after_parsing_rejects_what_does_not_preprocess_or_parse() {
+    let sources = Sources::new("parsing-errors");
+    sources
+        .write("syntax.sv", "module top;\n  wire w\nendmodule\n")
+        .write("includes.sv", "`include \"body.vh\"\n")
+        .write("body.vh", "module top;\n  wire w\nendmodule\n")
+        .write("macro.sv", "module top;\n  wire `NOTHING;\nendmodule\n");
+
+    let syntax = sources.iapyx(&["--stop-after", "parsing", "syntax.sv"]);
+    assert_eq!(syntax.status, REJECTED, "{}", syntax.stderr);
+    let lines = syntax.lines();
+    assert_eq!(lines.len(), 1, "{}", syntax.stderr);
+    assert!(
+        lines[0].starts_with("syntax.sv:3:1: error: "),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(syntax.stdout, "");
+    // Elaboration passes the parser's diagnostic on at the same place.
+    let elaborated = sources.iapyx(&["syntax.sv"]);
+    assert_eq!(elaborated.status, REJECTED, "{}", elaborated.stderr);
+    assert!(
+        elaborated.stderr.starts_with(lines[0]),
+        "{}",
+        elaborated.stderr
+    );
+
+    // A position in an included file is that file's, not the unit's.
+    let included = sources.iapyx(&["--stop-after", "parsing", "includes.sv"]);
+    assert_eq!(included.status, REJECTED, "{}", included.stderr);
+    assert!(
+        included.stderr.contains("body.vh:3:1: error: "),
+        "{}",
+        included.stderr
+    );
+
+    let macro_use = sources.iapyx(&["--stop-after", "parsing", "macro.sv"]);
+    assert_eq!(macro_use.status, REJECTED, "{}", macro_use.stderr);
+    assert!(
+        macro_use.stderr.starts_with("macro.sv:2:8: error: "),
+        "{}",
+        macro_use.stderr
+    );
+}
+
+#[test]
+fn a_run_asked_to_simulate_is_refused_before_it_reads_a_file() {
+    let sources = Sources::new("simulation");
+    sources.write("top.sv", EMPTY_MODULE);
+    for file in ["top.sv", "missing.sv"] {
+        let run = sources.iapyx(&["--stop-after", "simulation", file]);
+        assert_eq!(run.status, UNSUPPORTED, "{}", run.stderr);
+        assert_eq!(
+            run.stderr,
+            "iapyx: the simulation kernel is not built yet; a run stops after parsing or elaboration\n"
+        );
+        assert_eq!(run.stdout, "");
+    }
+}
+
+#[test]
+fn a_command_line_it_cannot_read_is_a_usage_error() {
+    let sources = Sources::new("usage");
+    sources.write("top.sv", EMPTY_MODULE);
+    for (arguments, message) in [
+        (&[][..], "no file to read"),
+        (&["--stop-after", "parsing"], "no file to read"),
+        (&["--bogus", "top.sv"], "unknown option --bogus"),
+        (
+            &["--stop-after", "linking", "top.sv"],
+            "unknown stage linking",
+        ),
+        (&["top.sv", "--stop-after"], "--stop-after needs a value"),
+        (&["top.sv", "--top"], "--top needs a value"),
+        (&["top.sv", "-I"], "-I needs a value"),
+        (&["top.sv", "-D"], "-D needs a value"),
+        (
+            &["--top", "top", "--top", "other", "top.sv"],
+            "--top is given twice",
+        ),
+    ] {
+        let run = sources.iapyx(arguments);
+        assert_eq!(run.status, USAGE, "{arguments:?}: {}", run.stderr);
+        assert!(
+            run.stderr.starts_with(&format!("iapyx: {message}\n")),
+            "{arguments:?}: {}",
+            run.stderr
+        );
+        assert!(run.stderr.contains("usage: iapyx"), "{arguments:?}");
+        assert_eq!(run.stdout, "", "{arguments:?}");
+    }
+}
+
+#[test]
+fn help_prints_the_usage_with_every_exit_status() {
+    let sources = Sources::new("help");
+    for flag in ["-h", "--help"] {
+        let run = sources.iapyx(&[flag]);
+        assert_eq!((run.status, run.stderr.as_str()), (ACCEPTED, ""));
+        assert!(run.stdout.contains("usage: iapyx"), "{}", run.stdout);
+        for option in [
+            "--include",
+            "--define",
+            "--top",
+            "--verilog",
+            "--stop-after",
+        ] {
+            assert!(run.stdout.contains(option), "{option}: {}", run.stdout);
+        }
+        for status in [ACCEPTED, REJECTED, USAGE, UNSUPPORTED] {
+            assert!(
+                run.stdout.contains(&format!(" {status} ")),
+                "{status}: {}",
+                run.stdout
+            );
+        }
+    }
+}

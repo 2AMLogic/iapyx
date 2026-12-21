@@ -1,11 +1,12 @@
 //! The scratch-directory lifecycle that the differential tests, the conformance
-//! tests and the result comparator's tests share:
+//! tests, the result comparator's tests and the tests of the `iapyx` command
+//! share:
 //! `iapyx-value/tests/differential.rs`, `iapyx-preproc/tests/differential.rs`,
 //! `iapyx-syntax/tests/conformance.rs`,
 //! `tools/result-compare/tests/common/mod.rs` and, under `iapyx/tests/`,
 //! `typing_differential.rs`, `elaboration_differential.rs`,
-//! `name_resolution_differential.rs` and `elaboration_conformance.rs` include
-//! this file with `#[path]`.
+//! `name_resolution_differential.rs`, `elaboration_conformance.rs` and `cli.rs`
+//! include this file with `#[path]`.
 
 use std::env;
 use std::fs;

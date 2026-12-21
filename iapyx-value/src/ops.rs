@@ -262,35 +262,6 @@ fn ordered(a: &Vec4, b: &Vec4, sign: Sign) -> Option<core::cmp::Ordering> {
     Some(limbs::cmp(a.one_plane(), b.one_plane()))
 }
 
-/// Signed division with Verilog's rules: the quotient truncates toward zero
-/// and the remainder carries the sign of the dividend. `None` on division by zero.
-fn divmod_signed(a: &[u64], b: &[u64], width: u32, sign: Sign) -> Option<(Vec<u64>, Vec<u64>)> {
-    let neg_a = sign == Sign::Signed && limbs::is_negative(a, width);
-    let neg_b = sign == Sign::Signed && limbs::is_negative(b, width);
-    let va = if neg_a {
-        limbs::negated_at(a, width)
-    } else {
-        a.to_vec()
-    };
-    let vb = if neg_b {
-        limbs::negated_at(b, width)
-    } else {
-        b.to_vec()
-    };
-    let (q, r) = limbs::divmod(&va, &vb)?;
-    let out_q = if neg_a != neg_b {
-        limbs::negated_at(&q, width)
-    } else {
-        q
-    };
-    let out_r = if neg_a {
-        limbs::negated_at(&r, width)
-    } else {
-        r
-    };
-    Some((out_q, out_r))
-}
-
 impl Vec4 {
     /// Extend or truncate to `width` bits: the sign bit is replicated when
     /// `sign` is [`Sign::Signed`], zeros fill otherwise (IEEE 1364-2005 §5.4).
@@ -547,11 +518,9 @@ impl Vec4 {
         let eval = width.max(self.width()).max(other.width());
         let a = self.resized(eval, sign);
         let b = other.resized(eval, sign);
-        if limbs::is_zero(b.one_plane()) {
+        let Some((q, r)) = limbs::divmod_signed(a.one_plane(), b.one_plane(), eval, sign) else {
             return Vec4::unknown(width);
-        }
-        let (q, r) = divmod_signed(a.one_plane(), b.one_plane(), eval, sign)
-            .unwrap_or_else(|| (vec![0; a.lanes()], vec![0; a.lanes()]));
+        };
         from_value(if want_remainder { &r } else { &q }, eval).resized(width, Sign::Unsigned)
     }
 
@@ -574,47 +543,22 @@ impl Vec4 {
         if !self.is_two_state() || !exp.is_two_state() {
             return Vec4::unknown(width);
         }
+        // The base is never narrowed below its own width (see `binary_known`);
+        // the exponent is self-determined and keeps its own width.
         let eval = width.max(self.width());
-        let context = width;
-        let width = eval;
-        // The exponent is self-determined and keeps its own width, so every
-        // one of its bits takes part, not only those below the base width.
-        let exp_bits = exp.width();
         let base = self.resized(eval, sign);
-        // The exponent is self-determined: it keeps its own width.
-        let e = exp.clone();
-        let lanes = base.lanes();
-        let one = {
-            let mut v = vec![0u64; lanes];
-            v[0] = 1;
-            v
-        };
-        if exp_sign == Sign::Signed && limbs::is_negative(e.one_plane(), e.width()) {
-            if limbs::is_zero(base.one_plane()) {
-                return Vec4::unknown(context);
-            }
-            let one_at_width = from_value(&one, width);
-            let minus_one_at_width = from_value(&limbs::negated(&one), width);
-            // Only a signed base can hold `-1`; an unsigned all-ones base is `2^w - 1`
-            // (IEEE 1364-2005 §5.1.6, Table 5-6: "any other").
-            if base == one_at_width || (sign == Sign::Signed && base == minus_one_at_width) {
-                let odd = e.bit(0) == Bit::One;
-                return if odd { base } else { one_at_width }.resized(context, Sign::Unsigned);
-            }
-            return Vec4::zero(context);
+        let power = limbs::pow(
+            base.one_plane(),
+            eval,
+            sign,
+            exp.one_plane(),
+            exp.width(),
+            exp_sign,
+        );
+        match power {
+            Some(value) => from_value(&value, eval).resized(width, Sign::Unsigned),
+            None => Vec4::unknown(width),
         }
-        let mut result = one.clone();
-        for i in (0..exp_bits).rev() {
-            let mut t = vec![0u64; lanes];
-            limbs::mul(&result, &result, &mut t);
-            result = t;
-            if e.bit(i) == Bit::One {
-                let mut t = vec![0u64; lanes];
-                limbs::mul(&result, base.one_plane(), &mut t);
-                result = t;
-            }
-        }
-        from_value(&result, width).resized(context, Sign::Unsigned)
     }
 
     // ---- shifts (IEEE 1364-2005 §5.1.8) ----
