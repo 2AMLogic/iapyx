@@ -3832,6 +3832,18 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             &["In instance 'top.v'"],
             &["`x` is a variable and has no member `a` (c.x.a in the instance `top.v`)"],
         ),
+        (
+            "a_class_field_read_through_this_in_each_enclosing_module_instance",
+            "module leaf #(type T = int); class Local; T v;\n\
+               function int f(); return this.v.x + (this.v).x; endfunction endclass\n\
+               Local c; initial begin c = new; $display(c.f()); end endmodule\n\
+             module top; typedef struct packed {int x;} S; leaf #(S) good(); leaf bad(); endmodule\n",
+            &["In instance 'top.bad'"],
+            &[
+                "(this.v.x in the instance `top.bad`)",
+                "((this.v).x) in the instance `top.bad`",
+            ],
+        ),
     ];
     let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
     let mut failures = Vec::new();

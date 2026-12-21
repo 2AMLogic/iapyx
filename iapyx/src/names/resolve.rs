@@ -10093,19 +10093,22 @@ impl Builder {
     /// Whether a path is read once for all the instances that read it or
     /// once in each. A call, a receiver and an array method are read in
     /// each instance whatever they start from. A value is read in each
-    /// instance when its first name denotes a value declared in an element
-    /// that has a type parameter, which every instance gives its own type
-    /// (§6.20.3); any other path denotes the same thing in every instance,
-    /// and is read once.
+    /// instance when its first name denotes a value or a scope in an element
+    /// with a type parameter (§6.20.3). For example, `this.v` and `super.v`
+    /// start at a class scope, and the enclosing module can supply the type
+    /// of `v` separately in each instance.
     fn read_in_each_instance(&self, head: &Head, usage: PathUse) -> bool {
         if !matches!(usage, PathUse::Value | PathUse::TypeQuery) {
             return true;
         }
         let declared_in = |cursor: &Option<Cursor>| {
-            matches!(cursor, Some(Cursor::Symbol(id) | Cursor::Member(id))
-                if self
-                    .element_of(self.scope_outside_classes(self.symbols[*id].scope))
-                    .is_some_and(|element| self.modules_with_type_parameters.contains(&element)))
+            let scope = match cursor {
+                Some(Cursor::Symbol(id) | Cursor::Member(id)) => self.symbols[*id].scope,
+                Some(Cursor::Scope(scope, _)) => *scope,
+                _ => return false,
+            };
+            self.element_of(self.scope_outside_classes(scope))
+                .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
         };
         match head {
             Head::Lexical(cursor) => declared_in(cursor),

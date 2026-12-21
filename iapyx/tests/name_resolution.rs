@@ -19827,6 +19827,58 @@ fn a_dotted_name_is_read_in_each_module_instance_as_its_parenthesized_spelling_i
 }
 
 #[test]
+fn class_qualified_fields_use_the_enclosing_module_instance() {
+    for (class, receiver) in [
+        ("class C; T v;", "this.v"),
+        ("class B; T v; endclass class C extends B;", "super.v"),
+    ] {
+        let plain = format!("{receiver}.x");
+        let parenthesized = format!("({receiver}).x");
+        for instances in [
+            "leaf#(S) good(); leaf bad();",
+            "leaf bad(); leaf#(S) good();",
+        ] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} S;\n\
+                 module leaf #(type T=int); {class}\n\
+                   function int f(); return {plain} + {parenthesized}; endfunction\n\
+                 endclass C c; initial begin c = new; $display(c.f()); end endmodule\n\
+                 module top; {instances} endmodule\n"
+            );
+            let design = resolve(&program);
+            let field = Some(Target::Member(members_of(&design, "S")["x"]));
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+            // The dotted reference spans the whole path. The reference after
+            // the closing parenthesis spans only the final field name.
+            for (spelling, member) in [
+                (&plain, reference(&design, &plain)),
+                (&parenthesized, reference(&design, "x")),
+            ] {
+                assert_eq!(member.sites.len(), 2, "{spelling}");
+                for (instance, target) in [("top.good", field), ("top.bad", None)] {
+                    assert!(
+                        member.sites.iter().any(|site| {
+                            site.instance == instance_at(&design, instance) && site.target == target
+                        }),
+                        "{spelling} in {instance}"
+                    );
+                }
+                let end = program.find(spelling).unwrap() + spelling.len();
+                assert!(
+                    design.diagnostics().iter().any(|diagnostic| {
+                        diagnostic.range.as_usize() == (end - 1, end)
+                            && diagnostic.message.contains("has no member `x`")
+                            && diagnostic.message.contains("in the instance `top.bad`")
+                    }),
+                    "{}",
+                    design.render()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays() {
     let head = concat!(
         "typedef struct packed { int k; } K; typedef int Map[K];\n",
