@@ -51,7 +51,9 @@ the sequential and parallel blocks, and a call; an item of an event
 control carries the `edge` keyword and the `iff` condition of IEEE 1800
 (§9.4.2, §9.4.2.3); the `do` loop of IEEE 1800 (§12.7.5),
 `StmtKind::DoWhile`, with the statement run once before its condition is
-first tested; an `if` or a `case` statement carries the `unique`,
+first tested; the `foreach` of IEEE 1800 (§12.7.3), `StmtKind::Foreach`,
+with its array and, for each loop variable, the dimension of the array
+the variable iterates; an `if` or a `case` statement carries the `unique`,
 `unique0` or `priority` written before it as its qualifier (§12.4.2,
 §12.5.3); `disable fork` and `wait fork`, `StmtKind::DisableFork` and
 `StmtKind::WaitFork` (IEEE 1800 clause 9); a `->>` with the delay or
@@ -715,6 +717,74 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   written to end the loop outside it, which the standard forbids:
   Verilator 5.054 breaks the loop and Icarus Verilog 13.0 ends the branch
   alone.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records it.
+- **`foreach`.** A `foreach` runs its statement once for each combination
+  of the indices its loop variables take (IEEE 1800 §12.7.3).
+  `StmtKind::Foreach` holds the array, an expression lowered in the scope
+  the loop stands in; the statement; and one entry for each slot of the
+  header, in the order the slots are written: a `LoopVariable`, the
+  variable and the dimension it iterates, or nothing for a slot left
+  empty, which iterates no dimension. The dimensions of the array are
+  counted as §20.7 numbers them: the unpacked dimensions as they are
+  written, then the packed ones, and after them the bits of an integer
+  atom, `[31:0]` for an `int`. A loop variable takes the indices of its
+  dimension from the left bound to the right bound, `5`, `4`, `3` for
+  `[5:3]` and `0`, `1` for `[2]`, and the first loop variable is the
+  outermost loop. The bounds are those of the instance the loop stands in,
+  so a dimension a parameter gives differs from instance to instance. The
+  loop opens a scope without a name for its loop variables, as a `for`
+  header that declares does: each is an `int` variable of that scope,
+  hides a name of the scopes around the loop, is no name after the loop,
+  and is found through the `unnamedblk<n>` segment of the loop
+  (`top.unnamedblk1.i`); a block of the statement is named through the
+  scope around the loop. A statement label before the loop is read as a
+  block around the loop, as one before a `for` is, where §12.7.3 has the
+  label name the block of the loop: a block of the statement is found
+  through the label either way, `top.lbl.b`, and the loop variable at
+  `top.lbl.unnamedblk1.i`, not at `top.lbl.i`. A `foreach` is a loop a
+  `break` and a `continue` control. A header names no more loop variables than its array has
+  dimensions, counted by the position of the slot, and no loop variable
+  with the name of the array: each is an error at the loop variable, with
+  code `loop`, and its slot is held empty. The identifier of the header
+  designates an array, whatever the header names: a scalar, a `real` and
+  an event have no dimension, and a loop over one is one error at its
+  name, with code `loop`, with a loop variable, `foreach (r[i])`, and with
+  none, `foreach (r[])`; no loop variable of it is reported after that.
+  The characters of a string are one dimension, counted once, after the
+  dimensions its declaration gives: `string names [2]` has two, so the
+  `k` of `foreach (names[i, , k])` is past them, an error at `k` as on
+  any array, also where a slot left empty skips the characters. A loop
+  variable named twice is a
+  name declared twice in one scope, and a loop variable is read-only: an
+  assignment, an increment or a `force` that writes one is an error at
+  the target. The statement is held with each of these errors. Three
+  forms are not read, and each is reported as not elaborated yet where it
+  stands: a select of an array as the array, `foreach (m[1][j])`; an
+  array through a hierarchy, `foreach (u.a[j])`; and a loop variable over
+  the characters of a string, the one dimension §20.7 gives the string
+  data type, whose bounds are known only as the design runs. A loop over a dynamic array, a queue or an associative array is
+  left unread with the declaration of its array, which is reported.
+  Whether the kernel runs the loop as the standard says, and what each
+  loop variable holds in a pass, is for the kernel to check as the design
+  runs, which it does not yet. The loop is of IEEE 1800: read as
+  Verilog-2005, `foreach` is an identifier, the header a call of a task
+  and the statement after it a syntax error. With the pinned references,
+  both print the same for loops over unpacked and packed dimensions, an
+  empty slot, a header with no loop variable, an integer atom, a net,
+  loops one inside another, loops with delays and in the branches of a
+  `fork`, and the arrays of two instances, and the lines are the ones the
+  dimensions the design holds give. Both refuse a loop variable past the
+  dimensions of the array and one named twice. Neither refuses a loop
+  variable that is written or one with the name of the array, each an
+  error here; Verilator 5.054 refuses a loop over a `real` and Icarus
+  Verilog 13.0 reads it where the header names a loop variable and stops
+  with a fault of the tool where it names none; both refuse a loop over a
+  scalar or an event that names no loop variable, and a loop variable
+  past the characters of a string; Verilator reads a select and an array through a
+  hierarchy as the array, where Icarus Verilog refuses each with a syntax
+  error; and Verilator iterates the characters of a string, where Icarus
+  Verilog runs the statement once.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records it.
 - **Generate constructs.** The initialization and the step of a loop

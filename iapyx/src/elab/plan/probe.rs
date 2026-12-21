@@ -16,12 +16,12 @@ use crate::design::{Design, ObjectId};
 use crate::elab::{Elaborated, ProceduralBlocks};
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, PARAM_DECL,
-    VAR_DECL,
+    BLOCK_ITEM, CALL, DECL_ITEM, EVENT_DECL, FOREACH_STMT, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN,
+    PARAM_DECL, VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, TextRange};
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::hierarchy::const_fn::{Declaration, ExpressionResult};
 use super::value::Value;
@@ -72,6 +72,7 @@ impl Plan {
                         }
                     }
                     let mut locals = Vec::new();
+                    let mut loop_variables = HashSet::new();
                     for (block, _) in around.into_iter().rev() {
                         let decls = if block.kind() == FOR_STMT {
                             block
@@ -79,6 +80,12 @@ impl Plan {
                                 .into_iter()
                                 .flat_map(|spec| spec.child_nodes(VAR_DECL))
                                 .collect::<Vec<_>>()
+                        } else if block.kind() == FOREACH_STMT {
+                            // The loop variables of a `foreach` are names of
+                            // the loop (IEEE 1800 §12.7.3).
+                            let names: Vec<_> = block.child_nodes(NAME).collect();
+                            loop_variables.extend(names.iter().map(SyntaxNode::text_range));
+                            names
                         } else {
                             block
                                 .child_nodes(BLOCK_ITEM)
@@ -100,6 +107,7 @@ impl Plan {
                         scope,
                         blocks,
                         locals,
+                        loop_variables,
                         reference: super::loc(self.scopes[scope].file, at),
                         lowered: &lowered,
                         variable_types: RefCell::default(),
@@ -177,6 +185,9 @@ struct Probe<'a> {
     /// Variables, events and block labels of the blocks and `for` headers
     /// that enclose the call, innermost first.
     locals: Vec<(TextRange, SyntaxNode)>,
+    /// The names among `locals` that are loop variables of a `foreach`,
+    /// where every other name is a block label.
+    loop_variables: HashSet<TextRange>,
     /// Source order applies in a procedural scope, as in expression lowering.
     reference: crate::design::Loc,
     lowered: &'a OnceCell<(Elaborated, ProceduralBlocks)>,
@@ -188,6 +199,8 @@ struct Probe<'a> {
 
 enum Local {
     Block,
+    /// A loop variable of a `foreach`: an `int` of the loop.
+    LoopVariable,
     Object {
         block: TextRange,
         decl: SyntaxNode,
@@ -208,7 +221,13 @@ impl Probe<'_> {
                 return decl
                     .first_token_text()
                     .filter(|text| super::simple_name(text) == name)
-                    .map(|_| Local::Block);
+                    .map(|_| {
+                        if self.loop_variables.contains(&decl.text_range()) {
+                            Local::LoopVariable
+                        } else {
+                            Local::Block
+                        }
+                    });
             }
             decl.child_nodes(DECL_ITEM)
                 .chain(decl.child_nodes(PARAM_ASSIGN))
@@ -254,10 +273,14 @@ impl Probe<'_> {
 
     /// Preserve the nearest block declaration for both value and type queries.
     fn local_declaration(&self, name: &str, at: usize) -> Option<Declaration> {
-        let Local::Object { block, decl, item } = self.local(name, at)? else {
-            return Some(Declaration::NoValue(format!(
-                "`{name}` names a block and cannot be used as a value"
-            )));
+        let (block, decl, item) = match self.local(name, at)? {
+            Local::Object { block, decl, item } => (block, decl, item),
+            Local::LoopVariable => return Some(Declaration::LoweredVariable(DataType::int())),
+            Local::Block => {
+                return Some(Declaration::NoValue(format!(
+                    "`{name}` names a block and cannot be used as a value"
+                )))
+            }
         };
         let unread = || {
             Declaration::NoValue(format!(
