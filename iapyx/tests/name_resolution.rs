@@ -6424,7 +6424,7 @@ fn a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface() {
 #[test]
 fn a_modport_of_an_interface_is_a_name_of_its_scope() {
     let design = resolve(
-        "interface bus; logic a; modport m (input a); endinterface module top(virtual bus.m v); endmodule",
+        "interface bus; logic a; modport m (input a); endinterface module top; virtual bus.m v; initial $display(v.a); endmodule",
     );
     clean(&design);
     let bus = element(&design, "bus");
@@ -22920,5 +22920,364 @@ fn a_locator_predicate_through_a_held_member_of_a_dotted_path_is_read_in_each_sp
         5,
         "a > 0",
         &["`inner` is a variable and has no member `a` (x.a)"],
+    );
+}
+
+// ---- virtual interfaces (§25.9, §25.5)
+
+/// An interface `bus` with the signals `x`, `y` and `z`, a function `f` and
+/// a task `t` its modport imports, a function `g` it does not, a clocking
+/// block `cb` it names, a parameter `W`, and a modport `m` that reaches `x`,
+/// `f`, `t` and `cb` alone.
+const VIRTUAL_BUS: &str = concat!(
+    "interface bus #(parameter W = 2);\n",
+    "  logic x, y, z;\n",
+    "  function void f(); endfunction\n",
+    "  function void g(); endfunction\n",
+    "  task t(); endtask\n",
+    "  clocking cb @(posedge x); input y; endclocking\n",
+    "  modport m(input x, import task t, import f, clocking cb);\n",
+    "endinterface\n",
+);
+
+/// `module top; {body}` on the line after `VIRTUAL_BUS`, which ends with a
+/// line break.
+fn virtual_top(body: &str) -> String {
+    format!("{VIRTUAL_BUS}module top; {body}\n")
+}
+
+/// The diagnostic of the only error of `program`, which writes its module
+/// on its last line, at the first character of `at` in that line.
+fn on_last_line(program: &str, at: &str) -> String {
+    let line = program.lines().count();
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    format!("t.sv:{line}:{column}: error:")
+}
+
+/// Fails unless the only diagnostic of `program` is at the first character
+/// of `at` on its last line and contains `expected`.
+fn last_line_error(program: &str, at: &str, expected: &str) {
+    one_error(&resolve(program), &[&on_last_line(program, at), expected]);
+}
+
+/// [`member_reported`] on the last line of `program`.
+fn last_line_member(program: &str, path: &str, member: &str, expected: &str) {
+    member_reported(
+        program,
+        program.lines().count(),
+        path,
+        member,
+        expected.to_owned(),
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_a_variable_with_the_components_of_its_interface() {
+    // A virtual interface is a variable that represents an interface
+    // instance (§25.9): its declaration declares no instance, and the
+    // components of the interface are reached through it by name, a
+    // parameter included. The `interface` keyword may be written or not.
+    // One the interface does not declare is reported at the member.
+    for written in ["virtual bus vif;", "virtual interface bus vif;"] {
+        let program = virtual_top(&format!("{written} initial $display(vif.x, vif.y, vif.W);"));
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            declared(&design, element(&design, "top"), "vif"),
+            SymbolKind::Var
+        );
+        let members = design.symbols_of(body(&design, "bus"));
+        for member in ["x", "y", "W"] {
+            let read = format!("vif.{member}");
+            assert_eq!(
+                target(&design, &read),
+                Target::Symbol(members[member]),
+                "{read}"
+            );
+        }
+        let top = design
+            .children(ROOT)
+            .find(|&id| design.instance(id).name == "top")
+            .unwrap();
+        assert!(
+            design.children(top).next().is_none(),
+            "a virtual interface declares no instance"
+        );
+    }
+    last_line_member(
+        &virtual_top("virtual bus vif; initial $display(vif.zz);"),
+        "vif.zz",
+        "zz",
+        "`zz` is not declared in interface `bus`, of which `vif` is a virtual interface (vif.zz)",
+    );
+}
+
+#[test]
+fn a_modport_a_virtual_interface_selects_is_part_of_its_type() {
+    // The modport a virtual interface declaration selects is part of its
+    // type (§25.9), so the components reached through it are those the
+    // modport reaches (§25.5): a signal it lists, a task or a function it
+    // imports and a clocking block it names; a parameter is reached as
+    // through an interface port. A signal, a function or a clocking block
+    // outside it is reported at the member, naming the modport.
+    clean(&resolve(&virtual_top(
+        "virtual bus.m vif; initial begin $display(vif.x, vif.W, vif.cb); vif.t(); vif.f(); end",
+    )));
+    for (read, expected) in [
+        (
+            "vif.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.y)",
+        ),
+        (
+            "vif.z",
+            "`z` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.z)",
+        ),
+        (
+            "vif.g",
+            "`g` is not declared in modport `m` of interface `bus`, the type of `vif` names (vif.g)",
+        ),
+    ] {
+        let program = virtual_top(&format!(
+            "virtual bus.m vif; initial begin $display(vif.x, {read}); end"
+        ));
+        last_line_member(&program, read, read.trim_start_matches("vif."), expected);
+    }
+    // A clocking block the modport does not name is outside it too.
+    let program = format!(
+        "{VIRTUAL_BUS}interface bus2; logic x; clocking cb @(posedge x); input x; endclocking modport n(); endinterface\nmodule top; virtual bus2.n v; initial $display(v.cb);\n"
+    );
+    member_reported(
+        &program,
+        program.lines().count(),
+        "v.cb",
+        "cb",
+        "`cb` is not declared in modport `n` of interface `bus2`, the type of `v` names (v.cb)"
+            .to_owned(),
+    );
+}
+
+#[test]
+fn a_modport_the_interface_does_not_declare_is_reported_at_its_name() {
+    // A virtual interface type names a modport of its interface; one the
+    // interface does not declare is reported at the modport, and the
+    // components of the interface are reached as without a modport.
+    last_line_error(
+        &virtual_top("virtual bus.nobody vif; initial $display(vif.x);"),
+        "nobody",
+        "interface `bus` has no modport `nobody`",
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_read_through_a_typedef() {
+    // A typedef of a virtual interface names the same type (§6.18), the
+    // modport its declaration selects included, through a chain of typedefs.
+    let head = format!(
+        "{VIRTUAL_BUS}typedef virtual bus.m v1_t;\ntypedef v1_t v2_t;\ntypedef virtual bus plain_t;\n"
+    );
+    let module = |uses: &str| {
+        format!("{head}module top; v2_t v; plain_t w; initial $display({uses}); endmodule\n")
+    };
+    clean(&resolve(&module("v.x, w.x, w.y")));
+    last_line_member(
+        &module("v.x, v.y"),
+        "v.y",
+        "y",
+        "`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)",
+    );
+    last_line_member(
+        &module("w.x, w.zz"),
+        "w.zz",
+        "zz",
+        "`zz` is not declared in interface `bus`, of which `w` is a virtual interface (w.zz)",
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument() {
+    // A class property, a subprogram argument, an element of an array and
+    // the result of a function of a virtual interface type are read as a
+    // variable of it is (§25.9): through the modport the type selects.
+    let program = format!(
+        "{VIRTUAL_BUS}class C;\n  virtual bus.m h;\n  function void run(); $display(h.x); endfunction\nendclass\n\
+         module top;\n  bus b();\n  C c;\n  virtual bus.m arr[2];\n\
+         task automatic t(virtual bus.m v); $display(v.x); endtask\n\
+         function virtual bus.m pick(); return b; endfunction\n\
+         initial begin\n    c = new(); c.run(); c.h.x; t(b); arr[0] = b; $display(arr[1].x, pick().x);\n  end\n\
+         endmodule\n"
+    );
+    let design = resolve(&program);
+    clean(&design);
+    assert!(matches!(target(&design, "c.h.x"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "arr[1].x"), Target::Symbol(_)));
+    for (read, broken, line, path, expected) in [
+        (
+            "$display(h.x); endfunction",
+            "$display(h.y); endfunction",
+            11,
+            "h.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `h` names (h.y)",
+        ),
+        (
+            "$display(v.x); endtask",
+            "$display(v.y); endtask",
+            17,
+            "v.y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `v` names (v.y)",
+        ),
+        (
+            "$display(arr[1].x, pick().x);",
+            "$display(arr[1].y, pick().x);",
+            20,
+            "arr[1].y",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `arr` names (arr[1].y)",
+        ),
+        (
+            "$display(arr[1].x, pick().x);",
+            "$display(arr[1].x, pick().y);",
+            20,
+            "pick().y",
+            "`pick()` returns `bus`, which has no member `y` (pick().y)",
+        ),
+    ] {
+        assert!(program.contains(read), "{read}");
+        member_reported(
+            &program.replace(read, broken),
+            line,
+            path,
+            "y",
+            expected.to_owned(),
+        );
+    }
+}
+
+#[test]
+fn a_virtual_interface_is_not_a_port_an_interface_item_or_a_union_member() {
+    // A virtual interface shall not be used as a port, as an interface
+    // item or as a member of a union (§25.9), which is reported at the
+    // declaration; a member of a struct is allowed.
+    for header in [
+        "module top(virtual bus vif); endmodule",
+        "module top(virtual bus.m vif); endmodule",
+        "module top(input virtual bus vif); endmodule",
+    ] {
+        let program = format!("{VIRTUAL_BUS}{header}\n");
+        last_line_error(
+            &program,
+            "vif",
+            "`vif` is a virtual interface of `bus`; a virtual interface shall not be used as a port (§25.9)",
+        );
+    }
+    last_line_error(
+        &format!("{VIRTUAL_BUS}interface other; virtual bus vif; endinterface\n"),
+        "vif",
+        "`vif` is a virtual interface of `bus`; a virtual interface shall not be used as an item of an interface (§25.9)",
+    );
+    for union in ["union packed", "union"] {
+        let program = virtual_top(&format!("typedef {union} {{ virtual bus v; int i; }} u_t;"));
+        last_line_error(
+            &program,
+            "v;",
+            "`v` is a virtual interface of `bus`; a virtual interface shall not be used as a member of a union (§25.9)",
+        );
+    }
+    clean(&resolve(&virtual_top(
+        "typedef struct { virtual bus v; int i; } s_t; s_t s; initial $display(s.v.x);",
+    )));
+}
+
+#[test]
+fn a_virtual_interface_names_an_interface() {
+    // The name a virtual interface type writes shall be an interface's
+    // (A.2.2.1, §25.9): a module, a program, a class, a typedef or a type
+    // parameter is reported at the name.
+    for (program, line, at, expected) in [
+        (
+            "module m; endmodule\nmodule top; virtual m vm; endmodule\n",
+            2,
+            "m vm",
+            "`m` is a module, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "program p; endprogram\nmodule top; virtual interface p vp; endmodule\n",
+            2,
+            "p vp",
+            "`p` is a program, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "class C; endclass\nmodule top; virtual interface C vd; endmodule\n",
+            2,
+            "C vd",
+            "`C` is a class, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "typedef int T;\nmodule top; virtual T v; endmodule\n",
+            2,
+            "T v",
+            "`T` is a typedef, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+        (
+            "module leaf #(type T = int); virtual T v; endmodule\nmodule top; leaf #(int) u(); endmodule\n",
+            1,
+            "T v",
+            "`T` is a type parameter, not an interface; a virtual interface names an interface (§25.9)",
+        ),
+    ] {
+        error_at(program, line, at, &[expected]);
+    }
+}
+
+#[test]
+fn an_instance_the_interface_declares_is_read_through_a_virtual_interface() {
+    // The components of the interface instance are reached through a
+    // virtual interface by the dot notation (§25.9), an instance it
+    // declares included: its members are read by its definition, as the
+    // virtual interface denotes no one instance of it. An instance array
+    // has no instance to index, which is reported at the member.
+    let program = concat!(
+        "interface inner; logic x; endinterface\n",
+        "module leaf; int q; endmodule\n",
+        "interface outer; logic y; inner sub(); leaf u(); inner arr[2](); endinterface\n",
+        "module top; virtual outer vo; initial $display(vo.y, vo.sub.x, vo.u.q); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let inner = design.symbols_of(body(&design, "inner"));
+    assert_eq!(target(&design, "vo.sub.x"), Target::Symbol(inner["x"]));
+    member_reported(
+        &program.replace("vo.sub.x", "vo.sub.zz"),
+        4,
+        "vo.sub.zz",
+        "zz",
+        "`zz` is not declared in interface `inner` (vo.sub.zz)".to_owned(),
+    );
+    member_reported(
+        &program.replace("vo.u.q", "vo.u.r"),
+        4,
+        "vo.u.r",
+        "r",
+        "`r` is not declared in module `leaf` (vo.u.r)".to_owned(),
+    );
+    member_reported(
+        &program.replace("vo.u.q", "vo.arr[0].x"),
+        4,
+        "vo.arr[0].x",
+        "x",
+        "`arr` is an instance unavailable in the static instance tree and has no accessible member `x` (vo.arr[0].x)".to_owned(),
+    );
+}
+
+#[test]
+fn a_virtual_interface_is_not_connected_to_an_interface_port() {
+    // The actual of an interface port is an interface instance, a modport
+    // of one or an interface port (§25.3); a virtual interface is a variable.
+    let program = "interface bus; logic x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; virtual bus vif; leaf u(.p(vif)); endmodule\n";
+    let column = program.lines().nth(2).unwrap().find("(vif)").unwrap() + 2;
+    one_error(
+        &resolve(program),
+        &[
+            &format!("t.sv:3:{column}: error:"),
+            "`vif` is a variable; the port `p` of `leaf` is an interface port (vif)",
+        ],
     );
 }
