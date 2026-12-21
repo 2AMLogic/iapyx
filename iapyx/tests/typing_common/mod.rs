@@ -643,6 +643,53 @@ function automatic int ap_parameter_key();
 endfunction
 "#;
 
+/// The functions whose calls pass an assignment pattern as an argument
+/// (IEEE 1800-2017 §10.9, §13.5): the pattern takes the type of the formal
+/// argument it is passed to. Each function gives a small number made of the
+/// elements its argument holds, read by the callee.
+pub const PATTERN_ARGUMENTS: &str = r#"typedef struct { int x; int y; } pa_pair_t;
+function automatic int pa_fixed(input int a[2]); return a[0] * 10 + a[1]; endfunction
+function automatic int pa_member(input pa_pair_t p); return p.x * 10 + p.y; endfunction
+function automatic int pa_rows(input int a[2][2]);
+  return a[0][0] * 1000 + a[0][1] * 100 + a[1][0] * 10 + a[1][1];
+endfunction
+function automatic int pa_sized(input int a[]); int t = 0; foreach (a[i]) t = t * 10 + a[i]; return t; endfunction
+function automatic int pa_line(input int q[$]); int t = 0; foreach (q[i]) t = t * 10 + q[i]; return t; endfunction
+function automatic int pa_lookup(input int a[string]); return a.num() * 100 + a["x"]; endfunction
+function automatic int pa_nibble(input logic [3:0] v); return v; endfunction
+function automatic int pa_two_state(input bit b[2]); return b[0] * 10 + b[1]; endfunction
+function automatic int pa_small(input byte b[2]); return b[0] * 10 + b[1]; endfunction
+function automatic int pa_by_default(input int a[2] = '{3, 4}); return a[0] * 10 + a[1]; endfunction
+function automatic int pa_keyed_default(input int a[2] = '{0: 5, default: 1}); return a[0] * 10 + a[1]; endfunction
+function automatic int pa_twice(input int a[2]); return pa_fixed(a) + pa_fixed('{7, 8}) * 100; endfunction
+function automatic int pa_positional(); return pa_fixed('{3, 4}); endfunction
+function automatic int pa_keyed(); return pa_fixed('{1: 8, default: 7}); endfunction
+function automatic int pa_pair(); return pa_member('{y: 6, x: 5}); endfunction
+function automatic int pa_pair_default(); return pa_member('{y: 9, default: 2}); endfunction
+function automatic int pa_nested(); return pa_rows('{'{1, 2}, '{3, 4}}); endfunction
+function automatic int pa_nested_keyed(); return pa_rows('{1: '{5, 6}, default: 0}); endfunction
+function automatic int pa_unpacked(); return pa_sized('{1, 2, 3}); endfunction
+function automatic int pa_queue(); return pa_line('{1, 2}); endfunction
+function automatic int pa_table(); return pa_lookup('{"x": 5, "y": 6}); endfunction
+function automatic int pa_vector(); return pa_nibble('{1'b1, 1'b0, 1'b1, 1'b1}); endfunction
+function automatic int pa_bits(); return pa_two_state('{1, 1}); endfunction
+function automatic int pa_bytes(); return pa_small('{-1, 2}); endfunction
+function automatic int pa_omitted(); return pa_by_default(); endfunction
+function automatic int pa_omitted_keyed(); return pa_keyed_default(); endfunction
+function automatic int pa_through(); return pa_twice('{1, 2}); endfunction
+function automatic int pa_replicated(); return pa_fixed('{2{9}}); endfunction
+function automatic int pa_converted(); return pa_fixed('{1.9, 8'h12}); endfunction
+function automatic int pa_in_a_loop(); int t = 0;
+  for (int i = 0; i < 3; i++) t = t + pa_fixed('{i, i + 1});
+  return t;
+endfunction
+function automatic int pa_in_a_branch(input int c); int r = 0;
+  if (c) r = pa_fixed('{1, 2}); else r = pa_fixed('{3, 4});
+  return r;
+endfunction
+function automatic int pa_by_name(); return pa_fixed(.a('{4, 5})); endfunction
+"#;
+
 /// A constant of two dynamic dimensions and the functions of a `foreach`
 /// whose loop variable takes the elements of a dynamic array or a queue
 /// nested in another dimension of its array (IEEE 1800-2017 §12.7.5). A

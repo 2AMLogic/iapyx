@@ -39,7 +39,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
-use crate::typing::const_fn::CheckedForeachHeaders;
+use crate::typing::const_fn::CheckedBodyDeclarations;
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
@@ -88,7 +88,7 @@ pub(crate) struct Spendings {
     /// Whether this evaluation reported the depth limit already.
     pub(crate) depth_reported: Cell<bool>,
     pub(crate) steps: Cell<u64>,
-    pub(super) foreach_steps: Cell<u64>,
+    pub(super) declaration_steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
 }
 
@@ -572,8 +572,8 @@ pub struct Evaluator<'a> {
     /// reported as unsupported.
     pub(super) iterator: Option<ArrayIterate<'a>>,
     pub(crate) spendings: Rc<Spendings>,
-    pub(super) checked_foreach_headers: Rc<RefCell<CheckedForeachHeaders>>,
-    pub(super) checking_foreach_headers: bool,
+    pub(super) checked_body_declarations: Rc<RefCell<CheckedBodyDeclarations>>,
+    pub(super) checking_body_declarations: bool,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
     pub(super) selector_reads: Option<SelectorReads>,
@@ -611,8 +611,8 @@ impl<'a> Evaluator<'a> {
             pops: None,
             iterator: None,
             spendings: Rc::new(Spendings::default()),
-            checked_foreach_headers: Rc::default(),
-            checking_foreach_headers: false,
+            checked_body_declarations: Rc::default(),
+            checking_body_declarations: false,
             selector_reads: None,
             function_returns: scope
                 .declaring_scope()
@@ -762,8 +762,8 @@ impl<'a> Evaluator<'a> {
             pops: None,
             iterator: None,
             spendings: Rc::clone(&self.spendings),
-            checked_foreach_headers: Rc::clone(&self.checked_foreach_headers),
-            checking_foreach_headers: self.checking_foreach_headers,
+            checked_body_declarations: Rc::clone(&self.checked_body_declarations),
+            checking_body_declarations: self.checking_body_declarations,
             selector_reads: None,
             function_returns: Cow::Borrowed(
                 scope

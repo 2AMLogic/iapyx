@@ -19,7 +19,7 @@ use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, EnumType, VectorType};
-use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{contains_call, value_selections, ReadPath};
 use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
@@ -930,7 +930,7 @@ impl Evaluator<'_> {
             return Some(evaluated.value);
         }
         let ty = formal.data_type(receiver);
-        let evaluated = self.argument(argument, Context::of_target(&ty), want);
+        let evaluated = self.argument_typed(argument, &ty, want);
         let evaluated = self.only_value(evaluated, argument.syntax().text_range());
         if evaluated.ty == DataType::Error {
             return None;
