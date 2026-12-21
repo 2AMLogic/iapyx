@@ -43,7 +43,7 @@ pub(super) struct PendingTarget {
     /// The name of the module or interface instantiated.
     pub node: SyntaxNode,
     /// Shared by all instances of one declaration; collected once.
-    pub parameters: Option<SyntaxNode>,
+    pub parameterized_instantiation: Option<SyntaxNode>,
 }
 
 /// A declaration whose named type decides what it declares: a variable
@@ -325,6 +325,9 @@ pub(crate) struct Builder {
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
     pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
+    /// Actual arguments at instances placed by a bind, whose hierarchy is
+    /// absent from the elaboration plan. Names are resolved in the target.
+    pub(super) bound_arguments: HashMap<InstanceId, ClassBindings>,
     /// The instance of the interface an interface port is connected to in
     /// the instance that reads the port, and that interface, as the last
     /// connection read found them (§25.3): a member of the interface is
@@ -502,6 +505,7 @@ impl Builder {
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
+            bound_arguments: HashMap::new(),
             port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),
@@ -1345,10 +1349,10 @@ impl Builder {
             Item::Instantiation(instantiation) => {
                 let gate = instantiation.is_gate();
                 let target = instantiation.syntax().child_node(PATH_EXPR);
-                let mut parameters = instantiation
+                let mut parameterized_instantiation = instantiation
                     .syntax()
                     .child_node(PARAM_VALUE_ASSIGNMENT)
-                    .and_then(|node| node.child_node(PARAM_VALUE_LIST));
+                    .map(|_| instantiation.syntax().clone());
                 for instance in instantiation.instances() {
                     let Some(name) = instance.name().map(str::to_owned) else {
                         continue;
@@ -1368,7 +1372,7 @@ impl Builder {
                             scope,
                             symbol,
                             node: target.clone(),
-                            parameters: parameters.take(),
+                            parameterized_instantiation: parameterized_instantiation.take(),
                         });
                     }
                 }

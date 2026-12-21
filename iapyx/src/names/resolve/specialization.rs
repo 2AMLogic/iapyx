@@ -12,7 +12,6 @@ use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, R
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -199,7 +198,7 @@ impl Builder {
             };
             let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 self.concrete_class_bindings(member.receiver)
-                    .any(|args| mismatch(&args))
+                    .any(|(_, args)| mismatch(&args))
             } else {
                 specializations
                     .get(&member.receiver)
@@ -231,11 +230,12 @@ impl Builder {
         }
     }
 
-    /// The type parameters declared or inherited by the classes enclosing `scope` that
+    /// The type parameters declared or inherited by the classes enclosing
+    /// `scope`, or declared by the instantiated element enclosing it, that
     /// decide what members a value of the type `reference` has: a type
     /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
-    /// 1800 §8.25). A class named with an argument that depends on a
-    /// parameter has the same members whatever the argument gives.
+    /// 1800 §6.20.3, §8.25). A class named with an argument that depends on
+    /// a parameter has the same members whatever the argument gives.
     pub(super) fn type_parameters_read(
         &self,
         reference: &TypeRef,
@@ -257,11 +257,19 @@ impl Builder {
                     .chain(bindings)
                     .any(|(parameter, _)| *parameter == named);
                 let declared = &self.scopes[self.symbols[named].scope];
-                let enclosing = declared.kind == ScopeKind::Class
-                    && declared.element.is_some_and(|owner| {
+                let enclosing = match declared.kind {
+                    ScopeKind::Class => declared.element.is_some_and(|owner| {
                         self.lexical_classes(scope)
                             .any(|class| self.derives_from(class, owner))
-                    });
+                    }),
+                    // The body of a module, an interface or a program is
+                    // elaborated in each of its instantiations, with the
+                    // arguments its own instantiation gives (§23.3.2.1).
+                    _ => declared.element.is_some_and(|element| {
+                        self.modules_with_type_parameters.contains(&element)
+                            && self.written_within(scope, self.symbols[named].scope)
+                    }),
+                };
                 if given || !enclosing {
                     Vec::new()
                 } else {
@@ -277,27 +285,50 @@ impl Builder {
         }
     }
 
+    /// Whether `scope` is `within` or a scope nested in it.
+    fn written_within(&self, scope: ScopeId, within: ScopeId) -> bool {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent).any(|id| id == within)
+    }
+
     /// A non-generic class already selects its bases, even without a handle.
     /// Its base arguments can depend on the surrounding module instance.
     fn concrete_class_bindings(
         &self,
         class: ElementId,
-    ) -> impl Iterator<Item = ClassBindings> + '_ {
+    ) -> impl Iterator<Item = (Option<InstanceId>, ClassBindings)> + '_ {
         self.instance_parameter_bindings(self.elements[class].scope)
             .into_iter()
-            .map(move |enclosing| self.specialization_bindings(class, &[], &enclosing))
+            .map(move |(site, enclosing)| {
+                (site, self.specialization_bindings(class, &[], &enclosing))
+            })
     }
 
     /// The specializations in which to read the body at `scope`. A generic
     /// class waits for its callers. A concrete class has its own bindings.
-    fn used_specializations<'a>(
+    /// The body of a module, an interface or a program having a type
+    /// parameter is elaborated in each of its instantiations (IEEE 1800
+    /// §6.20.3, §23.3.2.1).
+    fn used_specializations(
         &self,
         scope: ScopeId,
-        found: &'a BTreeMap<ElementId, Vec<ClassBindings>>,
-    ) -> Cow<'a, [ClassBindings]> {
+        found: &BTreeMap<ElementId, Vec<ClassBindings>>,
+        mut read: impl FnMut(Option<InstanceId>, &ClassBindings),
+    ) {
         if !self.in_generic_class(scope) {
             if let Some(class) = self.lexical_classes(scope).next() {
-                return Cow::Owned(self.concrete_class_bindings(class).collect());
+                for (site, bindings) in self.concrete_class_bindings(class) {
+                    read(site, &bindings);
+                }
+                return;
+            }
+            if self
+                .element_of(scope)
+                .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
+            {
+                for (site, bindings) in self.instance_parameter_bindings(scope) {
+                    read(site, &bindings);
+                }
+                return;
             }
         }
         // A nested class can be read in an enclosing specialization without
@@ -306,22 +337,23 @@ impl Builder {
         let mut derived = Vec::new();
         for class in self.lexical_classes(scope) {
             if let Some(uses) = found.get(&class) {
-                if derived.is_empty() {
-                    return Cow::Borrowed(uses);
-                }
-                let mut uses = uses.clone();
-                for bindings in &mut uses {
-                    for &inner in derived.iter().rev() {
-                        self.bind_class_bases(inner, bindings, 0, true);
+                for bindings in uses {
+                    if derived.is_empty() {
+                        read(None, bindings);
+                    } else {
+                        let mut bindings = bindings.clone();
+                        for &inner in derived.iter().rev() {
+                            self.bind_class_bases(inner, &mut bindings, 0, true);
+                        }
+                        read(None, &bindings);
                     }
                 }
-                return Cow::Owned(uses);
+                return;
             }
             if self.elements[class].base.is_some() {
                 derived.push(class);
             }
         }
-        Cow::default()
     }
 
     /// Read each member whose type a type parameter gives, and each `new`
@@ -334,19 +366,28 @@ impl Builder {
         for (at, member) in std::mem::take(&mut self.dependent_members) {
             let mut reported = BTreeSet::new();
             let mut target = None;
+            let mut sites = Vec::new();
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
-            for enclosing in self.used_specializations(member.scope, found).iter() {
+            self.used_specializations(member.scope, found, |instance, enclosing| {
                 let (value, bindings, problem) =
                     self.dependent_member_resolution(&member, enclosing);
-                target = target.or_else(|| value.as_ref().and_then(super::result_target));
+                let resolved = value.as_ref().and_then(super::result_target);
+                let site = instance.map(|instance| Site {
+                    instance,
+                    target: resolved,
+                    descended: None,
+                });
+                sites.extend(site);
+                target = target.or(resolved);
                 if let Some(super::Cursor::Member(symbol)) = value {
-                    callees.add(symbol, None);
+                    callees.add(symbol, instance);
                 }
                 if member.tail.is_some() {
                     receivers.push(ResultReceiver {
                         value,
                         bindings,
+                        site,
                         enclosing: Some(enclosing.clone()),
                         previous: Some(super::Segment {
                             text: super::path::identifier_text(member.node.text()).to_owned(),
@@ -362,8 +403,13 @@ impl Builder {
                 if let Some(problem) = problem {
                     reported.insert(problem);
                 }
-            }
-            targets.insert(at, target);
+            });
+            let instance_sites = sites.first().copied().map(|first| {
+                target = first.target;
+                super::compact_lexical_sites(&mut sites, target);
+                sites
+            });
+            targets.insert(at, (target, instance_sites));
             for problem in reported {
                 self.error(member.file, member.range, problem);
             }
@@ -374,9 +420,6 @@ impl Builder {
                 self.read_result_steps(member.scope, member.file, receivers, tail);
             }
         }
-        // A reference represents the source path once. As with other reads
-        // that can resolve to several declarations, retain the first
-        // resolved target, and check every selected declaration above.
         if !targets.is_empty() {
             for reference in &mut self.references {
                 // A member read after a call, `make().x`, is its own reference.
@@ -385,21 +428,25 @@ impl Builder {
                     PATH_NAME => Some(reference.node.clone()),
                     _ => continue,
                 };
-                if let Some(target) =
+                if let Some((target, sites)) =
                     last.and_then(|last| targets.get(&Use::at(reference.file, &last)))
                 {
                     reference.target = *target;
+                    if let Some(sites) = sites {
+                        reference.instance = sites.first().and_then(|site| site.descended);
+                        reference.sites.clone_from(sites);
+                    }
                 }
             }
         }
         for new in std::mem::take(&mut self.dependent_news).into_values() {
             let mut reported = BTreeSet::new();
             for target in &new.targets {
-                for enclosing in self.used_specializations(target.reader, found).iter() {
+                self.used_specializations(target.reader, found, |_, enclosing| {
                     if let Some(problem) = self.dependent_new_problem(&new, target, enclosing) {
                         reported.insert(problem);
                     }
-                }
+                });
             }
             for problem in reported {
                 self.error(new.file, new.range, problem);
@@ -487,7 +534,7 @@ impl Builder {
                 Some(format!(
                     "`{}` is `{}`",
                     self.symbols[*parameter].name,
-                    self.spelled_type(reference)?
+                    self.specialized_type_name(reference)?
                 ))
             })
             .collect();
@@ -527,12 +574,48 @@ impl Builder {
     pub(super) fn spelled_type(&self, reference: &TypeRef) -> Option<String> {
         match &reference.name {
             TypeName::Symbol(named) => Some(self.symbols[*named].name.clone()),
-            TypeName::Inline { node, .. } => {
-                Some(node.text().split_whitespace().collect::<Vec<_>>().join(" "))
-            }
+            TypeName::Inline { node, .. } => Some(match node.kind() {
+                // An aggregate a typedef names is read in the typedef: name
+                // the typedef.
+                TYPEDEF_DECL => path::identifier(&node.child_nodes(NAME).last()?)?.to_owned(),
+                _ => node.text().split_whitespace().collect::<Vec<_>>().join(" "),
+            }),
             TypeName::Resolved(ty) => Some(ty.to_string()),
             TypeName::Unknown => None,
         }
+    }
+
+    /// A specialization diagnostic names the actual from its declaring
+    /// scope, even when two instantiations use the same short name.
+    fn specialized_type_name(&self, reference: &TypeRef) -> Option<String> {
+        let name = self.spelled_type(reference)?;
+        let (scope, declaration) = match &reference.name {
+            TypeName::Symbol(id) => (self.symbols[*id].scope, &self.symbols[*id].node),
+            TypeName::Inline { scope, node, .. } if node.kind() == TYPEDEF_DECL => (*scope, node),
+            _ => return Some(name),
+        };
+        let mut qualified = name.clone();
+        for id in std::iter::successors(Some(scope), |&s| self.scopes[s].parent)
+            .take_while(|&s| s != self.unit)
+        {
+            let owner = &self.scopes[id];
+            let Some(prefix) = owner.name.as_ref().or_else(|| self.generate_names.get(&id)) else {
+                // Two unnamed blocks can declare the same typedef.
+                let file = &self.files[self.scopes[scope].file];
+                let location = file
+                    .parse
+                    .line_index()
+                    .span(file.parse.source(), declaration.text_range().start);
+                return Some(format!("{name} ({}:{location})", file.name));
+            };
+            let separator = if matches!(owner.kind, ScopeKind::Package | ScopeKind::Class) {
+                "::"
+            } else {
+                "."
+            };
+            qualified = format!("{prefix}{separator}{qualified}");
+        }
+        Some(qualified)
     }
 
     /// What §8.18 says of the class member `symbol` read at `node`, when
@@ -683,12 +766,19 @@ impl Builder {
 
         let mut pending = VecDeque::new();
         for (scope, uses) in roots {
-            for enclosing in self.instance_parameter_bindings(scope) {
+            // Class discovery needs each specialization only once, even if
+            // many instances supply the same arguments.
+            let mut seen = Vec::new();
+            for (_, enclosing) in self.instance_parameter_bindings(scope) {
+                if seen.contains(&enclosing) {
+                    continue;
+                }
                 for ty in &uses {
                     if let Some(receiver) = self.concrete_receiver(ty, &enclosing) {
                         pending.push_back((receiver, pending.len(), Vec::new()));
                     }
                 }
+                seen.push(enclosing);
             }
         }
         let mut found: BTreeMap<ElementId, Vec<ClassBindings>> = BTreeMap::new();
@@ -812,26 +902,27 @@ impl Builder {
             .unwrap_or(scope)
     }
 
-    /// Module parameter overrides have already been evaluated by elaboration,
-    /// including when an instance forwards a parameter of its own parent.
-    fn instance_parameter_bindings(&self, scope: ScopeId) -> Vec<ClassBindings> {
+    /// Parameter bindings for each active instance of the enclosing module.
+    /// A class outside the instance tree has one lexical context.
+    fn instance_parameter_bindings(
+        &self,
+        scope: ScopeId,
+    ) -> Vec<(Option<InstanceId>, ClassBindings)> {
         let scope = self.scope_outside_classes(scope);
         let Some(plan) = &self.plan else {
-            return vec![Vec::new()];
+            return vec![(None, Vec::new())];
         };
         if !self
             .element_of(scope)
             .is_some_and(|id| self.elements[id].kind.is_instantiated())
         {
-            return vec![Vec::new()];
+            return vec![(None, Vec::new())];
         };
         let mut contexts = Vec::new();
         let mut cache = HashMap::new();
         for &site in self.sites(scope) {
             for bindings in self.site_parameter_bindings(plan, scope, site, &mut cache) {
-                if !contexts.contains(&bindings) {
-                    contexts.push(bindings);
-                }
+                contexts.push((Some(site), bindings));
             }
         }
         contexts
@@ -845,6 +936,37 @@ impl Builder {
         site: InstanceId,
         cache: &mut HashMap<(ScopeId, crate::elab::plan::ScopeId), ClassBindings>,
     ) -> Vec<ClassBindings> {
+        // Bind placement builds the names hierarchy after the elaboration
+        // plan. Read its instantiation in each actual parent context (§23.11).
+        if self.bound_arguments.contains_key(&site)
+            || (self.instance_scopes[site].is_empty() && self.under_bound(site))
+        {
+            let instance = &self.instances[site];
+            let (Some(element), Some(parent)) = (instance.element, instance.parent) else {
+                return Vec::new();
+            };
+            let given = self
+                .bound_arguments
+                .get(&site)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let module = &self.elements[element];
+            let formals: Vec<_> = plan
+                .definition(&module.name)
+                .into_iter()
+                .flat_map(|id| &plan.definitions[id].params)
+                .filter_map(|param| self.scopes[module.scope].symbols.get(&param.name).copied())
+                .collect();
+            return self
+                .site_parameter_bindings(plan, instance.scope, parent, cache)
+                .into_iter()
+                .map(|enclosing| {
+                    let mut bindings = Vec::new();
+                    self.bind_formals(formals.iter().copied(), given, &enclosing, &mut bindings);
+                    bindings
+                })
+                .collect();
+        }
         let mut contexts = Vec::new();
         for id in self.plan_scopes_in(plan, site, scope) {
             let bindings = self.plan_parameter_bindings(plan, scope, id, cache);
@@ -1209,7 +1331,17 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         bindings: &mut ClassBindings,
     ) {
-        for parameter in self.class_parameters(class) {
+        self.bind_formals(self.class_parameters(class), given, enclosing, bindings);
+    }
+
+    fn bind_formals(
+        &self,
+        formals: impl IntoIterator<Item = SymbolId>,
+        given: &[(SymbolId, ClassArgument)],
+        enclosing: &[(SymbolId, ClassArgument)],
+        bindings: &mut ClassBindings,
+    ) {
+        for parameter in formals {
             let declaration = &self.symbols[parameter];
             let actual = if let Some((_, arg)) = given.iter().find(|(id, _)| *id == parameter) {
                 self.substituted_argument(parameter, arg, enclosing, 0)

@@ -480,9 +480,15 @@ impl PathUse {
         self.is_actual() || self == Self::ConfigValue
     }
 
-    /// A path whose value supplies the receiver of a later expression.
+    /// A path read in each instance of the element it is written in: one
+    /// whose value supplies the receiver of a later expression, or a value
+    /// a member is read through, as a type parameter of the element can
+    /// give the type of that value in each instance (§6.20.3).
     fn retains_receiver(self) -> bool {
-        matches!(self, Self::Receiver | Self::Call | Self::ArrayMethod)
+        matches!(
+            self,
+            Self::Value | Self::TypeQuery | Self::Receiver | Self::Call | Self::ArrayMethod
+        )
     }
 }
 
@@ -616,10 +622,33 @@ struct ReadIn<'a> {
 /// the group that said it first, in which it is read again.
 struct Failure {
     reported: Vec<super::Diagnostic>,
-    cursor: Cursor,
+    start: PathStart,
     covered: Vec<usize>,
     sites: Vec<InstanceId>,
 }
+
+/// A symbol found above the reader can take its type from the instance
+/// that declares it (§6.20.3, §23.8). Keep that instance with the first
+/// name so readers can share a lookup only when they found the same value.
+type PathStart = (Cursor, Option<InstanceId>);
+
+/// The reader and the instance supplying its first name’s type, if found upward.
+#[derive(Clone, Copy, Debug)]
+struct LookupSite {
+    reader: InstanceId,
+    upward_owner: Option<InstanceId>,
+}
+
+impl From<InstanceId> for LookupSite {
+    fn from(reader: InstanceId) -> Self {
+        Self {
+            reader,
+            upward_owner: None,
+        }
+    }
+}
+
+type SiteStarts = Vec<(LookupSite, Option<Cursor>)>;
 
 /// Where the first name of a hierarchical name got to.
 #[derive(Clone, Debug)]
@@ -630,10 +659,10 @@ enum Head {
     /// Read in each instance of the element the name is written in, by an
     /// upward search (§23.8) or through a generic interface port (§25.3.3):
     /// what each instance found, in the order of the instance tree.
-    Each(Vec<(InstanceId, Option<Cursor>)>),
+    Each(SiteStarts),
     /// A lexical path read in several instances. Its target can vary with
     /// a port binding or with the value of an index.
-    Downward(Vec<(InstanceId, Option<Cursor>)>),
+    Downward(SiteStarts),
 }
 
 /// One port binding on the recursion stack. A cycle marks a single actual
@@ -1000,10 +1029,14 @@ impl Resolved {
 
     /// A lexical reference needs site records only when its targets differ.
     fn compact_sites(mut self) -> Self {
-        if self.sites.iter().all(|site| site.target == self.target) {
-            self.sites.clear();
-        }
+        compact_lexical_sites(&mut self.sites, self.target);
         self
+    }
+}
+
+fn compact_lexical_sites(sites: &mut Vec<Site>, target: Option<Target>) {
+    if sites.iter().all(|site| site.target == target) {
+        sites.clear();
     }
 }
 
@@ -1935,7 +1968,7 @@ impl Builder {
         self.resolve_deferred_types();
         self.resolve_type_members();
         self.classify_binds();
-        let parameter_lists = self.resolve_targets();
+        let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
@@ -1943,9 +1976,8 @@ impl Builder {
         self.build_instances();
         // A function can read its module's parameter before the ordinary name
         // walk reaches the instance supplying it. Resolve the overrides first.
-        for (scope, file, element, params) in parameter_lists {
-            self.check_instance_parameters(scope, file, element, &params);
-            self.checked_parameters.insert(Use::at(file, &params));
+        for (scope, file, element, inst) in parameterized {
+            self.check_instance_parameters(scope, file, element, &inst);
         }
         self.check_nested_binds();
         self.check_recursion();
@@ -3269,19 +3301,19 @@ impl Builder {
     /// The module, interface or program each instantiation instantiates, or
     /// the checker a checker instantiation names (IEEE 1800 §17.3).
     fn resolve_targets(&mut self) -> Vec<(ScopeId, FileId, ElementId, SyntaxNode)> {
-        let mut parameter_lists = Vec::new();
+        let mut parameterized = Vec::new();
         let targets = std::mem::take(&mut self.targets);
         for mut pending in targets {
-            let parameters = pending.parameters.take();
+            let inst = pending.parameterized_instantiation.take();
             let scope = pending.scope;
             let file = self.symbols[pending.symbol].file;
-            if let (Some(element), Some(params)) = (self.resolve_target(pending), parameters) {
+            if let (Some(element), Some(inst)) = (self.resolve_target(pending), inst) {
                 if self.modules_with_type_parameters.contains(&element) {
-                    parameter_lists.push((scope, file, element, params));
+                    parameterized.push((scope, file, element, inst));
                 }
             }
         }
-        parameter_lists
+        parameterized
     }
 
     /// What one instantiation instantiates: the element, or the element of
@@ -3825,7 +3857,7 @@ impl Builder {
                 scope,
                 symbol: id,
                 node,
-                parameters: None,
+                parameterized_instantiation: None,
             });
         }
         id
@@ -8515,8 +8547,26 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         element: ElementId,
-        params: &SyntaxNode,
+        inst: &SyntaxNode,
     ) {
+        let Some(params) = inst
+            .child_node(PARAM_VALUE_ASSIGNMENT)
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        else {
+            return;
+        };
+        // A single bind can supply arguments in several distinct target scopes.
+        if self.in_bind != InBind::Target && !self.checked_parameters.insert(Use::at(file, &params))
+        {
+            return;
+        }
+        let mut arguments = Vec::new();
+        let bound_sites: Vec<_> = inst
+            .child_nodes(INSTANCE)
+            .filter(|_| !self.bound.is_empty())
+            .flat_map(|node| self.sites_of_instance(scope, file, &node))
+            .filter(|&site| self.under_bound(site))
+            .collect();
         let body = self.elements[element].scope;
         let type_name = self.elements[element].name.clone();
         // For positional overrides use the same declaration order as
@@ -8541,54 +8591,73 @@ impl Builder {
             .unwrap_or_default();
         let mut position = 0;
         for value in params.child_nodes(PARAM_VALUE) {
-            let Some(name) = value.child_node(NAME) else {
-                if let Some(&symbol) = positional.get(position) {
-                    if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
-                        self.module_type_actual(scope, file, &value);
-                    }
-                }
+            let name = value.child_node(NAME);
+            let (symbol, argument) = if let Some(name) = name {
+                let symbol = self.named_instance_parameter(scope, file, element, name);
+                let argument = value
+                    .child_node(ARG_LIST)
+                    .and_then(|list| list.child_node(ARG));
+                (symbol, argument)
+            } else {
+                let symbol = positional.get(position).copied();
                 position += 1;
+                (symbol, Some(value))
+            };
+            let (Some(symbol), Some(argument)) = (symbol, argument) else {
                 continue;
             };
-            let Some(text) = path::identifier(&name) else {
-                continue;
-            };
-            let declared = self.scopes[body].symbols.get(&text).copied();
-            let symbol = match declared.map(|id| &self.symbols[id].kind) {
-                Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
-                    if *local {
-                        self.error(
-                            file,
-                            name.text_range(),
-                            format!(
-                                "local parameter `{text}` of `{type_name}` cannot be overridden"
-                            ),
-                        );
+            if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
+                if let Some(ty) = self.module_type_actual(scope, file, &argument) {
+                    if !bound_sites.is_empty() {
+                        arguments.push((symbol, ClassArgument::Type(ty)));
                     }
-                    declared
                 }
-                _ => {
+            } else if !bound_sites.is_empty() {
+                if let Some(expr) = argument.child_node(EXPR) {
+                    arguments.push((symbol, ClassArgument::Value { scope, expr }));
+                }
+            }
+        }
+        for site in bound_sites {
+            self.bound_arguments.insert(site, arguments.clone());
+        }
+    }
+
+    fn named_instance_parameter(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        element: ElementId,
+        name: SyntaxNode,
+    ) -> Option<SymbolId> {
+        let text = path::identifier(&name)?;
+        let target = &self.elements[element];
+        let declared = self.scopes[target.scope].symbols.get(&text).copied();
+        let symbol = match declared.map(|id| &self.symbols[id].kind) {
+            Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
+                if *local {
                     self.error(
                         file,
                         name.text_range(),
-                        format!("parameter `{text}` is not declared by `{type_name}`"),
+                        format!(
+                            "local parameter `{text}` of `{}` cannot be overridden",
+                            target.name
+                        ),
                     );
-                    None
                 }
-            };
-            if matches!(
-                symbol.map(|id| &self.symbols[id].kind),
-                Some(SymbolKind::TypeParam { .. })
-            ) {
-                if let Some(argument) = value
-                    .child_node(ARG_LIST)
-                    .and_then(|list| list.child_node(ARG))
-                {
-                    self.module_type_actual(scope, file, &argument);
-                }
+                declared
             }
-            self.connection_reference(scope, file, name, symbol);
-        }
+            _ => {
+                self.error(
+                    file,
+                    name.text_range(),
+                    format!("parameter `{text}` is not declared by `{}`", target.name),
+                );
+                None
+            }
+        };
+        self.connection_reference(scope, file, name, symbol);
+        symbol
     }
 
     /// Checks the connections of an instantiation against the element it
@@ -8655,13 +8724,7 @@ impl Builder {
             }
             return;
         }
-        if let Some(params) = inst
-            .child_node(PARAM_VALUE_ASSIGNMENT)
-            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
-            .filter(|params| !self.checked_parameters.contains(&Use::at(file, params)))
-        {
-            self.check_instance_parameters(scope, file, element, &params);
-        }
+        self.check_instance_parameters(scope, file, element, inst);
         for instance in inst.child_nodes(INSTANCE) {
             let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
             else {
@@ -8949,11 +9012,16 @@ impl Builder {
 
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
-    fn module_type_actual(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
-        if let Some(reference) = self.check_type_value(scope, file, argument) {
-            self.module_type_actuals
-                .insert(source_loc(file, argument), (scope, reference));
-        }
+    fn module_type_actual(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeRef> {
+        let ty = self.check_type_value(scope, file, argument)?;
+        self.module_type_actuals
+            .insert(source_loc(file, argument), (scope, ty.clone()));
+        Some(ty)
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -9925,11 +9993,12 @@ impl Builder {
                                     let cursor = self
                                         .cursor_of(symbol, Some(reading))
                                         .unwrap_or(Cursor::Symbol(symbol));
-                                    (reading, Some(cursor))
+                                    (reading.into(), Some(cursor))
                                 })
                                 .collect();
                             resolved = self
-                                .follow_each(found, &text, true, |this, cursor, text, sites| {
+                                .follow_each(found, &text, true, |this, start, text, sites| {
+                                    let (cursor, _) = start;
                                     let read_in = ReadIn {
                                         scope,
                                         sites,
@@ -9993,9 +10062,10 @@ impl Builder {
         };
         let text = parsed.text();
         // An instance select is read where the name is written, in each
-        // instance of its element that reads it (§23.6). A receiver's type
-        // arguments can also differ in those instances, including the
-        // instances enclosing a class body.
+        // instance of its element that reads it (§23.6). The type arguments
+        // of a receiver, or of a value a member is read through, can also
+        // differ in those instances, including the instances enclosing a
+        // class body.
         let specialized = usage.retains_receiver()
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
@@ -10046,19 +10116,19 @@ impl Builder {
             _ => self.head(scope, file, &text, first, site),
         };
         // Even readers that reach the same declaration can supply different
-        // indices. Keep their results separate until the diagnostics are
-        // combined.
-        let indexed = specialized
-            || parsed
-                .segments
-                .iter()
-                .any(|segment| !segment.selects.is_empty());
+        // indices, or different type arguments. Keep their results separate
+        // until the diagnostics are combined.
+        let indexed = parsed
+            .segments
+            .iter()
+            .any(|segment| !segment.selects.is_empty())
+            || (specialized && self.read_in_each_instance(&head, usage));
         if indexed && sites.len() > 1 {
             if let Head::Lexical(Some(cursor)) = &head {
                 head = Head::Downward(
                     sites
                         .iter()
-                        .map(|&site| (site, Some(cursor.clone())))
+                        .map(|&site| (site.into(), Some(cursor.clone())))
                         .collect(),
                 );
             }
@@ -10075,11 +10145,39 @@ impl Builder {
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => read(self, cursor, &text, &sites),
+            Head::Lexical(Some(cursor)) => read(self, (cursor, None), &text, &sites),
             Head::Each(found) => self.follow_each(found, &text, indexed, read),
             Head::Downward(found) => self
                 .follow_each(found, &text, indexed, read)
                 .compact_sites(),
+        }
+    }
+
+    /// Whether a path is read once for all the instances that read it or
+    /// once in each. A call, a receiver and an array method are read in
+    /// each instance whatever they start from. A value is read in each
+    /// instance when its first name denotes a value or a scope in an element
+    /// with a type parameter (§6.20.3). For example, `this.v` and `super.v`
+    /// start at a class scope, and the enclosing module can supply the type
+    /// of `v` separately in each instance.
+    fn read_in_each_instance(&self, head: &Head, usage: PathUse) -> bool {
+        if !matches!(usage, PathUse::Value | PathUse::TypeQuery) {
+            return true;
+        }
+        let declared_in = |cursor: &Option<Cursor>| {
+            let scope = match cursor {
+                Some(Cursor::Symbol(id) | Cursor::Member(id)) => self.symbols[*id].scope,
+                Some(Cursor::Scope(scope, _)) => *scope,
+                _ => return false,
+            };
+            self.element_of(self.scope_outside_classes(scope))
+                .is_some_and(|element| self.modules_with_type_parameters.contains(&element))
+        };
+        match head {
+            Head::Lexical(cursor) => declared_in(cursor),
+            Head::Each(found) | Head::Downward(found) => {
+                found.iter().any(|(_, cursor)| declared_in(cursor))
+            }
         }
     }
 
@@ -10088,7 +10186,7 @@ impl Builder {
     /// there, in each instance that reads the name.
     fn follow(
         &mut self,
-        head: Cursor,
+        (head, upward_owner): PathStart,
         parsed: &Path,
         file: FileId,
         text: &str,
@@ -10098,8 +10196,8 @@ impl Builder {
         let mut cursor = Some(head);
         let mut array_receiver = None;
         // What the type parameters of the type of the value a member is
-        // read through denote (§8.25); nothing for the first name, whose
-        // declared type is read as written.
+        // read through denote (§8.25). A module value takes its initial
+        // bindings from the instance that supplied its declaration.
         let mut bindings = Vec::new();
         let mut scope_arguments = Vec::new();
         // Preserve the declarations along a handle path. A generic method's
@@ -10111,7 +10209,7 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut iterations: Vec<Iteration> = Vec::new();
-        let specialized = usage.retains_receiver()
+        let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
         for index in 1..parsed.segments.len() {
@@ -10197,11 +10295,24 @@ impl Builder {
                 }
             }
             let link = parsed.links[index - 1];
-            if specialized && link == Link::Member {
-                // Read the type of a module value in the instance reached
-                // by the path before substituting its class arguments. A
-                // later field can be declared in a class outside that module.
-                if let Cursor::Symbol(symbol) = current {
+            if let (true, Link::Member, Cursor::Symbol(symbol)) = (specialized, link, &current) {
+                let symbol = *symbol;
+                // A direct member read on an unbound type parameter already
+                // visits each specialization and reports once per actual type.
+                // Longer paths need the instance bindings here so they can
+                // continue through the selected member.
+                let deferred = parsed.segments.len() == 2
+                    && matches!(usage, PathUse::Value | PathUse::TypeQuery)
+                    && self.wildcard_uses.is_none()
+                    && self.named_types.get(&symbol).is_some_and(|reference| {
+                        !self
+                            .type_parameters_read(reference, &bindings, read_in.scope, 0)
+                            .is_empty()
+                    });
+                if !deferred {
+                    // Read the type of a module value in the instance reached
+                    // by the path before substituting its class arguments. A
+                    // later field can be declared in a class outside that module.
                     let receiver = ResultReceiver {
                         value: Some(current.clone()),
                         site: read_in.sites.first().copied().map(|instance| Site {
@@ -10209,7 +10320,7 @@ impl Builder {
                             descended: last_instance,
                             target: Some(Target::Symbol(symbol)),
                         }),
-                        callee_instance: last_instance,
+                        callee_instance: last_instance.or(upward_owner),
                         bindings: bindings.clone(),
                         ..ResultReceiver::default()
                     };
@@ -10449,7 +10560,7 @@ impl Builder {
                 value: Some(value),
                 bindings,
                 qualifier,
-                callee_instance: instance,
+                callee_instance: instance.or(upward_owner),
                 ..ResultReceiver::default()
             }]
         } else {
@@ -10619,22 +10730,23 @@ impl Builder {
     }
 
     /// Reads the path from what each instance found. Readers with the same
-    /// cursor can share a result when they supply no indices. A diagnostic
-    /// shared by only some of the readers names those instances.
+    /// cursor and declaring instance can share a result when they supply no
+    /// indices. A diagnostic shared by only some readers names those instances.
     fn follow_each(
         &mut self,
-        found: Vec<(InstanceId, Option<Cursor>)>,
+        found: SiteStarts,
         text: &str,
         indexed: bool,
-        resolve: impl Fn(&mut Self, Cursor, &str, &[InstanceId]) -> Resolved,
+        resolve: impl Fn(&mut Self, PathStart, &str, &[InstanceId]) -> Resolved,
     ) -> Resolved {
         let total = found.len();
-        let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
+        let mut groups = Vec::new();
         let mut by_cursor = HashMap::new();
         for (index, (site, cursor)) in found.iter().enumerate() {
-            let own = indexed.then_some(*site);
-            let group = by_cursor.entry((cursor.clone(), own)).or_insert_with(|| {
-                groups.push((cursor.clone(), Vec::new()));
+            let own = indexed.then_some(site.reader);
+            let start = cursor.clone().map(|cursor| (cursor, site.upward_owner));
+            let group = by_cursor.entry((start.clone(), own)).or_insert_with(|| {
+                groups.push((start, Vec::new()));
                 groups.len() - 1
             });
             groups[*group].1.push(index);
@@ -10646,13 +10758,17 @@ impl Builder {
         let mut call_receivers = Vec::new();
         let mut through = None;
         let mut array = None;
+        // The arguments written before the last `::` are the same in each
+        // instance; keep those of the first reading for a type reference.
+        let mut scope_arguments = Vec::new();
         let mut failures: Vec<Failure> = Vec::new();
-        for (cursor, indices) in groups {
-            let Some(cursor) = cursor else {
+        for (start, indices) in groups {
+            let Some(start) = start else {
                 continue;
             };
             // The instances this group reads the name in.
-            let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
+            let sites: Vec<InstanceId> =
+                indices.iter().map(|&index| found[index].0.reader).collect();
             let before = self.diagnostics.len();
             let Resolved {
                 target,
@@ -10660,8 +10776,9 @@ impl Builder {
                 calls,
                 through: found,
                 array: found_array,
+                scope_arguments: found_arguments,
                 ..
-            } = resolve(self, cursor.clone(), text, &sites);
+            } = resolve(self, start.clone(), text, &sites);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some((target, instance));
@@ -10674,6 +10791,9 @@ impl Builder {
             }
             through = through.or(found);
             array = array.or(found_array);
+            if scope_arguments.is_empty() {
+                scope_arguments = found_arguments;
+            }
             if reported.is_empty() {
                 continue;
             }
@@ -10684,7 +10804,7 @@ impl Builder {
                 Some(failure) => failure.covered.extend(indices),
                 None => failures.push(Failure {
                     reported,
-                    cursor,
+                    start,
                     covered: indices,
                     sites,
                 }),
@@ -10692,7 +10812,7 @@ impl Builder {
         }
         for Failure {
             reported,
-            cursor,
+            start,
             mut covered,
             sites,
         } in failures
@@ -10702,9 +10822,10 @@ impl Builder {
                 continue;
             }
             covered.sort_unstable();
-            let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
+            let instances: Vec<InstanceId> =
+                covered.iter().map(|&index| found[index].0.reader).collect();
             let named = format!("{text} {}", self.among(&instances));
-            resolve(self, cursor, &named, &sites);
+            resolve(self, start, &named, &sites);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites: Vec<Site> = found
@@ -10713,7 +10834,7 @@ impl Builder {
             .map(|((instance, _), read)| {
                 let (target, descended) = read.unwrap_or((None, None));
                 Site {
-                    instance,
+                    instance: instance.reader,
                     target,
                     descended,
                 }
@@ -10729,7 +10850,7 @@ impl Builder {
             sites,
             through,
             array,
-            scope_arguments: Vec::new(),
+            scope_arguments,
         }
     }
 
@@ -11207,13 +11328,14 @@ impl Builder {
                 let mut found = Vec::new();
                 let mut missing = Vec::new();
                 for &reader in self.reference_sites(scope, &site) {
-                    let cursor = self
-                        .cursor_of(symbol, Some(reader))
-                        .or_else(|| self.search_upward(reader, &first.text, used));
+                    let (start, cursor) = match self.cursor_of(symbol, Some(reader)) {
+                        Some(cursor) => (reader.into(), Some(cursor)),
+                        None => self.search_upward(reader, &first.text, used),
+                    };
                     if cursor.is_none() {
                         missing.push(reader);
                     }
-                    found.push((reader, cursor));
+                    found.push((start, cursor));
                 }
                 if !missing.is_empty() {
                     self.error(
@@ -11277,7 +11399,12 @@ impl Builder {
     ) -> Head {
         let sites = self.sites(scope);
         if site.is_none() && sites.len() > 1 {
-            return Head::Downward(sites.iter().map(|&id| (id, cursor(Some(id)))).collect());
+            return Head::Downward(
+                sites
+                    .iter()
+                    .map(|&id| (id.into(), cursor(Some(id))))
+                    .collect(),
+            );
         }
         Head::Lexical(cursor(site.or_else(|| self.site(scope))))
     }
@@ -11328,7 +11455,7 @@ impl Builder {
         first: &Segment,
         port: SymbolId,
         site: Option<InstanceId>,
-    ) -> Vec<(InstanceId, Option<Cursor>)> {
+    ) -> SiteStarts {
         if self.sites_of.is_empty() {
             return Vec::new();
         }
@@ -11351,7 +11478,7 @@ impl Builder {
                 }
                 _ => None,
             };
-            found.push((site, cursor));
+            found.push((site.into(), cursor));
         }
         self.unconnected(file, &first.node, text, port, &open, found.len());
         found
@@ -12295,22 +12422,17 @@ impl Builder {
         first: &Segment,
         miss: &Miss,
         site: Option<InstanceId>,
-    ) -> Vec<(InstanceId, Option<Cursor>)> {
+    ) -> SiteStarts {
         let name = first.text.as_str();
         let sites = self.reference_sites(scope, &site);
-        let found: Vec<(InstanceId, Option<Cursor>)> = sites
+        let found: SiteStarts = sites
             .iter()
-            .map(|&site| {
-                (
-                    site,
-                    self.search_upward(site, name, self.used(file, &first.node)),
-                )
-            })
+            .map(|&site| self.search_upward(site, name, self.used(file, &first.node)))
             .collect();
         let missing: Vec<InstanceId> = found
             .iter()
             .filter(|(_, found)| found.is_none())
-            .map(|(site, _)| *site)
+            .map(|(site, _)| site.reader)
             .collect();
         let reason = if self.in_bind == InBind::Instance {
             BIND_TARGET
@@ -12342,7 +12464,12 @@ impl Builder {
     /// itself the search is over the scopes the name is written in, so a
     /// declaration that follows the use at `used` is not visible there
     /// either (§6.5, §23.7).
-    fn search_upward(&self, site: InstanceId, name: &str, used: Option<Use>) -> Option<Cursor> {
+    fn search_upward(
+        &self,
+        site: InstanceId,
+        name: &str,
+        used: Option<Use>,
+    ) -> (LookupSite, Option<Cursor>) {
         let mut current = site;
         while current != ROOT {
             let instance = &self.instances[current];
@@ -12351,7 +12478,7 @@ impl Builder {
                     .element
                     .is_some_and(|id| self.elements[id].name == name)
             {
-                return Some(Cursor::Instance(current));
+                return (site.into(), Some(Cursor::Instance(current)));
             }
             let mut lexical = Some(instance.scope);
             while let Some(id) = lexical {
@@ -12359,7 +12486,19 @@ impl Builder {
                     current != site || declared_before(&self.tables(), id, *symbol, used)
                 }) {
                     if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
-                        return Some(cursor);
+                        let upward_owner = instance.parent.filter(|&owner| {
+                            matches!(cursor, Cursor::Symbol(_))
+                                && self.instances[owner].element.is_some_and(|el| {
+                                    self.modules_with_type_parameters.contains(&el)
+                                })
+                        });
+                        return (
+                            LookupSite {
+                                reader: site,
+                                upward_owner,
+                            },
+                            Some(cursor),
+                        );
                     }
                 }
                 if self.scopes[id].element.is_some() {
@@ -12369,7 +12508,10 @@ impl Builder {
             }
             current = instance.parent.unwrap_or(ROOT);
         }
-        self.children_of_root(name).map(Cursor::Instance)
+        (
+            site.into(),
+            self.children_of_root(name).map(Cursor::Instance),
+        )
     }
 
     /// The instance directly under `$root` named `name`.
