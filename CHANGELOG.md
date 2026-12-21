@@ -53,6 +53,16 @@ The entry format and the release steps are in
   block to control a loop outside the block; elsewhere each is an error
   at its keyword. Read as Verilog-2005, each is a call of a task.
 
+- The `foreach` loop (IEEE 1800-2017 §12.7.3) is elaborated, where it was
+  reported as not elaborated yet: the statement holds its array and, for
+  each loop variable, the dimension of the array it iterates, from the
+  left bound to the right bound, with the bounds of the instance the loop
+  stands in. A loop variable is a read-only `int` of the scope the loop
+  opens. A loop variable past the dimensions of the array, one with the
+  name of the array and a write to one are errors. A select of an array
+  or an array through a hierarchy as the array, and a loop over the
+  characters of a string, are reported as not elaborated yet.
+
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
   a subroutine call statement with the parentheses for the receiver

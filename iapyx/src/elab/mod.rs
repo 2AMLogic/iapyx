@@ -214,6 +214,9 @@ pub(crate) struct Elaborator<'a> {
     /// The loops and the fork-join blocks a statement is in, innermost
     /// last: what a `break` or a `continue` may control (IEEE 1800 §12.8).
     jumps: Vec<JumpScope>,
+    /// The loop variables of the `foreach` loops: each is read-only in the
+    /// statement of its loop (IEEE 1800 §12.7.3).
+    loop_variables: std::collections::HashSet<ObjectId>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
     non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
     /// The scopes a block or a `for` header opens: what a declaration range
@@ -266,6 +269,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         array_constants: HashMap::new(),
         blocks: Vec::new(),
         jumps: Vec::new(),
+        loop_variables: std::collections::HashSet::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
@@ -1805,6 +1809,7 @@ impl Elaborator<'_> {
                         ObjKind::Param { local: true, .. } => "localparam",
                         ObjKind::Param { .. } => "parameter",
                         ObjKind::Specparam { .. } => "specparam",
+                        _ if self.loop_variables.contains(id) => "loop variable of a `foreach`",
                         _ => continue,
                     };
                     let message = format!("`{}` is a {kind} and cannot be written", object.name);

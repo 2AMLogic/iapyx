@@ -20785,8 +20785,14 @@ fn bit_query_probe_reads_a_block_variables_width() {
     assert_eq!(block_probe(source).unwrap(), ["top.b.inner_b 3"]);
     // A hierarchy probe also visits blocks inside statements that the full
     // design does not lower. The bounds still belong to the declaring block.
-    let partial = source.replace("initial begin", "int a[1]; initial foreach (a[i]) begin");
+    let partial = source
+        .replace("initial begin", "initial randcase 1: begin")
+        .replace("    endmodule", "    endcase endmodule");
     assert_eq!(block_probe(&partial).unwrap(), ["top.b.inner_b 3"]);
+    // The scope a `foreach` opens for its loop variables has no name, so
+    // the blocks of its statement keep their paths.
+    let looped = source.replace("initial begin", "int a[1]; initial foreach (a[i]) begin");
+    assert_eq!(block_probe(&looped).unwrap(), ["top.b.inner_b 3"]);
 }
 
 /// A bit query cannot read through the hierarchy (§6.20.2, §11.2.1).
@@ -25924,6 +25930,493 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
         [
             "top.v:5:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
             "top.v:6:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+}
+
+/// The loop variables of a `foreach` held in the design, one entry for each
+/// slot of its header: the path of the variable and the dimension it
+/// iterates, or `-` for an empty slot.
+fn loop_variables(found: &Elaborated, id: StmtId) -> Vec<String> {
+    let StmtKind::Foreach { vars, .. } = &stmt(found, id).kind else {
+        panic!("`{}` is no `foreach`", found.design.stmt_text(id));
+    };
+    vars.iter()
+        .map(|var| match var {
+            Some(var) => format!("{} {}", found.design.object_path(var.var), var.dim),
+            None => "-".to_owned(),
+        })
+        .collect()
+}
+
+/// A `foreach` (IEEE 1800 §12.7.3) is held on the statement with the array
+/// it names, its loop variables and its statement, where it was reported
+/// as not elaborated yet. Each loop variable is an `int` of the scope
+/// without a name the loop opens, with the dimension of the array at its
+/// position: the unpacked dimensions, then the packed ones, each from its
+/// left bound to its right bound, and the implicit range of an integer atom
+/// type. An empty slot skips its dimension, a dimension after the last
+/// slot is not iterated, and a header that names no loop variable holds
+/// none. A loop variable hides the name around it, the one of the module
+/// and the one of the loop outside.
+#[test]
+fn a_foreach_holds_its_array_its_loop_variables_and_their_dimensions() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int A [2][3];\n",
+        "  bit [3:0][2:1] B [5:1][4];\n",
+        "  logic [7:4] v;\n",
+        "  int up [1:3];\n",
+        "  int n;\n",
+        "  wire [3:0] w [1:2];\n",
+        "  int i;\n",
+        "  initial begin : run\n",
+        "    foreach (A[i, j]) n = n + i * j;\n",
+        "    foreach (B[q, r, , s]) n = n + q + r + s;\n",
+        "    foreach (v[k]) n = n + k;\n",
+        "    foreach (up[k]) n = n + k;\n",
+        "    foreach (B[q]) n = n + q;\n",
+        "    foreach (B[, r]) n = n + r;\n",
+        "    foreach (A[]) n = n + 1;\n",
+        "    foreach (n[b]) n = n + b;\n",
+        "    foreach (w[a, b]) n = n + a + b;\n",
+        "    foreach (A[i]) foreach (A[i]) n = n + i;\n",
+        "    n = i;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin : run ",
+            "foreach (A[i, j]) n = n + i * j; ",
+            "foreach (B[q, r, , s]) n = n + q + r + s; ",
+            "foreach (v[k]) n = n + k; ",
+            "foreach (up[k]) n = n + k; ",
+            "foreach (B[q]) n = n + q; ",
+            "foreach (B[, r]) n = n + r; ",
+            "foreach (A[]) n = n + 1; ",
+            "foreach (n[b]) n = n + b; ",
+            "foreach (w[a, b]) n = n + a + b; ",
+            "foreach (A[i]) foreach (A[i]) n = n + i; ",
+            "n = i; ",
+            "end"
+        )
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [two, skipped, packed, ascending, outer, second, none, atom, net, nested, after] =
+        &stmts[..]
+    else {
+        panic!("eleven statements, found {stmts:?}");
+    };
+    for (id, expected) in [
+        (
+            two,
+            &["top.run.unnamedblk1.i [0:1]", "top.run.unnamedblk1.j [0:2]"][..],
+        ),
+        (
+            skipped,
+            &[
+                "top.run.unnamedblk2.q [5:1]",
+                "top.run.unnamedblk2.r [0:3]",
+                "-",
+                "top.run.unnamedblk2.s [2:1]",
+            ][..],
+        ),
+        (packed, &["top.run.unnamedblk3.k [7:4]"][..]),
+        (ascending, &["top.run.unnamedblk4.k [1:3]"][..]),
+        (outer, &["top.run.unnamedblk5.q [5:1]"][..]),
+        (second, &["-", "top.run.unnamedblk6.r [0:3]"][..]),
+        (none, &[][..]),
+        (atom, &["top.run.unnamedblk8.b [31:0]"][..]),
+        (
+            net,
+            &["top.run.unnamedblk9.a [1:2]", "top.run.unnamedblk9.b [3:0]"][..],
+        ),
+        (nested, &["top.run.unnamedblk10.i [0:1]"][..]),
+    ] {
+        assert_eq!(
+            loop_variables(&found, *id),
+            expected,
+            "{}",
+            found.design.stmt_text(*id)
+        );
+    }
+    // The statement holds its array and its body, and nothing else.
+    let StmtKind::Foreach { array, vars, body } = &stmt(&found, *two).kind else {
+        panic!("a `foreach`");
+    };
+    assert_eq!(refers(&found, *array), "A");
+    assert_eq!(stmt(&found, *two).exprs(), [*array]);
+    assert_eq!(stmt(&found, *two).children(), [*body]);
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, *two).loc)
+            .map(|position| position.to_string())
+            .as_deref(),
+        Some("top.sv:10:5")
+    );
+    // A loop variable is an `int` variable of the scope the loop opens,
+    // declared where its name stands in the header.
+    let first = vars[0].expect("the loop variable `i`");
+    let declared = found.design.object(first.var);
+    assert_eq!(declared.kind, ObjKind::Var);
+    assert_eq!(found.design.r#type(declared.ty).name(), "int");
+    assert_eq!(first.dim, Dim::new(0, 1));
+    assert_eq!(
+        found
+            .design
+            .position(declared.loc)
+            .map(|position| position.to_string())
+            .as_deref(),
+        Some("top.sv:10:16")
+    );
+    let scope = found.design.scope(declared.scope);
+    assert!(scope.name.is_empty());
+    let Some(Found::Scope(run)) = found.design.find("top.run") else {
+        panic!("no scope `top.run`");
+    };
+    assert_eq!(scope.parent, Some(run));
+    assert_eq!(object(&found, "top.run.unnamedblk1.i"), first.var);
+    // The `i` the statement of the inner loop reads is the inner loop's,
+    // which hides the outer loop's, which hides the module's; after the
+    // loops the name is the module's again.
+    let module = object(&found, "top.i");
+    let StmtKind::Foreach {
+        vars: outer_vars,
+        body: inner,
+        ..
+    } = &stmt(&found, *nested).kind
+    else {
+        panic!("the outer loop");
+    };
+    let StmtKind::Foreach {
+        vars: inner_vars,
+        body: reads,
+        ..
+    } = &stmt(&found, *inner).kind
+    else {
+        panic!("the inner loop");
+    };
+    let (outer_i, inner_i) = (outer_vars[0].unwrap().var, inner_vars[0].unwrap().var);
+    assert_eq!(found.design.object_path(inner_i), "top.run.unnamedblk11.i");
+    let mut read = Vec::new();
+    for id in stmt(&found, *reads).exprs() {
+        expression(&found, id, &mut read);
+    }
+    assert!(read.contains(&inner_i), "{read:?}");
+    assert!(!read.contains(&outer_i) && !read.contains(&module));
+    let mut read = Vec::new();
+    for id in stmt(&found, *after).exprs() {
+        expression(&found, id, &mut read);
+    }
+    assert!(read.contains(&module), "{read:?}");
+}
+
+/// The dimensions of a `foreach` are read in each instance, with the
+/// parameters of that instance, and the array may be an unpacked array
+/// parameter (IEEE 1800 §12.7.3).
+#[test]
+fn a_foreach_reads_its_dimensions_in_each_instance() {
+    let found = systemverilog(concat!(
+        "module child #(parameter W = 2, parameter D = 1) ();\n",
+        "  logic [W-1:0] m [D:0];\n",
+        "  parameter int P [W] = '{default: 1};\n",
+        "  int n;\n",
+        "  initial foreach (m[i, j]) n = n + 1;\n",
+        "  initial foreach (P[k]) n = n + P[k];\n",
+        "endmodule\n",
+        "module top;\n",
+        "  child u0 ();\n",
+        "  child #(.W(4), .D(2)) u1 ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (instance, memory, parameter) in [
+        (
+            "top.u0",
+            ["top.u0.unnamedblk1.i [1:0]", "top.u0.unnamedblk1.j [1:0]"],
+            "top.u0.unnamedblk2.k [0:1]",
+        ),
+        (
+            "top.u1",
+            ["top.u1.unnamedblk1.i [2:0]", "top.u1.unnamedblk1.j [3:0]"],
+            "top.u1.unnamedblk2.k [0:3]",
+        ),
+    ] {
+        let (_, body) = procedural(&found, instance, 0);
+        assert_eq!(loop_variables(&found, body), memory, "{instance}");
+        let (_, body) = procedural(&found, instance, 1);
+        assert_eq!(loop_variables(&found, body), [parameter], "{instance}");
+    }
+}
+
+/// What the header of a `foreach` may not write (IEEE 1800 §12.7.3): no
+/// more loop variables than the array has dimensions, counted by position,
+/// and no loop variable with the name of the array; a loop variable is
+/// read-only in the statement, to an assignment, an increment and a
+/// `force` alike. Each is an error where it stands, with the code `loop`
+/// for the header and `assignment` for a write, and a loop
+/// variable named twice is a name declared twice in the scope of the loop.
+/// The statement is held, so no construct is left unread.
+#[test]
+fn a_foreach_header_error_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int A [2];\n",
+        "  logic L [2];\n",
+        "  logic s;\n",
+        "  real r;\n",
+        "  event e;\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    foreach (L[i, j]) n = n + 1;\n",
+        "    foreach (s[i]) n = n + 1;\n",
+        "    foreach (r[i]) n = n + 1;\n",
+        "    foreach (e[i]) n = n + 1;\n",
+        "    foreach (A[A]) n = n + 1;\n",
+        "    foreach (A[i, i]) n = n + 1;\n",
+        "    foreach (A[i]) i = 0;\n",
+        "    foreach (A[i]) i++;\n",
+        "    foreach (A[i]) begin A[i] = i; n += i; end\n",
+        "    foreach (L[i, , k]) n = n + k;\n",
+        "    foreach (L[i, ]) n = n + 1;\n",
+        "    foreach (r[]) n = n + 1;\n",
+        "    foreach (A[i]) force i = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let rule = "a `foreach` names no more loop variables than its array has dimensions \
+                (IEEE 1800 §12.7.3)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:9:19: `j` is the loop variable of dimension 2 and `L` has 1 dimension: {rule}"),
+            format!("top.sv:10:16: `i` is the loop variable of dimension 1 and `s` has none: {rule}"),
+            format!("top.sv:11:16: `i` is the loop variable of dimension 1 and `r` has none: {rule}"),
+            format!("top.sv:12:16: `i` is the loop variable of dimension 1 and `e` has none: {rule}"),
+            "top.sv:13:16: `A` is a loop variable with the name of the array of its `foreach` (IEEE 1800 §12.7.3)".to_owned(),
+            "top.sv:14:19: `i` is declared twice in one scope".to_owned(),
+            "top.sv:15:20: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
+            "top.sv:16:20: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
+            format!("top.sv:18:21: `k` is the loop variable of dimension 3 and `L` has 1 dimension: {rule}"),
+            "top.sv:21:26: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    let codes: Vec<Code> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            Code::Loop,
+            Code::Loop,
+            Code::Loop,
+            Code::Loop,
+            Code::Loop,
+            Code::Duplicate,
+            Code::Assignment,
+            Code::Assignment,
+            Code::Loop,
+            Code::Assignment,
+        ]
+    );
+    assert!(found.has_errors());
+    assert!(found.design.is_complete());
+    // An element of the array is written with a loop variable as its index.
+    // A comma after the last loop variable opens no slot, where the slot of
+    // a loop variable that is an error is held empty.
+    let (_, body) = procedural(&found, "top", 0);
+    let text = found.design.stmt_text(body);
+    assert!(
+        text.contains("foreach (A[i]) begin A[i] = i; n = n + i; end"),
+        "{text}"
+    );
+    assert!(text.contains("foreach (L[i]) n = n + 1;"), "{text}");
+    assert!(
+        text.starts_with("begin foreach (L[i, ]) n = n + 1;"),
+        "{text}"
+    );
+}
+
+/// The forms of a `foreach` elaboration does not read are reported where
+/// they stand, and the design is not complete: a select of an array as the
+/// array, which Verilator 5.054 reads and Icarus Verilog 13.0 refuses with
+/// a syntax error, an array through a hierarchy, and a loop variable over
+/// the characters of a string. A `foreach` over an array whose declaration
+/// was reported, a queue, a dynamic or an associative array, is left unread
+/// with it, and an array nothing declares is an error at its name.
+#[test]
+fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module child; int a [3]; endmodule\n",
+        "module top;\n",
+        "  child u ();\n",
+        "  int m [2][3];\n",
+        "  int q [$];\n",
+        "  int d [];\n",
+        "  int aa [string];\n",
+        "  string str;\n",
+        "  string names [2];\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    foreach (m[1][j]) n = n + j;\n",
+        "    foreach (u.a[j]) n = n + j;\n",
+        "    foreach (q[j]) n = n + j;\n",
+        "    foreach (d[j]) n = n + j;\n",
+        "    foreach (aa[j]) n = n + 1;\n",
+        "    foreach (str[j]) n = n + j;\n",
+        "    foreach (names[x, y]) n = n + x;\n",
+        "    foreach (names[x]) n = n + x;\n",
+        "    foreach (nothing[j]) n = n + j;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = "(IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18) \
+                      is not elaborated yet";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:5:9: a queue (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            "top.sv:6:9: a dynamic array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            "top.sv:7:10: an associative array (IEEE 1800 §6.7) is not elaborated yet".to_owned(),
+            format!("top.sv:12:14: a `foreach` over a select of an array {statements}"),
+            "top.sv:13:14: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 clause 23) is not elaborated yet".to_owned(),
+            format!("top.sv:17:18: a `foreach` over the characters of a string {statements}"),
+            format!("top.sv:18:23: a `foreach` over the characters of a string {statements}"),
+            "top.sv:20:14: nothing declares `nothing`".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin <unsupported>; <unsupported>; <unsupported>; <unsupported>; <unsupported>; ",
+            "<unsupported>; <unsupported>; foreach (names[x]) n = n + x; <unsupported>; end"
+        )
+    );
+}
+
+/// A `foreach` is a loop (IEEE 1800 §12.8): a `break` and a `continue` in
+/// its statement control it, and neither may control it from inside a
+/// fork-join block. The scope it opens has no name, so a named block of its
+/// statement is named through the scope around the loop, and the second of
+/// two blocks of one name through the `unnamedblk<n>` segment of its loop,
+/// as for the scope of a `for` header that declares. A block of the
+/// statement is a block a `disable` finds.
+#[test]
+fn a_foreach_is_a_loop_and_opens_a_scope_without_a_name() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int A [5];\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    foreach (A[i]) begin : b\n",
+        "      if (i == 1) continue;\n",
+        "      if (i == 3) break;\n",
+        "      if (i == 4) disable b;\n",
+        "      n = n + i;\n",
+        "    end\n",
+        "    foreach (A[i]) begin : b int x; x = i; end\n",
+        "    foreach (A[i]) begin : c n = n + i; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin ",
+            "foreach (A[i]) begin : b if (i == 1) continue; if (i == 3) break; ",
+            "if (i == 4) disable b; n = n + i; end ",
+            "foreach (A[i]) begin : b x = i; end ",
+            "foreach (A[i]) begin : c n = n + i; end ",
+            "end"
+        )
+    );
+    let mut blocks: Vec<String> = ["top.b", "top.unnamedblk2.b", "top.c"]
+        .into_iter()
+        .filter_map(|path| match found.design.find(path) {
+            Some(Found::Scope(scope)) => Some(found.design.scope_path(scope)),
+            _ => None,
+        })
+        .collect();
+    blocks.sort();
+    assert_eq!(blocks, ["top.b", "top.c", "top.unnamedblk2.b"]);
+    assert!(found.design.find("top.unnamedblk2.b.x").is_some());
+    // The loop variable of each loop is found through the segment of its
+    // loop, numbered as the loops are written.
+    for path in [
+        "top.unnamedblk1.i",
+        "top.unnamedblk2.i",
+        "top.unnamedblk3.i",
+    ] {
+        let Some(Found::Object(variable)) = found.design.find(path) else {
+            panic!("`{path}` is no loop variable");
+        };
+        assert_eq!(found.design.object_path(variable), path);
+    }
+
+    let refused = systemverilog(concat!(
+        "module top;\n",
+        "  int A [2];\n",
+        "  initial foreach (A[i]) fork break; begin continue; end join\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&refused, Severity::Error),
+        [
+            "top.sv:3:31: `break` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)",
+            "top.sv:3:44: `continue` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)",
+        ],
+        "{}",
+        refused.render()
+    );
+}
+
+/// `foreach` is of IEEE 1800 (§12.7.3): read as Verilog-2005 it is an
+/// identifier, and `foreach (A[i]) c = c + 1;` a call of a task nothing
+/// declares followed by a syntax error, as Icarus Verilog 13.0 refuses it
+/// under `-g2005`. What the references make of it is in the differential
+/// test.
+#[test]
+fn a_foreach_read_as_verilog_2005_is_a_call_of_a_task() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] A;\n",
+        "  integer c;\n",
+        "  initial begin\n",
+        "    c = 0;\n",
+        "    foreach (A[i]) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:6:20: expected `;`, found `c`",
+            "top.v:6:5: a call of a task `foreach` (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
         ],
         "{}",
         found.render()

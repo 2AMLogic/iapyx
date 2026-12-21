@@ -2,7 +2,8 @@
 //! assignments over expressions, by index into the design.
 
 use super::source::Loc;
-use crate::design::{ExprId, StmtId};
+use super::types::Dim;
+use crate::design::{ExprId, ObjectId, StmtId};
 
 /// How a parallel block waits for its statements (IEEE 1364-2005 §9.8.2;
 /// IEEE 1800 §9.3.2).
@@ -117,6 +118,15 @@ pub struct CaseArm {
     pub body: Option<StmtId>,
 }
 
+/// One loop variable of a `foreach` (IEEE 1800 §12.7.3): the variable, an
+/// `int` of the scope the loop opens, and the dimension of the array it
+/// iterates, from the left bound of the dimension to its right bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopVariable {
+    pub var: ObjectId,
+    pub dim: Dim,
+}
+
 /// Which procedural continuous assignment a statement is (IEEE 1364-2005
 /// §6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +185,20 @@ pub enum StmtKind {
     },
     Repeat {
         count: ExprId,
+        body: StmtId,
+    },
+    /// `foreach (array[i, , k]) statement` (IEEE 1800 §12.7.3): the
+    /// statement runs once for each combination of the indices the loop
+    /// variables take, in nested loops, the first variable the outermost.
+    /// `vars` holds one entry for each slot written between the brackets,
+    /// in order: the loop variable of the dimension at that position, or
+    /// `None` for an empty slot, whose dimension is not iterated. A
+    /// dimension after the last slot is not iterated either, and a header
+    /// that names no loop variable runs the statement not at all. A loop
+    /// variable is read-only in the statement.
+    Foreach {
+        array: ExprId,
+        vars: Box<[Option<LoopVariable>]>,
         body: StmtId,
     },
     Forever {
@@ -291,6 +315,7 @@ impl Stmt {
             StmtKind::While { body, .. }
             | StmtKind::DoWhile { body, .. }
             | StmtKind::Repeat { body, .. }
+            | StmtKind::Foreach { body, .. }
             | StmtKind::Forever { body } => vec![*body],
             StmtKind::Delay { body, .. } | StmtKind::Event { body, .. } => {
                 body.iter().copied().collect()
@@ -326,6 +351,7 @@ impl Stmt {
             StmtKind::For { cond, .. } => cond.iter().copied().collect(),
             StmtKind::While { cond, .. } | StmtKind::DoWhile { cond, .. } => vec![*cond],
             StmtKind::Repeat { count, .. } => vec![*count],
+            StmtKind::Foreach { array, .. } => vec![*array],
             StmtKind::Delay { delay, .. } => delay.values.to_vec(),
             StmtKind::Event { control, .. } => control.exprs().collect(),
             StmtKind::Wait { cond, .. } => vec![*cond],

@@ -13,11 +13,12 @@ use super::expr::binary_op;
 use super::plan;
 use super::{Ctx, Elaborator, JumpScope};
 use crate::design::{
-    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
-    ExprKind, Join, Loc, ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity,
-    Severity, Stmt, StmtId, StmtKind, TimingControl,
+    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Dim, Edge, Element, EventControl,
+    Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier,
+    Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
+use crate::typing::scope::identifier_key;
 
 impl Elaborator<'_> {
     /// Lowers a statement node to a statement of the design.
@@ -64,6 +65,7 @@ impl Elaborator<'_> {
                 body: self.loop_body(ctx, statement.syntax()),
             },
             WrittenKind::DoWhile(statement) => self.do_while(ctx, statement.syntax()),
+            WrittenKind::Foreach(statement) => self.foreach_stmt(ctx, statement.syntax()),
             WrittenKind::Repeat(statement) => StmtKind::Repeat {
                 count: self.condition(ctx, statement.syntax()),
                 body: self.loop_body(ctx, statement.syntax()),
@@ -131,6 +133,135 @@ impl Elaborator<'_> {
             None => self.unread_expr(self.loc(node)),
         };
         StmtKind::DoWhile { cond, body }
+    }
+
+    /// A `foreach` loop (IEEE 1800 §12.7.3): the array it names, the loop
+    /// variables written between the brackets, each with the dimension of
+    /// the array at its position, and the statement. The loop opens a
+    /// scope without a name, as a `for` header that declares does, and each
+    /// loop variable is an `int` of that scope: a name of the loop alone,
+    /// which hides the name around it and is read-only in the statement.
+    /// The array is read in the scope the loop stands in.
+    ///
+    /// The dimensions are the unpacked dimensions of the array, then its
+    /// packed dimensions, each iterated from its left bound to its right
+    /// bound, read in each instance. An empty slot skips its dimension. A
+    /// loop variable at a position past the dimensions of the array, and
+    /// one with the name of the array, are errors where they stand.
+    fn foreach_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::ForeachStmt::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let Some(path) = statement.array() else {
+            self.unsupported(
+                Section::SvStatements,
+                loc,
+                "a `foreach` that names no array",
+            );
+            return StmtKind::Unsupported;
+        };
+        let array_loc = self.loc(path.syntax());
+        let array = self.lower_expr(ctx, path.syntax());
+        // The dimensions of the array, when elaboration reads its type: an
+        // array that was not read was reported where it stands. The
+        // characters of a string are no dimension of a declaration.
+        let mut string = false;
+        let dimensions = match self.design().expr(array).kind {
+            ExprKind::Ref(object) => {
+                let ty = self.design().r#type(self.design().object(object).ty);
+                string = ty.element == Element::String;
+                (!ty.is_error()).then(|| foreach_dimensions(ty))
+            }
+            ExprKind::Unsupported => None,
+            _ => {
+                self.unsupported(
+                    Section::SvStatements,
+                    array_loc,
+                    "a `foreach` over a select of an array",
+                );
+                None
+            }
+        };
+        let mut unread = dimensions.is_none();
+        let mut inner = ctx;
+        self.open_block_scope(&mut inner, String::new(), node, loc);
+        let array_name = path.name().map(identifier_key);
+        let int = self.scalar(Element::Int);
+        let mut vars = Vec::new();
+        for (index, slot) in loop_variable_slots(node).into_iter().enumerate() {
+            let Some(written) = slot else {
+                vars.push(None);
+                continue;
+            };
+            let name = node.text_at(written.text_range());
+            let name_loc = self.loc(&written);
+            if Some(identifier_key(name)) == array_name {
+                self.error(
+                    Code::Loop,
+                    name_loc,
+                    format!(
+                        "`{name}` is a loop variable with the name of the array of its \
+                         `foreach` (IEEE 1800 §12.7.3)"
+                    ),
+                );
+                vars.push(None);
+                continue;
+            }
+            let var = self.declare(Object {
+                name: name.to_owned(),
+                scope: inner.scope,
+                kind: ObjKind::Var,
+                ty: int,
+                port: None,
+                implicit: false,
+                net: None,
+                loc: name_loc,
+            });
+            if let Some(var) = var {
+                self.loop_variables.insert(var);
+            }
+            let dim = match &dimensions {
+                Some(dimensions) => {
+                    let dim = dimensions.get(index).copied();
+                    if dim.is_none() && string {
+                        unread = true;
+                        self.unsupported(
+                            Section::SvStatements,
+                            name_loc,
+                            "a `foreach` over the characters of a string",
+                        );
+                    } else if dim.is_none() {
+                        self.error(
+                            Code::Loop,
+                            name_loc,
+                            format!(
+                                "`{name}` is the loop variable of dimension {} and `{}` has \
+                                 {}: a `foreach` names no more loop variables than its array \
+                                 has dimensions (IEEE 1800 §12.7.3)",
+                                index + 1,
+                                path.syntax().text(),
+                                match dimensions.len() {
+                                    0 => "none".to_owned(),
+                                    1 => "1 dimension".to_owned(),
+                                    count => format!("{count} dimensions"),
+                                }
+                            ),
+                        );
+                    }
+                    dim
+                }
+                None => None,
+            };
+            vars.push(var.zip(dim).map(|(var, dim)| LoopVariable { var, dim }));
+        }
+        let body = self.loop_body(inner, node);
+        if unread {
+            return StmtKind::Unsupported;
+        }
+        StmtKind::Foreach {
+            array,
+            vars: vars.into_boxed_slice(),
+            body,
+        }
     }
 
     /// The statement a loop holds, lowered inside the loop, so that a
@@ -1093,6 +1224,49 @@ impl Elaborator<'_> {
     }
 }
 
+/// The slots between the brackets of the header of a `foreach`, in order:
+/// the name written in each, or `None` for an empty one, which skips its
+/// dimension (IEEE 1800 §12.7.3). The brackets of a select of the array
+/// are inside the node of the array, not among the children of the loop.
+fn loop_variable_slots(node: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
+    let mut slots = Vec::new();
+    // Whether the next name opens a slot of its own.
+    let mut open = true;
+    let mut header = false;
+    for element in node.children_with_tokens() {
+        match element.kind() {
+            LBRACKET if !header => header = true,
+            RBRACKET if header => break,
+            NAME if header => {
+                slots.push(element.into_node());
+                open = false;
+            }
+            COMMA if header => {
+                if open {
+                    slots.push(None);
+                }
+                open = true;
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
+/// The dimensions a `foreach` over a value of the type `ty` iterates,
+/// outermost first: its unpacked dimensions, then its packed dimensions,
+/// where an integer atom type has the implicit range of its width (IEEE
+/// 1800 §6.3.2, §12.7.3). A scalar, a real, a string and an event have
+/// none.
+fn foreach_dimensions(ty: &Type) -> Vec<Dim> {
+    let mut dimensions = ty.unpacked.clone();
+    dimensions.extend(ty.packed.iter().copied());
+    if let Some(bits) = ty.element.bits().filter(|&bits| bits > 1) {
+        dimensions.push(Dim::new(i64::from(bits) - 1, 0));
+    }
+    dimensions
+}
+
 /// Whether a `wait` statement is `wait fork;` (IEEE 1800 clause 9): the
 /// keyword `fork` stands directly after `wait`, with no condition and no
 /// statement; a `fork` block as the body of a `wait (condition)` is not
@@ -1117,7 +1291,6 @@ fn qualifier(written: Option<&str>) -> Option<Qualifier> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
         WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
         WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
