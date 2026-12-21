@@ -437,9 +437,9 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select, a keyed pattern for a
-dynamic array or a queue, a `default` entry or a data type as the key of
-a pattern for an associative array), `first`,
+values without, a keyed pattern for a dynamic array or a queue, a
+`default` entry or a data type as the key of a pattern for an associative
+array), `first`,
 `last`, `next` and `prev` of an associative array with the wildcard index
 type, `new` as an operand of an expression or as an argument of a call, a
 slice of a queue on the left-hand side of an assignment with out-of-range
