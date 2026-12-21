@@ -14,7 +14,7 @@ pub(super) use hierarchy::const_fn::{
     token_resolved, Declaration, ExpressionResult, Site,
 };
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -283,9 +283,6 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
-    /// The declarations checked as constant functions (IEEE 1364-2005 §10.3.5). A function no constant expression
-    /// called is not read for its body, and elaboration reports it.
-    pub(super) constant_functions: HashSet<Loc>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -312,7 +309,6 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
-            constant_functions: HashSet::new(),
         };
         let timing: Vec<_> = design
             .files

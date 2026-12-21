@@ -396,8 +396,9 @@ impl Elaborator<'_> {
 
     // ---- calls ----------------------------------------------------------
 
-    /// A call: a system task or function by name; a function of the
-    /// design is reported until tasks and functions are elaborated.
+    /// A call: a system task or function by name, or a task or a function
+    /// of the design by the name it is declared under. A call through a
+    /// hierarchy is not read.
     fn call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprKind {
         let call = ast::Call::from_syntax(node.clone());
         let loc = self.loc(node);
@@ -406,42 +407,48 @@ impl Elaborator<'_> {
             return ExprKind::Unsupported;
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
-        let callee = if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
-            Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
-        } else {
+        if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
+            let callee = Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned());
+            let mut args = Vec::new();
+            for arg in call.args().into_iter().flat_map(|list| list.args()) {
+                let arg_loc = self.loc(arg.syntax());
+                if arg.is_empty() {
+                    self.unsupported(Section::SvExpressions, arg_loc, "an empty argument");
+                    args.push(self.unread_expr(arg_loc));
+                    continue;
+                }
+                if arg.name().is_some() {
+                    self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
+                }
+                match arg.expr() {
+                    Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
+                    None => {
+                        self.unsupported(Section::SvExpressions, arg_loc, "an argument");
+                        args.push(self.unread_expr(arg_loc));
+                    }
+                }
+            }
+            if let Callee::System(name) = &callee {
+                self.check_bit_query_operand(name, &args);
+            }
+            return ExprKind::Call {
+                callee,
+                args: args.into_boxed_slice(),
+            };
+        }
+        // A name a scope qualifies, or a name through the hierarchy.
+        if path.starts_with("$unit") || path.starts_with("$root") || path.contains('.') {
             self.unsupported(
                 Section::TasksFunctions,
                 loc,
-                &format!("a call of a function `{path}`"),
+                &format!("a call of a function through a scope or a hierarchy, `{path}`"),
             );
-            Callee::Function(path)
-        };
-        let mut args = Vec::new();
-        for arg in call.args().into_iter().flat_map(|list| list.args()) {
-            let arg_loc = self.loc(arg.syntax());
-            if arg.is_empty() {
-                self.unsupported(Section::SvExpressions, arg_loc, "an empty argument");
-                args.push(self.unread_expr(arg_loc));
-                continue;
-            }
-            if arg.name().is_some() {
-                self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
-            }
-            match arg.expr() {
-                Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
-                None => {
-                    self.unsupported(Section::SvExpressions, arg_loc, "an argument");
-                    args.push(self.unread_expr(arg_loc));
-                }
-            }
+            return ExprKind::Unsupported;
         }
-        if let Callee::System(name) = &callee {
-            self.check_bit_query_operand(name, &args);
-        }
-        ExprKind::Call {
-            callee,
-            args: args.into_boxed_slice(),
-        }
+        let verilog_2005 = !node.language().is_systemverilog();
+        let list = call.args();
+        let id = self.user_call(ctx, &path, list, loc, false, verilog_2005);
+        self.design().expr(id).kind.clone()
     }
 
     fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {

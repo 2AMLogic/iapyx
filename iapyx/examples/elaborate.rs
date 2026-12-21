@@ -2,7 +2,8 @@
 //! file, line and column, the section of the language an unread construct
 //! belongs to, and the macro expansions around it; `--tree` then prints
 //! the design: every instance, its objects, what each port bound to a
-//! select or to a concatenation binds, and its processes. The files are
+//! select or to a concatenation binds, its processes and the tasks and
+//! functions it declares. The files are
 //! read as IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
 
-use iapyx::design::{DefKind, ObjKind, ProcessKind, SourceUnit};
+use iapyx::design::{DefKind, ObjKind, ProcessKind, SourceUnit, SubroutineKind};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
@@ -154,6 +155,62 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
                 .map_or_else(String::new, |position| position.to_string()),
             what
         );
+    }
+    if let Some(scope) = found.scope {
+        for subroutine in design.subroutines_of(scope) {
+            let subroutine = design.subroutine(subroutine);
+            let arguments = subroutine
+                .arguments
+                .iter()
+                .map(|argument| {
+                    format!(
+                        "{} {} {}",
+                        argument.direction,
+                        design.r#type(design.object(argument.object).ty),
+                        argument.name
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "  {}{} {}({}) {}",
+                match subroutine.kind {
+                    SubroutineKind::Task => "task".to_owned(),
+                    SubroutineKind::Function { returns: None } => "void function".to_owned(),
+                    SubroutineKind::Function { .. } => "function".to_owned(),
+                },
+                if subroutine.automatic {
+                    " automatic"
+                } else {
+                    ""
+                },
+                subroutine.name,
+                arguments,
+                subroutine.body.map_or_else(
+                    || "is never called".to_owned(),
+                    |body| design.stmt_text(body)
+                )
+            );
+            // The return variable of a function and the locals of the body.
+            for object in design.scope(subroutine.own).objects.iter() {
+                if subroutine
+                    .arguments
+                    .iter()
+                    .any(|argument| argument.object == *object)
+                {
+                    continue;
+                }
+                let object = design.object(*object);
+                let _ = writeln!(
+                    out,
+                    "    {} {} {}",
+                    object.name,
+                    kind(object),
+                    design.r#type(object.ty)
+                );
+            }
+        }
     }
     for child in design.children(id) {
         instance(design, *child, out);

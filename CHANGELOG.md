@@ -11,6 +11,37 @@ The entry format and the release steps are in
 
 ### Added
 
+- The `iapyx` command runs the front end over the files of its command
+  line, read as one design: preprocessing, parsing and elaboration, with
+  `-I` and `-D` as `iapyx-preproc` takes them, `--top` for the module to
+  elaborate from, `--verilog` for Verilog-2005 and `--stop-after` for the
+  last stage to run, `parsing` or `elaboration`. A run asked to simulate is
+  refused, because the kernel is not built. Each diagnostic is printed with
+  its file, line and column, and the exit status is 0 for a design that is
+  accepted, 1 for one that is rejected and 3 when at least one error is a
+  construct iapyx does not read yet, whatever other errors come with it.
+
+- `tools/conformance/conformance run` takes `--unsupported-exit STATUS`: a
+  step that exits with that status is unsupported whatever it printed, so a
+  simulator that keeps an exit status for what it does not support yet needs
+  no `--unsupported-regex`. The results record the status under `options`.
+  With it the suite's `parsing` and `elaboration` tests run through the
+  `iapyx` command; `tools/conformance/README.md` has both invocations.
+
+- A task or a function declared in a module is held in the design (IEEE
+  1364-2005 clause 10; IEEE 1800 clause 13): its name in the scope of the
+  module, its arguments, the variable a function returns its result
+  through and the variables of its body in a scope of its own, and the
+  body a call reaches, lowered as a process is. A call in an expression or
+  as a statement names the subroutine, a named argument binds to the
+  argument of its name, and the actuals are held in the order the
+  declaration lists them. A call that does not fit is an error at the
+  call, `return` is held in the body it stands in and is an error
+  elsewhere, and read as Verilog-2005 a function called as a statement is
+  an error, as Icarus Verilog refuses it. A function only a constant
+  expression calls is read by the constant evaluator alone and keeps its
+  body out of the design.
+
 - Associative array assignment patterns can give missing keys a default
   value. A scalar default fills the members of an unpacked struct or the
   elements of a fixed-size array. Writes to a new key count the stored
@@ -135,6 +166,18 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- An escaped identifier is no longer read as the keyword it spells, so a
+  `` `resetall `` after the last module of a file is not reported as
+  `` `resetall` is not allowed inside a design element `` because that
+  module declares `wire \module ;`, `wire \x.module ;`, `wire \a//b ;` or
+  `wire \a"module ;`. An escaped identifier (IEEE 1800-2023 §5.6.1) runs
+  from its backslash to the next white space: what it spells is its name,
+  and a quote or the start of a comment inside it opens neither. The
+  preprocessor now reads it that way, so an `endmodule` inside one closes
+  nothing either, and a `` `resetall `` that stands inside a module is
+  still reported after `wire \endmodule ;`. A macro use inside an
+  identifier expands as before, and nothing separates its expansion from
+  the identifier: `` \x`EMPTY-module `` still gives `\x-module`.
 - A `` `resetall `` after the last design element of a file is no longer
   reported as `` `resetall` is not allowed inside a design element `` when a
   comment or a string literal earlier in the file names `module`,

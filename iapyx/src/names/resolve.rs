@@ -279,8 +279,8 @@ struct CastValue {
     /// The cast as written, without white space.
     text: String,
     written: String,
-    /// `None` for a built-in type or a size, whose values have no member a
-    /// name reads.
+    /// `None` for a built-in type, a size or a signing, whose values have
+    /// no member a name reads.
     ty: Option<TypeRef>,
 }
 
@@ -7453,9 +7453,13 @@ impl Builder {
     /// members. A built-in type and a size have none a name reads, which is
     /// reported at the member. The constant cast gives the operand its own
     /// type (§6.24.2), so a member after it is read as one after the
-    /// operand in parentheses is. A signing alone and `type ( ... )` give
-    /// the operand its own type too, which is not computed, and a member
-    /// after either is not read.
+    /// operand in parentheses is. A signing cast gives the value of its
+    /// operand the signedness written and keeps its size; the clause says
+    /// no more of the result than that (§6.24.1), so it is read as a cast
+    /// to a vector of the bits of the operand, and a member after it is
+    /// reported as one after a size is.
+    /// `type ( ... )` gives the operand its own type, which is not
+    /// computed, and a member after it is not read.
     fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
         let written = compact(cast);
         let before: Vec<SyntaxElement> = cast
@@ -7540,8 +7544,21 @@ impl Builder {
                     written: "a vector type".to_owned(),
                     ty: None,
                 }),
-                // A signing alone or `type ( ... )`: the type of the
-                // operand, which is not computed.
+                // A signing cast: the signedness written for the bits of
+                // the operand, as many as it holds (§6.24.1).
+                [SyntaxElement::Node(signing)] if signing.kind() == SIGNING => {
+                    let vector = cast.child_node(PAREN_EXPR).map(enclosed).map_or_else(
+                        || "a vector of the bits of its operand".to_owned(),
+                        |operand| format!("a vector of `$bits({})` bits", compact(&operand)),
+                    );
+                    Some(CastValue {
+                        text: written.clone(),
+                        written: vector,
+                        ty: None,
+                    })
+                }
+                // `type ( ... )`: the type of the operand, which is not
+                // computed.
                 _ => None,
             }
         };
@@ -8229,11 +8246,13 @@ impl Builder {
     /// §8.18). `new` and `new(...)` without a class name construct an object
     /// of the class its context names (§8.7): the variable whose declaration
     /// it initializes, or the value it is assigned to, through a handle's
-    /// member and an element of an array. A `new[...]` that allocates an
-    /// array and a shallow copy `new handle` (§8.12) call no constructor.
-    /// The check reads a `new` directly in the initializer or the assigned
-    /// expression. A context that names no class, the return type of a
-    /// function and an argument of a call, is not read.
+    /// member and an element of an array. An object of a class that is
+    /// abstract is not constructed, wherever the `new` is written (§8.21,
+    /// §8.26.5); its constructor's access is then not read. A `new[...]`
+    /// that allocates an array and a shallow copy `new handle` (§8.12) call
+    /// no constructor. The check reads a `new` directly in the initializer
+    /// or the assigned expression. A context that names no class, the
+    /// return type of a function and an argument of a call, is not read.
     fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -8278,6 +8297,21 @@ impl Builder {
                 .type_parameters_read(reference, &bindings, scope, 0)
                 .is_empty()
             {
+                // The class is known here, and an abstract one is not
+                // constructed.
+                if let Some(class) = self.abstract_class_denoted(reference, &bindings) {
+                    self.error(
+                        file,
+                        new.text_range(),
+                        self.constructed_abstract(
+                            class,
+                            "new",
+                            &Self::context_text(context),
+                            false,
+                        ),
+                    );
+                    continue;
+                }
                 let Some((class, qualifier, _)) = self.hidden_constructor_of(declared, &bindings)
                 else {
                     continue;
@@ -8397,6 +8431,55 @@ impl Builder {
         let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
         let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
         Some((class, qualifier, given))
+    }
+
+    /// The class `reference` denotes whose object shall not be constructed:
+    /// a `virtual` class, which is abstract (IEEE 1800 §8.21), or an
+    /// `interface class` (§8.26.5). `None` for any other type.
+    fn abstract_class_denoted(
+        &self,
+        reference: &TypeRef,
+        arguments: &ClassBindings,
+    ) -> Option<ElementId> {
+        let (members, _) = self.denoted(reference, arguments)?;
+        if self.scopes[members].kind != ScopeKind::Class {
+            return None;
+        }
+        self.scopes[members]
+            .element
+            .filter(|&class| self.is_abstract(class))
+    }
+
+    /// Whether an object of the class shall not be constructed: a `virtual`
+    /// class is abstract (IEEE 1800 §8.21), and so is an `interface class`
+    /// (§8.26.5).
+    fn is_abstract(&self, class: ElementId) -> bool {
+        self.elements[class].interface_class
+            || ClassDecl::cast(self.elements[class].node.clone())
+                .is_some_and(|class| class.is_virtual())
+    }
+
+    /// The diagnostic of `written`, written in `text`, that constructs an
+    /// object of the abstract `class` (IEEE 1800 §8.21, §8.26.5). A typed
+    /// constructor call cites §8.8.
+    fn constructed_abstract(
+        &self,
+        class: ElementId,
+        written: &str,
+        text: &str,
+        typed: bool,
+    ) -> String {
+        let name = &self.elements[class].name;
+        let call = if typed { ", §8.8" } else { "" };
+        if self.elements[class].interface_class {
+            format!(
+                "`{written}` constructs an object of the interface class `{name}`; an object of an interface class shall not be constructed (§8.26.5{call}) ({text})"
+            )
+        } else {
+            format!(
+                "`{written}` constructs an object of the virtual class `{name}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21{call}) ({text})"
+            )
+        }
     }
 
     /// The diagnostic of a `new` written outside the classes that may call
@@ -13816,6 +13899,19 @@ impl Builder {
             .is_some_and(|q| q.is_static)
     }
 
+    /// Whether `segment` reads the `new` of the class whose scope is
+    /// `scope` while that class declares none: an implicit new is provided
+    /// for it (IEEE 1800 §8.7), which names no declaration, read after
+    /// `::` as after `this` or `super`.
+    fn implicit_new(&self, scope: ScopeId, segment: &Segment) -> bool {
+        self.scopes[scope].kind == ScopeKind::Class
+            && segment
+                .node
+                .first_token()
+                .is_some_and(|t| t.kind() == KW_new)
+            && !self.scopes[scope].symbols.contains_key("new")
+    }
+
     fn scope_member(
         &mut self,
         scope: ScopeId,
@@ -13932,14 +14028,29 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
-                // A class with no declared constructor has an implicit new (§8.8).
                 if self.scopes[scope].kind == ScopeKind::Class
                     && segment
                         .node
                         .first_token()
                         .is_some_and(|t| t.kind() == KW_new)
-                    && !self.scopes[scope].symbols.contains_key("new")
                 {
+                    // A typed constructor call `C::new` constructs an object
+                    // of `C` (§8.8), which shall not be abstract (§8.21,
+                    // §8.26.5).
+                    if let Some(class) = self.scopes[scope]
+                        .element
+                        .filter(|&class| self.is_abstract(class))
+                    {
+                        let written = path.to_string();
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            self.constructed_abstract(class, &written, &written, true),
+                        );
+                        return Some(Cursor::Builtin);
+                    }
+                }
+                if self.implicit_new(scope, segment) {
                     return Some(Cursor::Builtin);
                 }
                 let symbol = self.scope_member(scope, segment, file, path)?;
@@ -14120,30 +14231,35 @@ impl Builder {
             // After `this` or `super`, a member of the class is read as
             // `::` reads it: a static method has no object of its class
             // (§8.10), and the class the name is written in holds the
-            // member's access qualifier or does not (§8.18).
-            Cursor::Scope(scope, instance) => self
-                .scope_member(scope, segment, file, text)
-                .and_then(|symbol| {
-                    if self.scopes[scope].kind == ScopeKind::Class
-                        && !self.check_static_method_member(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                        )
-                    {
-                        self.check_member_access(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                            || None,
-                        );
-                    }
-                    self.config_member(symbol, instance, segment, file, text, entered.as_ref())
-                }),
+            // member's access qualifier or does not (§8.18). A `new` the
+            // class does not declare is its implicit one (§8.7).
+            Cursor::Scope(scope, instance) => {
+                if self.implicit_new(scope, segment) {
+                    return Some(Cursor::Builtin);
+                }
+                self.scope_member(scope, segment, file, text)
+                    .and_then(|symbol| {
+                        if self.scopes[scope].kind == ScopeKind::Class
+                            && !self.check_static_method_member(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                            )
+                        {
+                            self.check_member_access(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                                || None,
+                            );
+                        }
+                        self.config_member(symbol, instance, segment, file, text, entered.as_ref())
+                    })
+            }
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {

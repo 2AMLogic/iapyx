@@ -12,6 +12,25 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #700**: fix(names): read super.new as the implicit new of a base without one
+- **PR #695**: feat(elab): hold tasks and functions in the design with their calls
+- **PR #698**: fix(preproc): count no keyword inside an escaped identifier
+- **Issue #696** (closed): super.new() is reported for a base class that declares no constructor
+- **Issue #691** (closed): preproc: an escaped identifier is read as a design-element keyword, refusing a later `resetall`
+- **PR #690**: feat: add the iapyx command and the runner's --unsupported-exit
+- **PR #693**: feat(names): report a member after a signing cast as one after a size cast
+- **PR #683**: fix(value): run Vec2 division and power on the kernels Vec4 runs
+- **PR #684**: feat(elab): read foreach into the design
+- **PR #676**: feat(names): read the interface class rules of section 8.26
+- **PR #688**: fix(preproc): count design-element keywords as source tokens only
+- **PR #682**: feat(typing): read the default entry of an associative array pattern
+- **PR #677**: docs: write the roadmap
+- **PR #675**: feat(typing): read bit-vector queries of a dynamically sized stream
+- **PR #672**: feat(elab): read break and continue into the design
+- **Issue #686** (closed): Add an `iapyx` command for the front end, so the suite's parsing and elaboration tests run against iapyx end to end
+- **Issue #681** (closed): Share one signed-division and one power kernel between Vec4 and Vec2
+- **Issue #685** (closed): preproc: a design-element keyword in a comment or a string makes a later `resetall` an error, stopping 12 corpus designs
+- **Issue #679** (closed): Associative-array key ordering is not a total order for a wildcard index with mixed signed and unsigned keys
 - **PR #668**: fix(syntax): read an edge control specifier in a timing check
 - **PR #671**: feat(names): resolve virtual interfaces and their modports
 - **PR #667**: feat(typing): read the bit-vector queries of an unpacked value
