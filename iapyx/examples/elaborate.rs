@@ -163,11 +163,15 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
                 .arguments
                 .iter()
                 .map(|argument| {
+                    let default = argument.default.map_or_else(String::new, |default| {
+                        format!(" = {}", design.expr_text(default))
+                    });
                     format!(
-                        "{} {} {}",
+                        "{} {} {}{}",
                         argument.direction,
                         design.r#type(design.object(argument.object).ty),
-                        argument.name
+                        argument.name,
+                        default
                     )
                 })
                 .collect::<Vec<_>>()

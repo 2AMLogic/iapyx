@@ -11581,6 +11581,334 @@ fn tasks_and_functions_run_as_the_references_run_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A default value of an input argument (IEEE 1800 §13.5.4) is used by a
+/// call that omits the argument: by position, `f(5)`, by name, `f(.c(7))`,
+/// with an empty argument, `f(, 6)`, an empty named argument, `f(1, .b())`,
+/// or a comma that ends the list, `f(5, 6,)`; a default names a parameter
+/// or a variable of the instance. With the pinned references, both run the
+/// program alike, and each call lowers with the default as its actual.
+/// Both refuse an argument with no default that a call omits, and a comma
+/// after a full list; each is an error at the call here. A comma after a
+/// named argument Icarus Verilog reads and Verilator refuses. Read as
+/// Verilog-2005, a default value is a syntax error here and in Icarus
+/// Verilog, and Verilator reads it. A default that names an argument
+/// declared before it Verilator reads and Icarus Verilog faults on, and
+/// one that names a variable declared after it is refused here as both
+/// refuse it. The disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn default_argument_values_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-arguments");
+    let source = concat!(
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  int m;\n",
+        "  function automatic int f(input int a = 1, input int b = 2, input int c = 3);\n",
+        "    return a * 100 + b * 10 + c;\n",
+        "  endfunction\n",
+        "  function automatic int p(input int a = W);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  function automatic int v(input int a = m);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q, input int n = 7);\n",
+        "    q = n;\n",
+        "  endtask\n",
+        "  int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, q1, q2;\n",
+        "  initial begin\n",
+        "    m = 3;\n",
+        "    r1 = f();\n",
+        "    r2 = f(5);\n",
+        "    r3 = f(.c(7));\n",
+        "    r4 = f(4, .b(6));\n",
+        "    r5 = f(, 6);\n",
+        "    r6 = f(5, , 7);\n",
+        "    r7 = f(1, .b());\n",
+        "    r8 = f(5, 6,);\n",
+        "    r9 = p();\n",
+        "    r10 = v();\n",
+        "    t(q1);\n",
+        "    t(q2, 9);\n",
+        "    $display(\"f %0d %0d %0d %0d %0d %0d %0d %0d\", r1, r2, r3, r4, r5, r6, r7, r8);\n",
+        "    $display(\"p %0d v %0d t %0d %0d\", r9, r10, q1, q2);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let expected = ["f 123 523 127 463 163 527 123 563", "p 8 v 3 t 7 9"];
+    let lowered = [
+        "begin m = 3; r1 = f(1, 2, 3); r2 = f(5, 2, 3); r3 = f(1, 2, 7); r4 = f(4, 6, 3); \
+         r5 = f(1, 6, 3); r6 = f(5, 2, 7); r7 = f(1, 2, 3); r8 = f(5, 6, 3); r9 = p(W); \
+         r10 = v(m); t(q1, 7); t(q2, 9); \
+         $display(\"f %0d %0d %0d %0d %0d %0d %0d %0d\", r1, r2, r3, r4, r5, r6, r7, r8); \
+         $display(\"p %0d v %0d t %0d %0d\", r9, r10, q1, q2); end",
+    ];
+    let mut failures = Vec::new();
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    if found.has_errors() || !found.design.is_complete() {
+        failures.push(format!("the program: iapyx reports: {}", found.render()));
+    }
+    let statements = found
+        .design
+        .roots()
+        .iter()
+        .flat_map(|root| found.design.processes_of(*root))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => Some(found.design.stmt_text(*body)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if statements != lowered {
+        failures.push(format!(
+            "the program: lowered {statements:?}, wanted {lowered:?}"
+        ));
+    }
+    let path = work.path().join("program.sv");
+    fs::write(&path, source).expect("the source");
+    let mut wanted: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
+    wanted.sort();
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 0),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| {
+            failures.push(format!("the program, {simulator}: {error}"));
+            String::new()
+        });
+        // `lines` sorts and drops the report a simulator prints.
+        if lines(&output) != wanted {
+            failures.push(format!(
+                "the program, {simulator} {version}: printed {output:?}, wanted {wanted:?}"
+            ));
+        }
+    }
+    // A call that omits an argument with no default, or gives a comma
+    // after its last argument: both references refuse each.
+    const DECLARATIONS: &str = concat!(
+        "  function automatic int f(input int a = 1, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int h(input int a, input int b = 2, input int c);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  int r;\n",
+    );
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "r = h();",
+            "top.sv:10:9: error: the argument `a` of the function `h` is not given by the call",
+            "has been called with missing/empty parameters",
+        ),
+        (
+            "r = h(, 2, 3);",
+            "top.sv:10:9: error: the argument `a` of the function `h` is not given by the call",
+            "has been called with missing/empty parameters",
+        ),
+        (
+            "r = h(1, .c());",
+            "top.sv:10:9: error: the argument `c` of the function `h` is not given by the call",
+            "has been called with missing/empty parameters",
+        ),
+        (
+            "r = f(1, 2, 3,);",
+            "top.sv:10:9: error: the function `f` takes 3 arguments, and the call gives 4",
+            "Too many arguments (4, expecting 3)",
+        ),
+    ];
+    for (index, (statement, error, icarus)) in cases.iter().enumerate() {
+        let source = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let Err(reported) = ours(&source, Language::SystemVerilog) else {
+            failures.push(format!("case {index}: iapyx accepted `{statement}`"));
+            continue;
+        };
+        if !reported.contains(error) {
+            failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted `{error}`"
+            ));
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            // `lint` is `Ok` when Verilator refuses the program.
+            let printed = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index).unwrap_err(),
+                _ => match lint("verilator", &path) {
+                    Ok(()) => String::new(),
+                    Err(error) => {
+                        failures.push(format!("case {index}, verilator: {error}"));
+                        String::new()
+                    }
+                },
+            };
+            if *simulator == "iverilog" && !printed.contains(icarus) {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: printed {printed:?}, wanted `{icarus}`; \
+                     make the record in docs/elaboration-coverage.md again"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    // A comma that ends a list of named arguments: Icarus Verilog reads it
+    // as an argument left out, Verilator refuses it with a syntax error,
+    // and elaboration refuses it as an argument with no name after a
+    // named one, as it refuses a written one. The disagreement is recorded
+    // in `elaboration-coverage.md`.
+    let source = format!("module top;\n{DECLARATIONS}  initial r = f(.c(7), );\nendmodule\n");
+    let Err(reported) = ours(&source, Language::SystemVerilog) else {
+        panic!("iapyx reads `f(.c(7), )`");
+    };
+    assert!(
+        reported.contains(
+            "an argument with no name follows a named one in the call of the function `f`"
+        ),
+        "{reported}"
+    );
+    let path = work.path().join("comma.sv");
+    fs::write(&path, &source).expect("the source");
+    for (simulator, _, version) in &references {
+        let read = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 9).is_ok(),
+            _ => lint("verilator", &path).is_err(),
+        };
+        assert!(
+            read == (*simulator == "iverilog"),
+            "{simulator} {version} reads `f(.c(7), )` otherwise than docs/elaboration-coverage.md \
+             records; make the record again"
+        );
+    }
+    // Read as Verilog-2005, a default value is a syntax error here, as
+    // Icarus Verilog 13.0 refuses it; Verilator reads it. The disagreement
+    // is recorded in `elaboration-coverage.md`.
+    let verilog = concat!(
+        "module top;\n",
+        "  reg [7:0] r;\n",
+        "  function [7:0] f(input [7:0] a = 8'd1, input [7:0] b = 8'd2);\n",
+        "    f = a + b;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    r = f();\n",
+        "    $display(\"r=%0d\", r);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    let rendered = found.render();
+    assert!(found.has_errors(), "read as Verilog-2005: {rendered}");
+    assert!(
+        rendered.contains("a default value of an argument requires SystemVerilog"),
+        "read as Verilog-2005: {rendered}"
+    );
+    let path = work.path().join("verilog.v");
+    fs::write(&path, verilog).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator != "iverilog" {
+            let output = run_verilator_as(Some("1364-2005"), &path, work.path(), 10)
+                .unwrap_or_else(|error| {
+                    panic!("{simulator} {version} refuses a default read as 1364-2005: {error}")
+                });
+            assert_eq!(
+                lines(&output),
+                ["r=3"],
+                "{simulator} {version} runs a default read as 1364-2005 otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {output:?}"
+            );
+            continue;
+        }
+        let printed = run_iverilog_as("-g2005", &path, work.path(), 10).unwrap_err();
+        assert!(
+            printed.contains("Task/function default argument requires SystemVerilog"),
+            "{simulator} {version} reads a default as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    // A default that names an argument declared before it: Verilator reads
+    // it, and Icarus Verilog stops with a fault of the tool as it runs.
+    // Elaboration lowers it in the scope of the subroutine, as Verilator
+    // reads it. No reference value compares for Icarus Verilog.
+    let source = concat!(
+        "module top;\n",
+        "  function automatic int fa(input int a = 1, input int b = a + 1);\n",
+        "    return a * 100 + b;\n",
+        "  endfunction\n",
+        "  int r1, r2;\n",
+        "  initial begin\n",
+        "    r1 = fa();\n",
+        "    r2 = fa(3);\n",
+        "    $display(\"r1=%0d r2=%0d\", r1, r2);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let path = work.path().join("argument.sv");
+    fs::write(&path, source).expect("the source");
+    assert!(
+        ours(source, Language::SystemVerilog).is_ok(),
+        "iapyx refuses a default that names an argument declared before it"
+    );
+    for (simulator, _, version) in &references {
+        let outcome = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 11),
+            _ => run_verilator(&path, work.path(), 11),
+        };
+        let as_recorded = match *simulator {
+            "iverilog" => outcome.is_err(),
+            _ => matches!(&outcome, Ok(output) if lines(output) == ["r1=102 r2=304"]),
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} reads a default that names an argument otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+        );
+    }
+    // A default that names a variable declared after it: both refuse a
+    // variable of the body, and Icarus Verilog one of the module declared
+    // after the function too, where Verilator reads it. Elaboration
+    // refuses each as a read before a declaration, as a process does.
+    let cases: [(&str, bool); 2] = [
+        (
+            "  function automatic int f(input int a = c);\n    int c;\n    return a;\n  endfunction\n",
+            true,
+        ),
+        (
+            "  function automatic int f(input int a = c);\n    return a;\n  endfunction\n  int c = 5;\n",
+            false,
+        ),
+    ];
+    for (index, (declarations, verilator_refuses)) in cases.iter().enumerate() {
+        let source =
+            format!("module top;\n  int r;\n{declarations}  initial r = f();\nendmodule\n");
+        let Err(reported) = ours(&source, Language::SystemVerilog) else {
+            panic!("iapyx reads `{declarations}`")
+        };
+        assert!(
+            reported.contains("`c` is used before its declaration"),
+            "{declarations}: {reported}"
+        );
+        let path = work.path().join(format!("later{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        let printed = run_iverilog(&path, work.path(), 12 + index).unwrap_err();
+        assert!(
+            printed.contains("Check for declaration after use"),
+            "iverilog reads a default that names a later variable otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+        // `lint` is `Ok` when Verilator refuses the program.
+        assert_eq!(
+            lint("verilator", &path).is_ok(),
+            *verilator_refuses,
+            "verilator reads a default that names a later variable otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
+}
+
 /// A call that does not fit the task or the function it names: the wrong
 /// number of arguments, an argument it does not have, an actual of an
 /// output argument that is no lvalue, a task or a function declared `void`

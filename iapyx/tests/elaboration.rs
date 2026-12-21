@@ -18881,13 +18881,12 @@ fn a_for_step_call_uses_function_call_lowering() {
         initial for (;; $unit::other()) ;
     endmodule"#,
     );
-    let calls: Vec<_> = found
+    // The default of `x` is read: the call without parentheses passes it,
+    // and nothing reports a default value of an argument.
+    assert!(found
         .diagnostics
         .iter()
-        .filter(|d| d.message.contains("a default value of an argument"))
-        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
-        .collect();
-    assert_eq!(calls, ["0"], "{}", found.render());
+        .all(|d| !d.message.contains("a default value of an argument")));
     assert!(found
         .diagnostics
         .iter()
@@ -18903,7 +18902,7 @@ fn a_for_step_call_uses_function_call_lowering() {
         panic!("missing step list")
     };
     assert_eq!(stmts.len(), 3);
-    for (index, arity) in [(0, 1), (2, 0)] {
+    for (index, actual) in [(0, "i"), (2, "0")] {
         let StmtKind::Call { call } = stmt(&found, stmts[index]).kind else {
             panic!("missing call")
         };
@@ -18915,10 +18914,8 @@ fn a_for_step_call_uses_function_call_lowering() {
             panic!("missing function")
         };
         assert_eq!(found.design.subroutine(*id).name, "step");
-        assert_eq!(args.len(), arity);
-        if let Some(arg) = args.first() {
-            assert_eq!(refers(&found, *arg), "i");
-        }
+        assert_eq!(args.len(), 1);
+        assert_eq!(found.design.expr_text(args[0]), actual);
     }
 }
 
@@ -26885,6 +26882,373 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
         found.render()
     );
     assert!(found.design.is_complete());
+}
+
+/// What each call of a block of statements names, with the text of each
+/// actual, in the order the declaration lists its arguments.
+fn calls_in(found: &Elaborated, body: StmtId) -> Vec<(String, Vec<String>)> {
+    let StmtKind::Block { stmts, .. } = &stmt(found, body).kind else {
+        panic!("the process is a block");
+    };
+    stmts
+        .iter()
+        .map(|statement| {
+            let call = match &stmt(found, *statement).kind {
+                StmtKind::Assign { rhs, .. } => *rhs,
+                StmtKind::Call { call } => *call,
+                kind => panic!("{kind:?} is no call"),
+            };
+            let (callee, actuals) = callee_of(found, call);
+            (
+                found.design.subroutine(callee).name.clone(),
+                actuals
+                    .iter()
+                    .map(|actual| found.design.expr_text(*actual))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The path of the object an expression names.
+fn path_of(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object_path(*object),
+        kind => panic!("{kind:?} names no object"),
+    }
+}
+
+/// A default value of an input argument (IEEE 1800 §13.5.4) is lowered
+/// once per declaration, in the scope of the subroutine, and a call that
+/// omits the argument passes it: by position, `f(5)`, by name, `f(.c(7))`,
+/// with an empty argument, `f(, 6)`, an empty named argument, `f(1, .b())`,
+/// or a trailing comma, `f(5, 6,)`. The call holds its actuals in the order
+/// the declaration lists its arguments, each omitted one the default the
+/// declaration holds. A default names an argument, a parameter or a
+/// variable as a statement of the body does.
+#[test]
+fn a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it(
+) {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  int m, r1, r2, r3, r4, r5, r6, r7, r8, r9;\n",
+        "  function automatic int f(input int a = 1, input int b = W - 6, input int c = 3);\n",
+        "    return a * 100 + b * 10 + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a = m);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  function automatic int h(input int a = 1, input int b = a + 1);\n",
+        "    return a * 10 + b;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    r1 = f();\n",
+        "    r2 = f(5);\n",
+        "    r3 = f(.c(7));\n",
+        "    r4 = f(4, .b(6));\n",
+        "    r5 = f(, 6);\n",
+        "    r6 = f(5, , 7);\n",
+        "    r7 = f(1, .b());\n",
+        "    r8 = f(5, 6,);\n",
+        "    r9 = g();\n",
+        "    r1 = h();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let (f, f_id) = subroutine(&found, "f");
+    let defaults: Vec<String> = f
+        .arguments
+        .iter()
+        .map(|argument| {
+            argument
+                .default
+                .map_or_else(String::new, |default| design.expr_text(default))
+        })
+        .collect();
+    assert_eq!(defaults, ["1", "W - 6", "3"], "{}", found.render());
+    // A default is lowered in the scope of the subroutine, and names the
+    // objects of the instance as a statement of the body does.
+    let b = f.arguments[1].default.unwrap();
+    let ExprKind::Binary { lhs, .. } = &expr(&found, b).kind else {
+        panic!("`W - 6` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.W");
+    let (g, _) = subroutine(&found, "g");
+    assert_eq!(path_of(&found, g.arguments[0].default.unwrap()), "top.m");
+    // A default names an argument of the subroutine declared before it.
+    let (h, _) = subroutine(&found, "h");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, h.arguments[1].default.unwrap()).kind else {
+        panic!("`a + 1` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.h.a");
+    let (_, body) = procedural(&found, "top", 0);
+    let calls = calls_in(&found, body);
+    let wanted: Vec<(&str, Vec<&str>)> = [
+        ("f", vec!["1", "W - 6", "3"]),
+        ("f", vec!["5", "W - 6", "3"]),
+        ("f", vec!["1", "W - 6", "7"]),
+        ("f", vec!["4", "6", "3"]),
+        ("f", vec!["1", "6", "3"]),
+        ("f", vec!["5", "W - 6", "7"]),
+        ("f", vec!["1", "W - 6", "3"]),
+        ("f", vec!["5", "6", "3"]),
+        ("g", vec!["m"]),
+        ("h", vec!["1", "a + 1"]),
+    ]
+    .into_iter()
+    .collect();
+    let calls: Vec<(&str, Vec<&str>)> = calls
+        .iter()
+        .map(|(name, actuals)| (name.as_str(), actuals.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(calls, wanted);
+    // Each call that omits an argument passes the default the declaration
+    // holds, and the text of the call prints it.
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[0]));
+    assert_eq!(called, f_id);
+    assert_eq!(
+        actuals,
+        f.arguments
+            .iter()
+            .map(|argument| argument.default.unwrap())
+            .collect::<Vec<_>>()
+    );
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[4]));
+    assert_eq!(called, f_id);
+    assert_eq!(actuals[0], f.arguments[0].default.unwrap());
+    assert_eq!(design.expr_text(actuals[1]), "6");
+    assert_eq!(design.stmt_text(stmts[4]), "r5 = f(1, 6, 3);");
+    assert_eq!(design.stmt_text(stmts[7]), "r8 = f(5, 6, 3);");
+}
+
+/// A default is a subroutine's, and a subroutine is declared in each
+/// instance: the default of an instance names the parameters and the
+/// variables of that instance.
+#[test]
+fn a_default_value_of_an_argument_names_the_objects_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf(input int x, output int y);\n",
+        "  parameter W = 4;\n",
+        "  function automatic int f(input int a = W + x);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  initial y = f();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  int y1, y2;\n",
+        "  leaf u(.x(1), .y(y1));\n",
+        "  leaf #(.W(9)) v(.x(2), .y(y2));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let mut defaults: Vec<(String, Vec<String>)> = Vec::new();
+    for subroutine in found.design.subroutines() {
+        if subroutine.name != "f" {
+            continue;
+        }
+        let default = subroutine.arguments[0].default.unwrap();
+        let ExprKind::Binary { lhs, rhs, .. } = &expr(&found, default).kind else {
+            panic!("`W + x` is a binary expression");
+        };
+        defaults.push((
+            found.design.instance_path(subroutine.instance),
+            vec![path_of(&found, *lhs), path_of(&found, *rhs)],
+        ));
+    }
+    defaults.sort();
+    let defaults: Vec<(&str, Vec<&str>)> = defaults
+        .iter()
+        .map(|(instance, operands)| {
+            (
+                instance.as_str(),
+                operands.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        defaults,
+        [
+            ("top.u", vec!["top.u.W", "top.u.x"]),
+            ("top.v", vec!["top.v.W", "top.v.x"]),
+        ]
+    );
+}
+
+/// A call that omits an argument with no default is an error at the call,
+/// as it was before a default was read: by position, with an empty
+/// argument, with an empty named argument, or with a task. A trailing
+/// comma is an argument the call omits, so one after a full list gives
+/// more arguments than the subroutine takes.
+#[test]
+fn a_call_that_omits_an_argument_with_no_default_is_an_error_at_the_call() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int r, q;\n",
+        "  function automatic int f(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a = 1, input int b, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q, input int n);\n",
+        "    q = n;\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    r = f();\n",
+        "    r = f(.b(5));\n",
+        "    r = f(1, 2, 3,);\n",
+        "    r = f(1, .b(2), );\n",
+        "    r = g(1, , 3);\n",
+        "    r = g(1, .b());\n",
+        "    t(q);\n",
+        "    t(q, 4, );\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:13:9: the argument `a` of the function `f` is not given by the call",
+            "top.sv:14:9: the argument `a` of the function `f` is not given by the call",
+            "top.sv:15:9: the function `f` takes 3 arguments, and the call gives 4",
+            "top.sv:16:19: an argument with no name follows a named one in the call of the function `f`",
+            "top.sv:17:9: the argument `b` of the function `g` is not given by the call",
+            "top.sv:18:9: the argument `b` of the function `g` is not given by the call",
+            "top.sv:19:5: the argument `n` of the task `t` is not given by the call",
+            "top.sv:20:5: the task `t` takes 2 arguments, and the call gives 3",
+        ],
+        "{}",
+        found.render()
+    );
+    for diagnostic in &found.diagnostics {
+        assert_eq!(diagnostic.code, Code::Call, "{}", found.render());
+    }
+}
+
+/// A default value of an `output`, an `inout` or a `ref` argument is
+/// reported where it is written as not elaborated yet, and the argument is
+/// declared. Read as Verilog-2005, a default value is a syntax error at
+/// the default, as Icarus Verilog 13.0 refuses it. A default that names
+/// nothing is an error at the name when a call reaches the subroutine, and
+/// is not reported when none does; one that names a variable declared
+/// after it is an error at the name, as a statement of the body is.
+#[test]
+fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_written() {
+    for declaration in [
+        "task automatic t(output int q = 5, input int n); q = n; endtask",
+        "task automatic t(inout int q = 5); q = q + 1; endtask",
+        "task automatic t(ref int q = 5); q = q + 1; endtask",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int q;\n  {declaration}\n  initial t(q);\nendmodule\n"
+        ));
+        let reported: Vec<Section> = found.unsupported().collect();
+        assert_eq!(
+            reported,
+            [Section::TasksFunctions],
+            "{declaration}\n{}",
+            found.render()
+        );
+        assert!(
+            found
+                .render()
+                .contains("a default value of an `output`, an `inout` or a `ref` argument"),
+            "{declaration}\n{}",
+            found.render()
+        );
+        assert!(!found.design.is_complete());
+    }
+    let requires = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                    A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
+    // A function a call reaches, a task none reaches and a port of a body.
+    for (items, wanted) in [
+        (
+            concat!(
+                "  function [7:0] f(input [7:0] a = 8'd1, input [7:0] b = 8'd2);\n",
+                "    f = a + b;\n",
+                "  endfunction\n",
+                "  initial r = f();\n",
+            ),
+            vec![(3, 36, "8'd1"), (3, 58, "8'd2")],
+        ),
+        (
+            concat!(
+                "  task t;\n",
+                "    input a = 1;\n",
+                "    r = a;\n",
+                "  endtask\n",
+            ),
+            vec![(4, 15, "1")],
+        ),
+    ] {
+        let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
+        let syntax: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|(line, column, text)| format!("top.v:{line}:{column} `{text}`: {requires}"))
+            .collect();
+        assert_eq!(syntax, wanted, "{}", found.render());
+        assert!(found.has_errors(), "{}", found.render());
+    }
+    let declarations = "module top; int r; function automatic int k(input int a = nosuch); \
+                        return a; endfunction ";
+    let called = systemverilog(&format!("{declarations}initial r = k(); endmodule\n"));
+    assert_eq!(
+        problems(&called, Severity::Error),
+        ["top.sv:1:59: nothing declares `nosuch`"],
+        "{}",
+        called.render()
+    );
+    let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
+    assert!(uncalled.diagnostics.is_empty(), "{}", uncalled.render());
+    assert!(uncalled.design.is_complete());
+    // A default names nothing before its declaration, as a statement of
+    // the body does: a variable of the body and one of the module declared
+    // after the default are errors at the name.
+    for (declarations, at) in [
+        (
+            "  function automatic int f(input int a = c);\n    int c;\n    return a;\n  endfunction\n",
+            (3, 42),
+        ),
+        (
+            "  function automatic int f(input int a = c);\n    return a;\n  endfunction\n  int c = 5;\n",
+            (3, 42),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n{declarations}  initial r = f();\nendmodule\n"
+        ));
+        let (line, column) = at;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:{line}:{column}: `c` is used before its declaration"
+            )],
+            "{}",
+            found.render()
+        );
+    }
 }
 
 #[test]
