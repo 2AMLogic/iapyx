@@ -118,6 +118,13 @@
 //! loops in both references. Elaboration keeps each `do` body once. Both
 //! references reject a body-local name in the condition and read `do` as
 //! an identifier in Verilog-2005.
+//! A twenty-ninth holds the `unique`, `unique0` and `priority` before an
+//! `if` or a `case`: each qualified statement selects the branch the
+//! statement without its qualifier selects in Verilator 5.054, and each
+//! qualified `case` in Icarus Verilog 13.0 too, which refuses a qualified
+//! `if`. What each reference does with a violated qualifier is pinned
+//! beside the qualifier elaboration holds, and both refuse the statements
+//! read as 1364-2005.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4724,6 +4731,448 @@ fn a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition() {
             !accepted && printed.contains(refused),
             "{simulator} {version} reads a name of the statement of a `do` loop in its \
              condition otherwise than docs/elaboration-coverage.md records: {printed}"
+        );
+    }
+}
+
+/// Each fixture pairs a qualified `if` with the statement without its
+/// qualifier. Every condition set satisfies its qualifier, so the two
+/// writings select the same branches.
+const QUALIFIED_IFS: &[(&str, &str)] = &[
+    (
+        "x = 2; unique if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+        "x = 2; if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+    ),
+    (
+        "priority if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+        "if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+    ),
+    (
+        "x = 5; unique0 if (x == 1) n = n + 1; else if (x == 2) n = n + 2;",
+        "x = 5; if (x == 1) n = n + 1; else if (x == 2) n = n + 2;",
+    ),
+    (
+        "priority if (x == 1) n = n + 1; else n = n + 9;",
+        "if (x == 1) n = n + 1; else n = n + 9;",
+    ),
+    (
+        "unique if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+        "if (x == 1) n = n + 1; else if (x == 2) n = n + 2; else n = n + 9;",
+    ),
+    ("unique0 if (x[0]) n = n + 4;", "if (x[0]) n = n + 4;"),
+    (
+        "priority if (x[0]) n = n + 4; else n = n + 1;",
+        "if (x[0]) n = n + 4; else n = n + 1;",
+    ),
+];
+
+/// What both references print for `qualified_program(QUALIFIED_IFS, _)`
+/// and for the same statements without their qualifiers.
+const QUALIFIED_IF_LINES: [&str; 7] = [
+    "a x=2 n=2",
+    "b x=2 n=4",
+    "c x=5 n=4",
+    "d x=5 n=13",
+    "e x=5 n=22",
+    "f x=5 n=26",
+    "g x=5 n=30",
+];
+
+/// Each fixture pairs a qualified `case` with the statement without its
+/// qualifier. Every selector matches as its qualifier claims.
+const QUALIFIED_CASES: &[(&str, &str)] = &[
+    (
+        "x = 2; unique case (x) 1: n = n + 1; 2: n = n + 2; endcase",
+        "x = 2; case (x) 1: n = n + 1; 2: n = n + 2; endcase",
+    ),
+    (
+        "priority case (x) 1: n = n + 1; 2: n = n + 2; default: n = n + 9; endcase",
+        "case (x) 1: n = n + 1; 2: n = n + 2; default: n = n + 9; endcase",
+    ),
+    (
+        "x = 5; unique0 case (x) 1: n = n + 1; 2: n = n + 2; endcase",
+        "x = 5; case (x) 1: n = n + 1; 2: n = n + 2; endcase",
+    ),
+    (
+        "priority case (x) 1: n = n + 1; 2: n = n + 2; default: n = n + 9; endcase",
+        "case (x) 1: n = n + 1; 2: n = n + 2; default: n = n + 9; endcase",
+    ),
+    (
+        "unique case (x) 1: n = n + 1; default: n = n + 9; endcase",
+        "case (x) 1: n = n + 1; default: n = n + 9; endcase",
+    ),
+    (
+        "unique0 casez (x) 3'b1??: n = n + 4; default: n = n + 1; endcase",
+        "casez (x) 3'b1??: n = n + 4; default: n = n + 1; endcase",
+    ),
+    (
+        "priority casex (x) 3'b1x1: n = n + 8; 3'b101: n = n + 16; default: n = n + 1; endcase",
+        "casex (x) 3'b1x1: n = n + 8; 3'b101: n = n + 16; default: n = n + 1; endcase",
+    ),
+];
+
+/// What both references print for `qualified_program(QUALIFIED_CASES, _)`
+/// and for the same statements without their qualifiers.
+const QUALIFIED_CASE_LINES: [&str; 7] = [
+    "a x=2 n=2",
+    "b x=2 n=4",
+    "c x=5 n=4",
+    "d x=5 n=13",
+    "e x=5 n=22",
+    "f x=5 n=26",
+    "g x=5 n=34",
+];
+
+/// The `$display` that follows the fixture at `index` in `qualified_program`.
+fn display_of(index: usize) -> String {
+    let letter = (b'a' + index as u8) as char;
+    format!("$display(\"{letter} x=%0d n=%0d\", x, n);")
+}
+
+/// A program that runs each fixture after `n = 0` and prints `x` and `n`
+/// after it: the fixtures as they are written, or without their
+/// qualifiers.
+fn qualified_program(fixtures: &[(&str, &str)], plain: bool) -> String {
+    let mut text = String::from(concat!(
+        "module top;\n",
+        "  int x;\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    n = 0;\n",
+    ));
+    for (index, (qualified, unqualified)) in fixtures.iter().enumerate() {
+        text.push_str("    ");
+        text.push_str(if plain { unqualified } else { qualified });
+        text.push('\n');
+        text.push_str("    ");
+        text.push_str(&display_of(index));
+        text.push('\n');
+    }
+    text.push_str(concat!("  end\n", "endmodule\n"));
+    text
+}
+
+/// Builds and runs `source` with Verilator, and returns whether its model
+/// ended cleanly and what it printed, the standard output then the
+/// standard error.
+fn verilator_model(source: &Path, work: &Path, index: usize) -> (bool, String) {
+    let obj = work.join(format!("obj{index}"));
+    let _ = fs::remove_dir_all(&obj);
+    let compiled = Command::new("verilator")
+        .args([
+            "--binary",
+            "--timing",
+            "-Wno-fatal",
+            "-Wno-lint",
+            "-Wno-style",
+            "--top-module",
+            "top",
+            "-o",
+            "sim",
+            "--Mdir",
+        ])
+        .arg(&obj)
+        .arg(source)
+        .output()
+        .expect("run Verilator");
+    assert!(
+        compiled.status.success(),
+        "verilator rejected the program: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(obj.join("sim"))
+        .output()
+        .expect("run the model Verilator built");
+    let mut printed = String::from_utf8_lossy(&run.stdout).into_owned();
+    printed.push_str(&String::from_utf8_lossy(&run.stderr));
+    (run.status.success(), printed)
+}
+
+/// A set of qualified fixtures, the lines both references print for them
+/// and for the statements without their qualifiers, and whether Icarus
+/// Verilog 13.0 reads the qualified statements.
+struct QualifiedSet {
+    fixtures: &'static [(&'static str, &'static str)],
+    lines: [&'static str; 7],
+    icarus_reads: bool,
+}
+
+const QUALIFIED_SETS: [QualifiedSet; 2] = [
+    QualifiedSet {
+        fixtures: QUALIFIED_IFS,
+        lines: QUALIFIED_IF_LINES,
+        icarus_reads: false,
+    },
+    QualifiedSet {
+        fixtures: QUALIFIED_CASES,
+        lines: QUALIFIED_CASE_LINES,
+        icarus_reads: true,
+    },
+];
+
+/// A `unique`, `unique0` or `priority` before an `if` or a `case` (IEEE
+/// 1800 §12.4.2, §12.5.3) is held on the statement, and the statement selects the
+/// branch it selects without its qualifier: Verilator 5.054 prints the
+/// same for each fixture and for the statement without its qualifier, and
+/// so does Icarus Verilog 13.0 for the qualified `case` statements. Icarus
+/// Verilog 13.0 refuses a qualified `if` with a syntax error, which
+/// `elaboration-coverage.md` records.
+#[test]
+fn qualified_statements_select_as_the_unqualified_ones_do() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "qualified-statements");
+    for (
+        set,
+        QualifiedSet {
+            fixtures,
+            lines: expected,
+            icarus_reads,
+        },
+    ) in QUALIFIED_SETS.iter().enumerate()
+    {
+        let sources = [false, true].map(|plain| {
+            let path = work
+                .path()
+                .join(format!("case{set}{}.sv", usize::from(plain)));
+            fs::write(&path, qualified_program(fixtures, plain)).expect("the source");
+            path
+        });
+        // Each statement is held as it is written, with its qualifier: with
+        // the keywords taken out, its text is that of the statement written
+        // without its qualifier.
+        let plain_lowered = lowered_statements(&qualified_program(fixtures, true));
+        let qualified_lowered = lowered_statements(&qualified_program(fixtures, false));
+        let [plain]: &[String] = plain_lowered.as_slice() else {
+            panic!("one process in the program without qualifiers")
+        };
+        let [qualified]: &[String] = qualified_lowered.as_slice() else {
+            panic!("one process in the program with qualifiers")
+        };
+        let mut stripped = qualified.clone();
+        let mut qualifiers = 0;
+        for keyword in ["unique", "unique0", "priority"] {
+            for statement in ["if (", "case"] {
+                let with = format!(" {keyword} {statement}");
+                qualifiers += stripped.matches(&with).count();
+                stripped = stripped.replace(&with, &format!(" {statement}"));
+            }
+        }
+        assert_eq!(
+            qualifiers,
+            fixtures.len(),
+            "each fixture carries one qualifier: {qualified}"
+        );
+        assert_eq!(
+            &stripped, plain,
+            "elaboration does not hold the qualified statements as written"
+        );
+        for (simulator, _path, version) in &references {
+            let read = |index: usize| {
+                if *simulator == "iverilog" {
+                    run_iverilog(&sources[index], work.path(), set * 2 + index)
+                } else {
+                    run_verilator(&sources[index], work.path(), set * 2 + index)
+                }
+            };
+            if *simulator == "iverilog" && !icarus_reads {
+                let error = read(0).unwrap_err();
+                assert!(
+                    error.starts_with("iverilog rejected the program")
+                        && error.contains("syntax error"),
+                    "Icarus Verilog {version} reads a qualified `if` otherwise than \
+                     docs/elaboration-coverage.md records: {error}"
+                );
+                continue;
+            }
+            let qualified =
+                lines(&read(0).unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+            let plain =
+                lines(&read(1).unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+            assert_eq!(qualified, plain, "{simulator} {version}");
+            assert_eq!(
+                qualified, expected,
+                "{simulator} {version} prints for a qualified statement otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            );
+        }
+    }
+}
+
+/// What each reference does when the claim of a qualifier does not hold.
+/// iapyx does not simulate, and the check belongs to the kernel: what
+/// elaboration gives it is the qualifier each statement was written with.
+/// Verilator 5.054 stops the run with `$stop` for every violation but a
+/// `priority if` with no condition true, which it does not check. Icarus
+/// Verilog 13.0 refuses a qualified `if`; it warns and continues when a
+/// `unique case` or a `priority case` has no match, and makes no check of
+/// the rest, noting at compile time `Case unique/unique0 qualities are
+/// ignored`.
+#[test]
+fn a_violated_qualifier_stops_verilator_and_warns_in_icarus_verilog() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "qualified-violations");
+    // The statement, what Verilator 5.054 prints as it stops, and what
+    // Icarus Verilog 13.0 warns.
+    let violations: [(&str, Option<&str>, Option<&str>); 8] = [
+        (
+            "x = 3; unique if (x == 1) n = n + 1; else if (x == 2) n = n + 2;",
+            Some("'unique if' statement violated"),
+            None,
+        ),
+        (
+            "x = 1; unique if (x == 1) n = n + 1; else if (x < 3) n = n + 2;",
+            Some("'unique if' statement violated"),
+            None,
+        ),
+        (
+            "x = 1; unique0 if (x == 1) n = n + 1; else if (x < 3) n = n + 2;",
+            Some("'unique if' statement violated"),
+            None,
+        ),
+        (
+            "x = 3; priority if (x == 1) n = n + 1; else if (x == 2) n = n + 2;",
+            None,
+            None,
+        ),
+        (
+            "unique case (3) 1: n = n + 1; 2: n = n + 2; endcase",
+            Some("unique case, but none matched"),
+            Some("value is unhandled for priority or unique case statement"),
+        ),
+        (
+            "unique case (1) 1: n = n + 1; 1: n = n + 2; endcase",
+            Some("unique case, but multiple matches found"),
+            None,
+        ),
+        (
+            "unique0 case (1) 1: n = n + 1; 1: n = n + 2; endcase",
+            Some("unique0 case, but multiple matches found"),
+            None,
+        ),
+        (
+            "priority case (3) 1: n = n + 1; 2: n = n + 2; endcase",
+            Some("priority case, but non-match found"),
+            Some("value is unhandled for priority or unique case statement"),
+        ),
+    ];
+    for (index, (statement, stopped, warned)) in violations.iter().enumerate() {
+        let program = format!(
+            concat!(
+                "module top;\n",
+                "  int x;\n",
+                "  int n;\n",
+                "  initial begin\n",
+                "    n = 0;\n",
+                "    {statement}\n",
+                "    $display(\"n=%0d\", n);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            statement = statement
+        );
+        assert_eq!(
+            lowered_statements(&program),
+            [format!(
+                "begin n = 0; {statement} $display(\"n=%0d\", n); end"
+            )]
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let case = statement.contains("case");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                let model = work.path().join(format!("case{index}.vvp"));
+                let (accepted, printed) =
+                    reference_stderr(simulator, &["-g2012", "-s", "top"], &source, &model);
+                if !case {
+                    assert!(
+                        !accepted && printed.contains("syntax error"),
+                        "Icarus Verilog {version} reads `{statement}` otherwise than \
+                         docs/elaboration-coverage.md records: {printed}"
+                    );
+                    continue;
+                }
+                assert!(accepted, "Icarus Verilog {version}: {printed}");
+                assert_eq!(
+                    printed.contains("Case unique/unique0 qualities are ignored"),
+                    statement.contains("unique"),
+                    "Icarus Verilog {version} reports `{statement}` at compile time \
+                     otherwise than docs/elaboration-coverage.md records: {printed}"
+                );
+                let printed = run_iverilog(&source, work.path(), index)
+                    .unwrap_or_else(|error| panic!("iverilog {version}: {error}"));
+                let unhandled = printed.contains("value is unhandled");
+                assert_eq!(
+                    unhandled,
+                    warned.is_some(),
+                    "Icarus Verilog {version} reads `{statement}` otherwise than \
+                     docs/elaboration-coverage.md records: {printed}"
+                );
+                assert!(
+                    printed.contains(&format!("n={}\n", if warned.is_some() { 0 } else { 1 })),
+                    "Icarus Verilog {version} does not run past `{statement}`: {printed}"
+                );
+            } else {
+                let (clean, printed) = verilator_model(&source, work.path(), index);
+                match stopped {
+                    Some(stopped) => assert!(
+                        !clean && printed.contains(stopped) && printed.contains("Verilog $stop"),
+                        "verilator {version} reads `{statement}` otherwise than \
+                         docs/elaboration-coverage.md records: {printed}"
+                    ),
+                    None => assert!(
+                        clean && printed.contains("n=0"),
+                        "verilator {version} reads `{statement}` otherwise than \
+                         docs/elaboration-coverage.md records: {printed}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// The qualifiers are of IEEE 1800 (§12.4.2, §12.5.3) and not of Verilog-2005,
+/// whose `unique` and `priority` are identifiers: the parser reports a
+/// syntax error here, and both references refuse the statements read as
+/// 1364-2005.
+#[test]
+fn a_qualified_statement_requires_systemverilog() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "qualified-verilog");
+    let verilog = concat!(
+        "module top;\n",
+        "  integer x, n;\n",
+        "  initial begin\n",
+        "    unique if (x == 1) n = 1; else n = 2;\n",
+        "    priority case (x) 1: n = 3; endcase\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert!(
+        !Language::Verilog2005.parse(verilog).is_ok(),
+        "read as Verilog-2005, `unique` and `priority` are identifiers"
+    );
+    let source = work.path().join("case0.v");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, verilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
+            _ => [
+                "--lint-only",
+                "--default-language",
+                "1364-2005",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ]
+            .as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            !accepted && printed.contains("syntax error"),
+            "{simulator} {version} reads a qualified statement as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
 }

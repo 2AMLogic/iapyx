@@ -49,7 +49,9 @@ clause 9): assignments with their intra-assignment timing control,
 `wait`, `disable`, event triggers, the procedural continuous assignments,
 the sequential and parallel blocks, and a call; the `do` loop of IEEE 1800
 (§12.7.5), `StmtKind::DoWhile`, with the statement run once before its
-condition is first tested; or an unread statement.
+condition is first tested; an `if` or a `case` statement carries the
+`unique`, `unique0` or `priority` written before it as its qualifier
+(§12.4.2, §12.5.3); or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -602,6 +604,23 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   native loop shares any static local declared in its body. Copying that
   declaration into a first-pass block and a `while` body would give each
   its own variable.
+- **The `unique`, `unique0` and `priority` qualifiers.** A `unique`,
+  `unique0` or `priority` written before an `if` or a `case` is held on
+  the statement as its qualifier (IEEE 1800 §12.4.2, §12.5.3), and the
+  statement is lowered as it is without one: its condition, its branches,
+  its selector and its arms are the same, and its position is the
+  keyword's. The qualifier makes a claim of the run: with `unique` or
+  `priority`, a condition or an item shall match unless the statement has
+  an `else` or a `default`, and with `unique` and `unique0`, no two shall;
+  a broken claim is reported in the Observed region of the time step, by
+  the kernel, which does not run yet. Read as Verilog-2005, `unique` and
+  `priority` are identifiers and the statement is a syntax error, as both
+  references refuse it read as 1364-2005. With the pinned references,
+  Verilator 5.054 prints for a qualified statement what it prints for the
+  statement without its qualifier, and Icarus Verilog 13.0 does the same
+  for a qualified `case` and refuses a qualified `if` with a syntax
+  error. What each does with a claim that does not hold is in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
   A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2
