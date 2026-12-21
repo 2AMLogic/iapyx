@@ -14364,6 +14364,16 @@ fn a_super_new_after_a_statement_is_reported_at_the_call() {
         "super.new",
         &reported,
     );
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new;\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    clean(&resolve(&constructor(concat!(
+        "    super.new;\n",
+        "    x = y;\n",
+    ))));
 }
 
 // The first statement of a constructor is the call after its

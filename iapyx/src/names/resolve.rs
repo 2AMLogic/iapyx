@@ -1873,10 +1873,21 @@ fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
         .map(|token| token.text_range())
 }
 
-/// The `super.new( ... )` a statement is, when the statement is that call.
+/// The `super.new` call a statement is, when the statement is that call,
+/// with an argument list or without one (A.6.1 `task_enable`): the node of
+/// the call, which without a list is the path alone.
 fn super_new_call(statement: SyntaxNode) -> Option<SyntaxNode> {
-    let call = statement.child_node(TASK_ENABLE)?.child_node(CALL)?;
-    let path = path::parse(&call.child_node(PATH_EXPR)?);
+    let enable = statement.child_node(TASK_ENABLE)?;
+    let call = match enable.child_node(CALL) {
+        Some(call) => call,
+        None => enable.child_node(PATH_EXPR)?,
+    };
+    let path_node = if call.kind() == PATH_EXPR {
+        call.clone()
+    } else {
+        call.child_node(PATH_EXPR)?
+    };
+    let path = path::parse(&path_node);
     let constructor = path
         .segments
         .get(1)

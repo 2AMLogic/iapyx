@@ -691,6 +691,15 @@ const ACCEPTED: &[(&str, &str)] = &[
         ),
     ),
     (
+        "super_new_without_a_list_after_the_declarations_of_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y; super.new; x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
         "super_new_after_the_declarations_of_a_constructor_the_base_declares",
         concat!(
             "class Base; int id; function new(); id = 3; endfunction\n",
@@ -1017,6 +1026,20 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "  function new();\n",
             "    x = 1;\n",
             "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
+    ),
+    (
+        "a_super_new_without_a_list_after_a_statement_in_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    x = 1;\n",
+            "    super.new;\n",
             "  endfunction\n",
             "endclass\n",
             "module top; Derived d = new; initial $display(d.x); endmodule\n",
