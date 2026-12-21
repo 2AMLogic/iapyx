@@ -14248,6 +14248,73 @@ fn scoped_constructor_creates_its_receiver() {
     assert_eq!(target(&design, "D::new"), Target::Builtin);
 }
 
+// A class that declares no constructor has an implicit one (§8.7), which
+// `super.new()` names in the base class of the constructor it is written
+// in, as `C::new()` names it after `::`: the implicit constructor of the
+// base, a parameterized one included, not a constructor a further
+// ancestor declares.
+#[test]
+fn super_new_names_the_implicit_constructor_of_a_base_that_declares_none() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class Box #(type T = int); T item; endclass\n",
+        "class Packed extends Box#(byte);\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class A; int n; function new(); n = 1; endfunction endclass\n",
+        "class Middle extends A; endclass\n",
+        "class Leaf extends Middle;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; Packed p = new; Leaf l = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..3 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 3), None);
+}
+
+#[test]
+fn super_new_resolves_to_the_constructor_the_base_declares() {
+    let design = resolve(concat!(
+        "class Base; int id; function new(int n); id = n; endfunction endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(3); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; initial $display(d.id); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "super.new"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["new"])
+    );
+}
+
+#[test]
+fn a_member_the_base_lacks_is_reported_after_super() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base;\n",
+            "  function new(); super.new(); endfunction\n",
+            "  function int f(); return super.missing; endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+        4,
+        "missing",
+        &["`missing` is not declared in class `Base` (super.missing)"],
+    );
+}
+
 #[test]
 fn scoped_outer_method_needs_an_outer_object() {
     let program = |qualifier: &str| {
