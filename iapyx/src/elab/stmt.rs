@@ -415,11 +415,13 @@ impl Elaborator<'_> {
     /// for the loop, its declarations declare there, and each initializer is
     /// the blocking assignment it stands for, the first assignment of the
     /// loop (IEEE 1800 §12.7.1). Initializers and steps are lowered in
-    /// order. A step can call a function. Two or more statements in a
-    /// clause form an unnamed block (IEEE 1800 Annex A.6.8). Read
-    /// as Verilog-2005, which gives each clause one assignment, a second is
-    /// an error at the comma before it. The loop's variables are not names
-    /// after the loop.
+    /// order. An assignment of the initialization uses `=` alone: an
+    /// increment, a decrement or an operator assignment there is an error
+    /// at its operator and is not lowered. A step can call a function. Two
+    /// or more statements in a clause form an unnamed block (IEEE 1800
+    /// Annex A.6.8). Read as Verilog-2005, which gives each clause one
+    /// assignment, a second is an error at the comma before it. The loop's
+    /// variables are not names after the loop.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
@@ -456,13 +458,6 @@ impl Elaborator<'_> {
                         }),
                 );
             }
-            // Determine whether the initialization is a list before
-            // lowering any of its assignments. Only separators in the
-            // initialization itself count.
-            let multiple_inits = spec
-                .children_with_tokens()
-                .take_while(|child| child.kind() != SEMI)
-                .any(|child| child.kind() == COMMA);
             let mut clause = 0;
             for child in spec.children_with_tokens() {
                 match child {
@@ -486,26 +481,13 @@ impl Elaborator<'_> {
                             ),
                         );
                     }
-                    SyntaxElement::Node(child) if child.kind() == VAR_DECL && clause == 0 => {}
+                    // Header declarations were handled above. For invalid
+                    // initializers the parser has already reported the operator.
+                    SyntaxElement::Node(child)
+                        if clause == 0 && matches!(child.kind(), VAR_DECL | ERROR) => {}
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
-                        } else if child.kind() == BLOCKING_ASSIGN
-                            && clause == 0
-                            && multiple_inits
-                            && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
-                        {
-                            // Every variable assignment in an initialization
-                            // list uses `=` (IEEE 1800 Annex A.6.8).
-                            let operator = assignment_operator(&child).unwrap();
-                            self.error(
-                                Code::Syntax,
-                                self.token_loc(&operator),
-                                format!(
-                                    "an assignment in a comma-separated initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
-                                    operator.text()
-                                ),
-                            );
                         } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
