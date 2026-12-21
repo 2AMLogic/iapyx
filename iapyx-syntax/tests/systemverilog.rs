@@ -1996,6 +1996,43 @@ fn a_scoped_type_key_and_a_unit_scoped_index_keep_their_node_kinds() {
 }
 
 #[test]
+fn a_class_new_in_a_return_value_or_call_argument_is_a_syntax_error() {
+    let invalid = concat!(
+        "    if (1) return new;\n",
+        "    if (1) return (new());\n",
+        "    if (1) return new handle;\n",
+        "    take(new, new());\n",
+        "    take(.a((new)), .b(null));\n",
+        "    take(f(new), new);\n",
+        "    $display(new);\n",
+    );
+    let source = [
+        "class C; endclass\nmodule top;\n  function C f(C handle);\n",
+        invalid,
+        "    handle = new;\n    return handle;\n  endfunction\nendmodule\n",
+    ]
+    .concat();
+    let parsed = parse_systemverilog(&source);
+    assert_eq!(parsed.syntax().text(), source);
+    let errors: Vec<_> = parsed
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            assert!(diagnostic.message.contains("a class `new` cannot appear"));
+            let (start, end) = diagnostic.range.as_usize();
+            assert_eq!(&source[start..end], "new");
+            start
+        })
+        .collect();
+    let first = source.find(invalid).unwrap();
+    let expected: Vec<_> = invalid
+        .match_indices("new")
+        .map(|(offset, _)| first + offset)
+        .collect();
+    assert_eq!(errors, expected, "{}", parsed.render("test.sv"));
+}
+
+#[test]
 fn expressions_of_ieee_1800() {
     let parsed = ok(concat!(
         "module m;\n",

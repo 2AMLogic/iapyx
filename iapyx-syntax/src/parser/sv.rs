@@ -13,6 +13,7 @@
 
 use alloc::format;
 
+use crate::diagnostics::Diagnostic;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
 use super::{
@@ -1499,7 +1500,9 @@ impl<'s> Parser<'s> {
         let mark = self.start(RETURN_STMT);
         self.bump();
         if !self.at(SEMI) {
+            let enclosing = core::mem::replace(&mut self.in_return_or_call_args, true);
             self.expr();
+            self.in_return_or_call_args = enclosing;
         }
         self.expect(SEMI);
         self.complete(mark);
@@ -1813,11 +1816,21 @@ impl<'s> Parser<'s> {
     }
 
     /// `new [size] [(value)]`, the dynamic array's, or `new [(arguments)]`,
-    /// the class's (§A.8.1, §7.7.1, §8.7).
+    /// the class's (§7.7.1, §8.7).
     fn new_expr(&mut self) {
-        let mark = self.start(NEW_EXPR);
+        let sized = self.nth(1) == LBRACKET;
+        let invalid = self.in_return_or_call_args && !sized;
+        if invalid {
+            // Annex A requires an expression in both positions. Each class_new
+            // can be consumed in full, so report it without suppressing errors
+            // at other allocations in the same statement.
+            self.diagnostics.push(Diagnostic::error(
+                self.range(),
+                "a class `new` cannot appear in a return value or call argument",
+            ));
+        }
+        let mark = self.start(if invalid { ERROR } else { NEW_EXPR });
         self.bump();
-        let sized = self.at(LBRACKET);
         if sized {
             self.select();
         }

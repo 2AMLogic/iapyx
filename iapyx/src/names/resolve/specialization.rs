@@ -151,10 +151,6 @@ pub(in crate::names) struct DependentMember {
 pub(super) struct ConstructorTarget {
     pub(super) declared: SymbolId,
     pub(super) bindings: ClassBindings,
-    /// The handles and the lexical arguments the formal of a method is
-    /// reached through, which give the type parameters of its class in each
-    /// specialization of the enclosing class.
-    pub(super) qualifier: Option<HandlePath>,
     /// Scope whose used specializations supply the implicit class parameters.
     pub(super) reader: ScopeId,
 }
@@ -373,9 +369,6 @@ impl Builder {
             let mut sites = Vec::new();
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
-            // The callee of a call whose arguments name no formal until the
-            // specialization does.
-            let mut called = Vec::new();
             self.used_specializations(member.scope, found, |instance, enclosing| {
                 let (value, bindings, problem) =
                     self.dependent_member_resolution(&member, enclosing);
@@ -390,39 +383,22 @@ impl Builder {
                 if let Some(super::Cursor::Member(symbol)) = value {
                     callees.add(symbol, instance);
                 }
-                if member.tail.is_some() || member.arguments.is_some() {
-                    let receiver = ResultReceiver {
+                if member.tail.is_some() {
+                    receivers.push(ResultReceiver {
                         value,
                         bindings,
                         site,
                         enclosing: Some(enclosing.clone()),
+                        previous: Some(super::Segment {
+                            text: super::path::identifier_text(member.node.text()).to_owned(),
+                            node: member.node.clone(),
+                            system: false,
+                            keyword: None,
+                            selects: Vec::new(),
+                            assignment: None,
+                        }),
                         ..ResultReceiver::default()
-                    };
-                    if member.arguments.is_some() {
-                        // A formal whose type a type parameter of the callee's
-                        // class gives is read in the specialization the
-                        // receiver selects here (§8.25).
-                        let mut called_in =
-                            self.substituted_bindings(&receiver.bindings, enclosing, 0);
-                        called_in.extend_from_slice(enclosing);
-                        called.push(ResultReceiver {
-                            bindings: called_in,
-                            ..receiver.clone()
-                        });
-                    }
-                    if member.tail.is_some() {
-                        receivers.push(ResultReceiver {
-                            previous: Some(super::Segment {
-                                text: super::path::identifier_text(member.node.text()).to_owned(),
-                                node: member.node.clone(),
-                                system: false,
-                                keyword: None,
-                                selects: Vec::new(),
-                                assignment: None,
-                            }),
-                            ..receiver
-                        });
-                    }
+                    });
                 }
                 if let Some(problem) = problem {
                     reported.insert(problem);
@@ -438,8 +414,6 @@ impl Builder {
                 self.error(member.file, member.range, problem);
             }
             if let Some(arguments) = member.arguments {
-                let written = format!("{}{}", member.text, super::compact(&arguments));
-                self.check_new_arguments(member.scope, member.file, &written, &arguments, &called);
                 self.named_arguments(member.scope, member.file, &arguments, &callees);
             }
             if let Some(tail) = member.tail {
@@ -694,18 +668,8 @@ impl Builder {
         target: &ConstructorTarget,
         enclosing: &ClassBindings,
     ) -> Option<String> {
-        let bindings = match &target.qualifier {
-            // A method is read through its receiver in the specialization
-            // that encloses the call (§8.25).
-            Some(path) => self
-                .handle_specialization(path, enclosing)
-                .unwrap_or_default(),
-            None => {
-                let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
-                bindings.extend_from_slice(enclosing);
-                bindings
-            }
-        };
+        let mut bindings = self.substituted_bindings(&target.bindings, enclosing, 0);
+        bindings.extend_from_slice(enclosing);
         let (class, qualifier, given) = self.hidden_constructor_of(target.declared, &bindings)?;
         let scope = self.elements[class].scope;
         let read_in = self.enclosing_classes(new.scope, new.file, &new.allocated);
