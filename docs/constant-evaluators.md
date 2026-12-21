@@ -8,10 +8,11 @@ reader, `iapyx/src/elab/plan/eval.rs`. [#481](https://github.com/2AMLogic/iapyx/
 retires the second one, one construct family at a time, and
 [#526](https://github.com/2AMLogic/iapyx/issues/526) removed it: a constant
 expression is read by the typing layer's `Evaluator` over the scope of the
-instance (`iapyx/src/elab/plan/hierarchy/const_fn.rs`), and the pass-through
-of a call of a constant function is the one read left to
-[#521](https://github.com/2AMLogic/iapyx/issues/521). This page is the
-measurement that decided the order, taken for
+instance (`iapyx/src/elab/plan/hierarchy/const_fn.rs`), and
+[#521](https://github.com/2AMLogic/iapyx/issues/521) removed the pass-through
+that still took a call of a constant function on its own, so that evaluator
+reads a call, bare or inside another construct, wherever a constant stands.
+This page is the measurement that decided the order, taken for
 [#511](https://github.com/2AMLogic/iapyx/issues/511): for every entry point
 of `eval.rs` and every construct family, whether the two gave the same value,
 and what stood in the way of each family. The statuses of elaboration by
@@ -52,15 +53,16 @@ table, with its probes, once the typing evaluator reads it for elaboration,
 including literals (#513), selects of named constants (#515), conditional
 expressions (#518), the unary and binary operators (#517), casts and signedness
 functions (#520), the bit-vector queries and `$countbits` (#522), `$bits`, `$clog2` and the
-array query functions (#523), and the `inside` expression, the streaming
-concatenation and `$bits` of `type(...)` (#526). Every probe that
+array query functions (#523), the `inside` expression, the streaming
+concatenation and `$bits` of `type(...)` (#526), and the calls of constant
+functions (#521). Every probe that
 differs was then run as a parameter through Icarus Verilog 13.0
 (`iverilog -g2012 -s top`, then `vvp`) and the pinned Verilator 5.054
 (`verilator --binary --timing -Wno-fatal --top-module top`, from
 `tools/oracle` first on `PATH`), each printing `%0d` (`%s` for a string result; `%b` is a format error on a string). Icarus
 Verilog 13.0 rejects the probe declarations themselves for an unpacked
 array parameter, so its answer is quoted only where the probe stands
-alone. The table now counts 50 probes in the one remaining family.
+alone. No family remains in the table.
 
 The harness reaches the private resolver of the plan, so it is not
 committed. What is committed holds every agreeing probe through the public
@@ -106,19 +108,25 @@ has moved, as [#514](https://github.com/2AMLogic/iapyx/issues/514),
 [#522](https://github.com/2AMLogic/iapyx/issues/522),
 [#523](https://github.com/2AMLogic/iapyx/issues/523),
 [#524](https://github.com/2AMLogic/iapyx/issues/524),
-[#525](https://github.com/2AMLogic/iapyx/issues/525) and
-[#526](https://github.com/2AMLogic/iapyx/issues/526) did: elaboration reads a
+[#525](https://github.com/2AMLogic/iapyx/issues/525),
+[#526](https://github.com/2AMLogic/iapyx/issues/526) and
+[#521](https://github.com/2AMLogic/iapyx/issues/521) did: elaboration reads a
 moved family through the typing `Evaluator` over the scope of the instance,
 so a parameter and a constant function give it one value
 (`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`).
 
 | Family | Read by | Probes | Agree | Both reject | Differ | Only | Verdict | Follow-on |
 |---|---|---|---|---|---|---|---|---|
-| Calls of constant functions | `run` in `const_fn.rs`, the pass-through a call on its own still takes | 50 | 39 | 11 | 0 |  | agree (#521): both layers run the typing evaluator | [#521](https://github.com/2AMLogic/iapyx/issues/521) |
-| **1 family** | | **50** | **39** | **11** | **0** | | 1 family agrees | |
 
-Seventeen families have left the table after moving to the typing evaluator.
-Their counts are excluded from the totals.
+Eighteen families have left the table after moving to the typing evaluator;
+none remains. Their counts are excluded from the totals.
+The calls of constant functions, [#521](https://github.com/2AMLogic/iapyx/issues/521),
+were 50 probes: 39 agree and 11 both reject, both layers running the typing
+evaluator. A bare call now goes to it whole, and the three rejections the
+pass-through reported are its: a function declared inside a generate block
+in the same words (IEEE 1800-2017 §13.4.3), and a name that is no function
+or that names none in the typing layer's words, as a call inside another
+construct already did.
 The names, [#514](https://github.com/2AMLogic/iapyx/issues/514), were 23
 probes: 14 agree and 9 both reject. A rejected name now takes the typing
 layer's words, and a hierarchical name remains an error of the design
@@ -220,7 +228,7 @@ each layer already pins against its reference:
 
 | Family | Tests that already pin the value |
 |---|---|
-| Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array` |
+| Constant functions | `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array`; the `constant functions` probes of `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family` hold a bare call in a parameter initializer and inside a constant function |
 | `inside` and streaming concatenation (#526) | `tests/elaboration.rs::inside_and_streaming_concatenation_are_read_where_a_constant_is_read`, `tests/elaboration.rs::a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function`, `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::streaming_concatenation` |
 
 ## What the probe did not read
@@ -357,17 +365,24 @@ hold it are
 whose `selects` probes each also run inside a constant function, and
 `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`.
 
-1. **Calls of constant functions** (#521): nothing differs, and nothing
-   to move but the pass-through. `read` hands a call of a constant function
-   on its own to `run` in `const_fn.rs`, which looks the function up where
-   the call stands and reports the three ways it is not one; a call any
-   other construct holds is the typing evaluator's own already.
-2. **Parentheses, min:typ:max, attribute instances and the entry points**
+1. **Parentheses, min:typ:max, attribute instances and the entry points**
    (#526): moved. The typing evaluator reads a parenthesis as the expression
    it holds in the context around it and the typical expression of a
    `min:typ:max`, typing the other two (IEEE 1800-2017 §11.11), and skips an
    attribute instance that stands before an operand, a syntax error the
    parser reports.
+
+The calls of constant functions ([#521](https://github.com/2AMLogic/iapyx/issues/521))
+moved last: nothing differed, and nothing moved but the pass-through.
+`read` in `iapyx/src/elab/plan/hierarchy/const_fn.rs` hands a call of a
+constant function to the typing evaluator whole, as it hands a `min:typ:max`,
+where it handed a bare call to a reader of its own that looked the function
+up and ran it; a function declared inside a generate block, a name that is
+no function and a name that names none are still rejected, by the evaluator.
+The `constant functions` probes of
+`tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+hold a bare call to one value in a parameter initializer and inside a
+constant function.
 
 The index of a string (#516) had no difference to settle: #472 had
 already aligned the two evaluators with one shared function.

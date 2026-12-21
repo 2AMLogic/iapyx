@@ -406,7 +406,7 @@ impl Elaborator<'_> {
             return ExprKind::Unsupported;
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
-        let callee = if callee.is_system() {
+        let callee = if callee.is_system() && !matches!(callee.name(), Some("$unit" | "$root")) {
             Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
         } else {
             self.unsupported(

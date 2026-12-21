@@ -8681,7 +8681,7 @@ fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
     let errors = problems(&found, Severity::Error);
     for message in [
         "top.sv:9:23: `P` is a variable",
-        "top.sv:10:20: `hidden` names a declaration that is not a function",
+        "top.sv:10:20: `hidden` is a value of type",
         "top.sv:11:23: `hidden` is a value of type",
     ] {
         assert!(has(&errors, message), "{}", found.render());
@@ -8723,7 +8723,7 @@ endmodule"
         ));
         assert_eq!(
             problems(&found, Severity::Error),
-            ["top.sv:5:20: `width` names a declaration that is not a function"],
+            ["top.sv:5:20: `width` is not a function this scope knows"],
             "{block}: {}",
             found.render()
         );
@@ -8798,7 +8798,7 @@ endmodule"
         assert_eq!(
             has(
                 &errors,
-                "top.sv:6:20: `width` names a declaration that is not a function"
+                "top.sv:6:20: `width` is not a function this scope knows"
             ),
             hides,
             "{process}: {}",
@@ -9287,7 +9287,7 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:3:18: `missing` does not name a function declared in this scope"
+            "top.sv:3:18: `missing` is not a function this scope knows"
         ),
         "{}",
         found.render()
@@ -17921,6 +17921,78 @@ fn a_for_initialization_assigns_with_equals_only() {
 }
 
 #[test]
+fn a_for_step_call_uses_function_call_lowering() {
+    let found = systemverilog(
+        r#"function automatic int other(); return 0; endfunction
+        module top;
+        function automatic int step(input int x = 0); return x + 1; endfunction
+        initial for (int i = 0; i < 2; step(i), i++, step) ;
+        initial for (;; $unit::other()) ;
+    endmodule"#,
+    );
+    let calls: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("a call of a function `step`"))
+        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
+        .collect();
+    assert_eq!(calls, ["step(i)", "step"], "{}", found.render());
+    assert!(found
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("a call of a function `$unit.other`")));
+    assert!(!found.design.is_complete());
+    let StmtKind::For {
+        step: Some(step), ..
+    } = stmt(&found, procedural(&found, "top", 0).1).kind
+    else {
+        panic!("missing for step")
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, step).kind else {
+        panic!("missing step list")
+    };
+    assert_eq!(stmts.len(), 3);
+    for (index, arity) in [(0, 1), (2, 0)] {
+        let StmtKind::Call { call } = stmt(&found, stmts[index]).kind else {
+            panic!("missing call")
+        };
+        let Call {
+            callee: iapyx::design::Callee::Function(name),
+            args,
+        } = &expr(&found, call).kind
+        else {
+            panic!("missing function")
+        };
+        assert_eq!(name, "step");
+        assert_eq!(args.len(), arity);
+        if let Some(arg) = args.first() {
+            assert_eq!(refers(&found, *arg), "i");
+        }
+    }
+}
+
+#[test]
+fn a_constant_function_runs_its_for_step_calls_after_the_body() {
+    let found = systemverilog(
+        r#"module top;
+        function automatic int square(input int n); return n * n; endfunction
+        function automatic int compute();
+            string s = "abc";
+            for (int i = 0; ; square(i), s.putc(i, "X"), i++) begin
+                if (i == 2) break;
+            end
+            return s == "XXc";
+        endfunction
+        localparam OK = compute();
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(
+        matches!(top_parameter(&found, "OK"), Some(Const::Int { value, .. }) if value == Vec4::from_u64(32, 1))
+    );
+}
+
+#[test]
 fn a_for_step_list_with_a_trailing_comma_is_an_error() {
     let found = systemverilog(concat!(
         "module top;\n",
@@ -21313,7 +21385,10 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// `inside` expression and a streaming concatenation (#526) are read by the
 /// typing evaluator alone, by `==` against each candidate and by the bits
 /// the slice size names (IEEE 1800-2017 §11.4.13, §11.4.14), and `$bits` of
-/// `type(...)` counts the type (§6.23, §20.6). Each migrated family is held
+/// `type(...)` counts the type (§6.23, §20.6). A call of a constant
+/// function goes to that evaluator whole as well (#521, IEEE 1800-2017
+/// §13.4): a bare call gives one value as a parameter initializer and
+/// inside a constant function. Each migrated family is held
 /// to one value in a parameter and a constant function.
 ///
 /// The same holds for number, string and unbased literals (#513):
@@ -21548,6 +21623,9 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                 "rfun(1.0)",
                 "f(X)",
                 "{f(1), f(2)}",
+                "(f(3))",
+                "byteat(\"abc\", 1)",
+                "f(.n(3))",
             ],
         ),
         (
@@ -21623,6 +21701,7 @@ fn elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family() {
                         "selects"
                             | "$bits and $clog2"
                             | "array query functions"
+                            | "constant functions"
                             | "`inside` and streaming concatenation"
                     ))
             {
@@ -22420,6 +22499,72 @@ fn a_type_query_in_a_string_index_reports_an_error_in_a_referenced_function() {
         "{}",
         found.render()
     );
+}
+
+/// A concatenation or a replication at the top of a typed parameter's
+/// initializer is read in the type of the parameter (IEEE 1800-2017 §6.20.2),
+/// where a `$bits` of a call needs only the return type (§20.6): elaboration
+/// records the function the query names and checks its body without running
+/// it (§13.4.3). Icarus Verilog 13.0 prints 32 and 2097184 for the two
+/// initializers, and Verilator 5.050 accepts both with `--lint-only`.
+#[test]
+fn a_type_query_in_a_typed_concatenation_or_replication_records_its_function() {
+    // Elaborate each initializer alone so one use cannot mask a missed function.
+    for (initializer, expected) in [
+        ("localparam logic [31:0] R = {32'($bits(g()))};", 32),
+        ("localparam logic [31:0] R = {2{16'($bits(g()))}};", 2097184),
+        ("localparam logic [31:0] R = 32'($bits(g()));", 32),
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int spin(); while (1) ; return 0; endfunction
+                function automatic int g(); return spin(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{initializer}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "R"),
+            Some(Const::int(expected, 32, false)),
+            "{initializer}"
+        );
+    }
+    // A parameter with no written type takes the type of the expression.
+    let found = systemverilog(
+        r#"module top;
+            function automatic int g(); return 4; endfunction
+            localparam R = {$bits(g())};
+        endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(32, 32, false)));
+}
+
+#[test]
+fn a_type_query_in_a_typed_concatenation_reports_an_error_in_its_function() {
+    for initializer in [
+        "localparam logic [31:0] R = {32'($bits(g()))};",
+        "localparam logic [31:0] R = {2{16'($bits(g()))}};",
+    ] {
+        let found = systemverilog(&format!(
+            r#"module top;
+                function automatic int bad(); bit [MISSING:0] v; return 0; endfunction
+                function automatic int g(); return bad(); endfunction
+                {initializer}
+            endmodule"#
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{initializer}\n{}", found.render());
+        assert!(
+            errors[0].contains("`MISSING` is not a name this scope knows"),
+            "{initializer}\n{}",
+            found.render()
+        );
+    }
 }
 
 #[test]

@@ -398,13 +398,12 @@ impl Elaborator<'_> {
     /// its body (IEEE 1364-2005 §9.6). A header that declares opens a scope
     /// for the loop, its declarations declare there, and each initializer is
     /// the blocking assignment it stands for, the first assignment of the
-    /// loop (IEEE 1800 §12.7.1). Every assignment of the initialization and
-    /// of the step is lowered, in order; two or more of a clause are the
-    /// statements of a block without a name (IEEE 1800 Annex A.6.8). Read
+    /// loop (IEEE 1800 §12.7.1). Initializers and steps are lowered in
+    /// order. A step can call a function. Two or more statements in a
+    /// clause form an unnamed block (IEEE 1800 Annex A.6.8). Read
     /// as Verilog-2005, which gives each clause one assignment, a second is
     /// an error at the comma before it. The loop's variables are not names
-    /// after the loop. Another clause of the header that is not an
-    /// assignment is of IEEE 1800 and is reported.
+    /// after the loop.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
@@ -494,6 +493,12 @@ impl Elaborator<'_> {
                         } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
+                        } else if clause == 2 && matches!(child.kind(), CALL | MEMBER_EXPR) {
+                            let call = self.lower_expr(ctx, &child);
+                            steps.push(self.builder.add_stmt(Stmt {
+                                kind: StmtKind::Call { call },
+                                loc: self.loc(&child),
+                            }));
                         } else {
                             let section = if clause == 0 {
                                 Section::LocalDeclarations

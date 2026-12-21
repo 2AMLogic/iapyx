@@ -3476,7 +3476,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         if !self.at(RPAREN) {
             if self.is_sv() {
-                self.for_step();
+                self.for_assignment_list(true);
             } else {
                 self.for_clause();
             }
@@ -3881,24 +3881,27 @@ impl<'s> Parser<'s> {
             self.leave();
         } else {
             let start = self.events.len();
-            self.primary();
-            if self.is_sv() {
-                self.member_after_parentheses(start);
-                // The cast `type'(expression)` (§6.24), a member after it
-                // in the type it names, `s_t'(y).a`, and the postfix `++`
-                // and `--` of IEEE 1800 (§11.4.1), after any primary.
-                self.cast_from(start);
-                if self.at(DOT) {
-                    if let Some(open) = self.opened_at(start, CAST_EXPR) {
-                        self.call_suffixes(open);
-                    }
-                }
-            }
+            self.primary_with_suffixes(start);
             if self.is_sv() && self.at_any(&[PLUS2, DASH2]) {
                 self.check_write_target(start, self.range());
                 self.open_before(start, POSTFIX_EXPR);
                 self.bump();
                 self.complete(start);
+            }
+        }
+    }
+
+    /// A primary, including the methods and selects after a parenthesized
+    /// expression or cast (IEEE 1800-2017 A.8.1).
+    fn primary_with_suffixes(&mut self, start: Mark) {
+        self.primary();
+        if self.is_sv() {
+            self.member_after_parentheses(start);
+            self.cast_from(start);
+            if self.at(DOT) {
+                if let Some(open) = self.opened_at(start, CAST_EXPR) {
+                    self.call_suffixes(open);
+                }
             }
         }
     }

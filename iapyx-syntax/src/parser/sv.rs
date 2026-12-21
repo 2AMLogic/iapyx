@@ -15,7 +15,9 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ConcatContext, ExprContext, GenerateContext, Parser};
+use super::{
+    is_compound_assignment, ConcatContext, Event, ExprContext, GenerateContext, Parser, PathStart,
+};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1658,19 +1660,65 @@ impl<'s> Parser<'s> {
             }
             return;
         }
-        self.for_step();
+        self.for_assignment_list(false);
     }
 
-    /// The clauses of a `for` header that assign: `name = value {, ...}`
-    /// with any assignment operator, or pre- and post-increment/decrement.
-    pub(super) fn for_step(&mut self) {
+    /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
+    pub(super) fn for_assignment_list(&mut self, allow_calls: bool) {
         loop {
             let before = self.raw();
-            self.for_step_assignment();
+            if allow_calls && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
+                self.for_step_or_call();
+            } else {
+                self.for_step_assignment();
+            }
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
+    }
+
+    /// A name can start either a call or an assignment. Read the path
+    /// once, then use the following operator or delimiter to distinguish them.
+    fn for_step_or_call(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        let target = self.range();
+        let system = self.at(SYSTEM_IDENT) && !self.at_unit_scope() && self.text() != "$root";
+        if self.at_unit_scope() {
+            self.path_from(PathStart::UnitScope, true);
+        } else {
+            self.primary_with_suffixes(start);
+        }
+        let root = self.events.get(start);
+        if self.at_any(&[COMMA, RPAREN]) {
+            // A zero-argument call may omit its parentheses. A final
+            // select is a value, even when its receiver was a call.
+            match root {
+                Some(Event::Start(CALL | MEMBER_EXPR)) => {}
+                Some(Event::Start(PATH_EXPR)) if self.tokens[self.pos - 1].kind != RBRACKET => {
+                    self.wrap_range(start, self.events.len(), CALL);
+                }
+                _ => self.error_at(
+                    target,
+                    "expected a function call or an assignment in the for step",
+                ),
+            }
+            return;
+        }
+        if system
+            || !matches!(
+                root,
+                Some(Event::Start(PATH_EXPR | MEMBER_EXPR | SELECT_EXPR | CALL))
+            )
+        {
+            self.error_at(target, "expected a variable in the for step assignment");
+        }
+        self.check_write_target(start, target);
+        self.wrap_range(start, self.events.len(), LVALUE);
+        self.open_before(start, BLOCKING_ASSIGN);
+        self.for_assignment_tail();
+        self.complete(start);
     }
 
     /// One assignment of the step of a `for` header: `name = value`, with
@@ -1680,16 +1728,20 @@ impl<'s> Parser<'s> {
         let prefix = self.eat(PLUS2) || self.eat(DASH2);
         self.lvalue();
         if !prefix {
-            if self.at_any(&[PLUS2, DASH2]) {
-                self.bump();
-            } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
-                self.bump();
-                self.expr();
-            } else {
-                self.expect(EQ);
-            }
+            self.for_assignment_tail();
         }
         self.complete(assign);
+    }
+
+    fn for_assignment_tail(&mut self) {
+        if self.at_any(&[PLUS2, DASH2]) {
+            self.bump();
+        } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
+            self.bump();
+            self.expr();
+        } else {
+            self.expect(EQ);
+        }
     }
 
     // ---- expressions ---------------------------------------------------------------
