@@ -512,6 +512,13 @@ impl IndexProblem {
     }
 }
 
+enum RangeEnds {
+    /// Lowest and highest index. An endpoint outside `i128` is `None` and
+    /// cannot be a legal index of a dimension with known bounds.
+    Bounds([Option<i128>; 2]),
+    InvalidWidth(super::TextRange, i128),
+}
+
 /// What an instance select selects an element of (IEEE 1800 §23.6): an
 /// instance array, whose legal index values are those of each dimension it
 /// declares, or a loop generate block, whose are the values its genvar
@@ -11012,6 +11019,7 @@ impl Builder {
     /// reads where it is written, so it is compared in each instance that
     /// reads the name and, within a generate loop, in each iteration; the
     /// first index that selects nothing is reported, once in each instance.
+    /// A nonpositive indexed range width is reported at the width expression.
     /// `None` when every index selects an element, when the name has no
     /// index, and when the elaboration plan gives no value to an index, to a
     /// bound of a range or to the extent of what it selects. What the array
@@ -11096,16 +11104,24 @@ impl Builder {
                     // highest index, so each of the two shall be a legal
                     // index (§23.6). A loop generate block takes none.
                     let range = is_range(select).then(|| compact(select));
-                    let indices = if range.is_some() {
+                    let indices = if let Some(written) = &range {
                         let Values::Between(..) = values else {
                             continue;
                         };
-                        let Some((low, high)) =
-                            self.range_ends(plan, reference, read_in.scope, select)
-                        else {
-                            continue;
-                        };
-                        [low, high]
+                        match self.range_ends(plan, reference, read_in.scope, select) {
+                            Some(RangeEnds::Bounds(indices)) => indices,
+                            Some(RangeEnds::InvalidWidth(at, width)) => {
+                                failure = Some(IndexProblem::Range(
+                                    at,
+                                    format!(
+                                        "the indexed range select `{written}` of {what} `{}` must have a positive width, found {width} ({text}{block})",
+                                        previous.text
+                                    ),
+                                ));
+                                break;
+                            }
+                            None => continue,
+                        }
                     } else {
                         let Some(index) = ast::exprs(select).next() else {
                             continue;
@@ -11114,19 +11130,25 @@ impl Builder {
                         else {
                             continue;
                         };
-                        [value, value]
+                        [Some(value), Some(value)]
                     };
-                    let Some(&value) = indices.iter().find(|&&value| !values.contains(value))
+                    let Some(index) = indices
+                        .into_iter()
+                        .find(|index| index.is_none_or(|value| !values.contains(value)))
                     else {
                         continue;
                     };
+                    let index = index.map_or_else(
+                        || "an endpoint".to_owned(),
+                        |value| format!("index {value}"),
+                    );
                     let range = range
                         .map(|written| format!("the range select `{written}` of "))
                         .unwrap_or_default();
                     failure = Some(IndexProblem::Outside(
                         select.text_range(),
                         format!(
-                            "index {value} of {}{what} `{}` is out of range: {} ({text}{block})",
+                            "{index} of {}{what} `{}` is out of range: {} ({text}{block})",
                             range,
                             previous.text,
                             values.describe()
@@ -11148,31 +11170,34 @@ impl Builder {
     /// The lowest and the highest index that the range select `select`
     /// names, `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800
     /// §11.5.1), as the scope `scope` reads its constant expressions in the
-    /// plan scope `reference` (§23.6). `None` for a bound the plan gives no
-    /// value.
+    /// plan scope `reference` (§23.6), or the location and value of an invalid
+    /// width. `None` if the plan gives no value to a required expression.
     fn range_ends(
         &self,
         plan: &crate::elab::plan::Plan,
         reference: crate::elab::plan::ScopeId,
         scope: ScopeId,
         select: &SyntaxNode,
-    ) -> Option<(i128, i128)> {
+    ) -> Option<RangeEnds> {
         let mut bounds = ast::exprs(select);
         let first = bounds.next()?;
-        let second = bounds.next()?;
-        let first = self.select_index(plan, reference, scope, &first)?;
-        let second = self.select_index(plan, reference, scope, &second)?;
+        let second_expr = bounds.next()?;
+        let second = self.select_index(plan, reference, scope, &second_expr)?;
         let form = select
             .children_with_tokens()
             .find_map(|child| match child.kind() {
                 COLON | PLUS_COLON | DASH_COLON => Some(child.kind()),
                 _ => None,
             })?;
-        Some(match form {
-            COLON => (first.min(second), first.max(second)),
-            PLUS_COLON => (first, first.checked_add(second)?.checked_sub(1)?),
-            _ => (first.checked_sub(second)?.checked_add(1)?, first),
-        })
+        if form != COLON && second <= 0 {
+            return Some(RangeEnds::InvalidWidth(second_expr.text_range(), second));
+        }
+        let first = self.select_index(plan, reference, scope, &first)?;
+        Some(RangeEnds::Bounds(match form {
+            COLON => [Some(first.min(second)), Some(first.max(second))],
+            PLUS_COLON => [Some(first), first.checked_add(second - 1)],
+            _ => [first.checked_sub(second - 1), Some(first)],
+        }))
     }
 
     /// The plan scopes that elaborate the declaration in the instance the

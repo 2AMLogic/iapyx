@@ -6017,6 +6017,73 @@ fn a_range_select_on_an_interface_actual_is_compared_with_its_dimension() {
 }
 
 #[test]
+fn an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits() {
+    for (limit, literal, operator) in [
+        (i128::MAX, "7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff", "+:"),
+        (i128::MIN, "8000_0000_0000_0000_0000_0000_0000_0000", "-:"),
+    ] {
+        let connect = |dimension: &str, select: &str| {
+            format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p[1]); endmodule\n\
+                 module top;\n\
+                 localparam B = 128'sh{literal};\n\
+                 bus a{dimension}();\n\
+                 leaf u(.p(a{select}));\n\
+                 endmodule"
+            )
+        };
+        let single = format!("[B{operator}1]");
+        let program = connect("[4]", &single);
+        one_error_at(
+            &program,
+            6,
+            &single,
+            &[reaches_past(
+                &limit.to_string(),
+                &single,
+                "instance array `a`",
+                "its elements are indexed from 0 to 3",
+                &format!("a{single}"),
+            )],
+        );
+        clean(&resolve(&connect("[B:B]", &single)));
+
+        // The base is legal but the other endpoint is beyond the limit.
+        let pair = format!("[B{operator}2]");
+        let program = connect("[B:B]", &pair);
+        one_error_at(
+            &program,
+            6,
+            &pair,
+            &[format!(
+                "an endpoint of the range select `{pair}` of instance array `a` is out of range: its elements are indexed {limit}"
+            )],
+        );
+    }
+}
+
+#[test]
+fn an_indexed_range_on_an_interface_actual_requires_a_positive_width() {
+    for (base, operator) in [(0, "+:"), (3, "-:")] {
+        for width in [0, -1] {
+            let program = format!(
+                "interface bus; endinterface\n\
+                 module leaf(bus p[1]); endmodule\n\
+                 module top; localparam W = {width};\n\
+                 bus a[4](); leaf u(.p(a[{base}{operator}W])); endmodule"
+            );
+            one_error_at(
+                &program,
+                4,
+                "W]",
+                &[format!("must have a positive width, found {width}")],
+            );
+        }
+    }
+}
+
+#[test]
 fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration() {
     // `@` marks the range select the report is at.
     let program = |lines: &[&str]| {
