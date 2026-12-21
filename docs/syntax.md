@@ -480,13 +480,19 @@ the file still parses.
   is none, which is decided after parsing, as it is for `c.m;`. A member
   chain that is neither called to its `;` nor assigned to keeps what a
   statement that starts with a name reports: `(c).m() + 1;` reports the
-  missing `;`, as `c.m() + 1;` does. The references part on the form as
-  they do on a member after parentheses in an expression: Verilator 5.054
+  missing `;`, as `c.m() + 1;` does. A select can supply the receiver in
+  `(b).xs[0].m();`. If the select ends the statement, as in
+  `(c).m()[0];`, the parser reports the select at the semicolon.
+  The references part on the form as they do on a member after parentheses
+  in an expression: Verilator 5.054
   reads `(c).m();`, `(c).m;`, `((c)).m();`, `(make()).m();` and
   `(c).randomize() with { ... };`, and parses `(v).a;` as the call of a
   member that is no method, refusing it after parsing; Icarus Verilog
-  13.0 reports a syntax error at the `(` of each. Read as Verilog-2005,
-  which has no member access, `(c).m();` is reported as
+  13.0 reports a syntax error at the `(` of each. A conditional expression
+  in parentheses also supplies a `primary`, so this parser reads
+  `(p ? c : d).m();`. Verilator 5.054 rejects the conditional when
+  resolving the member, and Icarus Verilog 13.0 reports a syntax error.
+  Read as Verilog-2005, which has no member access, `(c).m();` is reported as
   `expected a statement, found `(``.
 - Two transcriptions of Annex A were read for this, the grammar of slang at
   `d958dd0` and the grammar of Verible at `18044dc`
@@ -495,8 +501,8 @@ the file still parses.
   list optional in `method_call_body`, and derives no left-hand side in
   parentheses; the second derives none of the assignment forms, its
   left-hand side being a name with extensions, a braced list, an
-  assignment pattern or a streaming concatenation. A statement that opens
-  with `(` and is not read is reported once at its opening parenthesis.
+  assignment pattern or a streaming concatenation. An assignment to a
+  parenthesized target or its member is reported once at the opening parenthesis.
   Its error node is flat and includes the terminating semicolon, even when
   an inline constraint contains semicolons of its own.
   A missing terminator leaves an enclosing `else` for the conditional.

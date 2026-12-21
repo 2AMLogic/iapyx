@@ -3203,14 +3203,13 @@ impl<'s> Parser<'s> {
         let open = self.range();
         let found = self.found();
         let start = self.events.len();
-        self.primary();
-        let called = self.member_after_parentheses(start);
-        if called && !assigns(self.kind()) {
-            self.expect(SEMI);
+        let has_member = self.paren_primary();
+        if has_member && !assigns(self.kind()) {
+            self.end_call_statement(mark, start);
         } else {
             self.retype(mark, ERROR);
             self.flatten_from(start);
-            let message = if called {
+            let message = if has_member {
                 "a member of a parenthesized expression is not a left-hand side".to_string()
             } else {
                 format!("expected a statement, found {found}")
@@ -3634,16 +3633,18 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.expect(SEMI);
             }
-            SEMI if matches!(self.events.get(start), Some(Event::Start(SELECT_EXPR))) => {
-                self.retype(mark, ERROR);
-                self.error("a select of a call result cannot be a statement");
-                self.bump();
-            }
-            _ => {
-                self.expect(SEMI);
-            }
+            _ => self.end_call_statement(mark, start),
         }
         self.complete(mark);
+    }
+
+    /// A select can be the receiver of a method call, but cannot end a call statement.
+    fn end_call_statement(&mut self, mark: Mark, start: Mark) {
+        if self.at(SEMI) && matches!(self.events.get(start), Some(Event::Start(SELECT_EXPR))) {
+            self.retype(mark, ERROR);
+            self.error("a select of a call result cannot be a statement");
+        }
+        self.expect(SEMI);
     }
 
     /// The expression of a left-hand side: a hierarchical identifier with
@@ -3896,7 +3897,6 @@ impl<'s> Parser<'s> {
     fn primary_with_suffixes(&mut self, start: Mark) {
         self.primary();
         if self.is_sv() {
-            self.member_after_parentheses(start);
             self.cast_from(start);
             if self.at(DOT) {
                 if let Some(open) = self.opened_at(start, CAST_EXPR) {
@@ -3937,31 +3937,7 @@ impl<'s> Parser<'s> {
                 self.operand();
             }
             LPAREN if self.at_paren_expr() => {
-                let mark = self.start(PAREN_EXPR);
-                self.bump();
-                self.flush_trivia();
-                let inner = self.events.len();
-                self.expr();
-                if self.assertion_context.is_some() && self.at(COMMA) {
-                    self.sequence_match_items();
-                } else if self.at(COLON) {
-                    self.open_before(inner, MIN_TYP_MAX);
-                    self.bump();
-                    self.expr();
-                    self.expect(COLON);
-                    self.expr();
-                    self.complete(inner);
-                } else if self.is_sv() && (self.at(EQ) || is_compound_assignment(self.kind())) {
-                    // `(lvalue = expression)`: an assignment within an
-                    // expression, in parentheses (§11.3.6).
-                    self.wrap_lvalue(inner);
-                    self.open_before(inner, BLOCKING_ASSIGN);
-                    self.bump();
-                    self.expr();
-                    self.complete(inner);
-                }
-                self.expect(RPAREN);
-                self.complete(mark);
+                self.paren_primary();
             }
             _ => {
                 self.error(format!("expected an expression, found {}", self.found()));
@@ -3997,34 +3973,47 @@ impl<'s> Parser<'s> {
             .then_some(index)
     }
 
-    /// A parenthesized expression a member may follow (§A.8.1), when the
-    /// current token is the `.` of one: the index in `events` of its node.
-    /// The parentheses are the expression they enclose, so a member is read
-    /// after `(v)`, `(arr[0])` and `(make())` as after a name or a call. A
-    /// sequence or a property in parentheses is not one: `(a ##1 b).matched`
-    /// names no member, as a select is not read after `(v)` either.
-    fn parenthesized_member(&self, start: usize) -> Option<usize> {
-        if !self.at(DOT) {
-            return None;
+    /// Reads a primary in parentheses and returns whether a member followed
+    /// its value (A.8.2). A statement that starts with parentheses can be a
+    /// subroutine call only when it has such a member.
+    fn paren_primary(&mut self) -> bool {
+        let mark = self.start(PAREN_EXPR);
+        self.bump();
+        self.flush_trivia();
+        let inner = self.events.len();
+        self.expr();
+        // A sequence with match items begins with an expression too, but the
+        // comma keeps it from being the sole value inside the parentheses.
+        let value_receiver = self.at(RPAREN)
+            && matches!(
+                self.events.get(inner),
+                Some(Event::Start(EXPR | CONDITIONAL_EXPR))
+            );
+        if self.assertion_context.is_some() && self.at(COMMA) {
+            self.sequence_match_items();
+        } else if self.at(COLON) {
+            self.open_before(inner, MIN_TYP_MAX);
+            self.bump();
+            self.expr();
+            self.expect(COLON);
+            self.expr();
+            self.complete(inner);
+        } else if self.is_sv() && (self.at(EQ) || is_compound_assignment(self.kind())) {
+            // `(lvalue = expression)`: an assignment within an
+            // expression, in parentheses (§11.3.6).
+            self.wrap_lvalue(inner);
+            self.open_before(inner, BLOCKING_ASSIGN);
+            self.bump();
+            self.expr();
+            self.complete(inner);
         }
-        let open = self.opened_at(start, PAREN_EXPR)?;
-        let inside = self.events[open + 1..]
-            .iter()
-            .find(|event| !matches!(event, Event::Token(..)))?;
-        matches!(inside, Event::Start(EXPR)).then_some(open)
-    }
-
-    /// A member or a method call after the parenthesized expression a
-    /// primary read at `start` (§A.8.1), `(v).a` and `(c).m()`: the value
-    /// is the one the parentheses enclose. Returns whether a member
-    /// followed the parentheses; a statement that opens with them is a
-    /// subroutine call statement only when one did (A.6.9).
-    fn member_after_parentheses(&mut self, start: usize) -> bool {
-        let Some(open) = self.parenthesized_member(start) else {
-            return false;
-        };
-        self.call_suffixes(open);
-        true
+        self.expect(RPAREN);
+        self.complete(mark);
+        if self.is_sv() && value_receiver && self.at(DOT) {
+            self.call_suffixes(mark);
+            return true;
+        }
+        false
     }
 
     /// A number: a decimal or real literal, or a based number with its

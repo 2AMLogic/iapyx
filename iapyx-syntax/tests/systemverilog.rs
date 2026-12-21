@@ -1716,7 +1716,7 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         ("(v)[3:0] = 1;", "expected a statement, found `(`"),
         ("(a : a : a).m();", "expected a statement, found `(`"),
         ("((a) = 1).m();", "expected a statement, found `(`"),
-        ("(v ? v : v).a = 1;", "expected a statement, found `(`"),
+        ("(v ? v : v).a = 1;", member),
     ];
     for (statement, message) in cases {
         let source = format!(
@@ -1874,17 +1874,19 @@ fn consecutive_parenthesized_statements_each_have_one_error_node() {
 /// optional (A.8.2), so `(c).m;` is read the same way: syntax does not
 /// tell a method from a member that is none, which is decided after
 /// parsing. The references part on the form as they do on a member after
-/// parentheses in an expression: Verilator 5.054 reads each of these forms
-/// and Icarus Verilog 13.0 reports a syntax error at the `(` of each.
+/// parentheses in an expression: Verilator 5.054 reads `(c).m();`, but
+/// rejects a conditional when resolving the member. Icarus Verilog 13.0
+/// reports a syntax error for both receivers.
 #[test]
 fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
     let parsed = ok(concat!(
         "class C; int x; function void m(); endfunction endclass\n",
         "function C make(); make = new; endfunction\n",
         "module top;\n",
-        "  C c;\n",
+        "  C c, d; bit p;\n",
         "  initial begin\n",
         "    (c).m();\n",
+        "    (p ? c : d).m();\n",
         "    ((c)).m();\n",
         "    (make()).m();\n",
         "    (c).m;\n",
@@ -1897,6 +1899,7 @@ fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
     // parentheses its receiver, as the member is in an expression.
     let forms = [
         ("(c).m();", "(c)", "m", true, false),
+        ("(p ? c : d).m();", "(p ? c : d)", "m", true, false),
         ("((c)).m();", "((c))", "m", true, false),
         ("(make()).m();", "(make())", "m", true, false),
         ("(c).m;", "(c)", "m", false, false),
@@ -8312,7 +8315,13 @@ fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
 
 #[test]
 fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
-    for value in ["f()[0]", "c.m().args[0]"] {
+    for value in [
+        "f()[0]",
+        "c.m().args[0]",
+        "(c).m()[0]",
+        "(c).m()[3:0]",
+        "(c).x[0]",
+    ] {
         let source = format!("module m; initial begin {value}; c.m().t(); end endmodule");
         let parsed = round_trip(&source);
         assert_eq!(
@@ -8329,6 +8338,9 @@ fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
         assert_eq!(node(&parsed, TASK_ENABLE).text(), "c.m().t();");
     }
     ok("module m; initial begin out = f()[0]; c.m().args[0].t(); end endmodule");
+    let parsed = ok("module m; initial (b).xs[0].m(); endmodule");
+    let call = node(&parsed, TASK_ENABLE).child_node(MEMBER_EXPR).unwrap();
+    assert_eq!(call.child_node(SELECT_EXPR).unwrap().text(), "(b).xs[0]");
 }
 
 #[test]
@@ -8636,24 +8648,24 @@ fn a_member_or_a_method_call_after_a_parenthesized_expression_or_a_cast() {
     assert_eq!(item.receiver().unwrap().text(), "(h)");
     assert_eq!(item.name(), Some("t"));
     assert_eq!(found(&parsed, "(s).a", MEMBER_EXPR).text(), "(s).a");
-    let source = concat!(
-        "module m(input clk, a, b);\n",
-        "  assert property (@(posedge clk) (a ##1 b).matched |-> b);\n",
-        "endmodule\n",
-    );
-    let parsed = round_trip(source);
-    assert!(
-        parsed.render("test.sv").starts_with(&format!(
-            "test.sv:2:{}: error:",
-            position(source, ".matched").1
-        )),
-        "{}",
-        parsed.render("test.sv")
-    );
-    assert!(parsed
-        .syntax()
-        .descendants()
-        .all(|node| node.kind() != MEMBER_EXPR));
+    for sequence in ["a ##1 b", "a ? b : a, f()"] {
+        let source = format!(
+            "module m(input clk, a, b);\n  assert property (@(posedge clk) ({sequence}).matched |-> b);\nendmodule\n"
+        );
+        let parsed = round_trip(&source);
+        assert!(
+            parsed.render("test.sv").starts_with(&format!(
+                "test.sv:2:{}: error:",
+                position(&source, ".matched").1
+            )),
+            "{}",
+            parsed.render("test.sv")
+        );
+        assert!(parsed
+            .syntax()
+            .descendants()
+            .all(|node| node.kind() != MEMBER_EXPR));
+    }
 
     // A `.` with no name after it is reported at what stands there.
     let source = "module top; int v; initial $display((v).); endmodule\n";
