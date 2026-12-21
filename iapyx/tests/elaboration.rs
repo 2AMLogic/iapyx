@@ -7202,7 +7202,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  initial begin\n",
         "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
         "    case (x) inside 1: ; endcase\n",
-        "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
+        "    while (x) begin break; continue; end do x++; while (x); foreach (r[i]) ; return;\n",
         "    wait_order(x, y); randcase 1: ; endcase\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
         "    begin : blk localparam lp = 1; end\n",
@@ -25675,4 +25675,258 @@ fn a_constant_function_refuses_disable_fork_wait_fork_and_a_nonblocking_trigger(
             found.render()
         );
     }
+}
+
+/// `break` and `continue` (IEEE 1800 §12.8) are held on the statement as
+/// statements of their own, `StmtKind::Break` and `StmtKind::Continue`,
+/// where each was reported as not elaborated yet: each holds nothing else,
+/// in a `for`, a `while`, a `do` loop, a `repeat` and a `forever`, in a
+/// branch of an `if`, in a named block and as an item of a `case`. Whether
+/// the kernel jumps out of the loop, or to the end of its statement and on
+/// to its control, is for the kernel.
+#[test]
+fn break_and_continue_are_held_as_statements_of_their_loop() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i, n;\n",
+        "  initial begin : run\n",
+        "    for (i = 0; i < 6; i = i + 1) begin\n",
+        "      if (i == 2) continue;\n",
+        "      if (i == 4) break;\n",
+        "      n = n + 1;\n",
+        "    end\n",
+        "    while (i > 0) begin : counted\n",
+        "      i = i - 1;\n",
+        "      case (i) 2: continue; default: n = n + 1; endcase\n",
+        "      if (n > 9) break;\n",
+        "    end\n",
+        "    do begin i = i + 1; if (i == 3) break; end while (i < 9);\n",
+        "    repeat (3) begin if (i == 5) continue; n = n + 1; end\n",
+        "    forever begin n = n + 1; if (n > 20) break; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin : run ",
+            "for (i = 0; i < 6; i = i + 1) begin if (i == 2) continue; if (i == 4) break; n = n + 1; end ",
+            "while (i > 0) begin : counted i = i - 1; ",
+            "case (i) 2: continue; default: n = n + 1; endcase if (n > 9) break; end ",
+            "do begin i = i + 1; if (i == 3) break; end while (i < 9); ",
+            "repeat (3) begin if (i == 5) continue; n = n + 1; end ",
+            "forever begin n = n + 1; if (n > 20) break; end ",
+            "end"
+        )
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [r#for, counted, r#do, repeat, forever] = &stmts[..] else {
+        panic!("five loops, found {stmts:?}");
+    };
+    let StmtKind::For { body: pass, .. } = &stmt(&found, *r#for).kind else {
+        panic!("a `for` loop");
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *pass).kind else {
+        panic!("the body of the `for` loop");
+    };
+    let [skipped, ended, ..] = &stmts[..] else {
+        panic!("three statements, found {stmts:?}");
+    };
+    let StmtKind::If { then: resumed, .. } = &stmt(&found, *skipped).kind else {
+        panic!("the `if` that continues");
+    };
+    let StmtKind::If { then: left, .. } = &stmt(&found, *ended).kind else {
+        panic!("the `if` that breaks");
+    };
+    assert!(matches!(stmt(&found, *resumed).kind, StmtKind::Continue));
+    assert!(matches!(stmt(&found, *left).kind, StmtKind::Break));
+    let position = |id: StmtId| {
+        found
+            .design
+            .position(stmt(&found, id).loc)
+            .map(|position| position.to_string())
+    };
+    assert_eq!(position(*resumed).as_deref(), Some("top.sv:5:19"));
+    assert_eq!(position(*left).as_deref(), Some("top.sv:6:19"));
+    assert_eq!(found.design.stmt_text(*resumed), "continue;");
+    assert_eq!(found.design.stmt_text(*left), "break;");
+    for jump in [*resumed, *left] {
+        assert!(stmt(&found, jump).children().is_empty());
+        assert!(stmt(&found, jump).exprs().is_empty());
+    }
+
+    let StmtKind::While { body: pass, .. } = &stmt(&found, *counted).kind else {
+        panic!("a `while` loop");
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *pass).kind else {
+        panic!("the body of the `while` loop");
+    };
+    let [_, selected, ended, ..] = &stmts[..] else {
+        panic!("three statements, found {stmts:?}");
+    };
+    let StmtKind::Case {
+        arms,
+        default: Some(default),
+        ..
+    } = &stmt(&found, *selected).kind
+    else {
+        panic!("the `case` statement");
+    };
+    let [resumed] = &arms[..] else {
+        panic!("one arm beside the default, found {arms:?}");
+    };
+    assert!(matches!(
+        stmt(&found, resumed.body.unwrap()).kind,
+        StmtKind::Continue
+    ));
+    assert_eq!(
+        position(resumed.body.unwrap()).as_deref(),
+        Some("top.sv:11:19")
+    );
+    assert!(matches!(
+        stmt(&found, *default).kind,
+        StmtKind::Assign { .. }
+    ));
+    let StmtKind::If { then: left, .. } = &stmt(&found, *ended).kind else {
+        panic!("the `if` that breaks");
+    };
+    assert!(matches!(stmt(&found, *left).kind, StmtKind::Break));
+    assert_eq!(position(*left).as_deref(), Some("top.sv:12:18"));
+
+    let StmtKind::DoWhile { body: pass, .. } = &stmt(&found, *r#do).kind else {
+        panic!("a `do` loop");
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *pass).kind else {
+        panic!("the body of the `do` loop");
+    };
+    let StmtKind::If { then: left, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("the `if` that breaks");
+    };
+    assert!(matches!(stmt(&found, *left).kind, StmtKind::Break));
+
+    let StmtKind::Repeat { body: pass, .. } = &stmt(&found, *repeat).kind else {
+        panic!("a `repeat` loop");
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *pass).kind else {
+        panic!("the body of the `repeat` loop");
+    };
+    let StmtKind::If { then: resumed, .. } = &stmt(&found, stmts[0]).kind else {
+        panic!("the `if` that continues");
+    };
+    assert!(matches!(stmt(&found, *resumed).kind, StmtKind::Continue));
+
+    let StmtKind::Forever { body: pass } = &stmt(&found, *forever).kind else {
+        panic!("a `forever` loop");
+    };
+    let StmtKind::Block { stmts, .. } = &stmt(&found, *pass).kind else {
+        panic!("the body of the `forever` loop");
+    };
+    let StmtKind::If { then: left, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("the `if` that breaks");
+    };
+    assert!(matches!(stmt(&found, *left).kind, StmtKind::Break));
+}
+
+/// A `break` and a `continue` can only be used in a loop, and neither can
+/// be used inside a fork-join block to control a loop outside the block
+/// (IEEE 1800 §12.8). Each is an error at the keyword where it stands so,
+/// with code `jump`, and the statement is held as it is written. A loop
+/// inside the fork-join block is controlled from inside the block.
+#[test]
+fn a_break_or_a_continue_outside_a_loop_is_an_error_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    break;\n",
+        "    continue;\n",
+        "  end\n",
+        "  initial begin\n",
+        "    fork break; join\n",
+        "  end\n",
+        "  initial begin\n",
+        "    for (int i = 0; i < 3; i++) begin\n",
+        "      fork\n",
+        "        break;\n",
+        "        begin continue; end\n",
+        "        fork break; join\n",
+        "        for (int j = 0; j < 2; j++) break;\n",
+        "        while (n) begin continue; end\n",
+        "      join\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:5: `break` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:5:5: `continue` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:8:10: `break` can only be used in a loop (IEEE 1800 §12.8)",
+            "top.sv:13:9: `break` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)",
+            "top.sv:14:15: `continue` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)",
+            "top.sv:15:14: `break` cannot be used inside a fork-join block to control a loop outside the block (IEEE 1800 §12.8)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found.has_errors());
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .all(|diagnostic| diagnostic.code == Code::Jump),
+        "{}",
+        found.render()
+    );
+    // No construct is left unread: the two statements inside the loop of
+    // the block are held, and so is each statement reported.
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 2);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin for (i = 0; i < 3; i = i + 1) ",
+            "begin fork break; begin continue; end fork break; join ",
+            "for (j = 0; j < 2; j = j + 1) break; ",
+            "while (n) begin continue; end join end end"
+        )
+    );
+}
+
+/// `break` and `continue` are of IEEE 1800 (§12.8): read as Verilog-2005,
+/// each is an identifier, and `break;` and `continue;` are calls of tasks
+/// nothing declares, reported as a call of a task is. What the references
+/// make of the two read as 1364-2005 is in the differential test.
+#[test]
+fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  integer i;\n",
+        "  initial begin\n",
+        "    for (i = 0; i < 3; i = i + 1) begin\n",
+        "      break;\n",
+        "      continue;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        [
+            "top.v:5:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
+            "top.v:6:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete());
 }

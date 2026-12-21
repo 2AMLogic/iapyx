@@ -149,6 +149,15 @@ fn block_value_error(name: &str) -> String {
     format!("`{name}` names a block and cannot be used as a value")
 }
 
+/// A loop or a fork-join block a statement is in (IEEE 1800 §12.8): a
+/// `break` or a `continue` controls the innermost loop it is in, and
+/// neither may control a loop outside a fork-join block it is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JumpScope {
+    Loop,
+    Fork,
+}
+
 /// The state of the directives that apply where a construct stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Directives {
@@ -202,6 +211,9 @@ pub(crate) struct Elaborator<'a> {
     array_constants: HashMap<ExprId, i128>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
+    /// The loops and the fork-join blocks a statement is in, innermost
+    /// last: what a `break` or a `continue` may control (IEEE 1800 §12.8).
+    jumps: Vec<JumpScope>,
     /// Block labels and hierarchy declarations indexed in their declaring scope.
     non_value_names: HashMap<ScopeId, HashMap<String, NonValueName>>,
     /// The scopes a block or a `for` header opens: what a declaration range
@@ -253,6 +265,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
         blocks: Vec::new(),
+        jumps: Vec::new(),
         non_value_names: HashMap::new(),
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
