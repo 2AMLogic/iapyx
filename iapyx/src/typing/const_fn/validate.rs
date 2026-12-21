@@ -10,7 +10,6 @@ use crate::typing::data_type::DataType;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
-use crate::typing::ConstantOperands;
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -105,18 +104,17 @@ pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Only the standalone expression site can resolve calls through callbacks.
 type ReadSite<'a> = (&'a SkippedReads, Option<&'a [SyntaxNode]>);
 
 #[derive(Clone, Copy)]
 enum WalkSite<'a> {
-    Expression(Option<&'a dyn ConstantOperands>, Option<ReadSite<'a>>),
+    Expression(Option<ReadSite<'a>>),
     FunctionBody(Option<ReadSite<'a>>),
 }
 
 impl<'a> WalkSite<'a> {
     fn skipped_reads(self) -> Option<ReadSite<'a>> {
-        let (Self::Expression(_, reads) | Self::FunctionBody(reads)) = self;
+        let (Self::Expression(reads) | Self::FunctionBody(reads)) = self;
         reads
     }
 }
@@ -126,7 +124,6 @@ pub(super) fn constant_expression(
     node: &SyntaxNode,
     site: &dyn Resolver,
     evaluated: bool,
-    operands: Option<&dyn ConstantOperands>,
 ) -> Result<(), BodyError> {
     let access = if evaluated {
         Access::EvaluatedConstant
@@ -138,7 +135,7 @@ pub(super) fn constant_expression(
         vec![Visit::Node(node.clone(), access)],
         Vec::new(),
         site,
-        WalkSite::Expression(operands, None),
+        WalkSite::Expression(None),
         Some(&mut calls),
     )?;
     Ok(())
@@ -159,7 +156,7 @@ pub(super) fn skipped_operand(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
         site,
-        WalkSite::Expression(None, Some((reads, Some(&[])))),
+        WalkSite::Expression(Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
     referenced_bodies(calls, site, Some(reads))
@@ -335,7 +332,7 @@ fn walk(
     site: WalkSite<'_>,
     mut calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<DisableTargets, BodyError> {
-    let at_site = matches!(site, WalkSite::Expression(..));
+    let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
@@ -349,10 +346,6 @@ fn walk(
                 continue;
             }
         };
-        if matches!(site, WalkSite::Expression(Some(reader), _) if reader.checked_operand(node.text_range()))
-        {
-            continue;
-        }
         if matches!(access, Access::Read | Access::Constant)
             && site
                 .skipped_reads()
@@ -659,7 +652,7 @@ fn call_children(
             access,
             locals,
             scope,
-            matches!(site, WalkSite::Expression(..)),
+            matches!(site, WalkSite::Expression(_)),
         )?;
         // Receiver selects have the same restrictions as an ordinary path.
         pending.extend(
@@ -673,14 +666,6 @@ fn call_children(
         // about to run is read by the evaluator, which reports a statement
         // where the call reaches it.
         check_system_call(name, call.syntax().text_range(), access, calls.is_some())?;
-    } else if let WalkSite::Expression(Some(operands), _) = site {
-        if !operands.check_call(&call, name) {
-            return Err((
-                callee.syntax().text_range(),
-                format!("`{name}` is not a function this scope knows"),
-            )
-                .into());
-        }
     } else {
         let binding = local(locals, name);
         let function = match binding {
