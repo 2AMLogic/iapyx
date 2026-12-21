@@ -54,9 +54,6 @@ impl Evaluator<'_> {
         }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if let (Some(operands), [name]) = (self.constant_operands, names.as_slice()) {
-            return operands.call(call, name, want, self.call_value_for_type);
-        }
         if let Some(function) = self.scope.function(&names) {
             if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {
                 return error;
@@ -117,10 +114,7 @@ impl Evaluator<'_> {
     /// Reads one argument of a call in a context.
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => match self.prepared_operand(kind.syntax(), want) {
-                Some(operand) => operand,
-                None => self.eval(kind.syntax(), ctx, want),
-            },
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
             None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
@@ -166,15 +160,8 @@ impl Evaluator<'_> {
             },
             None => None,
         };
-        let prepared = self.prepared_operand(&inner, want);
-        let operand_type = match &prepared {
-            Some(operand) => operand.ty.clone(),
-            None => self.value_of_node(&inner, SELF, false).ty,
-        };
-        let read = |ev: &mut Self, ctx: Context| match prepared {
-            Some(operand) => operand,
-            None => ev.value_of_node(&inner, ctx, want),
-        };
+        let operand_type = self.value_of_node(&inner, SELF, false).ty;
+        let read = |ev: &mut Self, ctx: Context| ev.value_of_node(&inner, ctx, want);
         if operand_type == DataType::Error {
             return Self::poison();
         }
@@ -963,8 +950,9 @@ impl Evaluator<'_> {
     /// element no other entry names. Each value is read in the element
     /// type, as a positional pattern reads it, and the parts of a packed
     /// type are assembled into one value. A key shall be a constant,
-    /// known index inside the range, or a name that names a type here; an
-    /// index shall be named once and a `default` written once. An entry
+    /// known index inside the range, a name that names a type here, or
+    /// such a name followed by dimensions; an index shall be named once
+    /// and a `default` written once. An entry
     /// that breaks a rule is an error at the entry, and elements that no
     /// entry and no `default` give a value are an error at the pattern.
     /// The entries are read by the scan a struct's pattern shares, each key
@@ -995,6 +983,12 @@ impl Evaluator<'_> {
                 member_key(key).and_then(|name| this.scope.lookup(&[name]))
             {
                 return Ok(ResolvedKey::Type(ty));
+            }
+            // A type name followed by dimensions is a type key too.
+            match this.selected_type_key(key) {
+                Ok(Some(ty)) => return Ok(ResolvedKey::Type(ty)),
+                Ok(None) => {}
+                Err(reported) => return Err(reported),
             }
             let number = match this.pattern_key(key) {
                 Index::Known { number } => number,
@@ -1137,10 +1131,12 @@ impl Evaluator<'_> {
                     );
                 }
             };
-            // A name that names a type here is a data type as a key.
-            if member_key(&key)
-                .and_then(|name| self.scope.lookup(&[name]))
-                .is_some_and(|binding| matches!(binding, Binding::Type(_)))
+            // A name that names a type here is a data type as a key, written
+            // with dimensions or without.
+            let names_a_type =
+                |name: &str| matches!(self.scope.lookup(&[name]), Some(Binding::Type(_)));
+            if member_key(&key).is_some_and(names_a_type)
+                || selected_name(&key).is_some_and(|(name, _)| names_a_type(name))
             {
                 return self.unsupported(
                     key.text_range(),
@@ -1198,8 +1194,9 @@ impl Evaluator<'_> {
 
     /// A keyed assignment pattern for a struct, packed or not (§10.9.2). Use
     /// the explicit member name first, then the last matching type key,
-    /// then the default. Each winning expression is read in the destination
-    /// type and shared among the members it initializes.
+    /// a type's name, with dimensions or without, then the default. Each
+    /// winning expression is read in the destination type and shared among
+    /// the members it initializes.
     fn member_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1222,13 +1219,20 @@ impl Evaluator<'_> {
                 }
                 return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
             }
-            let Some(Binding::Type(ty)) = member_key(key).and_then(|name| this.scope.lookup(&[name])) else {
-                return Err(this.error(
+            if let Some(Binding::Type(ty)) =
+                member_key(key).and_then(|name| this.scope.lookup(&[name]))
+            {
+                return Ok(ResolvedKey::Type(ty));
+            }
+            // A type name followed by dimensions is a type key too.
+            match this.selected_type_key(key) {
+                Ok(Some(ty)) => Ok(ResolvedKey::Type(ty)),
+                Ok(None) => Err(this.error(
                     key.text_range(),
                     format!("`{}` does not name a member of `{target}`", key.text()),
-                ));
-            };
-            Ok(ResolvedKey::Type(ty))
+                )),
+                Err(reported) => Err(reported),
+            }
         }) {
             Ok(keyed) => keyed,
             Err(reported) => return reported,
@@ -1373,6 +1377,26 @@ impl Evaluator<'_> {
             }
         }
         Ok(keyed)
+    }
+
+    /// The data type a key of an assignment pattern names when the key is a
+    /// type identifier followed by dimensions, `T[1:0]`: the data type that
+    /// `type ( T[1:0] )` names (IEEE 1800-2017 §10.9.2, §6.23), which a
+    /// slot takes by §6.22.1. `None` when the key is not of that form. A
+    /// select that is no constant range is an error at the select, and
+    /// `Err` is what was reported.
+    fn selected_type_key(&mut self, key: &SyntaxNode) -> Result<Option<DataType>, Evaluated> {
+        let Some((name, path)) = selected_name(key) else {
+            return Ok(None);
+        };
+        let Some(Binding::Type(ty)) = self.scope.lookup(&[name]) else {
+            return Ok(None);
+        };
+        let ty = self.referenced_named_type(ty, &path);
+        if ty == DataType::Error {
+            return Err(Self::poison());
+        }
+        Ok(Some(ty))
     }
 
     /// Gives the slots no entry names a value from the type keys of
@@ -2186,6 +2210,22 @@ pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
         return None;
     }
     Some(key.text_at(name.first_token()?.text_range()))
+}
+
+/// The one name a key of an assignment pattern is written as when it is
+/// that name followed by a select, `T[1:0]`, and the path the key is.
+fn selected_name(key: &SyntaxNode) -> Option<(&str, ast::PathExpr)> {
+    let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
+        return None;
+    };
+    let path = ast::PathExpr::cast(inner)?;
+    let syntax = path.syntax();
+    let name = syntax.child_node(SyntaxKind::PATH_NAME)?;
+    if syntax.child_nodes(SyntaxKind::PATH_NAME).nth(1).is_some() || path.selects().next().is_none()
+    {
+        return None;
+    }
+    Some((key.text_at(name.first_token()?.text_range()), path))
 }
 
 /// Whether the value of a `default` of type `source` gives an element of

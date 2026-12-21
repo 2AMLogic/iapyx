@@ -1118,12 +1118,7 @@ impl Evaluator<'_> {
             // The two counts take no dimension number (IEEE 1800-2017 §20.7).
             return self.error(range, format!("`${name}` takes one argument"));
         }
-        // The queried operand supplies a declared shape even when the
-        // query is in a reached conditional arm. A standalone scope with
-        // only a value hook cannot obtain that shape by running the call.
-        let saved = std::mem::replace(&mut self.call_value_for_type, false);
         let evaluated = self.type_or_expression(arg);
-        self.call_value_for_type = saved;
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }

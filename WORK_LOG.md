@@ -10,8 +10,23 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #641**: fix(names): read a plain dotted name in each module instance
+- **PR #630**: feat(typing): read call statements and pattern arguments of constant functions
+- **PR #638**: feat(elab): support function calls in procedural for-loop steps
+- **Issue #629** (closed): names: check a member of a plain dotted path in each module instance, as a parenthesized or called receiver already is
+
 ### 2026-12-20
 
+- **PR #637**: refactor(elab): retire the constant function call pass-through
+- **PR #636**: fix(elab): record type-query functions in typed concatenations
+- **PR #631**: fix(syntax): report a statement that opens with a parenthesis once
+- **PR #626**: feat(elab): read every assignment of a for header
+- **PR #617**: feat(syntax): read a member after parentheses or after a cast
+- **Issue #521** (closed): Retire the elaborator evaluator: the constant-function pass-through (#481)
+- **Issue #632** (closed): Typed parameter concatenations report a function used only in $bits as unread
+- **Issue #608** (closed): syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a
 - **PR #627**: refactor: retire the elaborator's constant-expression evaluator
 - **PR #623**: feat(names): read a member through an instance with its type arguments
 - **PR #625**: feat(typing): read assignment patterns for associative arrays
