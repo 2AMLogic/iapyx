@@ -3,7 +3,8 @@
 //! it came from.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,13 +45,16 @@ const OPERATORS: &[&str] = &[
 pub trait Loader {
     fn load(&self, path: &Path) -> io::Result<Vec<u8>>;
 
-    /// Whether `include may find a file at `path`: something is there and
-    /// it is not a directory. It need not be a regular file, so that a
-    /// device such as `/dev/null` is found and read as the empty file it
-    /// is, as both references read it. A directory of the name is passed
-    /// over, and the search goes on to the next place it looks.
+    /// Reads a file selected by an include directive. Filesystem loaders can
+    /// restrict which inputs a source file may open.
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.load(path)
+    }
+
+    /// Whether include lookup finds this path. Search passes over directories.
+    /// A read error on a found path is reported at the directive.
     fn exists(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|found| !found.is_dir())
+        fs::metadata(path).is_ok_and(|found| !found.is_dir())
     }
 }
 
@@ -60,8 +64,51 @@ pub struct FsLoader;
 
 impl Loader for FsLoader {
     fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
-        std::fs::read(path)
+        fs::read(path)
     }
+
+    fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+        check_include_type(&fs::metadata(path)?)?;
+        let mut options = fs::File::options();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            // A FIFO substituted after lookup must not block the open.
+            options.custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
+        }
+        let mut file = options.open(path)?;
+        let metadata = file.metadata()?;
+        // Validate the opened file as the path could have changed.
+        check_include_type(&metadata)?;
+        let mut bytes = Vec::new();
+        if metadata.is_file() {
+            file.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+}
+
+fn check_include_type(metadata: &fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if metadata.file_type().is_char_device()
+            && fs::metadata("/dev/null").is_ok_and(|null| {
+                null.file_type().is_char_device() && null.rdev() == metadata.rdev()
+            })
+        {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "include requires a regular file or the null device",
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -252,7 +299,7 @@ impl<'a> Engine<'a> {
     }
 
     fn root(&mut self, path: &Path) {
-        let file = match self.load(path) {
+        let file = match self.load(path, Loader::load) {
             Ok(file) => file,
             Err(message) => {
                 self.diags
@@ -299,13 +346,15 @@ impl<'a> Engine<'a> {
     /// Reads a file and adds it to the sources. A file that cannot be read
     /// is not added: the error names it and says why, for the caller to
     /// report where it asked for the file.
-    fn load(&mut self, path: &Path) -> Result<FileId, String> {
+    fn load(
+        &mut self,
+        path: &Path,
+        read: impl FnOnce(&'a dyn Loader, &Path) -> io::Result<Vec<u8>>,
+    ) -> Result<FileId, String> {
         if let Some(&file) = self.loaded.get(path) {
             return Ok(file);
         }
-        let bytes = self
-            .loader
-            .load(path)
+        let bytes = read(self.loader, path)
             .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
         let text = String::from_utf8(bytes)
             .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
@@ -1602,7 +1651,7 @@ impl<'a> Engine<'a> {
                 self.error(origin, format!("cannot find the include file `{}`", name.1));
                 None
             }
-            Some(path) => match self.load(&path) {
+            Some(path) => match self.load(&path, Loader::load_include) {
                 Ok(file) => Some(file),
                 Err(message) => {
                     self.error(origin, message);

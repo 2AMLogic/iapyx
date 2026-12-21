@@ -74,11 +74,11 @@ than that, so this is a limit of this crate, not of the language.
 The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
 the directory of the including file, then each `-I` directory. The `<file>`
-form searches the `-I` directories alone. A place the search looks holds the
-file when something is there that is not a directory. It need not be a
-regular file: `` `include "/dev/null" ``, which names a character device,
-reads the empty file, as both references read it. A directory that has the
-include's name is passed over for the next place.
+form searches the `-I` directories alone. If a directory has the include's
+name, the search continues. The filesystem loader reads regular files and
+accepts the Unix null device, including symbolic links to it, as an empty
+file. Other special files, including named pipes, produce an error at the
+directive.
 
 A file that cannot be read, whether named on the command line or found by
 an `` `include ``, is an error that names it and the reason: at the

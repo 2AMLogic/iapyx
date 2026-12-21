@@ -569,6 +569,52 @@ fn an_include_of_dev_null_is_the_empty_file_and_a_directory_is_not_found() {
     );
 }
 
+/// A special file found on the include path gets an error at the directive.
+#[cfg(unix)]
+#[test]
+fn an_include_rejects_a_fifo_without_waiting_for_a_writer() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let work = Scratch::new("iapyx-preproc", "include-special");
+    let fifo = work.path().join("stream.vh");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    symlink("/dev/null", work.path().join("empty.vh")).expect("the null device alias");
+    let top = work.path().join("top.v");
+    fs::write(
+        &top,
+        "`include <empty.vh>\n`include <stream.vh>\nmodule m;\nendmodule\n",
+    )
+    .expect("the source");
+
+    let options = Options {
+        include_paths: vec![work.path().to_owned()],
+        ..Options::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let source = top.clone();
+    std::thread::spawn(move || send.send(preprocess(&[source], &options)).unwrap());
+    let out = receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("include waited for a FIFO writer");
+    let errors: Vec<_> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        errors,
+        [format!(
+            "{}:2:1: error: cannot read {}: include requires a regular file or the null device",
+            top.display(),
+            fifo.display()
+        )]
+    );
+    assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+}
+
 /// A directory that has the name of the include is not the include: the
 /// search passes over it and takes the file a later directory holds.
 #[test]
