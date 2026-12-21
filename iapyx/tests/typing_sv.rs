@@ -4207,6 +4207,301 @@ fn an_ambiguous_condition_with_unpacked_branches_reads_both_arms() {
     );
 }
 
+/// IEEE 1800-2017 §11.4.6: `==` and `!=` compare two values of one unpacked
+/// type, each pair of elements or members under `==`. A pair that differs
+/// makes the whole differ, and otherwise a pair that is ambiguous makes the
+/// whole ambiguous, so an `x` or a `z` bit is not equal to itself. The
+/// operands shall be of equivalent types (§6.22.2), fixed dimensions
+/// corresponding by length; the result is `bit` when each operand is of a
+/// two-state type in every part and `logic` otherwise; and the other
+/// comparison operators take no unpacked operand. Verilator 5.054 reads `x`
+/// as 0, and Icarus Verilog 13.0 reads no unpacked array as an operand;
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn equality_of_unpacked_values_compares_each_part() {
+    let scope = scope_of_sv(
+        "typedef enum { ea, eb } e_t; \
+         typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; \
+         typedef struct { logic [3:0] l; real r; string s; bit k; int m[2]; e_t e; } mix_t; \
+         localparam int D[2] = '{5, 6}; localparam int E[2] = '{7, 8}; localparam int F[2] = '{5, 6}; \
+         localparam int G[3] = '{5, 6, 7}; localparam int H[-1:0] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int N[2][2] = '{'{1, 2}, '{3, 5}}; \
+         localparam s_t S = '{1, 2}, T = '{1, 2}, U = '{1, 3}; localparam s2_t S2 = '{1, 2}; \
+         localparam mix_t P = '{4'h5, 1.5, \"ab\", 1, '{7, 8}, eb}; \
+         localparam mix_t Q = '{4'h5, 1.5, \"ab\", 1, '{7, 9}, eb}; \
+         localparam logic L[2] = '{1'bx, 1'b0}, L2[2] = '{1'bx, 1'b0}, L3[2] = '{1'bx, 1'b1}, \
+         L4[2] = '{1'b1, 1'b0}; localparam bit B[2] = '{1, 0}, B2[2] = '{1, 0}; \
+         localparam int DD[] = '{5, 6}, EE[] = '{5, 6}, E3[] = '{5, 6, 7}; \
+         localparam int QQ[$] = '{5, 6}, Q2[$] = '{5, 6}; \
+         localparam int AA[string] = '{\"a\": 1, \"b\": 2}; localparam int AB[string] = '{\"b\": 2, \"a\": 1}; \
+         localparam int AC[string] = '{\"a\": 1, \"c\": 2}; \
+         localparam bit ONE = D == F, ZERO = D == E; localparam logic AMBIGUOUS = L == L2; \
+         int RT[2]; logic runtime_pick;",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    let unknown = || Value::unknown(1, Sign::Unsigned);
+    // Each pair of elements or members compares, in a fixed-size array of
+    // one or two dimensions, a struct, a dynamic array, a queue and an
+    // associative array, whose entries may stand in another order.
+    for expression in [
+        "D == F", "F == D", "D == H", "H == D", "M == M", "S == T", "P == P", "B == B2",
+        "DD == EE", "QQ == Q2", "AA == AB", "D != E", "E != D", "M != N", "S != U", "P != Q",
+        "DD != E3", "L != L3", "AA != AC",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "D == E", "E == D", "M == N", "S == U", "P == Q", "DD == E3", "L == L3", "AA == AC",
+        "D != F", "H != D", "S != T", "DD != EE", "QQ != Q2", "AB != AA",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    // An `x` or a `z` bit in either operand is ambiguous where no other
+    // pair differs.
+    for expression in ["L == L2", "L != L2", "L == L4", "L != L4", "L4 == L"] {
+        assert_eq!(eval_sv(&scope, expression), unknown(), "{expression}");
+    }
+    // Read from a parameter of the type of the result.
+    assert_eq!(eval_sv(&scope, "ONE"), one());
+    assert_eq!(eval_sv(&scope, "ZERO"), zero());
+    assert_eq!(eval_sv(&scope, "AMBIGUOUS"), unknown());
+    assert_eq!(eval_sv(&scope, "(D == F) ? 3 : 4").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "(D == E) ? 3 : 4").to_i128(), Some(4));
+    assert!(eval_sv(&scope, "(L == L2) ? 3 : 4").is_unknown());
+    assert_eq!(eval_sv(&scope, "$bits(D == F)").to_i128(), Some(1));
+    // The bit is `bit` when each operand is of a two-state type in every
+    // part, and `logic` otherwise, as it is for an integral operand.
+    for expression in [
+        "D == F",
+        "S != U",
+        "DD == EE",
+        "QQ != Q2",
+        "B == B2",
+        "RT == D",
+        "(D == F) != (B == B2)",
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::bit(),
+            "{expression}"
+        );
+    }
+    for expression in ["L == L2", "L != L2", "P == Q", "(D == F) == (L == L2)"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::logic(),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "{D == F, D == E}"),
+        DataType::vector_of(2, Sign::Unsigned, true)
+    );
+    assert_eq!(
+        typed_sv(&scope, "{D == F, L == L2}"),
+        DataType::vector_of(2, Sign::Unsigned, false)
+    );
+    // An operand that is no constant gives no value, with the type of the
+    // comparison.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "RT == D", &mut diagnostics), None);
+    // Operands of types that are not equivalent are an error at the
+    // comparison, as is one operand of an unpacked type beside one that is
+    // not.
+    for (expression, left, right) in [
+        ("D == G", "int $ [0:1]", "int $ [0:2]"),
+        ("G != D", "int $ [0:2]", "int $ [0:1]"),
+        ("D != M", "int $ [0:1]", "int $ [0:1] [0:1]"),
+        ("L == B", "logic $ [0:1]", "bit $ [0:1]"),
+        ("DD == D", "int $ []", "int $ [0:1]"),
+        ("DD != QQ", "int $ []", "int $ [$]"),
+        ("AA == D", "int $ [string]", "int $ [0:1]"),
+        ("D == 5", "int $ [0:1]", "logic signed [31:0]"),
+        ("5 != D", "logic signed [31:0]", "int $ [0:1]"),
+        ("D == \"ab\"", "int $ [0:1]", "logic [15:0]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let expected = format!(
+            "`{operator}` compares operands of equivalent types, not `{left}` and `{right}`"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, expected, "{expression}");
+        assert_eq!(reported_text(expression, error.range), expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages(), [expected], "{expression}");
+    }
+    for (expression, left, right) in [
+        ("D < F", "int $ [0:1]", "int $ [0:1]"),
+        ("D <= F", "int $ [0:1]", "int $ [0:1]"),
+        ("D > F", "int $ [0:1]", "int $ [0:1]"),
+        ("D >= F", "int $ [0:1]", "int $ [0:1]"),
+        ("D === F", "int $ [0:1]", "int $ [0:1]"),
+        ("D !== F", "int $ [0:1]", "int $ [0:1]"),
+        ("D ==? F", "int $ [0:1]", "int $ [0:1]"),
+        ("D !=? F", "int $ [0:1]", "int $ [0:1]"),
+        ("D < 5", "int $ [0:1]", "logic signed [31:0]"),
+        ("5 === D", "logic signed [31:0]", "int $ [0:1]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("`{operator}` needs integral or real operands, not `{left}` and `{right}`"),
+            "{expression}"
+        );
+        assert_eq!(reported_text(expression, error.range), expression);
+    }
+}
+
+/// Two struct types of separate declarations are not equivalent, whatever
+/// their members, and a typedef of one is (§6.22.1, §6.22.2). An integer atom
+/// type and a vector of its width, signing and state are equivalent, as two
+/// fixed dimensions of one length are; two bounded queues of other bounds and
+/// two associative arrays of other index types are not.
+#[test]
+fn equality_of_unpacked_values_takes_equivalent_types_alone() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; typedef s_t s3_t; \
+         typedef int i32_t; localparam i32_t I[2] = '{5, 6}; \
+         localparam s_t S = '{1, 2}, T = '{1, 2}; localparam s2_t S2 = '{1, 2}; localparam s3_t S3 = '{1, 2}; \
+         localparam int D[2] = '{5, 6}; localparam bit signed [31:0] W[2] = '{5, 6}; localparam real R[2] = '{1.0, 2.0}; \
+         localparam int Q[$:3] = '{1, 2}, U[$:3] = '{1, 2}, V[$:5] = '{1, 2}; \
+         localparam int K[string] = '{\"a\": 1}, J[int] = '{5: 1}; int runtime_pick;",
+    );
+    let one = Value::int(1, 1, Sign::Unsigned);
+    assert_eq!(eval_sv(&scope, "S == T"), one);
+    assert_eq!(eval_sv(&scope, "S == S3"), one);
+    assert_eq!(eval_sv(&scope, "Q == U"), one);
+    assert_eq!(eval_sv(&scope, "S3 != T"), Value::int(0, 1, Sign::Unsigned));
+    // `int` and `bit signed [31:0]` are of one width, signing and state.
+    assert_eq!(eval_sv(&scope, "D == I"), one);
+    assert_eq!(eval_sv(&scope, "I == W"), one);
+    assert_eq!(eval_sv(&scope, "W == D"), one);
+    assert_eq!(typed_sv(&scope, "I == W"), DataType::bit());
+    for (expression, left, right) in [
+        (
+            "S == S2",
+            "struct { int a, byte b }",
+            "struct { int a, byte b }",
+        ),
+        (
+            "S2 != S",
+            "struct { int a, byte b }",
+            "struct { int a, byte b }",
+        ),
+        ("D == R", "int $ [0:1]", "real $ [0:1]"),
+        ("S == Q", "struct { int a, byte b }", "int $ [$:3]"),
+        ("Q == V", "int $ [$:3]", "int $ [$:5]"),
+        ("K == J", "int $ [string]", "int $ [int]"),
+    ] {
+        let operator = expression.split(' ').nth(1).unwrap();
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            [format!(
+                "`{operator}` compares operands of equivalent types, not `{left}` and `{right}`"
+            )],
+            "{expression}"
+        );
+    }
+}
+
+/// The same in a constant function: the comparison of two locals, of an
+/// argument, in a branch and in a loop, for a fixed-size array, a struct, a
+/// dynamic array, a queue and an associative array, with an unknown bit
+/// ambiguous.
+#[test]
+fn equality_of_unpacked_values_is_read_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         function automatic int fixed(); int d[2] = '{5, 6}; int e[2] = '{5, 6}; int f[2] = '{7, 8}; \
+         int r = 0; if (d == e) r += 1; if (d != f) r += 10; if (f == d) r += 100; r += (d == f); \
+         return r; endfunction \
+         function automatic int record(); s_t s = '{1, 2}; s_t t = '{1, 2}; s_t u = '{1, 3}; \
+         bit same; bit differs; same = s == t; differs = s != u; return same * 10 + differs; endfunction \
+         function automatic int dynamic(input bit agree); int d[] = '{1, 2}; int e[]; int f[]; int r = 0; \
+         if (agree) e = '{1, 2}; else e = '{1}; f = e; if (d == e) r += 1; if (d != f) r += 10; \
+         return r * 10 + f.size(); endfunction \
+         function automatic int queued(input bit agree); int q[$]; int r[$]; int s = 0; \
+         q.push_back(1); q.push_back(2); if (agree) begin r.push_back(1); r.push_back(2); end \
+         else r.push_back(1); if (q == r) s += 1; if (q != r) s += 10; return s; endfunction \
+         function automatic int mapped(input bit agree); int a[string]; int b[string]; int r = 0; \
+         a[\"k\"] = 1; if (agree) b[\"k\"] = 1; else b[\"k\"] = 2; if (a == b) r += 1; if (a != b) r += 10; \
+         return r; endfunction \
+         function automatic int ambiguous(); logic d[2] = '{1'bx, 1'b0}; logic e[2]; int r = 0; \
+         e = d; if (d == e) r += 1; if (d != e) r += 10; if ((d == e) === 1'bx) r += 100; \
+         return r + ((e != d) === 1'bx); endfunction \
+         function automatic int in_loop(); int s = 0; int d[2] = '{1, 2}; \
+         for (int i = 0; i < 2; i++) begin int e[2]; if (i) e = '{1, 2}; else e = '{3, 4}; \
+         s += (d == e) + (d != e) * 2; end return s; endfunction \
+         function automatic int argument(input int a[2], input int b[2]); return a == b; endfunction \
+         localparam int D[2] = '{5, 6}, E[2] = '{7, 8}, F[2] = '{5, 6}; \
+         localparam int FIXED = fixed(), RECORD = record(), AMBIGUOUS = ambiguous(), LOOP = in_loop(); \
+         localparam int ARGUMENT = argument(D, F), ARGUMENT_DIFFERS = argument(D, E); \
+         localparam int DYNAMIC = dynamic(1), DYNAMIC_DIFFERS = dynamic(0); \
+         localparam int QUEUED = queued(1), QUEUE_DIFFERS = queued(0); \
+         localparam int MAPPED = mapped(1), MAPPED_DIFFERS = mapped(0);",
+    );
+    for (name, value) in [
+        ("FIXED", 11),
+        ("RECORD", 11),
+        ("AMBIGUOUS", 101),
+        ("LOOP", 3),
+        ("ARGUMENT", 1),
+        ("ARGUMENT_DIFFERS", 0),
+        ("DYNAMIC", 12),
+        ("DYNAMIC_DIFFERS", 101),
+        ("QUEUED", 1),
+        ("QUEUE_DIFFERS", 10),
+        ("MAPPED", 1),
+        ("MAPPED_DIFFERS", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(value), "{name}");
+    }
+}
+
+/// Both operands are read, each popping the queue its index selects: the
+/// comparison of two rows of a two-dimensional array leaves the index queue
+/// empty, whichever operand the comparison reads first.
+#[test]
+fn equality_of_unpacked_values_reads_both_operands() {
+    let scope = scope_of_sv(
+        "function automatic int rows_differ(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; bit same; \
+         idx.push_back(0); idx.push_back(1); same = a[idx.pop_front()] == a[idx.pop_front()]; \
+         return idx.size() * 100 + same * 10; endfunction \
+         function automatic int rows_agree(); int idx[$]; int a[2][2] = '{'{5, 6}, '{5, 6}}; bit same; \
+         idx.push_back(0); idx.push_back(1); same = a[idx.pop_front()] == a[idx.pop_front()]; \
+         return idx.size() * 100 + same * 10; endfunction \
+         localparam int DIFFER = rows_differ(), AGREE = rows_agree();",
+    );
+    assert_eq!(eval_sv(&scope, "DIFFER").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "AGREE").to_i128(), Some(10));
+}
+
 #[test]
 fn array_initializers_check_types_without_storing_runtime_arrays() {
     let scope = scope_of_sv(

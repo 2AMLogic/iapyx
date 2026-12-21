@@ -121,6 +121,19 @@ elements it holds, none until a pattern or an assignment gives it some
 a `Value::Assoc` of the entries a write gives it by key, each the key in the
 index type and its element, and none until then (§7.8).
 
+`==` and `!=` compare two values of one unpacked type (§11.4.6), through
+`logical_equality` in [`operators.rs`](../iapyx/src/typing/operators.rs),
+which the arms of a conditional under an ambiguous condition share
+(§11.4.11). The operands shall be of equivalent types (§6.22.2), as the
+unpacked arms of a conditional shall be. Each pair of elements or members
+compares under `==` and the results combine: a pair that differs makes the
+whole differ, and otherwise a pair that is ambiguous makes the whole
+ambiguous, so an `x` or a `z` bit is not equal to itself; two variable-size
+arrays of different lengths differ, and two associative arrays agree when
+each key of one names an entry of the other whose element agrees. The bit is
+`bit` when each operand is of a two-state type in every part, and `logic`
+otherwise. The other comparison operators take no unpacked operand.
+
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`], and as an
