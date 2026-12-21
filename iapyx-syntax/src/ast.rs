@@ -230,6 +230,15 @@ node_type!(
     TimingCheck = TIMING_CHECK
 );
 node_type!(
+    /// The `edge [ descriptor {, descriptor} ]` before the event of a
+    /// timing check argument.
+    EdgeControlSpecifier = EDGE_CONTROL_SPECIFIER
+);
+node_type!(
+    /// One edge descriptor of an edge control specifier.
+    EdgeDescriptor = EDGE_DESCRIPTOR
+);
+node_type!(
     /// A user-defined primitive declaration.
     UdpDecl = UDP_DECL
 );
@@ -1988,6 +1997,23 @@ impl TimingCheck {
             .find(|node| node.kind() == ARG_LIST)
             .into_iter()
             .flat_map(all_exprs)
+    }
+}
+
+impl EdgeControlSpecifier {
+    /// The edge descriptors of the list, in the order they are written.
+    pub fn descriptors(&self) -> impl Iterator<Item = EdgeDescriptor> + use<> {
+        self.0
+            .child_nodes(EDGE_DESCRIPTOR)
+            .filter_map(EdgeDescriptor::cast)
+    }
+}
+
+impl EdgeDescriptor {
+    /// The descriptor as written: one of `01`, `10`, `0x`, `x1`, `1x`, `x0`,
+    /// `0z`, `z1`, `1z` and `z0`.
+    pub fn text(&self) -> &str {
+        self.0.text()
     }
 }
 

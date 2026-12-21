@@ -2666,9 +2666,30 @@ impl<'s> Parser<'s> {
                 self.bump();
                 continue;
             }
-            // A timing check argument may name an edge (§13.5).
+            // A timing check argument may name an edge (§13.5), and an
+            // event argument the `edge [ ... ]` list of A.7.5.3, or in
+            // SystemVerilog a bare `edge`, which A.7.5.3 lists beside the
+            // list. In 1364-2005 a bare `edge` opens no event, and before a
+            // limit argument `edge` opens none in either language (A.7.5.1,
+            // A.7.5.2): the rest of the check is skipped.
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
+            } else if index < event_count && self.at(KW_edge) && self.nth(1) == LBRACKET {
+                self.edge_control_specifier();
+            } else if index < event_count && self.is_sv() && self.at(KW_edge) {
+                self.bump();
+            } else if self.at(KW_edge) {
+                let message = if index < event_count {
+                    "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"
+                } else if self.nth(1) == LBRACKET {
+                    "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                } else {
+                    "`edge` qualifies an event argument of a timing check alone"
+                };
+                self.error(message);
+                self.skip_nested_construct();
+                self.complete(arg);
+                break;
             }
             if index < event_count {
                 self.expr_in(ExprContext::PredicateTerm);
@@ -2689,6 +2710,99 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN);
         self.complete(list);
         self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `edge [ descriptor {, descriptor} ]`, the edge control specifier
+    /// before the event of a timing check argument (A.7.5.1, A.7.5.3).
+    fn edge_control_specifier(&mut self) {
+        let mark = self.start(EDGE_CONTROL_SPECIFIER);
+        self.expect(KW_edge);
+        self.expect(LBRACKET);
+        loop {
+            self.edge_descriptor();
+            if !self.at_any(&[COMMA, RBRACKET]) {
+                self.error(format!(
+                    "expected `,` or `]` after an edge descriptor, found {}",
+                    self.found()
+                ));
+                self.recover_until_comma_or_close();
+            }
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RBRACKET);
+        self.complete(mark);
+    }
+
+    /// The number of tokens of the `edge_descriptor` at the current token
+    /// (A.7.5.3), when one stands there: `01`, `10`, `x1`, `x0`, `z1` and
+    /// `z0` are one token, and `0x`, `1x`, `0z` and `1z` a number and a
+    /// name that stand together, with no white space between. The `x` and
+    /// `z` are the `z_or_x` of the grammar, `x | X | z | Z`, so `0X`, `X1`,
+    /// `1Z` and `Z0` are read as well.
+    fn at_edge_descriptor(&self) -> Option<usize> {
+        match self.kind() {
+            INT_NUMBER if matches!(self.text(), "01" | "10") => Some(1),
+            IDENT
+                if matches!(
+                    self.text(),
+                    "x1" | "x0" | "z1" | "z0" | "X1" | "X0" | "Z1" | "Z0"
+                ) =>
+            {
+                Some(1)
+            }
+            INT_NUMBER if matches!(self.text(), "0" | "1") && self.followed_adjacent(IDENT) => {
+                let (start, end) = self.tokens[self.raw() + 1].range.as_usize();
+                matches!(&self.source[start..end], "x" | "X" | "z" | "Z").then_some(2)
+            }
+            _ => None,
+        }
+    }
+
+    /// One `edge_descriptor` of an edge control specifier. What stands in
+    /// its place and is none is reported by its text and skipped to the
+    /// `,` or `]` that ends it.
+    fn edge_descriptor(&mut self) {
+        if let Some(tokens) = self.at_edge_descriptor() {
+            let mark = self.start(EDGE_DESCRIPTOR);
+            for _ in 0..tokens {
+                self.bump();
+            }
+            self.complete(mark);
+            return;
+        }
+        let expected = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, \
+                        `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
+        // The index of the token that ends the place of the descriptor: the
+        // `,` or `]` of the list, or what ends the timing check.
+        let mut end = self.raw();
+        while !matches!(
+            self.tokens[end].kind,
+            COMMA | RBRACKET | SEMI | RPAREN | EOF
+        ) {
+            end += 1;
+        }
+        if end == self.raw() {
+            self.error(format!("{expected}{}", self.found()));
+            return;
+        }
+        let range = TextRange::new(self.range().start, self.tokens[end - 1].range.end);
+        let (start, stop) = range.as_usize();
+        // One line of at most 24 characters: the text may hold a comment.
+        let found: String = self.source[start..stop]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(24)
+            .collect();
+        self.error_at(range, format!("{expected}`{found}`"));
+        let mark = self.start(ERROR);
+        while self.raw() < end {
+            self.bump();
+        }
         self.complete(mark);
     }
 
