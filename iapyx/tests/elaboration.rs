@@ -15355,35 +15355,62 @@ fn bit_queries_report_string_operands_as_unsupported_in_process_expressions() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
 }
 
-/// Legal dynamically sized bit-streams still need an unsupported diagnostic
-/// when elaboration evaluates the query (IEEE 1800-2017 §6.24.3, §20.9).
+/// A dynamically sized bit-stream operand is read where elaboration
+/// evaluates the query through the typing layer's evaluator, in a parameter
+/// initializer and in a constant function, as a fixed-size one is (IEEE
+/// 1800-2017 §6.24.3, §20.9): a string parameter, an array of strings, and a
+/// queue, a dynamic array and an associative array a constant function
+/// names. The counts are an `int` and the predicates a `bit`. An operand
+/// that is no bit-stream type stays an error of the design at the operand.
 #[test]
-fn bit_queries_report_dynamically_sized_operands_in_constant_expressions() {
+fn bit_queries_read_dynamically_sized_operands_in_constant_expressions() {
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"A\"; localparam string SA[2] = '{\"a\", \"A\"}; \
+         function automatic int f();\n  struct { int q[$]; } operand; operand.q = '{1, 2};\n  \
+         return $countones(operand);\nendfunction\n  \
+         function automatic int g();\n  int operand[int]; operand[5] = 3;\n  \
+         return $countones(operand);\nendfunction\n  \
+         function automatic int h();\n  string operand = \"ab\"; int d[] = '{3, 5};\n  \
+         return $countones(operand) * 10 + $countones(d);\nendfunction\n  \
+         localparam N = $countones(S), O = $countbits(S, '0), P = $onehot(S), R = $onehot0(S), \
+             T = $isunknown(S), U = $countones(SA), V = f(), W = g(), X = h();\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [("N", 2), ("O", 6), ("U", 5), ("V", 2), ("W", 2), ("X", 64)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 32, true)),
+            "top.{name}"
+        );
+    }
+    for (name, value) in [("P", 0), ("R", 0), ("T", 0)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 1, false)),
+            "top.{name}"
+        );
+    }
+
+    // An operand that is of no bit-stream type is an error at the operand.
     for body in [
-        "localparam string operand = \"A\"; localparam N = $countones(operand);",
-        "function automatic int f();\n\
-         struct { int q[$]; } operand; operand.q = '{1, 2};\n\
-         return $countones(operand); endfunction localparam N = f();",
-        "function automatic int f();\n\
-         int operand[int]; operand[5] = 3;\n\
-         return $countones(operand); endfunction localparam N = f();",
+        "localparam real R = 1.5; localparam N = $countones(R);",
+        "localparam real RA[2] = '{1.5, 2.5}; localparam N = $countones(RA);",
     ] {
         let found = systemverilog(&format!("module top;\n{body}\nendmodule"));
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{body}: {}", found.render());
         };
-        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.severity,
+            Severity::Error,
+            "{body}: {}",
+            found.render()
+        );
         assert!(
             diagnostic
                 .message
-                .contains("a dynamically sized bit-stream operand of `$countones`"),
-            "{}",
-            found.render()
-        );
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some("operand"),
-            "{}",
+                .contains("`$countones` requires a bit-stream expression"),
+            "{body}: {}",
             found.render()
         );
     }

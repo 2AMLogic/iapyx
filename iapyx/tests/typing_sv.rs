@@ -12560,9 +12560,10 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
     );
 }
 
-/// A fixed-size bit-stream aggregate gives the same result types as an
-/// integral operand. An aggregate containing a non-bit-stream element or
-/// member is an error at the operand (IEEE 1800-2017 §6.24.3, §20.9).
+/// A bit-stream aggregate, fixed-size or dynamically sized, gives the same
+/// result types as an integral operand. An aggregate containing a
+/// non-bit-stream element or member is an error at the operand (IEEE
+/// 1800-2017 §6.24.3, §20.9).
 #[test]
 fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
     for (declaration, valid) in [
@@ -12579,7 +12580,18 @@ fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
         ("union packed { int i; int j; } A[2];", true),
         ("union { int i; int j; } A;", false),
         ("real A[$];", false),
+        ("real A[];", false),
+        ("real A[int];", false),
         ("struct { string s; real r; } A;", false),
+        ("int A[$];", true),
+        ("int A[];", true),
+        ("int A[int];", true),
+        ("int A[*];", true),
+        ("localparam string A = \"ab\";", true),
+        ("localparam string A[2] = '{\"a\", \"bc\"};", true),
+        ("struct { string s[2]; int i; } A;", true),
+        ("struct { int q[$]; } A[2];", true),
+        ("typedef int queue_t[$]; queue_t A[2];", true),
     ] {
         let scope = scope_of_sv(declaration);
         for (expression, name, read) in [
@@ -12690,53 +12702,184 @@ fn bit_predicates_return_a_two_state_bit_of_each_operand() {
     }
 }
 
-/// Strings and arrays with a variable number of elements are dynamically
-/// sized bit-stream types, including when nested in an aggregate of
-/// bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
+/// The bit-vector queries and `$countbits` read a dynamically sized
+/// bit-stream as one stream, as they read a fixed-size unpacked value (IEEE
+/// 1800-2017 §20.9, §6.24.3): the characters of a value of the string type,
+/// eight bits each and the first the most significant; the elements of a
+/// dynamic array or a queue from index 0 on; the stored values of an
+/// associative array, in any order; and the parts of an aggregate that
+/// holds any of them. An empty one holds no bit: `$onehot0` asks whether at
+/// most one bit is one, and answers 1 of it.
 #[test]
-fn bit_queries_report_a_dynamically_sized_operand_as_unsupported() {
-    for declaration in [
-        "localparam string A = \"ab\";",
-        r#"localparam string A[2] = '{"a", "bc"};"#,
-        "int A[$];",
-        "int A[];",
-        "bit [3:0] A[$];",
-        "int A[$][2];",
-        "int A[int];",
-        "int A[*];",
-        "struct { string s[2]; int i; } A;",
-        "struct { int i[]; } A;",
-        "struct { int q[$]; } A[2];",
-        "typedef int queue_t[$]; queue_t A[2];",
+fn bit_vector_queries_read_a_dynamically_sized_value() {
+    let scope = scope_of_sv(
+        "localparam string S = \"A\"; localparam string E = \"\"; localparam string AB = \"ab\"; \
+         localparam int Q[$] = '{1, 2}; localparam int O[$] = '{0, 4}; localparam int T[$] = '{1, 1}; \
+         localparam int D[] = '{3, 5}; localparam byte D1[] = '{1}; \
+         localparam int A[int] = '{1: 1, 2: 2}; \
+         localparam logic [1:0] W[*] = '{8'shff: 2'b1x, 8'h01: 2'bz0}; \
+         localparam logic LX[$] = '{1'bx, 1'b0}; \
+         localparam string SA[2] = '{\"a\", \"A\"}; \
+         typedef struct { string s; int i; } ss_t; localparam ss_t SS = '{s: \"A\", i: 1}; \
+         typedef struct { byte a; int q[$]; } sq_t; localparam sq_t SQ = '{a: 8'd1, q: '{1, 2}}; \
+         localparam int QD[$][2] = '{'{1, 2}, '{4, 8}}; \
+         localparam int DS[2][] = '{'{1, 2}, '{4, 8}}; \
+         localparam string AS[string] = '{\"k\": \"A\", \"j\": \"B\"}; \
+         localparam int ED[] = '{}; localparam int EQ[$] = '{}; localparam int EA[int] = '{};",
+    );
+    for (expression, ty) in [
+        ("$countones(S)", DataType::int()),
+        ("$countbits(Q, '1)", DataType::int()),
+        ("$onehot(D)", DataType::bit()),
+        ("$onehot0(A)", DataType::bit()),
+        ("$isunknown(AS)", DataType::bit()),
     ] {
-        let scope = scope_of_sv(declaration);
-        for (call, name) in [
-            ("$countbits(A, '1)", "countbits"),
-            ("$countones(A)", "countones"),
-            ("$onehot(A)", "onehot"),
-            ("$onehot0(A)", "onehot0"),
-            ("$isunknown(A)", "isunknown"),
-        ] {
-            let mut diagnostics = Diagnostics::new();
-            typed_sv_diags(&scope, call, &mut diagnostics);
-            assert!(
-                diagnostics.errors().is_empty(),
-                "{declaration} {call}: {:?}",
-                diagnostics.all()
-            );
-            let [diagnostic] = diagnostics.unsupported_constructs() else {
-                panic!("{declaration} {call}: {:?}", diagnostics.all());
-            };
-            assert_eq!(
-                diagnostic.message,
-                format!("a dynamically sized bit-stream operand of `${name}` is not supported yet"),
-                "{declaration} {call}"
-            );
-            let node = expr_sv(call);
-            let offset = node.text_range().start.as_usize();
-            let (start, end) = diagnostic.range.as_usize();
-            assert_eq!(&node.text()[start - offset..end - offset], "A");
+        assert_eq!(typed_sv(&scope, expression), ty, "{expression}");
+    }
+    for (expression, expected) in [
+        ("$countones(S)", 2),
+        ("$countbits(S, '0)", 6),
+        ("$onehot(S)", 0),
+        ("$onehot0(S)", 0),
+        ("$isunknown(S)", 0),
+        ("$countones(E)", 0),
+        ("$onehot(E)", 0),
+        ("$onehot0(E)", 1),
+        ("$countbits(E, '1)", 0),
+        ("$countbits(E, '0)", 0),
+        ("$isunknown(E)", 0),
+        ("$countones(AB)", 6),
+        ("$countones(Q)", 2),
+        ("$onehot(Q)", 0),
+        ("$onehot0(Q)", 0),
+        ("$countbits(Q, '0)", 62),
+        ("$isunknown(Q)", 0),
+        ("$onehot(O)", 1),
+        ("$onehot0(O)", 1),
+        ("$onehot(T)", 0),
+        ("$onehot0(T)", 0),
+        ("$countones(D)", 4),
+        ("$onehot(D1)", 1),
+        ("$onehot0(D1)", 1),
+        ("$countones(A)", 2),
+        ("$countones(W)", 1),
+        ("$countbits(W, 'x, 'z)", 2),
+        ("$onehot(W)", 1),
+        ("$onehot0(W)", 1),
+        ("$isunknown(W)", 1),
+        ("$isunknown(LX)", 1),
+        ("$countones(LX)", 0),
+        ("$onehot0(LX)", 1),
+        ("$countbits(LX, 'x)", 1),
+        ("$countbits(LX, '0)", 1),
+        ("$countones(SA)", 5),
+        ("$countones(SS)", 3),
+        ("$isunknown(SS)", 0),
+        ("$countones(SQ)", 3),
+        ("$countones(QD)", 4),
+        ("$countones(DS)", 4),
+        ("$countones(AS)", 4),
+        ("$countones(ED)", 0),
+        ("$onehot0(ED)", 1),
+        ("$isunknown(EQ)", 0),
+        ("$countbits(EA, '0)", 0),
+        ("$countones(Q[0])", 1),
+        ("$isunknown(LX[0])", 1),
+        ("$countbits(LX[1], '0)", 1),
+        ("$countones(SA[1])", 2),
+        ("$onehot(SA[1])", 0),
+        ("$countones(SS.s)", 2),
+        ("{$onehot(O), 1'b1}", 3),
+        ("$countones(S) + $countones(Q)", 4),
+        ("($isunknown(LX) ? 5 : 6)", 5),
+    ] {
+        let value = eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
+    }
+}
+
+/// In a constant function the queries read a string local and a string
+/// argument, a queue and a dynamic array as a `push_back`, a `pop_front`, a
+/// `pop_back`, a `delete` and a `new` leave them, an associative array whose
+/// entries writes and a `delete` give, and a member of a struct, as they
+/// read a constant of the scope (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "typedef struct { string s; int q[$]; } s_t; \
+         function automatic int bq_string(input string s); return $countones(s) * 10 + $onehot0(s); endfunction \
+         function automatic int bq_queue(); int q[$]; q.push_back(1); q.push_back(2); return $countones(q); endfunction \
+         function automatic int bq_pop(); int q[$] = '{3, 7, 9}; q.pop_front(); void'(q.pop_back()); \
+             return $countones(q) * 10 + q.size(); endfunction \
+         function automatic int bq_delete(); int d[] = '{3, 5}; d.delete(); \
+             return $onehot0(d) * 10 + $countones(d) + $isunknown(d); endfunction \
+         function automatic int bq_new(); int d[]; d = new[2]; d[0] = 1; d[1] = 3; \
+             return $countones(d) * 10 + $isunknown(d); endfunction \
+         function automatic int bq_assoc(); int a[string]; a[\"b\"] = 1; a[\"a\"] = 2; a[\"c\"] = 4; a.delete(\"c\"); \
+             return $countones(a) * 10 + a.num(); endfunction \
+         function automatic int bq_struct(); s_t S; S.s = \"A\"; S.q = '{1, 2}; return $countones(S); endfunction \
+         function automatic int bq_loop(); int q[$]; \
+             for (int i = 0; i < 3; i++) q.push_back(i + 1); return $countones(q); endfunction \
+         function automatic int bq_countbits(input int a[string]); \
+             return $countbits(a, '1) * 100 + $countbits(a, '0) * 10 + $isunknown(a); endfunction",
+    );
+    for (call, expected) in [
+        ("bq_string(\"A\")", 20),
+        ("bq_string(\"\")", 1),
+        ("bq_queue()", 2),
+        ("bq_pop()", 31),
+        ("bq_delete()", 10),
+        ("bq_new()", 30),
+        ("bq_assoc()", 22),
+        ("bq_struct()", 4),
+        ("bq_loop()", 4),
+        ("bq_countbits('{\"x\": 1, \"y\": 2})", 820),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+/// The queries are typed where no value is read, as where one is: in a call
+/// a constant does not run and in the initializer of a runtime variable a
+/// dynamically sized operand gives the type of the result and no diagnostic
+/// (IEEE 1800-2017 §20.9, §6.24.3).
+#[test]
+fn bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read() {
+    for (item, name, typed) in [
+        ("localparam int R = 1 ? 0 : f();", "R", Some(0)),
+        (
+            "int R = $countones(S) + $onehot0(Q) + $isunknown(D) + $countbits(A, '1);",
+            "R",
+            None,
+        ),
+    ] {
+        let source = format!(
+            "module m; typedef struct {{ int q[$]; }} h_t; \
+             function automatic int f(); string s = \"A\"; int q[$]; h_t h; q.push_back(1); h.q = q; \
+             return $countones(s) + $isunknown(h) + $countbits(q, '0); endfunction \
+             localparam string S = \"A\"; localparam int Q[$] = '{{1, 2}}; localparam int D[] = '{{3, 5}}; \
+             localparam int A[int] = '{{1: 1, 2: 2}}; {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
         }
+        assert!(
+            diagnostics.all().is_empty(),
+            "{source}: {:?}",
+            diagnostics.all()
+        );
+        assert_eq!(
+            scope
+                .get(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
     }
 }
 
