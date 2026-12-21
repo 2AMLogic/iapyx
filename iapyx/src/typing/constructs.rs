@@ -54,9 +54,6 @@ impl Evaluator<'_> {
         }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if let (Some(operands), [name]) = (self.constant_operands, names.as_slice()) {
-            return operands.call(call, name, want, self.call_value_for_type);
-        }
         if let Some(function) = self.scope.function(&names) {
             if let Some(error) = self.hierarchical_type_reference(callee.syntax()) {
                 return error;
@@ -117,10 +114,7 @@ impl Evaluator<'_> {
     /// Reads one argument of a call in a context.
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
-            Some(ast::Expr::Node(kind)) => match self.prepared_operand(kind.syntax(), want) {
-                Some(operand) => operand,
-                None => self.eval(kind.syntax(), ctx, want),
-            },
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
             Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
             Some(ast::Expr::Token(token)) => self.token(&token, ctx),
             None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
@@ -166,15 +160,8 @@ impl Evaluator<'_> {
             },
             None => None,
         };
-        let prepared = self.prepared_operand(&inner, want);
-        let operand_type = match &prepared {
-            Some(operand) => operand.ty.clone(),
-            None => self.value_of_node(&inner, SELF, false).ty,
-        };
-        let read = |ev: &mut Self, ctx: Context| match prepared {
-            Some(operand) => operand,
-            None => ev.value_of_node(&inner, ctx, want),
-        };
+        let operand_type = self.value_of_node(&inner, SELF, false).ty;
+        let read = |ev: &mut Self, ctx: Context| ev.value_of_node(&inner, ctx, want);
         if operand_type == DataType::Error {
             return Self::poison();
         }

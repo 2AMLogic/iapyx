@@ -258,10 +258,7 @@ impl Evaluator<'_> {
     /// require. A string expression under `$bits` needs a value even though
     /// the query and any referenced functions are never run.
     pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
-        if self.constant_operands.is_some()
-            || self.probing_constant
-            || self.scope.is_constant_function()
-        {
+        if self.probing_constant || self.scope.is_constant_function() {
             return self.eval_element(operand, SELF, false);
         }
         let SyntaxElement::Node(node) = operand else {
@@ -335,7 +332,7 @@ impl Evaluator<'_> {
     }
 
     fn check_constant_reads(&mut self, node: &SyntaxNode, evaluated: bool) -> bool {
-        match validate::constant_expression(node, self.scope, evaluated, self.constant_operands) {
+        match validate::constant_expression(node, self.scope, evaluated) {
             Ok(()) => true,
             Err(error) => {
                 self.invalid_function_body(error);

@@ -774,29 +774,8 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        // A standalone scope may need to run a reached call to know its
-        // return type. First try a type-only read when this operator is an
-        // operand of another expression, as for a conditional.
-        if !want && self.call_value_for_type {
-            if let Some(operands) = self.constant_operands {
-                let pending = operands.pending_calls();
-                let diagnostics = self.diags.error_count();
-                self.call_value_for_type = false;
-                let typed = self.logical(kind, lhs, rhs, false);
-                self.call_value_for_type = true;
-                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
-                    return typed;
-                }
-                operands.discard_pending_calls(pending);
-            }
-        }
-        let saved = self.call_value_for_type;
-        let fallback = self.constant_operands.is_some() && (want || saved);
-        self.call_value_for_type = fallback;
-        let first_operand = self.value_of_element(lhs, SELF, fallback);
-        self.call_value_for_type = fallback && short_circuit(kind, &first_operand).is_none();
+        let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
-        self.call_value_for_type = saved;
         let (first, second) = (&first_operand.ty, &second_operand.ty);
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
@@ -816,18 +795,12 @@ impl Evaluator<'_> {
                 first_operand.operand_two_state() && second_operand.operand_two_state(),
             );
         }
-        let left = if fallback {
-            first_operand
-        } else {
-            self.eval_element(lhs, SELF, want)
-        };
+        let left = self.eval_element(lhs, SELF, want);
         // The right operand of `&&`, `||` and `->` is not evaluated once the
         // left one decides the result, so a pop it holds removes nothing
         // (IEEE 1800-2017 §11.4.7); it is still typed.
         let right = if let Some(result) = short_circuit(kind, &left) {
-            self.call_value_for_type = false;
             let right = self.skipped_logical_operand(rhs);
-            self.call_value_for_type = saved;
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
             }
@@ -904,38 +877,10 @@ impl Evaluator<'_> {
                 "the conditional operator needs a condition and two branches",
             );
         };
-        // A reached operand can still need only its type (for example, a
-        // conditional inside `$bits`). Try that read without running any
-        // call before falling back to values for unavailable return types.
-        if !want && self.call_value_for_type {
-            if let Some(operands) = self.constant_operands {
-                let pending = operands.pending_calls();
-                let diagnostics = self.diags.error_count();
-                self.call_value_for_type = false;
-                let typed = self.conditional(conditional, ctx, false);
-                self.call_value_for_type = true;
-                if operands.pending_calls() == pending || self.diags.error_count() != diagnostics {
-                    return typed;
-                }
-                operands.discard_pending_calls(pending);
-            }
-        }
-        // Standalone elaboration scopes may only supply a call's type by
-        // running it. When this conditional is reached, read its predicate
-        // before typing the arms, including a predicate within a reached
-        // arm's type pass. An ambiguous predicate reaches both branches.
-        let saved = self.call_value_for_type;
-        let fallback = self.constant_operands.is_some() && (want || saved);
-        self.call_value_for_type = fallback;
-        let condition_operand = self.value_of_element(condition, SELF, fallback);
+        let condition_operand = self.value_of_element(condition, SELF, false);
         let early_truth = condition_operand.value.as_ref().and_then(truth_of);
-        let reached =
-            fallback && truthful(&condition_operand.ty) && condition_operand.value.is_some();
-        self.call_value_for_type = reached && early_truth != Some(false);
         let true_operand = self.value_of_element(if_true, SELF, false);
-        self.call_value_for_type = reached && early_truth != Some(true);
         let false_operand = self.value_of_element(if_false, SELF, false);
-        self.call_value_for_type = saved;
         let typed_two_state = condition_operand.operand_two_state()
             && true_operand.operand_two_state()
             && false_operand.operand_two_state();
@@ -986,11 +931,7 @@ impl Evaluator<'_> {
             };
             return Evaluated::new(ty, None).computed(typed_two_state);
         }
-        let condition = if fallback {
-            condition_operand
-        } else {
-            self.eval_element(condition, SELF, want)
-        };
+        let condition = self.eval_element(condition, SELF, want);
         if condition.ty == DataType::Error {
             return Self::poison();
         }
@@ -1149,11 +1090,7 @@ impl Evaluator<'_> {
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
     /// branch the condition does not select is never evaluated.
     fn branch(&mut self, node: &SyntaxElement, ctx: Context, want: bool, run: bool) -> Evaluated {
-        let saved = self.call_value_for_type;
-        self.call_value_for_type = self.constant_operands.is_some() && want && run;
-        let result = self.eval_element(node, ctx, want && run);
-        self.call_value_for_type = saved;
-        result
+        self.eval_element(node, ctx, want && run)
     }
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
@@ -1539,27 +1476,14 @@ impl Evaluator<'_> {
         let Some(typical) = values.get(1).or_else(|| values.first()) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
         };
-        // The enclosing operator may run reached callbacks for their types.
-        // The minimum and maximum need only the types the scope can supply.
-        let saved = std::mem::take(&mut self.call_value_for_type);
+        // The minimum and the maximum are typed and not read.
         let valid = values
             .iter()
             .filter(|value| *value != typical)
             .all(|value| {
-                let pending = self
-                    .constant_operands
-                    .map(|operands| (operands, operands.pending_calls()));
-                let errors = self.diags.error_count();
                 let ty = self.element_type(value);
-                if let Some((operands, pending)) = pending {
-                    if operands.pending_calls() > pending && self.diags.error_count() == errors {
-                        operands.discard_pending_calls(pending);
-                        return true;
-                    }
-                }
                 ty != DataType::Error && (!want || self.check_untaken_expression(value))
             });
-        self.call_value_for_type = saved;
         if !valid {
             return Self::poison();
         }

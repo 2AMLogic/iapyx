@@ -289,42 +289,6 @@ pub(super) type ArrayIterate<'a> = &'a dyn Fn(
     bool,
 ) -> Evaluated;
 
-/// Self-determined operands supplied by a standalone caller inside a cast or query.
-pub(crate) trait StandaloneOperands {
-    fn prepare(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
-
-    /// A self-determined leaf encountered inside a construct that typing evaluates.
-    fn read_leaf(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated>;
-}
-
-/// Operations a standalone elaboration scope provides without a function declaration.
-pub(crate) trait ConstantOperands {
-    /// Read a literal in the caller's scope. Only an unbased literal needs
-    /// a width from the surrounding expression.
-    fn literal(&self, literal: SyntaxElement, width: Option<u32>) -> Option<Value>;
-    /// `selected` allows a reached call's value to supply its return type,
-    /// including in the predicate or either arm of an ambiguous conditional.
-    fn call(&self, call: &ast::Call, name: &str, want: bool, selected: bool) -> Evaluated;
-    /// Read an operand handled by the caller's typing hook in its own scope.
-    /// A context-determined operand takes its width and sign from `ctx`.
-    /// `selected` permits a reached operand's value to supply its type.
-    /// `None` leaves the expression to the evaluator.
-    fn typed_expression(
-        &self,
-        node: &SyntaxNode,
-        ctx: Context,
-        want: bool,
-        selected: bool,
-    ) -> Option<Evaluated>;
-    /// The caller checked this operand and its children in their original scope.
-    fn checked_operand(&self, range: TextRange) -> bool;
-    /// Validate a callback at the expression site without executing its body.
-    fn check_call(&self, call: &ast::Call, name: &str) -> bool;
-    /// Missing return types collected during a speculative type read.
-    fn pending_calls(&self) -> usize;
-    fn discard_pending_calls(&self, from: usize);
-}
-
 /// Value-dependent operands discovered while typing a skipped expression.
 #[derive(Default)]
 pub(super) struct SkippedReads {
@@ -531,7 +495,6 @@ impl SkippedReads {
 
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
-    pub(crate) constant_operands: Option<&'a dyn ConstantOperands>,
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
@@ -546,8 +509,6 @@ pub struct Evaluator<'a> {
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
     /// Private control-flow probe for a skipped call that may need a query's value.
     pub(super) skipped_call_probe: Option<&'a super::const_fn::SkippedCallProbe>,
-    /// A reached operand may use a value-only callback to obtain its return type.
-    pub(crate) call_value_for_type: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -558,7 +519,6 @@ pub struct Evaluator<'a> {
     pub(crate) lookup_site: Option<&'a RefCell<Option<LookupSite>>>,
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
-    pub(crate) standalone_operands: Option<&'a dyn StandaloneOperands>,
     /// Set only while the body of a constant function is read: it removes
     /// and gives the element of a `pop_front` or `pop_back` of a queue a
     /// variable of the function holds, written as an operand of a larger
@@ -594,20 +554,17 @@ impl<'a> Evaluator<'a> {
         options: Options,
     ) -> Self {
         Self {
-            constant_operands: None,
             scope,
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
             skipped_reads: None,
             skipped_call_probe: None,
-            call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: None,
             diags,
             lookup_site: None,
             on_undefined_escape: None,
-            standalone_operands: None,
             pops: None,
             iterator: None,
             spendings: Rc::new(Spendings::default()),
@@ -744,20 +701,17 @@ impl<'a> Evaluator<'a> {
     /// of a constant function, above the scope the function was called in.
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
-            constant_operands: self.constant_operands,
             scope,
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
-            call_value_for_type: false,
             in_type_reference: false,
             initializer_calls: self.initializer_calls,
             diags: self.diags,
             lookup_site: self.lookup_site,
             on_undefined_escape: self.on_undefined_escape,
-            standalone_operands: None,
             // A new function has its own frame: no queue of it is popped.
             pops: None,
             iterator: None,
@@ -781,17 +735,11 @@ impl<'a> Evaluator<'a> {
         let in_elaboration_constant = self.in_elaboration_constant;
         let in_type_reference = self.in_type_reference;
         let selector_reads = self.selector_reads.clone();
-        let standalone_operands = self.standalone_operands;
         let mut inner = self.in_scope(self.constant_scope);
-        inner.standalone_operands = standalone_operands;
         inner.in_elaboration_constant = in_elaboration_constant;
         inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner
-    }
-
-    pub(super) fn prepared_operand(&self, node: &SyntaxNode, want: bool) -> Option<Evaluated> {
-        self.standalone_operands?.prepare(node, want)
     }
 
     pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {
