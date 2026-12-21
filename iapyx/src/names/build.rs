@@ -2286,17 +2286,14 @@ impl Builder {
                     covergroup.name().unwrap_or_default()
                 ),
             ),
-            ast::ClassItemKind::Import(import) => {
-                // A package import names its package; a DPI import the
-                // parser reads whole names none here.
-                if import.items().any(|imported| imported.package().is_some()) {
-                    (
-                        item.syntax().text_range(),
-                        format!("an import declaration in interface class `{class}`; {ONLY}"),
-                    )
-                } else {
-                    return;
-                }
+            // Package import items name a package. DPI imports name none.
+            ast::ClassItemKind::Import(import)
+                if import.items().any(|imported| imported.package().is_some()) =>
+            {
+                (
+                    item.syntax().text_range(),
+                    format!("an import declaration in interface class `{class}`; {ONLY}"),
+                )
             }
             _ => return,
         };
