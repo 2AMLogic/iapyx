@@ -20943,12 +20943,19 @@ fn a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand() {
         "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
         "class C; S p; endclass\n",
         "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
-        "module top; initial $display(const'(make().p).x, const'(rows()[0]).x); endmodule\n",
+        "module top; initial $display(const'(make().p).x, const'(rows()[0]).x,\n",
+        "  const'(const'(make().p)).x, const'(const'(rows()[0])).x, const'((const'(make().p))).x); endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
     let field = Some(Target::Member(members_of(&design, "S")["x"]));
-    for chain in ["const'(make().p).x", "const'(rows()[0]).x"] {
+    for chain in [
+        "const'(make().p).x",
+        "const'(rows()[0]).x",
+        "const'(const'(make().p)).x",
+        "const'(const'(rows()[0])).x",
+        "const'((const'(make().p))).x",
+    ] {
         assert_eq!(after_call(program, &design, chain), field, "{chain}");
     }
 }
@@ -21007,6 +21014,34 @@ fn a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name
             &[expected.to_owned()],
         );
     }
+    // A second constant cast keeps the type of the chain it encloses, so a
+    // member the type lacks is reported there too.
+    for (body, member, expected) in [
+        (
+            "initial $display(const'(const'(make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (const'(const'(make().p)).missing)",
+        ),
+        (
+            "initial $display((rows()[0]).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` ((rows()[0]).missing)",
+        ),
+        (
+            "initial $display(const'(const'(rows()[0])).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` (const'(const'(rows()[0])).missing)",
+        ),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef struct packed {{int a;}} S; typedef S rows_t[2];\nclass C; S p; endclass\nfunction C make(); make = new; endfunction function rows_t rows(); endfunction\nmodule top; {body} endmodule\n"
+            ),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
     // A range select of the bits of the operand leaves a vector, which has
     // no member (§11.5.1); the diagnostic names the cast as it is written.
     member_reported(
@@ -21016,6 +21051,20 @@ fn a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name
         "a",
         range_select("const'(v[7:4])", "`s_t`", "a", "const'(v[7:4]).a"),
     );
+    // An enum name is not a member of a value of the enum type, through the
+    // cast as in parentheses: it is reported at the name.
+    for cast in ["const'(e)", "(e)"] {
+        one_error_at(
+            &format!(
+                "typedef enum {{ E0, E1 }} color_t;\nmodule top; color_t e; initial $display({cast}.E0); endmodule\n"
+            ),
+            2,
+            "E0)",
+            &[format!(
+                "`e` is a value of the enum type `color_t` and has no member `E0`: use `E0` from its declaring scope ({cast}.E0)"
+            )],
+        );
+    }
     // A name that denotes no value names no members: the name of a type
     // after the cast is reported as it is in parentheses.
     let reported =

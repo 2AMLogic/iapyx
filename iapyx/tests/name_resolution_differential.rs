@@ -9109,8 +9109,10 @@ fn members_after_a_range_select_agree_with_verilator() {
 /// names, of a class handle and of an unpacked struct, the cast in
 /// parentheses too, and refuses a member the type lacks and a member of a
 /// value of a built-in type. It refuses a range select written after the
-/// cast at parsing, and an enum name read through the cast of a value of
-/// the enum type makes it fault, so those have rule tests only.
+/// cast, `const'(v)[3:0].a`, at parsing, so no rule test reads it (the rule
+/// test selects the range inside the cast, `const'(v[7:4]).a`); an enum name
+/// read through the cast of a value of the enum type, `const'(e).E0`, makes
+/// it fault, so that diagnostic has a rule test only.
 #[test]
 fn members_after_a_constant_cast_agree_with_verilator() {
     let programs: &[(&str, &str, &[&str], &[&str])] = &[

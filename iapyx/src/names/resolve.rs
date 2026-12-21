@@ -225,6 +225,19 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
+/// `node` with the constant casts around it removed, `const'(const'(x))` as
+/// `x` (IEEE 1800 §6.24.2): each gives its operand its own type, so a
+/// consecutive one changes only the spelling.
+fn through_constant_casts(mut node: SyntaxNode) -> SyntaxNode {
+    while node.kind() == CAST_EXPR {
+        match constant_cast_operand(&node) {
+            Some(operand) => node = operand,
+            None => break,
+        }
+    }
+    node
+}
+
 /// The return type the header of a function writes before its name (IEEE
 /// 1800 A.2.7), for a diagnostic.
 struct ReturnType {
@@ -6803,7 +6816,7 @@ impl Builder {
                 let value = match node.kind() {
                     PAREN_EXPR => enclosed(node.clone()),
                     CAST_EXPR => match constant_cast_operand(&node) {
-                        Some(operand) => operand,
+                        Some(operand) => through_constant_casts(operand),
                         None => return node,
                     },
                     _ => return node,
