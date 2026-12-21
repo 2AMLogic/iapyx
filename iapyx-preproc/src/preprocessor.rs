@@ -44,9 +44,13 @@ const OPERATORS: &[&str] = &[
 pub trait Loader {
     fn load(&self, path: &Path) -> io::Result<Vec<u8>>;
 
-    /// Whether `include may find a file at `path`.
+    /// Whether `include may find a file at `path`: something is there and
+    /// it is not a directory. It need not be a regular file, so that a
+    /// device such as `/dev/null` is found and read as the empty file it
+    /// is, as both references read it. A directory of the name is passed
+    /// over, and the search goes on to the next place it looks.
     fn exists(&self, path: &Path) -> bool {
-        path.is_file()
+        std::fs::metadata(path).is_ok_and(|found| !found.is_dir())
     }
 }
 

@@ -227,6 +227,13 @@ const PROGRAMS: &[&str] = &[
         "b */ 2\n",
         "module m; wire w = `M; endmodule\n",
     ),
+    // An include of a path that is not a regular file: `/dev/null`, a
+    // character device, is the empty file to both references.
+    #[cfg(unix)]
+    concat!(
+        "`include \"/dev/null\"\n",
+        "module m; wire w = 1; endmodule\n",
+    ),
 ];
 
 /// Programs with a block comment that never closes, on a directive's line

@@ -2,11 +2,17 @@
 //! byte of the result came from.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use iapyx_preproc::diagnostic::Severity;
 use iapyx_preproc::{preprocess, preprocess_with, Loader, Options, Preprocessed};
+
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use oracle_scratch::Scratch;
 
 /// Sources held in memory, so a test needs no files on disk.
 #[derive(Default)]
@@ -523,6 +529,82 @@ fn an_include_file_that_cannot_be_read_is_reported_at_the_include_directive() {
         )]
     );
     assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+}
+
+/// The rendered diagnostics of one file on disk, preprocessed from the file
+/// system.
+fn rendered_from_disk(file: &Path, options: &Options) -> Vec<String> {
+    preprocess(std::slice::from_ref(&file.to_path_buf()), options)
+        .diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// `/dev/null` is a character device, not a regular file, and it is still
+/// the file the include names: it reads as the empty file, as both
+/// references read it. A directory is not a file to include, by an absolute
+/// path either.
+#[cfg(unix)]
+#[test]
+fn an_include_of_dev_null_is_the_empty_file_and_a_directory_is_not_found() {
+    let work = Scratch::new("iapyx-preproc", "include-dev-null");
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"/dev/null\"\nmodule m;\nendmodule\n").expect("the source");
+    let out = preprocess(std::slice::from_ref(&top), &Options::default());
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "module m;\nendmodule");
+    assert!(out.map.check().is_ok());
+    let module = out.map.position(out.text.find("module").unwrap()).unwrap();
+    assert_eq!((module.path, module.line, module.column), (top, 2, 1));
+
+    let top = work.path().join("directory.v");
+    fs::write(&top, "`include \"/dev\"\nmodule m;\nendmodule\n").expect("the source");
+    assert_eq!(
+        rendered_from_disk(&top, &Options::default()),
+        [format!(
+            "{}:1:1: error: cannot find the include file `/dev`",
+            top.display()
+        )]
+    );
+}
+
+/// A directory that has the name of the include is not the include: the
+/// search passes over it and takes the file a later directory holds.
+#[test]
+fn an_include_passes_over_a_directory_of_its_name_for_the_file_after_it() {
+    let work = Scratch::new("iapyx-preproc", "include-directory");
+    let first = work.path().join("first");
+    let second = work.path().join("second");
+    fs::create_dir_all(first.join("kind.vh")).expect("the directory named as the include");
+    fs::create_dir_all(&second).expect("the second include directory");
+    fs::write(second.join("kind.vh"), "wire from_second;\n").expect("the included file");
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"kind.vh\"\nmodule m;\nendmodule\n").expect("the source");
+
+    let options = Options {
+        include_paths: vec![first.clone(), second],
+        ..Options::default()
+    };
+    let out = preprocess(std::slice::from_ref(&top), &options);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "wire from_second;\nmodule m;\nendmodule"
+    );
+    assert!(out.map.check().is_ok());
+
+    let options = Options {
+        include_paths: vec![first],
+        ..Options::default()
+    };
+    assert_eq!(
+        rendered_from_disk(&top, &options),
+        [format!(
+            "{}:1:1: error: cannot find the include file `kind.vh`",
+            top.display()
+        )]
+    );
 }
 
 #[test]

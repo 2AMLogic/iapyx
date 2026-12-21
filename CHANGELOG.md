@@ -118,6 +118,12 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- `` `include "/dev/null" `` reads the empty file, as Icarus Verilog 13.0 and
+  Verilator 5.054 read it, where the preprocessor reported that it could not
+  find the include file. An `` `include `` finds a path that exists and is
+  not a directory, so the file need not be a regular one. A directory that
+  has the include's name is passed over for the next place of the search, as
+  before.
 - A hierarchical read such as `x.a` now uses the type of `x` in the
   enclosing module instance where lookup finds it. If only some instances
   lack the field, the diagnostic names the readers in those instances.
