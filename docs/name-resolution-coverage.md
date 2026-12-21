@@ -1343,6 +1343,15 @@ rows, and `a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_ver
 holds Verilator 5.054 to the last, Icarus Verilog 13.0 reading no class. The
 fourth row has no test: the references disagree, and the resolver accepts.
 
+A `bind` instantiation reads its type arguments in the target instance
+(§23.11). The bound member and constructor probes check both omitted and
+forwarded arguments against Verilator in
+`parameter_dependent_reads_in_the_body_of_a_bound_instance_agree_with_verilator`.
+When a lexical member resolves differently across instances,
+`Reference::sites` records each target in instance-tree order, including
+an unresolved target. Missing-member diagnostics qualify scoped aggregate
+typedefs such as `p::item_t` and `q::item_t`.
+
 ## How the table is kept true
 
 - A rule that becomes done adds its test to the table in the same change;

@@ -1000,10 +1000,14 @@ impl Resolved {
 
     /// A lexical reference needs site records only when its targets differ.
     fn compact_sites(mut self) -> Self {
-        if self.sites.iter().all(|site| site.target == self.target) {
-            self.sites.clear();
-        }
+        compact_lexical_sites(&mut self.sites, self.target);
         self
+    }
+}
+
+fn compact_lexical_sites(sites: &mut Vec<Site>, target: Option<Target>) {
+    if sites.iter().all(|site| site.target == target) {
+        sites.clear();
     }
 }
 
@@ -1935,7 +1939,7 @@ impl Builder {
         self.resolve_deferred_types();
         self.resolve_type_members();
         self.classify_binds();
-        let parameter_lists = self.resolve_targets();
+        let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
@@ -1943,9 +1947,8 @@ impl Builder {
         self.build_instances();
         // A function can read its module's parameter before the ordinary name
         // walk reaches the instance supplying it. Resolve the overrides first.
-        for (scope, file, element, params) in parameter_lists {
-            self.check_instance_parameters(scope, file, element, &params);
-            self.checked_parameters.insert(Use::at(file, &params));
+        for (scope, file, element, inst) in parameterized {
+            self.check_instance_parameters(scope, file, element, &inst);
         }
         self.check_nested_binds();
         self.check_recursion();
@@ -3269,19 +3272,19 @@ impl Builder {
     /// The module, interface or program each instantiation instantiates, or
     /// the checker a checker instantiation names (IEEE 1800 §17.3).
     fn resolve_targets(&mut self) -> Vec<(ScopeId, FileId, ElementId, SyntaxNode)> {
-        let mut parameter_lists = Vec::new();
+        let mut parameterized = Vec::new();
         let targets = std::mem::take(&mut self.targets);
         for mut pending in targets {
-            let parameters = pending.parameters.take();
+            let inst = pending.parameterized_instantiation.take();
             let scope = pending.scope;
             let file = self.symbols[pending.symbol].file;
-            if let (Some(element), Some(params)) = (self.resolve_target(pending), parameters) {
+            if let (Some(element), Some(inst)) = (self.resolve_target(pending), inst) {
                 if self.modules_with_type_parameters.contains(&element) {
-                    parameter_lists.push((scope, file, element, params));
+                    parameterized.push((scope, file, element, inst));
                 }
             }
         }
-        parameter_lists
+        parameterized
     }
 
     /// What one instantiation instantiates: the element, or the element of
@@ -3825,7 +3828,7 @@ impl Builder {
                 scope,
                 symbol: id,
                 node,
-                parameters: None,
+                parameterized_instantiation: None,
             });
         }
         id
@@ -8515,8 +8518,26 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         element: ElementId,
-        params: &SyntaxNode,
+        inst: &SyntaxNode,
     ) {
+        let Some(params) = inst
+            .child_node(PARAM_VALUE_ASSIGNMENT)
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        else {
+            return;
+        };
+        // A single bind can supply arguments in several distinct target scopes.
+        if self.in_bind != InBind::Target && !self.checked_parameters.insert(Use::at(file, &params))
+        {
+            return;
+        }
+        let mut arguments = Vec::new();
+        let bound_sites: Vec<_> = inst
+            .child_nodes(INSTANCE)
+            .filter(|_| !self.bound.is_empty())
+            .flat_map(|node| self.sites_of_instance(scope, file, &node))
+            .filter(|&site| self.under_bound(site))
+            .collect();
         let body = self.elements[element].scope;
         let type_name = self.elements[element].name.clone();
         // For positional overrides use the same declaration order as
@@ -8541,54 +8562,73 @@ impl Builder {
             .unwrap_or_default();
         let mut position = 0;
         for value in params.child_nodes(PARAM_VALUE) {
-            let Some(name) = value.child_node(NAME) else {
-                if let Some(&symbol) = positional.get(position) {
-                    if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
-                        self.module_type_actual(scope, file, &value);
-                    }
-                }
+            let name = value.child_node(NAME);
+            let (symbol, argument) = if let Some(name) = name {
+                let symbol = self.named_instance_parameter(scope, file, element, name);
+                let argument = value
+                    .child_node(ARG_LIST)
+                    .and_then(|list| list.child_node(ARG));
+                (symbol, argument)
+            } else {
+                let symbol = positional.get(position).copied();
                 position += 1;
+                (symbol, Some(value))
+            };
+            let (Some(symbol), Some(argument)) = (symbol, argument) else {
                 continue;
             };
-            let Some(text) = path::identifier(&name) else {
-                continue;
-            };
-            let declared = self.scopes[body].symbols.get(&text).copied();
-            let symbol = match declared.map(|id| &self.symbols[id].kind) {
-                Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
-                    if *local {
-                        self.error(
-                            file,
-                            name.text_range(),
-                            format!(
-                                "local parameter `{text}` of `{type_name}` cannot be overridden"
-                            ),
-                        );
+            if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
+                if let Some(ty) = self.module_type_actual(scope, file, &argument) {
+                    if !bound_sites.is_empty() {
+                        arguments.push((symbol, ClassArgument::Type(ty)));
                     }
-                    declared
                 }
-                _ => {
+            } else if !bound_sites.is_empty() {
+                if let Some(expr) = argument.child_node(EXPR) {
+                    arguments.push((symbol, ClassArgument::Value { scope, expr }));
+                }
+            }
+        }
+        for site in bound_sites {
+            self.bound_arguments.insert(site, arguments.clone());
+        }
+    }
+
+    fn named_instance_parameter(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        element: ElementId,
+        name: SyntaxNode,
+    ) -> Option<SymbolId> {
+        let text = path::identifier(&name)?;
+        let target = &self.elements[element];
+        let declared = self.scopes[target.scope].symbols.get(&text).copied();
+        let symbol = match declared.map(|id| &self.symbols[id].kind) {
+            Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
+                if *local {
                     self.error(
                         file,
                         name.text_range(),
-                        format!("parameter `{text}` is not declared by `{type_name}`"),
+                        format!(
+                            "local parameter `{text}` of `{}` cannot be overridden",
+                            target.name
+                        ),
                     );
-                    None
                 }
-            };
-            if matches!(
-                symbol.map(|id| &self.symbols[id].kind),
-                Some(SymbolKind::TypeParam { .. })
-            ) {
-                if let Some(argument) = value
-                    .child_node(ARG_LIST)
-                    .and_then(|list| list.child_node(ARG))
-                {
-                    self.module_type_actual(scope, file, &argument);
-                }
+                declared
             }
-            self.connection_reference(scope, file, name, symbol);
-        }
+            _ => {
+                self.error(
+                    file,
+                    name.text_range(),
+                    format!("parameter `{text}` is not declared by `{}`", target.name),
+                );
+                None
+            }
+        };
+        self.connection_reference(scope, file, name, symbol);
+        symbol
     }
 
     /// Checks the connections of an instantiation against the element it
@@ -8655,13 +8695,7 @@ impl Builder {
             }
             return;
         }
-        if let Some(params) = inst
-            .child_node(PARAM_VALUE_ASSIGNMENT)
-            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
-            .filter(|params| !self.checked_parameters.contains(&Use::at(file, params)))
-        {
-            self.check_instance_parameters(scope, file, element, &params);
-        }
+        self.check_instance_parameters(scope, file, element, inst);
         for instance in inst.child_nodes(INSTANCE) {
             let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
             else {
@@ -8949,11 +8983,16 @@ impl Builder {
 
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
-    fn module_type_actual(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
-        if let Some(reference) = self.check_type_value(scope, file, argument) {
-            self.module_type_actuals
-                .insert(source_loc(file, argument), (scope, reference));
-        }
+    fn module_type_actual(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeRef> {
+        let ty = self.check_type_value(scope, file, argument)?;
+        self.module_type_actuals
+            .insert(source_loc(file, argument), (scope, ty.clone()));
+        Some(ty)
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the

@@ -21261,6 +21261,95 @@ fn a_member_read_in_the_body_of_an_element_with_a_type_parameter_is_read_in_each
 }
 
 #[test]
+fn a_member_in_the_body_keeps_each_instances_declaration() {
+    let design = resolve(&format!(
+        "{}typedef struct packed {{int a;}} r_t;\nmodule top; leaf #(s_t) a(); leaf #(r_t) b(); leaf #(s_t) c(); endmodule",
+        body_leaf("module", "type T = int", BODY_READ),
+    ));
+    clean(&design);
+    let a = field(&design, "a");
+    let r = design.symbols_of(design.unit())["r_t"];
+    let b = Target::Member(design.symbols_of(design.symbol(r).members.unwrap())["a"]);
+    assert_ne!(a, b);
+    assert_eq!(target(&design, "v.a"), a);
+    assert_eq!(
+        resolved_in(&design, "v.a"),
+        [
+            ("top.a".into(), Some(a)),
+            ("top.b".into(), Some(b)),
+            ("top.c".into(), Some(a))
+        ]
+    );
+}
+
+#[test]
+fn a_member_in_the_body_distinguishes_scoped_typedefs() {
+    let program = format!(
+        "package p; typedef struct packed {{int x;}} item_t; endpackage\n\
+         package q; typedef struct packed {{int y; int z;}} item_t; endpackage\n\
+         {}module top; leaf #(p::item_t) a(); leaf #(q::item_t) b(); leaf #(p::item_t) c(); endmodule",
+        body_leaf("module", "type T = int", BODY_READ),
+    );
+    let design = resolve(&program);
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    for name in ["p::item_t", "q::item_t"] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains(&format!("where `T` is `{name}` (v.a)"))),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn a_member_in_the_body_of_a_bound_instance_uses_its_target_scope() {
+    let leaf = body_leaf("module", "type T = int", BODY_READ);
+    let holder = "module holder #(type U = int); endmodule";
+    let program = format!(
+        "{leaf}{holder}\nmodule top; holder #(s_t) h(); endmodule\nbind holder leaf probe();"
+    );
+    one_error(
+        &resolve(&program),
+        &["has no member `a` where `T` is `int`"],
+    );
+    let program = format!("{leaf}{holder}\nmodule top; holder bad(); holder #(s_t) good(); endmodule\nbind holder leaf #(.T(U)) probe();");
+    let design = resolve(&program);
+    one_error(&design, &["has no member `a` where `T` is `int`"]);
+    assert_eq!(reference(&design, "v.a").target, None);
+    assert_eq!(
+        resolved_in(&design, "v.a"),
+        [
+            ("top.bad.probe".into(), None),
+            ("top.good.probe".into(), Some(field(&design, "a"))),
+        ]
+    );
+}
+
+#[test]
+fn a_new_in_the_body_of_a_bound_instance_checks_defaults_and_overrides() {
+    for (default, actual, hidden) in [
+        ("Hidden", "", true),
+        ("Public", "#(U)", true),
+        ("Hidden", "#(V)", false),
+    ] {
+        let program = format!(
+            "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n\
+             module leaf #(type T = {default}); T v = new; endmodule\n\
+             module holder #(type U = Hidden, type V = Public); endmodule\n\
+             module top; leaf #(Public) good(); holder h(); endmodule\nbind holder leaf {actual} probe();"
+        );
+        let design = resolve(&program);
+        if hidden {
+            one_error(&design, &["`new` is `local` in the class `Hidden`"]);
+        } else {
+            clean(&design);
+        }
+    }
+}
+
+#[test]
 fn a_member_read_in_the_body_is_reported_in_the_instantiations_whose_type_lacks_it() {
     // The type the instantiation gives is read in that instance alone: a
     // member the type lacks is reported once at its name, naming what the

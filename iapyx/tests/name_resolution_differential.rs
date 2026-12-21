@@ -9334,6 +9334,46 @@ fn a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator()
     );
 }
 
+/// Verilator supports bind (§23.11), including parameters read in the
+/// target instance. Icarus 13.0 rejects the directive at parse time.
+#[test]
+fn parameter_dependent_reads_in_the_body_of_a_bound_instance_agree_with_verilator() {
+    let members = |actual: &str| {
+        format!(
+            "{}module holder #(type U = s_t); endmodule\n\
+         module top; holder h(); endmodule\nbind holder leaf {actual} probe();",
+            body_leaf("v.a")
+        )
+    };
+    let constructor = |actual: &str| {
+        format!(
+        "class Hidden; local function new(); endfunction endclass\nclass Public; endclass\n\
+         module leaf #(type T = Hidden); T v = new; endmodule\n\
+         module holder #(type U = Public); endmodule\n\
+         module top; leaf #(Public) good(); holder h(); endmodule\nbind holder leaf {actual} probe();"
+    )
+    };
+    check_with_verilator(
+        "bound-instance-bodies",
+        &[
+            (
+                "missing_member",
+                &members(""),
+                &["Unsupported: Member call on object"],
+                &["has no member `a` where `T` is `int`"],
+            ),
+            ("forwarded_struct", &members("#(.T(U))"), &[], &[]),
+            (
+                "local_constructor",
+                &constructor(""),
+                &["'new' is hidden as 'local'"],
+                &["`new` is `local` in the class `Hidden`"],
+            ),
+            ("forwarded_class", &constructor("#(U)"), &[], &[]),
+        ],
+    );
+}
+
 /// A parameterless array method written on an array variable of classes
 /// with or without parentheses (IEEE 1800 A.8.2) has Verilator 5.054 for
 /// its one automated reference; the Icarus Verilog 13.0 verdicts on these
