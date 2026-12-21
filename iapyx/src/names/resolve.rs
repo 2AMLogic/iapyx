@@ -512,6 +512,15 @@ impl IndexProblem {
     }
 }
 
+enum RangeEnds {
+    /// The endpoints the plan gives a value, lowest first. An endpoint outside
+    /// `i128` is `None` and cannot be a legal index of a dimension with known
+    /// bounds. An endpoint that needs an unevaluated operand is absent, not
+    /// `None`: nothing proves it out of range.
+    Bounds(Vec<Option<i128>>),
+    InvalidWidth(super::TextRange, i128),
+}
+
 /// What an instance select selects an element of (IEEE 1800 §23.6): an
 /// instance array, whose legal index values are those of each dimension it
 /// declares, or a loop generate block, whose are the values its genvar
@@ -11005,18 +11014,20 @@ impl Builder {
     /// The instance select of the name `previous`, when one of its indices
     /// selects no element of what `cursor` denotes: an index of an instance
     /// array or of an array of interface ports that is not one of the legal
-    /// index values of the dimension it selects, or of a loop generate block
-    /// that is not a value its genvar assumed (IEEE 1800 §23.6, §27.4). An
-    /// index is a constant expression a hierarchical name reads where it is
-    /// written, so it is compared in each instance that reads the name and,
-    /// within a generate loop, in each iteration; the first index that
-    /// selects nothing is reported, once in each instance. `None` when every
-    /// index selects an element, when the name has no index, and when the
-    /// elaboration plan gives no value to an index or to the extent of what
-    /// it selects. What the array declares is read in the iteration of each
-    /// loop generate block an earlier index of the path selected
-    /// ([`Self::in_iterations`]), and without one, where the name is
-    /// written.
+    /// index values of the dimension it selects, the lowest or the highest
+    /// index of a range select on one that is not, or an index of a loop
+    /// generate block that is not a value its genvar assumed (IEEE 1800
+    /// §23.6, §27.4). An index is a constant expression a hierarchical name
+    /// reads where it is written, so it is compared in each instance that
+    /// reads the name and, within a generate loop, in each iteration; the
+    /// first index that selects nothing is reported, once in each instance.
+    /// A known nonpositive indexed range width is reported at the width
+    /// expression, even without the base or the extent of the dimension.
+    /// `None` when no known index or width proves the select invalid, or
+    /// when the name has no index. The array declaration is read in the
+    /// iteration of each loop generate block an earlier index of the path
+    /// selected ([`Self::in_iterations`]), and without one, where the name
+    /// is written.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -11077,33 +11088,72 @@ impl Builder {
                     reference,
                     !read_in.iterations.is_empty(),
                 );
-                for (values, select) in legal.iter().zip(&previous.selects) {
-                    let Some(values) = values.as_ref().filter(|_| !is_range(select)) else {
+                // A name inside a generate block is read once per
+                // iteration; the iteration whose index selects nothing
+                // is named.
+                let block = matches!(
+                    plan.scopes[reference].kind,
+                    crate::elab::plan::ScopeKind::Generate { .. }
+                )
+                .then(|| format!(" in the generate block `{}`", plan.path(reference)))
+                .unwrap_or_default();
+                for (dimension, select) in previous.selects.iter().enumerate() {
+                    let values = legal.get(dimension).and_then(Option::as_ref);
+                    // A single index selects an element. A range select on
+                    // an array names every element from its lowest to its
+                    // highest index, so each of the two shall be a legal
+                    // index (§23.6). A loop generate block takes none.
+                    let range = is_range(select).then(|| compact(select));
+                    let indices = if let Some(written) = &range {
+                        if matches!(selected, Selected::Loop { .. }) {
+                            continue;
+                        }
+                        // Width validity does not depend on the array extent.
+                        match self.range_ends(plan, reference, read_in.scope, select) {
+                            Some(RangeEnds::Bounds(indices)) => indices,
+                            Some(RangeEnds::InvalidWidth(at, width)) => {
+                                failure = Some(IndexProblem::Range(
+                                    at,
+                                    format!(
+                                        "the indexed range select `{written}` of {what} `{}` must have a positive width, found {width} ({text}{block})",
+                                        previous.text
+                                    ),
+                                ));
+                                break;
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        let Some(index) = ast::exprs(select).next() else {
+                            continue;
+                        };
+                        let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                        else {
+                            continue;
+                        };
+                        vec![Some(value), Some(value)]
+                    };
+                    let Some(values) = values else {
                         continue;
                     };
-                    let Some(index) = ast::exprs(select).next() else {
-                        continue;
-                    };
-                    let Some(value) = self.select_index(plan, reference, read_in.scope, &index)
+                    let Some(index) = indices
+                        .into_iter()
+                        .find(|index| index.is_none_or(|value| !values.contains(value)))
                     else {
                         continue;
                     };
-                    if values.contains(value) {
-                        continue;
-                    }
-                    // A name inside a generate block is read once per
-                    // iteration; the iteration whose index selects nothing
-                    // is named.
-                    let block = matches!(
-                        plan.scopes[reference].kind,
-                        crate::elab::plan::ScopeKind::Generate { .. }
-                    )
-                    .then(|| format!(" in the generate block `{}`", plan.path(reference)))
-                    .unwrap_or_default();
+                    let index = index.map_or_else(
+                        || "an endpoint".to_owned(),
+                        |value| format!("index {value}"),
+                    );
+                    let range = range
+                        .map(|written| format!("the range select `{written}` of "))
+                        .unwrap_or_default();
                     failure = Some(IndexProblem::Outside(
                         select.text_range(),
                         format!(
-                            "index {value} of {what} `{}` is out of range: {} ({text}{block})",
+                            "{index} of {}{what} `{}` is out of range: {} ({text}{block})",
+                            range,
                             previous.text,
                             values.describe()
                         ),
@@ -11119,6 +11169,50 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// The lowest and the highest index that the range select `select`
+    /// names, `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800
+    /// §11.5.1), as the scope `scope` reads its constant expressions in the
+    /// plan scope `reference` (§23.6), or the location and value of an invalid
+    /// width. `None` if the plan gives no value to a required expression.
+    fn range_ends(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        reference: crate::elab::plan::ScopeId,
+        scope: ScopeId,
+        select: &SyntaxNode,
+    ) -> Option<RangeEnds> {
+        let mut bounds = ast::exprs(select);
+        let first_expr = bounds.next()?;
+        let second_expr = bounds.next()?;
+        let form = select
+            .children_with_tokens()
+            .find_map(|child| match child.kind() {
+                COLON | PLUS_COLON | DASH_COLON => Some(child.kind()),
+                _ => None,
+            })?;
+        let first = self.select_index(plan, reference, scope, &first_expr);
+        let second = self.select_index(plan, reference, scope, &second_expr);
+        if let Some(second) = second.filter(|&second| form != COLON && second <= 0) {
+            return Some(RangeEnds::InvalidWidth(second_expr.text_range(), second));
+        }
+        // An operand the plan gives no value leaves the endpoints that need
+        // it unknown; each endpoint that does not is still checked.
+        Some(RangeEnds::Bounds(match (form, first, second) {
+            (COLON, Some(first), Some(second)) => {
+                vec![Some(first.min(second)), Some(first.max(second))]
+            }
+            (COLON, Some(end), None) | (COLON, None, Some(end)) => vec![Some(end)],
+            (PLUS_COLON, Some(first), Some(second)) => {
+                vec![Some(first), first.checked_add(second - 1)]
+            }
+            (DASH_COLON, Some(first), Some(second)) => {
+                vec![first.checked_sub(second - 1), Some(first)]
+            }
+            (PLUS_COLON | DASH_COLON, Some(first), None) => vec![Some(first)],
+            _ => return None,
+        }))
     }
 
     /// The plan scopes that elaborate the declaration in the instance the
