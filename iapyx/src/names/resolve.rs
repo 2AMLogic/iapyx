@@ -81,6 +81,7 @@ pub(super) enum OrderedUse {
         derived: ElementId,
         base: ast::ClassType,
         first: bool,
+        clause: Clause,
     },
     ExternalMethod {
         scope: ScopeId,
@@ -94,6 +95,24 @@ pub(super) enum OrderedUse {
         member: String,
         item: SyntaxNode,
     },
+}
+
+/// The clause a class type is named by: `extends`, which binds a base, or
+/// `implements`, which requires an interface class (§8.26.2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Clause {
+    Extends,
+    Implements,
+}
+
+impl Clause {
+    /// What the clause does with the class it names.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Extends => "extended",
+            Self::Implements => "implemented",
+        }
+    }
 }
 
 /// Each distinct base in an `extends` list and the first name that binds it.
@@ -1147,16 +1166,27 @@ struct Tables<'a> {
 impl Tables<'_> {
     /// A member of a class, its base classes included.
     fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
-        let mut element = Some(element);
+        self.scopes[self.elements[element].scope]
+            .symbols
+            .get(name)
+            .copied()
+            .or_else(|| self.inherited_class_member(element, name))
+    }
+
+    /// Search each base and its ancestors before moving to the next base
+    /// (§8.26). Skip the starting class even if an invalid cycle reaches it.
+    fn inherited_class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
+        let mut pending: Vec<_> = self.elements[element].bases().rev().collect();
         let mut seen = BTreeSet::new();
-        while let Some(current) = element {
-            if !seen.insert(current) {
-                return None;
+        while let Some(base) = pending.pop() {
+            if base == element || !seen.insert(base) {
+                continue;
             }
-            if let Some(&symbol) = self.scopes[self.elements[current].scope].symbols.get(name) {
+            let class = &self.elements[base];
+            if let Some(&symbol) = self.scopes[class.scope].symbols.get(name) {
                 return Some(symbol);
             }
-            element = self.elements[current].base;
+            pending.extend(class.bases().rev());
         }
         None
     }
@@ -1293,13 +1323,13 @@ fn lookup(
                 later = later.or(Some(symbol));
             }
         }
-        if let Some(base) = t.scopes[id]
+        // Inherited declarations are visible before the search reaches
+        // the enclosing scope (§8.15, §8.26).
+        if let Some(member) = current
             .element
-            .and_then(|element| t.elements[element].base)
+            .and_then(|element| t.inherited_class_member(element, name))
         {
-            if let Some(member) = t.class_member(base, name) {
-                return Ok((member, None));
-            }
+            return Ok((member, None));
         }
         if let Some(active) = active {
             return Ok((active.symbol, None));
@@ -2556,8 +2586,11 @@ impl Builder {
                         derived,
                         base,
                         first,
+                        clause,
                     } => {
-                        if let Some((target, site)) = self.resolve_base(derived, &base, first) {
+                        if let Some((target, site)) =
+                            self.resolve_base(derived, &base, first, clause)
+                        {
                             bases[derived].entry(target).or_insert(site);
                         }
                     }
@@ -2628,6 +2661,19 @@ impl Builder {
                             derived,
                             base,
                             first: index == 0,
+                            clause: Clause::Extends,
+                        },
+                    ));
+                }
+                for class_type in class.implements() {
+                    let used = Use::at(self.elements[derived].file, class_type.syntax());
+                    self.wildcard_uses.as_mut().unwrap().push((
+                        used,
+                        OrderedUse::Base {
+                            derived,
+                            base: class_type,
+                            first: false,
+                            clause: Clause::Implements,
                         },
                     ));
                 }
@@ -6374,17 +6420,48 @@ impl Builder {
         self.error(first.file, site, message);
     }
 
+    /// Reads one class type of the `extends` or the `implements` clause of
+    /// `element` (IEEE 1800 §8.26.2): what `extends` names is bound as the
+    /// base of the class, or as an interface class it further extends, and
+    /// what `implements` names is required to be an interface class.
     fn resolve_base(
         &mut self,
         element: ElementId,
         class_type: &ast::ClassType,
         first: bool,
+        clause: Clause,
     ) -> Option<(ElementId, TextRange)> {
         let path = class_type.path()?;
-        let class = &self.elements[element];
-        let file = class.file;
+        let file = self.elements[element].file;
         let parsed = path::parse(path.syntax());
         let last = parsed.segments.last()?;
+        let interface = self.elements[element].interface_class;
+        let name = self.elements[element].name.clone();
+        let range = last.node.text_range();
+        // An interface class may extend interface classes and may not
+        // implement any; a class or a virtual class extends at most one
+        // class (§8.26.2).
+        if clause == Clause::Implements && interface {
+            self.error(
+                file,
+                path.syntax().text_range(),
+                format!(
+                    "interface class `{name}` implements `{}`; an interface class may extend interface classes but may not implement one (§8.26.2)",
+                    last.text
+                ),
+            );
+            return None;
+        }
+        if !first && clause == Clause::Extends && !interface {
+            self.error(
+                file,
+                range,
+                format!(
+                    "`{}` is a second base class of `{name}`; a class or a virtual class extends at most one other class (§8.26.2)",
+                    last.text
+                ),
+            );
+        }
         // The header parameters are already visible in `extends` (§8.25).
         // Other names are looked up outside the class, before its body.
         let parameter = self
@@ -6394,9 +6471,23 @@ impl Builder {
         let scope = match parameter.map(|id| &self.symbols[id].kind) {
             // A type parameter can denote a different base in each
             // specialization. The generic declaration has no fixed edge here.
-            Some(SymbolKind::TypeParam { .. }) if parsed.segments.len() == 1 => return None,
-            Some(_) => class.scope,
-            None => self.scopes[class.scope].parent.unwrap_or(self.unit),
+            Some(SymbolKind::TypeParam { .. }) if parsed.segments.len() == 1 => {
+                if interface || clause == Clause::Implements {
+                    self.error(
+                        file,
+                        path.syntax().text_range(),
+                        format!(
+                            "`{}` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)",
+                            parsed.text()
+                        ),
+                    );
+                }
+                return None;
+            }
+            Some(_) => self.elements[element].scope,
+            None => self.scopes[self.elements[element].scope]
+                .parent
+                .unwrap_or(self.unit),
         };
         let assignment = class_type.parameters().or_else(|| last.assignment.clone());
         let (named, scope_arguments) = if parsed.segments.len() > 1 {
@@ -6426,14 +6517,23 @@ impl Builder {
             (named, scope_arguments)
         } else {
             let name = &last.text;
-            let symbol = match self.lookup(scope, name, self.used(file, path.syntax())) {
-                Ok(symbol) => symbol,
-                Err(miss) => {
-                    let reported = self.diagnostics.len();
-                    self.miss(file, path.syntax(), name, miss);
-                    self.base_reported_since(reported);
-                    return None;
-                }
+            // An `implements` name is read after the `extends` clause has
+            // bound the base, so a type the base class inherits is found
+            // before the enclosing scopes, as the reference walk finds it.
+            let inherited = (clause == Clause::Implements && parameter.is_none())
+                .then(|| self.tables().inherited_class_member(element, name))
+                .flatten();
+            let symbol = match inherited {
+                Some(symbol) => symbol,
+                None => match self.lookup(scope, name, self.used(file, path.syntax())) {
+                    Ok(symbol) => symbol,
+                    Err(miss) => {
+                        let reported = self.diagnostics.len();
+                        self.miss(file, path.syntax(), name, miss);
+                        self.base_reported_since(reported);
+                        return None;
+                    }
+                },
             };
             (self.base_named(symbol, &[]), Vec::new())
         };
@@ -6441,19 +6541,56 @@ impl Builder {
             self.error(
                 file,
                 path.syntax().text_range(),
-                format!("`{}` is not a class and cannot be extended", parsed.text()),
+                format!(
+                    "`{}` is not a class and cannot be {}",
+                    parsed.text(),
+                    clause.verb()
+                ),
             );
             return None;
         };
         let (target, arguments) =
             self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
-        // Existing member and parameter lookup follows the first base. The
-        // cycle check uses every resolved base, even if the first is unbound.
-        if first {
+        // An interface class extends interface classes only; a class or a
+        // virtual class does not extend an interface class, and implements
+        // interface classes only (§8.26.2).
+        let target_interface = self.elements[target].interface_class;
+        let (what, rule) = match (clause, interface, target_interface) {
+            (Clause::Extends, true, false) => (
+                "is a class, not an interface class",
+                "an interface class may extend interface classes only",
+            ),
+            (Clause::Extends, false, true) => (
+                "is an interface class",
+                "a class or a virtual class may not extend an interface class, and implements it",
+            ),
+            (Clause::Implements, _, false) => (
+                "is a class, not an interface class",
+                "a class or a virtual class implements interface classes only",
+            ),
+            _ => ("", ""),
+        };
+        if !what.is_empty() {
+            self.error(
+                file,
+                last.node.text_range(),
+                format!("`{}` {what}; {rule} (§8.26.2)", last.text),
+            );
+        }
+        // An interface class inherits from every interface class it extends
+        // (§8.26). The cycle check uses every resolved base, even if the
+        // first is unbound.
+        if clause == Clause::Extends && first {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
+        } else if clause == Clause::Extends && interface {
+            let further = &mut self.elements[element].further_bases;
+            if !further.iter().any(|&(base, _)| base == target) {
+                further.push((target, arguments));
+            }
         }
-        Some((target, last.node.text_range()))
+        // Only what `extends` names closes a cycle of base classes.
+        (clause == Clause::Extends).then_some((target, last.node.text_range()))
     }
 
     /// The class the `extends` clause names through `symbol` (IEEE 1800
@@ -13266,12 +13403,21 @@ impl Builder {
         self.enclosing_classes(scope, file, node).contains(&element)
     }
 
-    /// Whether `class` is `owner` or a class derived from it.
+    /// Whether `class` is `owner` or a class derived from it: through its
+    /// base class, or through an interface class it extends (§8.26).
     fn derives_from(&self, class: ElementId, owner: ElementId) -> bool {
         let mut seen = BTreeSet::new();
-        std::iter::successors(Some(class), |&current| self.elements[current].base)
-            .take_while(|&current| seen.insert(current))
-            .any(|current| current == owner)
+        let mut pending = vec![class];
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if current == owner {
+                return true;
+            }
+            pending.extend(self.elements[current].bases());
+        }
+        false
     }
 
     /// The name before `::` names a parameterized class by its unadorned
@@ -14371,27 +14517,31 @@ impl Builder {
         depth: usize,
         include_defaults: bool,
     ) {
-        let mut derived = element;
-        let mut seen = BTreeSet::from([derived]);
-        while let Some(base) = self.elements[derived].base {
-            if !seen.insert(base) {
-                break;
+        // Each class is read once: the base of the one before it, and each
+        // interface class an interface class extends after the first
+        // (§8.26). What a clause gives the parameters of a base is read
+        // against what the derived class is specialized with.
+        let mut seen = BTreeSet::from([element]);
+        let mut pending = vec![element];
+        while let Some(derived) = pending.pop() {
+            let class = &self.elements[derived];
+            let first = class.base.map(|base| (base, class.base_arguments.clone()));
+            for (base, arguments) in first.into_iter().chain(class.further_bases.clone()) {
+                if !seen.insert(base) {
+                    continue;
+                }
+                let inherited = self.substituted_bindings(&arguments, bindings, depth + 1);
+                // A nested class can extend a different specialization of the
+                // same base as its outer class, including the default one.
+                let scope = self.elements[base].scope;
+                bindings.retain(|(parameter, _)| self.symbols[*parameter].scope != scope);
+                if include_defaults {
+                    self.bind_parameters(base, &inherited, &[], bindings);
+                } else {
+                    bindings.extend(inherited);
+                }
+                pending.push(base);
             }
-            let inherited = self.substituted_bindings(
-                &self.elements[derived].base_arguments,
-                bindings,
-                depth + 1,
-            );
-            // A nested class can extend a different specialization of the
-            // same base as its outer class, including the default one.
-            let scope = self.elements[base].scope;
-            bindings.retain(|(parameter, _)| self.symbols[*parameter].scope != scope);
-            if include_defaults {
-                self.bind_parameters(base, &inherited, &[], bindings);
-            } else {
-                bindings.extend(inherited);
-            }
-            derived = base;
         }
     }
 
