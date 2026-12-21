@@ -1501,6 +1501,130 @@ fn processes_and_statements_of_ieee_1800() {
     );
 }
 
+/// The `edge` keyword and the `iff` qualifier of an event control (IEEE
+/// 1800 §9.4.2, §9.4.2.3): each item carries the edge written before it
+/// and the condition written after it, which qualifies that item alone,
+/// as `iff` has precedence over `or`. An `iff` belongs to the form in
+/// parentheses and an unparenthesized `@` names one event, and the
+/// `edge [01]` of a timing check is no form of an event control. Read as
+/// Verilog-2005, `edge` is a keyword that opens no event and `iff` is an
+/// identifier.
+#[test]
+fn an_event_control_item_carries_its_edge_and_its_iff_condition() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic clk, rst, en, a, b, c, d, x, y;\n",
+        "  always_ff @(posedge clk iff en) x <= y;\n",
+        "  always @(a or b iff c) x = y;\n",
+        "  always @(edge clk iff en == 1, negedge rst or d) x = y;\n",
+        "  always @(a) x = y;\n",
+        "  always @clk x = y;\n",
+        "  always @(edge clk) x = y;\n",
+        "endmodule\n",
+    ));
+    let events: Vec<String> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == EVENT_CONTROL)
+        .filter_map(ast::EventControl::cast)
+        .map(|control| {
+            control
+                .expression()
+                .unwrap()
+                .items()
+                .map(|item| match (item.edge, item.cond) {
+                    (None, None) => item.expr.text().to_owned(),
+                    (edge, None) => format!("{} {}", edge.unwrap_or_default(), item.expr.text()),
+                    (None, Some(cond)) => format!("{} iff {}", item.expr.text(), cond.text()),
+                    (Some(edge), Some(cond)) => {
+                        format!("{edge} {} iff {}", item.expr.text(), cond.text())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "posedge clk iff en",
+            "a | b iff c",
+            "edge clk iff en == 1 | negedge rst | d",
+            "a",
+            "clk",
+            "edge clk",
+        ]
+    );
+    let refused = [
+        (
+            Language::SystemVerilog,
+            "module m; logic clk, en, x; always @clk iff en x = 1; endmodule",
+            "found `iff`",
+        ),
+        (
+            Language::SystemVerilog,
+            "module m; logic clk, x; always @(edge [01] clk) x = 1; endmodule",
+            "found `[`",
+        ),
+        (
+            Language::Verilog2005,
+            "module m; reg clk, x; always @(edge clk) x = 1; endmodule",
+            "found `edge`",
+        ),
+        (
+            Language::Verilog2005,
+            "module m; reg a, b, x; always @(a iff b) x = 1; endmodule",
+            "found `iff`",
+        ),
+    ];
+    for (language, source, message) in refused {
+        let parsed = language.parse(source);
+        assert!(
+            parsed
+                .diagnostics()
+                .iter()
+                .any(|d| d.message.contains(message)),
+            "{source}: {}",
+            parsed.render("test.v")
+        );
+    }
+    let identifier = Language::Verilog2005.parse(concat!(
+        "module m;\n",
+        "  reg x;\n",
+        "  event iff;\n",
+        "  always @(iff) x = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(identifier.is_ok(), "{}", identifier.render("test.v"));
+}
+
+#[test]
+fn an_edge_keyword_in_an_event_control_requires_parentheses() {
+    for (statement, keyword) in [
+        ("always @edge clk q = 1;", "edge"),
+        ("always @posedge clk q = 1;", "posedge"),
+        ("always @negedge clk q = 1;", "negedge"),
+        ("initial q <= @edge clk 1;", "edge"),
+        ("initial q <= repeat (2) @edge clk 1;", "edge"),
+        ("always @a or edge clk q = 1;", "edge"),
+    ] {
+        let source = format!("module top; logic clk, a, q; {statement} endmodule");
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "{statement}: expected one diagnostic\n{}",
+                parsed.render("top.sv")
+            );
+        };
+        assert_eq!(
+            parsed.syntax().text_at(diagnostic.range),
+            keyword,
+            "{statement}"
+        );
+    }
+}
+
 #[test]
 fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
     let parsed = ok(concat!(

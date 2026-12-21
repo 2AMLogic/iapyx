@@ -1812,7 +1812,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `@expr`, `@*`, `@(*)` or `@(a or b)`: an event control (§9.7).
+    /// `@expr`, `@*`, `@(*)` or `@(a or b)`: an event control (§9.4.2).
     fn event_control(&mut self) {
         let mark = self.start(EVENT_CONTROL);
         self.expect(AT);
@@ -1824,34 +1824,29 @@ impl<'s> Parser<'s> {
             self.bump();
         } else if self.at_paren_expr() {
             self.bump();
-            self.event_expr(true, false);
+            self.event_expr(true, false, true);
             self.expect(RPAREN);
         } else {
-            self.event_expr(true, false);
+            self.event_expr(true, false, false);
         }
         self.complete(mark);
     }
 
-    /// `a [or a ...]`, `posedge a`, `negedge a`, `a, b` (§9.7.3).
-    /// A checker argument reserves commas for the surrounding list,
-    /// except inside a parenthesized event group.
-    fn event_expr(&mut self, commas: bool, groups: bool) {
+    /// `a [or a ...]`, `posedge a`, `negedge a`, `edge a`, `a, b` (IEEE
+    /// 1800 §9.4.2). A checker argument reserves commas for the
+    /// surrounding list, except inside a parenthesized event group. The
+    /// edge keyword and `iff` qualifier belong to an item of
+    /// `@(event_expression)` or a checker argument (§9.4.2.3, A.6.5).
+    fn event_expr(&mut self, commas: bool, groups: bool, qualifiers: bool) {
         let mark = self.start(EVENT_EXPR);
         loop {
-            if self.at(KW_posedge) || self.at(KW_negedge) {
-                self.bump();
-            } else if self.is_sv() && self.at(KW_edge) {
-                // `edge [01] a` and `edge a` (IEEE 1800 §9.4.3).
-                self.bump();
-                if self.at(LBRACKET) {
-                    let mark = self.start(DIMENSION);
-                    self.bump();
-                    while !self.at_any(&[RBRACKET, EOF]) {
-                        self.bump();
-                    }
-                    self.expect(RBRACKET);
-                    self.complete(mark);
+            if self.at_any(&[KW_posedge, KW_negedge]) || self.is_sv() && self.at(KW_edge) {
+                if !qualifiers {
+                    self.error("an edge keyword in an event control requires parentheses");
                 }
+                // The `edge [01]` of a timing check (A.7.5.3) is no form of
+                // an event control (A.6.5): `[` is left for the error it is.
+                self.bump();
             }
             if groups
                 && self.at_paren_expr()
@@ -1863,14 +1858,14 @@ impl<'s> Parser<'s> {
             {
                 let group = self.start(PAREN_EXPR);
                 self.bump();
-                self.event_expr(true, true);
+                self.event_expr(true, true, true);
                 self.expect(RPAREN);
                 self.complete(group);
                 self.leave();
             } else {
                 self.expr();
             }
-            if self.is_sv() {
+            if qualifiers && self.is_sv() {
                 self.opt_iff();
             }
             if !(self.eat(KW_or) || commas && self.eat(COMMA)) {

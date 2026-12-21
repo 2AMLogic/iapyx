@@ -1094,8 +1094,20 @@ endmodule";
     let StmtKind::Event(control, _) = statements[22].kind() else {
         panic!()
     };
-    let edges: Vec<_> = control.expression().unwrap().edges().collect();
-    assert_eq!(edges, vec![None, None, Some("posedge")]);
+    let edges: Vec<String> = control
+        .expression()
+        .unwrap()
+        .items()
+        .map(|item| match (item.edge, item.cond) {
+            (None, None) => item.expr.text().to_owned(),
+            (edge, None) => format!("{} {}", edge.unwrap_or_default(), item.expr.text()),
+            (None, Some(cond)) => format!("{} iff {}", item.expr.text(), cond.text()),
+            (Some(edge), Some(cond)) => {
+                format!("{edge} {} iff {}", item.expr.text(), cond.text())
+            }
+        })
+        .collect();
+    assert_eq!(edges, ["a", "b", "posedge c"]);
     let StmtKind::Task(task) = statements[23].kind() else {
         panic!()
     };

@@ -1305,7 +1305,7 @@ pub(in crate::elab) fn expression_type_resolved(
     scope: ScopeId,
     node: &SyntaxNode,
     site: Site<'_>,
-) -> DataType {
+) -> Result<DataType, Vec<Diagnostic>> {
     let evaluation = Evaluation::default();
     let mut diagnostics = Diagnostics::new();
     let ty = Scopes::resolved(plan, &site).with_evaluator(
@@ -1315,9 +1315,9 @@ pub(in crate::elab) fn expression_type_resolved(
         |evaluator| evaluator.type_of(node),
     );
     if diagnostics.has_errors() {
-        DataType::Error
+        Err(reports(plan.scopes[scope].file, &evaluation, &diagnostics))
     } else {
-        ty
+        Ok(ty)
     }
 }
 

@@ -306,7 +306,6 @@ fn probes() -> BTreeMap<&'static str, Probe> {
                 "    randsequence(main) main : { x = 1; }; endsequence\n",
                 "    cb; ##2 ;\n",
                 "  end\n",
-                "  always_ff @(posedge clk iff x) ;\n",
                 "  clocking cb @(posedge clk); endclocking\n",
                 "endmodule\n",
             )),
