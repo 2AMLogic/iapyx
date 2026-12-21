@@ -1023,11 +1023,24 @@ impl Elaborator<'_> {
                             .callee()
                             .map(|path| path.segments().collect::<Vec<String>>().join("."))
                             .unwrap_or_default();
+                        if through_scope(&name) {
+                            return self.scoped_call(loc, &name);
+                        }
                         self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
                     }
                 }
             }
-            None => match node.descendant_text(PATH_NAME) {
+            // Without parentheses the whole path is read, not its first name.
+            None => match node
+                .descendant(PATH_EXPR)
+                .map(|path| {
+                    let path = ast::PathExpr::from_syntax(path);
+                    path.segments().collect::<Vec<String>>().join(".")
+                })
+                .filter(|name| !name.is_empty())
+                .as_deref()
+            {
+                Some(name) if through_scope(name) => return self.scoped_call(loc, name),
                 Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
                     kind: ExprKind::Call {
                         callee: Callee::System(name.trim_start_matches('$').to_owned()),
@@ -1046,6 +1059,16 @@ impl Elaborator<'_> {
             },
         };
         StmtKind::Call { call }
+    }
+
+    /// A call statement through a scope or a hierarchy, `u.t`, is not read.
+    fn scoped_call(&mut self, loc: Loc, path: &str) -> StmtKind {
+        self.unsupported(
+            Section::TasksFunctions,
+            loc,
+            &format!("a call of a task or a function through a scope or a hierarchy, `{path}`"),
+        );
+        StmtKind::Unsupported
     }
 
     // ---- parts of statements --------------------------------------------
@@ -1355,4 +1378,10 @@ fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxToken> {
                     }
                 })
         })
+}
+
+/// Whether a called name is qualified by a scope or reaches through the
+/// hierarchy, so that no declaration of the calling scope gives it.
+fn through_scope(path: &str) -> bool {
+    path.starts_with("$unit") || path.starts_with("$root") || path.contains('.')
 }

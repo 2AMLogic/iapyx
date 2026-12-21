@@ -876,7 +876,13 @@ impl Elaborator<'_> {
     pub(crate) fn return_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
         let in_body = self.jumps.contains(&JumpScope::Subroutine);
-        match self.jumps.last() {
+        // A loop between the `fork` and the `return` does not hide the fork.
+        let enclosing = self
+            .jumps
+            .iter()
+            .rev()
+            .find(|scope| matches!(scope, JumpScope::Fork | JumpScope::Subroutine));
+        match enclosing {
             Some(JumpScope::Fork) if in_body => self.error(
                 Code::Jump,
                 loc,

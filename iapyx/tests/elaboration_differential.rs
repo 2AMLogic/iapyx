@@ -11599,7 +11599,7 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
         "  task t(input [7:0] a, output [7:0] q); q = a; endtask\n",
         "  function void v(); ; endfunction\n",
     );
-    let cases: [(&str, &str, &str); 9] = [
+    let cases: [(&str, &str, &str); 10] = [
         ("r = f(1);", "top.sv:7:9: error: the argument `b` of the function `f` is not given by the call", "missing"),
         ("t(1, r, 3);", "top.sv:7:5: error: the task `t` takes 2 arguments, and the call gives 3", "Too many"),
         ("r = f(1, .c(2));", "top.sv:7:14: error: the function `f` has no argument `c`", "No argument called `c`"),
@@ -11617,11 +11617,18 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
             "top.sv:7:30: error: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)",
             "Return",
         ),
+        (
+            "looped();",
+            "top.sv:6:57: error: `return` cannot be used inside a fork-join block",
+            "Return",
+        ),
     ];
     let mut failures = Vec::new();
     for (index, (statement, error, icarus)) in cases.iter().enumerate() {
         let extra = if statement.starts_with("r = forked") {
             "  function int forked(); fork return 1; join_none endfunction\n  function int bare(); begin return; end endfunction\n"
+        } else if statement.starts_with("looped") {
+            "  task looped(); fork for (int i = 0; i < 2; i++) begin return; end join_none endtask\n"
         } else {
             ""
         };

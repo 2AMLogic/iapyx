@@ -26887,6 +26887,69 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
     assert!(found.design.is_complete());
 }
 
+#[test]
+fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
+    for (statement, path) in [
+        ("u.t;", "u.t"),
+        ("u.t();", "u.t"),
+        ("top.u.t;", "top.u.t"),
+        ("top.u.t();", "top.u.t"),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf;\n  task t; begin end endtask\nendmodule\n\
+             module top;\n  leaf u();\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error).len(),
+            1,
+            "{statement}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            found.unsupported().collect::<Vec<_>>(),
+            [Section::TasksFunctions],
+            "{statement}\n{}",
+            found.render()
+        );
+        assert!(
+            found
+                .render()
+                .contains(&format!("through a scope or a hierarchy, `{path}`")),
+            "{statement}\n{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn a_return_under_a_loop_inside_a_fork_join_block_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    fork\n",
+        "      for (int i = 0; i < 2; i++) return;\n",
+        "      repeat (2) begin : b return; end\n",
+        "    join\n",
+        "  endtask\n",
+        "  task automatic looped;\n",
+        "    for (int i = 0; i < 2; i++) return;\n",
+        "  endtask\n",
+        "  initial begin t; looped; end\n",
+        "endmodule\n",
+    ));
+    let refused = "`return` cannot be used inside a fork-join block of the body of a task or a \
+                   function (IEEE 1800 §9.2.3)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:4:35: {refused}"),
+            format!("top.sv:5:28: {refused}"),
+        ],
+        "{}",
+        found.render()
+    );
+}
+
 /// Read as Verilog-2005, a function cannot be called as a statement, as
 /// Icarus Verilog refuses it, and `return` names a task nothing declares.
 #[test]
