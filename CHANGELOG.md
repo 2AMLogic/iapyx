@@ -114,3 +114,6 @@ The entry format and the release steps are in
   Verilog 13.0 and Verilator 5.054 read the list alike; where Verilator
   5.054 reads the forms the grammar does not derive, Icarus Verilog refuses
   them, as the parser does.
+  The `x` and `z` of a descriptor are the `z_or_x` of A.7.5.3, `x | X | z |
+  Z`, so `0X`, `X1`, `1Z` and `Z0` are read too; Icarus Verilog 13.0
+  refuses them and Verilator 5.054 reads them.

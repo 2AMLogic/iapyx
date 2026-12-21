@@ -3614,17 +3614,19 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
 /// every timing check. The forms A.7.5.2 and A.7.5.3 do not derive are
 /// syntax errors of the parser, reported once at the construct, and Icarus
 /// Verilog refuses each with a syntax error: a list with no descriptor or a
-/// trailing comma, a bare `edge`, a list before a limit argument, a
-/// descriptor in upper case, and one split by white space or none at all.
-/// Verilator 5.054 reads the first five, the disagreement
-/// `docs/elaboration-coverage.md` records, and refuses the last two in its
-/// lexer.
+/// trailing comma, a bare `edge`, a list before a limit argument, and a
+/// descriptor split by white space or none at all. Verilator 5.054 reads
+/// the first four, the disagreement `docs/elaboration-coverage.md`
+/// records, and refuses the last two in its lexer. A descriptor in upper
+/// case is derivable (`z_or_x` of A.7.5.3, `x | X | z | Z`) and is read:
+/// Icarus Verilog refuses it, Verilator reads it, a second recorded
+/// disagreement.
 #[test]
 fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it() {
     const SECTION: &str =
         " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
     const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
-                              `0z`, `z1`, `1z` or `z0`), found ";
+                              `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
     /// What a reference does with a program: whether it refuses it, and
     /// what it prints, a warning included when it reads it.
     struct Reading {
@@ -3668,6 +3670,21 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
             ),
             Ours::Unread(4),
             READS,
+            LINTS,
+        ),
+        // `z_or_x` of A.7.5.3 is `x | X | z | Z`: an upper-case descriptor is
+        // derivable; Icarus Verilog refuses it and Verilator reads it.
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[0X, X1, 1Z, Z0] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Unread(2),
+            SYNTAX,
             LINTS,
         ),
         (
@@ -3741,19 +3758,6 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
                 "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
                     .to_owned(),
             ),
-            SYNTAX,
-            LINTS,
-        ),
-        (
-            concat!(
-                "module top(input a, b);\n",
-                "  specify\n",
-                "    $setup(edge[@0X, X1, Z0] a, posedge b, 1);\n",
-                "    $hold(posedge b, a, 2);\n",
-                "  endspecify\n",
-                "endmodule\n",
-            ),
-            Ours::Refuses(format!("{DESCRIPTOR}`0X`")),
             SYNTAX,
             LINTS,
         ),

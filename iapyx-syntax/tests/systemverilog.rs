@@ -5356,11 +5356,13 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
 /// the lexer reads a digit followed by a letter as a number and a name.
 /// Icarus Verilog 13.0 and Verilator 5.054 read the list alike, in `-g2012`
 /// and in `-g2005`, with a `&&&` condition after the event. A list that
-/// takes no descriptor, a descriptor in upper case or split by white space,
-/// a bare `edge` and a list before a limit argument (A.7.5.2) are reported
-/// once, at the construct, and the timing check after each is read: Icarus
-/// Verilog refuses each, and Verilator each but the descriptor split by
-/// white space.
+/// takes no descriptor, a descriptor split by white space, a bare `edge`
+/// and a list before a limit argument (A.7.5.2) are reported once, at the
+/// construct, and the timing check after each is read: Icarus Verilog
+/// refuses each, and Verilator each but the descriptor split by white
+/// space. The `x` and `z` are the `z_or_x` of A.7.5.3, `x | X | z | Z`, so
+/// `0X`, `X1`, `1Z` and `Z0` are read as the lower-case spellings are,
+/// where Icarus Verilog refuses them and Verilator reads them.
 #[test]
 fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
     // The reported form, a comma-separated list with every descriptor, and
@@ -5372,6 +5374,7 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
         "    $hold(posedge b, edge [01, 10] a, 2);\n",
         "    $period(edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a, 3);\n",
         "    $width(edge[10, 01] a &&& en, 4);\n",
+        "    $setup(edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a, posedge b, 5);\n",
         "    $setup(d, negedge b, 1);\n",
         "  endspecify\n",
         "endmodule\n",
@@ -5399,7 +5402,13 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
             .collect();
         assert_eq!(
             lists,
-            ["01", "01 10", "01 10 0x x1 1x x0 0z z1 1z z0", "10 01",],
+            [
+                "01",
+                "01 10",
+                "01 10 0x x1 1x x0 0z z1 1z z0",
+                "10 01",
+                "0X X1 1Z Z0 1X X0 0Z Z1",
+            ],
             "{language:?}"
         );
         // The list is part of the event argument it qualifies, and each
@@ -5417,11 +5426,12 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
                     .collect()
             })
             .collect();
-        let expected: [&[&str]; 5] = [
+        let expected: [&[&str]; 6] = [
             &["edge[01] a", "posedge b", "1"],
             &["posedge b", "edge [01, 10] a", "2"],
             &["edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a", "3"],
             &["edge[10, 01] a &&& en", "4"],
+            &["edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a", "posedge b", "5"],
             &["d", "negedge b", "1"],
         ];
         assert_eq!(arguments, expected, "{language:?}");
@@ -5437,7 +5447,7 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
     // diagnostic where it stands, what is skipped is an error node, the
     // descriptors read before it stay, and the timing check after it is read.
     const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
-                              `0z`, `z1`, `1z` or `z0`), found ";
+                              `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
     /// A refused form: the check as written, the token the diagnostic
     /// names, the diagnostic, the descriptors read before it, and what the
     /// recovery skips.
@@ -5455,13 +5465,6 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
             message: format!("{DESCRIPTOR}`2`"),
             descriptors: &[],
             skipped: &["2"],
-        },
-        Refused {
-            check: "$setup(edge[0X, X1, Z0] a, posedge b, 1);",
-            at: "0X",
-            message: format!("{DESCRIPTOR}`0X`"),
-            descriptors: &[],
-            skipped: &["0X", "X1", "Z0"],
         },
         Refused {
             check: "$setup(edge[0 x] a, posedge b, 1);",

@@ -2724,14 +2724,23 @@ impl<'s> Parser<'s> {
     /// The number of tokens of the `edge_descriptor` at the current token
     /// (A.7.5.3), when one stands there: `01`, `10`, `x1`, `x0`, `z1` and
     /// `z0` are one token, and `0x`, `1x`, `0z` and `1z` a number and a
-    /// name that stand together, with no white space between.
+    /// name that stand together, with no white space between. The `x` and
+    /// `z` are the `z_or_x` of the grammar, `x | X | z | Z`, so `0X`, `X1`,
+    /// `1Z` and `Z0` are read as well.
     fn at_edge_descriptor(&self) -> Option<usize> {
         match self.kind() {
             INT_NUMBER if matches!(self.text(), "01" | "10") => Some(1),
-            IDENT if matches!(self.text(), "x1" | "x0" | "z1" | "z0") => Some(1),
+            IDENT
+                if matches!(
+                    self.text(),
+                    "x1" | "x0" | "z1" | "z0" | "X1" | "X0" | "Z1" | "Z0"
+                ) =>
+            {
+                Some(1)
+            }
             INT_NUMBER if matches!(self.text(), "0" | "1") && self.followed_adjacent(IDENT) => {
                 let (start, end) = self.tokens[self.raw() + 1].range.as_usize();
-                matches!(&self.source[start..end], "x" | "z").then_some(2)
+                matches!(&self.source[start..end], "x" | "X" | "z" | "Z").then_some(2)
             }
             _ => None,
         }
@@ -2750,7 +2759,7 @@ impl<'s> Parser<'s> {
             return;
         }
         let expected = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, \
-                        `z1`, `1z` or `z0`), found ";
+                        `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
         // The index of the token that ends the place of the descriptor: the
         // `,` or `]` of the list, or what ends the timing check.
         let mut end = self.raw();
