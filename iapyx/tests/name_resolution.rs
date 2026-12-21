@@ -20824,6 +20824,11 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
             "a)",
             "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
         ),
+        (
+            "s_t v; initial $display(unsigned'(v).a);",
+            "a)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (unsigned'(v).a)",
+        ),
     ] {
         one_error_at(
             &format!("{head}module top; {body} endmodule\n"),
@@ -20843,21 +20848,122 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
 }
 
 #[test]
+fn a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector() {
+    // A signing cast gives the value of its operand the signedness written
+    // and keeps its size; IEEE 1800 §6.24.1 says no more of the result than
+    // that, so it is read as a cast to a vector of the bits of the operand,
+    // which has no member. A member after it is reported at the member as one
+    // after a cast to a size is, whether the type of the operand declares
+    // the member or the scope declares a name like it: by either signing,
+    // in parentheses, within a constant cast and around one, after an
+    // element of an array, as a call and with white space about the
+    // apostrophe. A member of a chain after the first is not read.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "s_t v; int a; initial $display(signed'(v).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+        (
+            "s_t v; int b; initial $display(unsigned'(v).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "s_t v; initial $display((signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ((signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(const'(signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (const'(signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(signed'(const'(v)).a);",
+            "a)",
+            "`signed'(const'(v))` casts to a vector of `$bits(const'(v))` bits, which has no member `a` (signed'(const'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display((const'(unsigned'(v))).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` ((const'(unsigned'(v))).b)",
+        ),
+        (
+            "s_t arr[2]; initial $display(signed'(arr[1]).b);",
+            "b)",
+            "`signed'(arr[1])` casts to a vector of `$bits(arr[1])` bits, which has no member `b` (signed'(arr[1]).b)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a());",
+            "a()",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a())",
+        ),
+        (
+            "s_t v; initial $display( unsigned ' ( v ) . b );",
+            "b )",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "typedef enum { X, Y } e_t; e_t e; initial $display(signed'(e).nope);",
+            "nope)",
+            "`signed'(e)` casts to a vector of `$bits(e)` bits, which has no member `nope` (signed'(e).nope)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a.b);",
+            "a.",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The operand is read where it is written, whether a member follows the
+    // cast or none does.
+    for body in [
+        "s_t w; int a; initial $display(signed'(w).a);",
+        "s_t w; int r; initial begin r = signed'(w); r = unsigned'(w); end",
+    ] {
+        let program = format!("{head}module top; {body} endmodule\n");
+        let design = resolve(&program);
+        let w = symbol_of(&design, "top", "w");
+        let reads: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "w")
+            .map(|reference| reference.target)
+            .collect();
+        assert!(!reads.is_empty(), "{body}");
+        assert!(
+            reads
+                .iter()
+                .all(|target| *target == Some(Target::Symbol(w))),
+            "{body}: {reads:?}"
+        );
+    }
+}
+
+#[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
-    // call, of a cast that gives the operand its own type by a signing, and
-    // of a constant cast of an operand that is neither a name nor a call,
-    // is unknown.
+    // call, and of a constant cast of an operand that is neither a name nor
+    // a call, is unknown. A cast that gives the operand its own type by a
+    // signing is `a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`.
     let program = concat!(
         "typedef struct packed {int a; int b;} s_t;\n",
         "module top;\n",
         "  s_t v;\n",
-        "  initial $display((v + v).a, (signed'(v)).a, (const'(v + v)).a);\n",
+        "  initial $display((v + v).a, (const'(v + v)).a);\n",
         "endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
-    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v + v)).a"] {
+    for chain in ["(v + v).a", "(const'(v + v)).a"] {
         assert_eq!(after_call(program, &design, chain), None, "{chain}");
     }
 }
