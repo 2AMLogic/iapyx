@@ -147,6 +147,32 @@ pub fn real(text: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
+/// Decode an integral number once its context has selected the integer
+/// grammar (IEEE 1800-2017 Annex A.8.7).
+pub(super) fn integral_number(number: &ast::Number) -> Result<Literal, String> {
+    let Some(base) = number.base() else {
+        return decimal(number.syntax().first_token_text().unwrap_or_default())
+            .map_err(|error| error.message());
+    };
+    let signed = base.contains(['s', 'S']);
+    let radix = match base.chars().next_back().map(|c| c.to_ascii_lowercase()) {
+        Some('b') => 2,
+        Some('o') => 8,
+        Some('d') => 10,
+        Some('h') => 16,
+        _ => return Err(format!("`{base}` is not a number base")),
+    };
+    let size = number
+        .size()
+        .map(|text| {
+            text.replace('_', "")
+                .parse::<u32>()
+                .map_err(|_| format!("`{text}` is not a number size"))
+        })
+        .transpose()?;
+    based(size, radix, signed, number.digits().unwrap_or_default()).map_err(|error| error.message())
+}
+
 #[cfg(test)]
 mod tests {
     use iapyx_value::{Sign, Vec4};
@@ -282,5 +308,34 @@ mod tests {
         assert!(LiteralError::TooWide(9).message().contains('9'));
         assert!(!LiteralError::BadDigit.message().is_empty());
         assert_eq!(MAX_WIDTH, 1_048_576);
+    }
+
+    #[test]
+    fn an_integral_number_is_read_as_a_constant_is() {
+        use iapyx_syntax::ast::AstNode;
+        use iapyx_syntax::Language;
+
+        use super::integral_number;
+
+        let read = |text: &str| {
+            let parse = Language::SystemVerilog
+                .parse(&format!("module m; localparam P = {text}; endmodule"));
+            let number = parse
+                .syntax()
+                .descendants()
+                .find_map(iapyx_syntax::ast::Number::cast)
+                .expect("a number");
+            let read = integral_number(&number).unwrap();
+            (read.value.to_u128(), read.sign)
+        };
+        assert_eq!(read("3"), (Some(3), Sign::Signed));
+        assert_eq!(read("1_0"), (Some(10), Sign::Signed));
+        assert_eq!(read("2'd2"), (Some(2), Sign::Unsigned));
+        assert_eq!(read("'d3"), (Some(3), Sign::Unsigned));
+        assert_eq!(read("8'sd3"), (Some(3), Sign::Signed));
+        assert_eq!(read("2'Sb11"), (Some(3), Sign::Signed));
+        assert_eq!(read("4'h3"), (Some(3), Sign::Unsigned));
+        assert_eq!(read("2'd5"), (Some(1), Sign::Unsigned));
+        assert_eq!(read("2'b1?"), (None, Sign::Unsigned));
     }
 }

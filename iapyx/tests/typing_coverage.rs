@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 28] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -69,11 +69,6 @@ const PROBES: [Probe; 28] = [
         section: "§5.6.3, §20.6.2, §20.9",
         construct: "unpacked operand of a bit-vector query",
         source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
-    },
-    Probe {
-        section: "§6.19",
-        construct: "range",
-        source: "typedef enum { a[3], b } r_t;",
     },
     Probe {
         section: "§7.3",
