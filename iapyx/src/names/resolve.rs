@@ -252,6 +252,17 @@ struct ResultReceiver {
     cast: Option<CastValue>,
 }
 
+/// What a `new` without its class name constructs (IEEE 1800 §8.7): the
+/// declaration whose named type gives the class, what the type parameters
+/// of that class are bound to, and, for the formal of a method, the handles
+/// and the lexical arguments the method is reached through, which give them
+/// in each specialization of the class the `new` is written in (§8.25).
+struct NewTarget {
+    declared: SymbolId,
+    bindings: ClassBindings,
+    qualifier: Option<HandlePath>,
+}
+
 /// What a chain of members starts from: the text of its receiver, the
 /// values the first member is read in, the callee of a deferred member
 /// and the selects the receiver already applies.
@@ -6646,6 +6657,10 @@ impl Builder {
                 self.walk(scope, file, &child);
                 self.check_new(scope, file, &child);
             }
+            RETURN_STMT => {
+                self.walk(scope, file, &child);
+                self.check_return_new(scope, file, &child);
+            }
             _ => queue(pending, scope, child),
         }
     }
@@ -6717,6 +6732,9 @@ impl Builder {
                         let last = path.child_nodes(PATH_NAME).last()?;
                         self.dependent_members.get_mut(&Use::at(file, &last))
                     });
+                    // A callee held for the specializations of its receiver
+                    // is read with them, once they are known.
+                    let held_callee = held.is_some();
                     if let Some(member) = held {
                         member.arguments = Some(inner.clone());
                     } else {
@@ -6726,6 +6744,10 @@ impl Builder {
                             &inner,
                             &Callees::from_receivers(&receivers),
                         );
+                    }
+                    if !held_callee {
+                        let written = compact(call);
+                        self.check_new_arguments(scope, file, &written, &inner, &receivers);
                     }
                 }
                 self.walk(scope, file, &inner);
@@ -7220,6 +7242,7 @@ impl Builder {
                 return (target, receivers);
             }
             if let Some(arguments) = step.arguments {
+                self.check_new_arguments(scope, file, &text, &arguments, &receivers);
                 self.named_arguments(
                     scope,
                     file,
@@ -7740,8 +7763,8 @@ impl Builder {
     /// member and an element of an array. A `new[...]` that allocates an
     /// array and a shallow copy `new handle` (§8.12) call no constructor.
     /// The check reads a `new` directly in the initializer or the assigned
-    /// expression. A context that names no class, the return type of a
-    /// function and an argument of a call, is not read.
+    /// expression; a `return new;` and an argument of a call are read by
+    /// [`Self::check_return_new`] and [`Self::check_new_arguments`].
     fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -7752,6 +7775,180 @@ impl Builder {
         let Some(allocated) = expression.child_node(NEW_EXPR) else {
             return;
         };
+        let targets = self
+            .new_targets(scope, file, context)
+            .into_iter()
+            .map(|(declared, bindings)| NewTarget {
+                declared,
+                bindings,
+                qualifier: None,
+            })
+            .collect();
+        let written = Self::context_text(context);
+        self.check_new_in(scope, file, &written, &allocated, targets);
+    }
+
+    /// A `return new;` in a function constructs the class the return type of
+    /// the function names (IEEE 1800 §8.7, §13.4.1): the value returned is
+    /// of that type. A task returns no value, and a `new` that names its
+    /// class, `C::new()`, is read as any scoped member is.
+    fn check_return_new(&mut self, scope: ScopeId, file: FileId, statement: &SyntaxNode) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let Some(expression) = statement.child_node(EXPR) else {
+            return;
+        };
+        let Some(allocated) = expression.child_node(NEW_EXPR) else {
+            return;
+        };
+        let Some(function) = self.enclosing_function(scope) else {
+            return;
+        };
+        let written = Self::context_text(statement);
+        let targets = vec![NewTarget {
+            declared: function,
+            bindings: Vec::new(),
+            qualifier: None,
+        }];
+        self.check_new_in(scope, file, &written, &allocated, targets);
+    }
+
+    /// The function whose body holds `scope`, which may be a block of it;
+    /// `None` in a task, which returns no value (§13.3), and outside a
+    /// subprogram. The function is the owner of the scope of its body, and
+    /// the type its header declares before its name is its named type.
+    fn enclosing_function(&self, scope: ScopeId) -> Option<SymbolId> {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| matches!(self.scopes[id].kind, ScopeKind::Function | ScopeKind::Task))
+            .filter(|&id| self.scopes[id].kind == ScopeKind::Function)
+            .and_then(|id| self.scopes[id].owner)
+    }
+
+    /// The formals of the function or task `callee` in the order its header
+    /// lists them (IEEE 1800 §13.5.2, A.2.7): what an argument passed by
+    /// position is matched to. A formal declared in the header keeps its
+    /// port declaration; one of a header without ports keeps its direction.
+    fn formals(&self, callee: SymbolId) -> Option<Vec<SymbolId>> {
+        let mut formals: Vec<SymbolId> = self.scopes[self.symbols[callee].members?]
+            .symbols
+            .values()
+            .copied()
+            .filter(|&symbol| {
+                self.symbols[symbol].node.kind() == TF_PORT
+                    || matches!(self.symbols[symbol].kind, SymbolKind::Port { .. })
+            })
+            .collect();
+        formals.sort_by_key(|&symbol| self.symbols[symbol].node.text_range().start);
+        Some(formals)
+    }
+
+    /// A `new` that is an argument of a call constructs the class the formal
+    /// it is passed to declares (IEEE 1800 §8.7, §13.5.2): an argument passed
+    /// by position is matched to the formal at that position in the header of
+    /// the callee, and one passed by name to the formal of that name. Each
+    /// function or task the name of the call found is read with the type
+    /// arguments of its receiver, and in a generic class in each
+    /// specialization of it the design uses (§8.25). A `new` written inside a
+    /// larger expression of an argument, `f(g(new))`, names its class in
+    /// that expression, and is not read here. `written` is the call as
+    /// written, for a diagnostic.
+    fn check_new_arguments(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        written: &str,
+        arguments: &SyntaxNode,
+        callees: &[ResultReceiver],
+    ) {
+        if self.wildcard_uses.is_some() {
+            return;
+        }
+        let callees: Vec<(ScopeId, Vec<SymbolId>, ClassBindings, Option<HandlePath>)> = callees
+            .iter()
+            .filter_map(|receiver| match receiver.value {
+                Some(Cursor::Member(id)) if self.is_subprogram(id) => {
+                    let declared = self.symbols[id].members?;
+                    Some((
+                        declared,
+                        self.formals(id)?,
+                        receiver.bindings.clone(),
+                        receiver.qualifier.clone(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if callees.is_empty() {
+            return;
+        }
+        let mut position = 0;
+        for argument in arguments.child_nodes(ARG) {
+            let named = argument
+                .children_with_tokens()
+                .any(|element| element.kind() == DOT);
+            let expression = if named {
+                argument
+                    .child_node(PAREN_EXPR)
+                    .and_then(|paren| paren.child_node(EXPR))
+            } else {
+                argument.child_node(EXPR)
+            };
+            let Some(allocated) = expression.and_then(|expression| expression.child_node(NEW_EXPR))
+            else {
+                if !named {
+                    position += 1;
+                }
+                continue;
+            };
+            let name = named
+                .then(|| argument.child_node(NAME))
+                .flatten()
+                .and_then(|name| path::identifier(&name));
+            let mut targets = Vec::new();
+            for (declared, formals, bindings, qualifier) in &callees {
+                let formal = match &name {
+                    Some(name) => self.scopes[*declared]
+                        .symbols
+                        .get(name)
+                        .copied()
+                        .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT),
+                    None => formals.get(position).copied(),
+                };
+                if let Some(formal) = formal {
+                    targets.push(NewTarget {
+                        declared: formal,
+                        bindings: bindings.clone(),
+                        qualifier: qualifier.clone(),
+                    });
+                }
+            }
+            if !targets.is_empty() {
+                self.check_new_in(scope, file, written, &allocated, targets);
+            }
+            if !named {
+                position += 1;
+            }
+        }
+    }
+
+    /// The constructor a `new` without its class name calls for each of
+    /// `targets` (§8.7, §8.25). The `new` is reported at its token when it
+    /// is written outside the classes that may call the constructor (§8.18).
+    /// A target that names no class, a built-in or an aggregate, calls none.
+    /// A class that comes from a type parameter of a class enclosing the
+    /// `new`, or from what the handles a method is reached through give the
+    /// type parameters of its class, is known once the specializations of
+    /// the enclosing class the design uses are, and is read in each then.
+    /// `written` is the context of the `new`, on one line, for a diagnostic.
+    fn check_new_in(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        written: &str,
+        allocated: &SyntaxNode,
+        targets: Vec<NewTarget>,
+    ) {
         let Some(new) = allocated
             .first_token()
             .filter(|token| token.kind() == KW_new)
@@ -7761,19 +7958,28 @@ impl Builder {
         if allocated.child_node(SELECT).is_some() || allocated.child_node(EXPR).is_some() {
             return;
         }
-        let read_in = self.enclosing_classes(scope, file, &allocated);
+        let read_in = self.enclosing_classes(scope, file, allocated);
         let mut deferred = Vec::new();
         let mut hidden = BTreeSet::new();
-        for (declared, bindings) in self.new_targets(scope, file, context) {
+        for target in targets {
+            let NewTarget {
+                declared,
+                bindings,
+                qualifier,
+            } = target;
             let Some(reference) = self.named_types.get(&declared) else {
                 continue;
             };
-            // A type parameter of the enclosing class is known only once
-            // the specializations used by the design are known (§8.25).
-            let reader = if self
-                .type_parameters_read(reference, &bindings, scope, 0)
-                .is_empty()
-            {
+            // What a formal of a callee constructs in a generic class is
+            // known in each specialization of that class the design uses
+            // (§8.25), as is a class a type parameter of the class gives.
+            let held = qualifier.is_some()
+                || !self
+                    .type_parameters_read(reference, &bindings, scope, 0)
+                    .is_empty();
+            let reader = if held {
+                scope
+            } else {
                 let Some((class, qualifier, _)) = self.hidden_constructor_of(declared, &bindings)
                 else {
                     continue;
@@ -7790,12 +7996,11 @@ impl Builder {
                 }
                 // The reader may hold the constructor for one specialization only.
                 self.elements[reader].scope
-            } else {
-                scope
             };
             deferred.push(ConstructorTarget {
                 declared,
                 bindings,
+                qualifier,
                 reader,
             });
         }
@@ -7803,19 +8008,19 @@ impl Builder {
             self.error(
                 file,
                 new.text_range(),
-                self.hidden_constructor(scope, &Self::context_text(context), class, qualifier),
+                self.hidden_constructor(scope, written, class, qualifier),
             );
         }
         if !deferred.is_empty() {
             self.dependent_news.insert(
-                Use::at(file, &allocated),
+                Use::at(file, allocated),
                 DependentNew {
                     range: new.text_range(),
                     scope,
                     file,
-                    allocated,
+                    allocated: allocated.clone(),
                     targets: deferred,
-                    text: Self::context_text(context),
+                    text: written.to_owned(),
                 },
             );
         }

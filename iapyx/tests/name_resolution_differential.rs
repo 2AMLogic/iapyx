@@ -5555,6 +5555,112 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// IEEE 1800-2017 §8.7: a `new` without its class name constructs the
+/// class its context names, which is the return type of the function for
+/// `return new;` (§13.4.1) and the type of the formal an argument is passed
+/// to, `take(new)` (§13.5.2). A constructor declared `local` or `protected`
+/// is then called under §8.18 as any `new` is. Neither reference reads
+/// either form: Verilator 5.054 reports `syntax error, unexpected new` at
+/// the `new` of a return statement and of an argument, and Icarus Verilog
+/// 13.0 a syntax error there too. The resolver follows the standard; the
+/// rule tests of `name_resolution.rs` cover the forms.
+#[test]
+fn a_new_as_a_return_value_or_an_argument_is_refused_at_syntax_by_the_references() {
+    let work = Scratch::new("iapyx-names", "new-context");
+    let local = "class C; local function new(); endfunction endclass\n";
+    let protected = "class C; protected function new(int a); endfunction endclass\n";
+    let hidden = |qualifier: &str, written: &str, text: &str| {
+        let allowed = if qualifier == "local" {
+            "in that class alone"
+        } else {
+            "in that class and in a class derived from it"
+        };
+        format!(
+            "`new` is `{qualifier}` in the class `C`, so it is called {allowed}, and this `new` is written in {written} ({text})"
+        )
+    };
+    let refused = |line: usize, column: usize, message: String| {
+        vec![format!("top.sv:{line}:{column}: error: {message}")]
+    };
+    let accepted: Vec<String> = Vec::new();
+    let programs: Vec<(&str, String, Vec<String>)> = vec![
+        (
+            "return_new",
+            format!("{local}module top; function C gen(); return new; endfunction endmodule\n"),
+            refused(2, 38, hidden("local", "module `top`", "return new")),
+        ),
+        (
+            "return_new_with_arguments",
+            format!(
+                "{protected}module top; function C gen(); return new(1); endfunction endmodule\n"
+            ),
+            refused(2, 38, hidden("protected", "module `top`", "return new(1)")),
+        ),
+        (
+            "return_new_in_a_method",
+            format!(
+                "{local}class D; function C gen(); return new; endfunction endclass\nmodule top; endmodule\n"
+            ),
+            refused(2, 35, hidden("local", "the class `D`", "return new")),
+        ),
+        (
+            "argument_by_position",
+            format!(
+                "{local}module top; function void take(C c); endfunction initial take(new); endmodule\n"
+            ),
+            refused(2, 63, hidden("local", "module `top`", "take(new)")),
+        ),
+        (
+            "argument_by_name",
+            format!(
+                "{local}module top; function void take(C c); endfunction initial take(.c(new)); endmodule\n"
+            ),
+            refused(2, 66, hidden("local", "module `top`", "take(.c(new))")),
+        ),
+        (
+            "argument_of_a_method",
+            format!(
+                "{local}class E; function void m(C c); endfunction endclass\nmodule top; E e; initial e.m(new); endmodule\n"
+            ),
+            refused(3, 30, hidden("local", "module `top`", "e.m(new)")),
+        ),
+        (
+            "argument_past_the_formals",
+            format!(
+                "{local}module top; function void take(int a); endfunction initial take(new); endmodule\n"
+            ),
+            accepted.clone(),
+        ),
+        (
+            "return_new_of_a_public_constructor",
+            "class C; endclass\nmodule top; function C gen(); return new; endfunction endmodule\n".to_owned(),
+            accepted.clone(),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (name, program, ours_expected)) in programs.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, ours_expected) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        for (simulator, _path, version) in references() {
+            let reference = match simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            if !verdict_as_expected(&reference, &["syntax error"]) {
+                failures.push(format!(
+                    "case {index} ({name}): {simulator} {version} {reference:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A member is read through `.` after an instance or a value (IEEE 1800
 /// §6.18, §6.19, §7.2, §8.7, §23.6), never after a name that denotes a
 /// type or a class. Verilator 5.054 is the one reference: Icarus Verilog
