@@ -225,17 +225,26 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
         .map(enclosed)
 }
 
-/// `node` with the constant casts around it removed, `const'(const'(x))` as
-/// `x` (IEEE 1800 §6.24.2): each gives its operand its own type, so a
-/// consecutive one changes only the spelling.
-fn through_constant_casts(mut node: SyntaxNode) -> SyntaxNode {
-    while node.kind() == CAST_EXPR {
-        match constant_cast_operand(&node) {
-            Some(operand) => node = operand,
-            None => break,
+/// The chain of members, or the select, that `node` encloses when nothing
+/// but parentheses and constant casts is written around it (IEEE 1800
+/// §6.24.2): `(const'(v.a)).x` starts from `v.a`, as `const'(v.a).x`,
+/// `const'(const'(v.a)).x` and `(v.a).x` do, since each gives its operand
+/// its own type. `None` when a chain is not what is enclosed, or when a
+/// cast naming a type is.
+fn enclosed_chain(mut node: SyntaxNode) -> Option<SyntaxNode> {
+    loop {
+        let inner = match node.kind() {
+            PAREN_EXPR | EXPR => enclosed(node.clone()),
+            CAST_EXPR => constant_cast_operand(&node)?,
+            _ => break,
+        };
+        // Parentheses that enclose nothing enclose no chain.
+        if inner == node {
+            break;
         }
+        node = inner;
     }
-    node
+    matches!(node.kind(), MEMBER_EXPR | SELECT_EXPR).then_some(node)
 }
 
 /// The return type the header of a function writes before its name (IEEE
@@ -6809,23 +6818,15 @@ impl Builder {
                 .filter_map(SyntaxElement::into_node)
                 .collect();
             // Parentheses around an already resolved chain change only its spelling,
-            // as does the constant cast of it (§6.24.2). Keep its steps together so
-            // deferred lookups also see the outer suffix.
+            // as do the constant casts of it (§6.24.2) and either around the other.
+            // Keep its steps together so deferred lookups also see the outer suffix.
             let mut parenthesized = None;
-            let inner = inner.map(|node| {
-                let value = match node.kind() {
-                    PAREN_EXPR => enclosed(node.clone()),
-                    CAST_EXPR => match constant_cast_operand(&node) {
-                        Some(operand) => through_constant_casts(operand),
-                        None => return node,
-                    },
-                    _ => return node,
-                };
-                if matches!(value.kind(), MEMBER_EXPR | SELECT_EXPR) {
+            let inner = inner.map(|node| match enclosed_chain(node.clone()) {
+                Some(value) => {
                     parenthesized = Some(compact(&node));
-                    return value;
+                    value
                 }
-                node
+                None => node,
             });
             chain.push((rest, written, parenthesized));
             match inner {

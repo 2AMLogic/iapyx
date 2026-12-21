@@ -21079,6 +21079,202 @@ fn a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name
 }
 
 #[test]
+fn a_member_after_a_constant_cast_of_a_chain_in_parentheses_is_read() {
+    // Parentheses and constant casts around a chain change only its
+    // spelling (IEEE 1800 §6.24.2, A.8.1), in either order and any number:
+    // `(const'(make().p)).x` starts from `make().p`, as `const'(make().p).x`
+    // and `(make().p).x` do. Before, the member after the parentheses was
+    // not read. It is read in the type the chain gives: after a member of
+    // the result of a call, a select of a result, an element of an array, a
+    // member of a class handle, the result of a method and a value read
+    // through an instance in the type its instantiation gives.
+    let head = concat!(
+        "typedef struct packed {int x; int y;} S; typedef S rows_t[2]; typedef S grid_t[2][2];\n",
+        "class C; S p; function S f(); return S'(0); endfunction endclass\n",
+        "class Box #(type T = int); T value; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+        "function grid_t grid(); endfunction\n",
+        "module leaf #(type T = int); Box #(T) b; endmodule\n",
+        "module top;\n",
+        "  S arr[2]; C c; leaf #(S) l(); int x, y;\n",
+    );
+    for chain in [
+        "make().p",
+        "rows()[0]",
+        "grid()[1][0]",
+        "arr[0]",
+        "c.p",
+        "c.f()",
+        "l.b.value",
+    ] {
+        for written in [
+            format!("({chain})"),
+            format!("const'({chain})"),
+            format!("(const'({chain}))"),
+            format!("const'(({chain}))"),
+            format!("(const'(({chain})))"),
+            format!("((const'({chain})))"),
+            format!("(const'(const'({chain})))"),
+        ] {
+            let program = format!("{head}  initial $display({written}.x);\nendmodule\n");
+            let design = resolve(&program);
+            clean(&design);
+            assert_eq!(
+                after_call(&program, &design, &format!("{written}.x")),
+                Some(Target::Member(members_of(&design, "S")["x"])),
+                "{written}.x"
+            );
+        }
+    }
+    // The names of the chain are read once each: the parentheses and the
+    // cast add no reference of their own.
+    let statement = "  initial $display((const'(make().p)).x, (const'((rows()[0]))).x);\n";
+    let program = format!("{head}{statement}endmodule\n");
+    let design = resolve(&program);
+    clean(&design);
+    let statement_at = program.find(statement).unwrap();
+    for (name, count) in [("make", 1), ("rows", 1)] {
+        assert_eq!(
+            design
+                .references()
+                .iter()
+                .filter(|reference| {
+                    reference.node.text_range().as_usize().0 >= statement_at
+                        && reference.node.text().starts_with(name)
+                })
+                .count(),
+            count,
+            "`{name}` is read once per use"
+        );
+    }
+    // A specialization is kept through the parentheses and the cast: the
+    // member is read in each specialization the design uses (§8.25).
+    let program = concat!(
+        "class D; int x; endclass\n",
+        "class E; int x; endclass\n",
+        "class Box #(type T=int); T value; endclass\n",
+        "module top; Box#(D) b; Box#(E) e; int x;\n",
+        "  initial $display((const'(b.value)).x, const'((e.value)).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        after_call(program, &design, "(const'(b.value)).x"),
+        Some(Target::Member(symbol_of(&design, "D", "x")))
+    );
+    assert_eq!(
+        after_call(program, &design, "const'((e.value)).x"),
+        Some(Target::Member(symbol_of(&design, "E", "x")))
+    );
+    // The built-in methods of an enum resolve on the cast in parentheses of
+    // a member of a value of the enum type.
+    let program = concat!(
+        "typedef enum { RED, GREEN } color_t;\n",
+        "class C; color_t e; endclass\n",
+        "module top; C c; initial $display((const'(c.e)).next(), (const'(c.e)).num()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["(const'(c.e)).next", "(const'(c.e)).num"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+}
+
+#[test]
+fn a_member_a_chain_in_parentheses_within_a_constant_cast_lacks_is_reported_at_the_name() {
+    // A member the chain does not have is reported at the member, naming
+    // the expression as it is written, parentheses and casts included; a
+    // member inside the parentheses is reported as the chain names it.
+    let head = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; int x; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "initial $display((const'(make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'(make().p)).missing)",
+        ),
+        (
+            "initial $display((const'(make().p)).x.missing);",
+            "missing)",
+            "`x` is a variable and has no member `missing` ((const'(make().p)).x.missing)",
+        ),
+        (
+            "initial $display(const'((make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (const'((make().p)).missing)",
+        ),
+        (
+            "initial $display(((const'(make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (((const'(make().p))).missing)",
+        ),
+        (
+            "initial $display((const'((make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'((make().p))).missing)",
+        ),
+        (
+            "initial $display((const'(const'(make().p))).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` ((const'(const'(make().p))).missing)",
+        ),
+        (
+            "initial $display((const'(rows()[0])).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` ((const'(rows()[0])).missing)",
+        ),
+        (
+            "initial $display((const'(make().missing)).x);",
+            "missing)",
+            "`make()` returns `C`, which has no member `missing` (make().missing)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The access rules of the class apply to a member of the chain as they
+    // do without the parentheses and the cast (§8.18).
+    one_error_at(
+        concat!(
+            "typedef struct packed {int x;} S;\n",
+            "class C; local S l; endclass\n",
+            "module top; C c; initial $display((const'(c.l)).x); endmodule\n",
+        ),
+        3,
+        "l)).x",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (c.l)".to_owned()],
+    );
+    // A range select of the bits of the chain leaves a vector, which has no
+    // member (§11.5.1); the diagnostic names the cast as it is written.
+    for (expression, receiver) in [
+        ("(const'(v[7:4])).a", "(const'(v[7:4]))"),
+        ("(const'((v[7:4]))).a", "(const'((v[7:4])))"),
+    ] {
+        let program = format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule top; s_t v; initial $display({expression}); endmodule\n"
+        );
+        member_reported(
+            &program,
+            2,
+            expression,
+            "a",
+            range_select(receiver, "`s_t`", "a", expression),
+        );
+    }
+}
+
+#[test]
 fn a_member_after_parentheses_names_what_the_name_in_them_denotes() {
     // A hierarchical name in parentheses is read through the instance as
     // the name alone is, and `this` and `super` in parentheses name the
