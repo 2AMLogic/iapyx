@@ -646,6 +646,90 @@ fn a_design_element_keyword_in_a_comment_or_a_string_opens_and_closes_nothing() 
 }
 
 #[test]
+fn an_escaped_identifier_is_no_design_element_keyword() {
+    let memory = Memory::default();
+    // Each ends with a `resetall after its last design element, and the text
+    // passes through as written.
+    for accepted in [
+        "module m; wire \\module ; endmodule\n`resetall\n",
+        "module m; wire \\x.module ; endmodule\n`resetall\n",
+        "module m; wire \\endmodule ; endmodule\n`resetall\n",
+        // A comment opener or a quote inside the identifier hides nothing after it.
+        "module m; wire \\a//b ; endmodule\n`resetall\n",
+        "module m; wire \\a/*b*/ ; endmodule\n`resetall\n",
+        "module m; wire \\a\"module ; endmodule\n`resetall\n",
+    ] {
+        let out = memory.one(accepted);
+        assert!(!out.has_errors(), "{accepted}: {:?}", out.diagnostics);
+        assert_eq!(out.text, accepted, "{accepted}");
+    }
+    // What a macro use inside the identifier expands to is part of it, and
+    // nothing separates it from the identifier.
+    for (expanded, text) in [
+        (
+            "`define FOO module\nmodule m; wire \\a`FOO ; endmodule\n`resetall\n",
+            "module m; wire \\amodule ; endmodule\n`resetall",
+        ),
+        (
+            "`define EMPTY\nmodule m; wire \\x`EMPTY-module ; endmodule\n`resetall\n",
+            "module m; wire \\x-module ; endmodule\n`resetall",
+        ),
+        // A formal argument is substituted inside one as before.
+        (
+            "`define M(a) \\a[0] = 1;\nmodule m; wire z; initial `M(z); endmodule\n`resetall\n",
+            "module m; wire z; initial \\z[0] = 1;; endmodule\n`resetall",
+        ),
+        (
+            "`define FOO bar\nmodule top; wire \\x`FOO y; endmodule\n",
+            "module top; wire \\xbar y; endmodule",
+        ),
+    ] {
+        let out = memory.one(expanded);
+        assert!(!out.has_errors(), "{expanded}: {:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), text, "{expanded}");
+    }
+    // Inside a design element the directive is still an error, whatever an
+    // escaped identifier before it names: neither opens a second element nor
+    // closes the one it stands in.
+    for (inside, at) in [
+        (
+            "module m; wire \\endmodule ;\n`resetall\nendmodule\n",
+            "top.v:2:1",
+        ),
+        (
+            "module m;\nwire \\module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\x.module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\a//b ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "module m;\nwire \\a\"module ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "`define FOO endmodule\nmodule m; wire \\`FOO ;\n`resetall\nendmodule\n",
+            "top.v:3:1",
+        ),
+        (
+            "`define K endmodule\n`define M(a) \\a[0] = 1;\nmodule m;\ninitial `M(`K);\n`resetall\nendmodule\n",
+            "top.v:5:1",
+        ),
+    ] {
+        assert_eq!(
+            memory.errors(inside),
+            [format!("{at}: error: `resetall` is not allowed inside a design element")],
+            "{inside}"
+        );
+    }
+}
+
+#[test]
 fn a_block_comment_that_runs_past_the_line_ends_a_directive_at_its_first_line_break() {
     let memory = Memory::default();
     let out = memory.one("`timescale 1ns/1ps /* a\nb */ module m; endmodule\n");
