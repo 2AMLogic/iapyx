@@ -8246,11 +8246,13 @@ impl Builder {
     /// §8.18). `new` and `new(...)` without a class name construct an object
     /// of the class its context names (§8.7): the variable whose declaration
     /// it initializes, or the value it is assigned to, through a handle's
-    /// member and an element of an array. A `new[...]` that allocates an
-    /// array and a shallow copy `new handle` (§8.12) call no constructor.
-    /// The check reads a `new` directly in the initializer or the assigned
-    /// expression. A context that names no class, the return type of a
-    /// function and an argument of a call, is not read.
+    /// member and an element of an array. An object of a class that is
+    /// abstract is not constructed, wherever the `new` is written (§8.21,
+    /// §8.26.5); its constructor's access is then not read. A `new[...]`
+    /// that allocates an array and a shallow copy `new handle` (§8.12) call
+    /// no constructor. The check reads a `new` directly in the initializer
+    /// or the assigned expression. A context that names no class, the
+    /// return type of a function and an argument of a call, is not read.
     fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -8295,6 +8297,21 @@ impl Builder {
                 .type_parameters_read(reference, &bindings, scope, 0)
                 .is_empty()
             {
+                // The class is known here, and an abstract one is not
+                // constructed.
+                if let Some(class) = self.abstract_class_denoted(reference, &bindings) {
+                    self.error(
+                        file,
+                        new.text_range(),
+                        self.constructed_abstract(
+                            class,
+                            "new",
+                            &Self::context_text(context),
+                            false,
+                        ),
+                    );
+                    continue;
+                }
                 let Some((class, qualifier, _)) = self.hidden_constructor_of(declared, &bindings)
                 else {
                     continue;
@@ -8414,6 +8431,55 @@ impl Builder {
         let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
         let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
         Some((class, qualifier, given))
+    }
+
+    /// The class `reference` denotes whose object shall not be constructed:
+    /// a `virtual` class, which is abstract (IEEE 1800 §8.21), or an
+    /// `interface class` (§8.26.5). `None` for any other type.
+    fn abstract_class_denoted(
+        &self,
+        reference: &TypeRef,
+        arguments: &ClassBindings,
+    ) -> Option<ElementId> {
+        let (members, _) = self.denoted(reference, arguments)?;
+        if self.scopes[members].kind != ScopeKind::Class {
+            return None;
+        }
+        self.scopes[members]
+            .element
+            .filter(|&class| self.is_abstract(class))
+    }
+
+    /// Whether an object of the class shall not be constructed: a `virtual`
+    /// class is abstract (IEEE 1800 §8.21), and so is an `interface class`
+    /// (§8.26.5).
+    fn is_abstract(&self, class: ElementId) -> bool {
+        self.elements[class].interface_class
+            || ClassDecl::cast(self.elements[class].node.clone())
+                .is_some_and(|class| class.is_virtual())
+    }
+
+    /// The diagnostic of `written`, written in `text`, that constructs an
+    /// object of the abstract `class` (IEEE 1800 §8.21, §8.26.5). A typed
+    /// constructor call cites §8.8.
+    fn constructed_abstract(
+        &self,
+        class: ElementId,
+        written: &str,
+        text: &str,
+        typed: bool,
+    ) -> String {
+        let name = &self.elements[class].name;
+        let call = if typed { ", §8.8" } else { "" };
+        if self.elements[class].interface_class {
+            format!(
+                "`{written}` constructs an object of the interface class `{name}`; an object of an interface class shall not be constructed (§8.26.5{call}) ({text})"
+            )
+        } else {
+            format!(
+                "`{written}` constructs an object of the virtual class `{name}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21{call}) ({text})"
+            )
+        }
     }
 
     /// The diagnostic of a `new` written outside the classes that may call
@@ -13962,6 +14028,28 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
+                if self.scopes[scope].kind == ScopeKind::Class
+                    && segment
+                        .node
+                        .first_token()
+                        .is_some_and(|t| t.kind() == KW_new)
+                {
+                    // A typed constructor call `C::new` constructs an object
+                    // of `C` (§8.8), which shall not be abstract (§8.21,
+                    // §8.26.5).
+                    if let Some(class) = self.scopes[scope]
+                        .element
+                        .filter(|&class| self.is_abstract(class))
+                    {
+                        let written = path.to_string();
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            self.constructed_abstract(class, &written, &written, true),
+                        );
+                        return Some(Cursor::Builtin);
+                    }
+                }
                 if self.implicit_new(scope, segment) {
                     return Some(Cursor::Builtin);
                 }
