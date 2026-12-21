@@ -123,7 +123,10 @@ index type and its element, and none until then (§7.8).
 
 An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
-[`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
+[`Evaluator::evaluate`] and [`Evaluator::check_assignment`], and as an
+actual argument of a call, in `Evaluator::argument_typed`, where the formal
+argument it is passed to gives it its type, as does the default value of an
+omitted argument and the argument of a method. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
 per element or member, with a replication `N { value, ... }` giving the
 values of its list `N` times over where it is written. A packed struct
@@ -397,9 +400,10 @@ refer to one of them. A loop variable that hides the name of the receiver
 is an error at that variable. The header's named dimensions and unsupported
 nested forms are checked from the declared array type, including in untaken
 statements and calls.
-Repeated calls in one evaluation reuse the checked headers and local parameters
-of the same function declaration. Constant functions run while checking those
-headers share a second statement budget of the same size as the execution budget.
+Repeated calls in one evaluation reuse the checks for foreach headers and call
+arguments, along with local parameters of the same function declaration.
+Constant functions run during these declaration checks share a second statement
+budget of the same size as the execution budget.
 `new [ size ]` gives a dynamic array of the function as many elements as
 its size names, each the default value of its type, the elements of the
 array the value in parentheses names, which shall be one array the
@@ -416,6 +420,11 @@ gives the string it names, a variable of the function, an argument it
 received, or an element or a member of one, the text the method writes.
 Such a method gives no value: read where a value is needed, it is an
 error, and its type is `void`, as the cast `void'(expression)` is.
+In SystemVerilog a constant function can call a function as a statement, written
+`f(x);`, `void'(f(x));` or `f;` (IEEE 1800-2017 §13.4, A.6.10):
+`Frame::call_statement` runs it as a call read for a value runs and does
+without the value it gives. A function declared `void` is called this way
+alone; a task and a system task are not called from a constant function.
 A constant function can also assign to a character with `s[i] = c`
 (§6.16.2). Compound assignments and increments read the selected byte
 before writing it back.
@@ -441,9 +450,10 @@ left-hand side or a slice on which a writing method is called, a
 first dimension the loop variables name or in a later one, or over a
 dynamic array, a queue or an associative array in a dimension that follows
 an empty loop variable,
-a `case ... matches` statement in a constant function,
-classes, interfaces, tagged unions, randomize, and any name or type
-in another scope.
+a `case ... matches` statement in a constant function, a statement of a
+constant function that is a cast to `void` of anything but a call or a call
+of a system function, classes, interfaces, tagged unions, randomize, and
+any name or type in another scope.
 
 ## Tests
 
