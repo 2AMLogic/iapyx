@@ -12,7 +12,8 @@ reads SystemVerilog, its synthesizable half and its verification
 half), and the elaborator in `iapyx`. The crate types expressions,
 evaluates constants, resolves instance hierarchies, parameters, `defparam`
 and generate constructs, and lowers ports, objects and processes into the
-design tables. No performance claim is made until one is measured and
+design tables. The `iapyx` command takes source files through parsing and
+elaboration. No performance claim is made until one is measured and
 committed with its method.
 
 ## Why another simulator

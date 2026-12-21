@@ -57,6 +57,11 @@ The entry format and the release steps are in
   expression calls is read by the constant evaluator alone and keeps its
   body out of the design.
 
+- `elaborate --tree` lists the generate blocks and the named blocks an
+  instance holds, each under its path with the objects and the tasks and
+  functions the block declares, where the listing printed the declarations
+  of the instance's own scope alone.
+
 - Associative array assignment patterns can give missing keys a default
   value. A scalar default fills the members of an unpacked struct or the
   elements of a fixed-size array. Writes to a new key count the stored
