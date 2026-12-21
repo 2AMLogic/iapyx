@@ -78,14 +78,13 @@ enum FrameMode {
     CheckConstant,
     CheckSkipped,
     CheckRuntime,
-    // A constant call checks every foreach header before execution, even
-    // when its body will not run.
-    CheckForeach,
+    // Check foreach headers and call arguments in their lexical scopes before execution.
+    CheckDeclarations,
 }
 
 type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
 /// Separate syntax trees can contain function declarations at the same range.
-pub(super) type CheckedForeachHeaders =
+pub(super) type CheckedBodyDeclarations =
     HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
 /// The bindings of a function body.
@@ -97,8 +96,8 @@ struct Frame {
     /// while that expression is read.
     bindings: RefCell<BTreeMap<String, Local>>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
-    /// Parameter declarations resolved while checking the foreach headers of
-    /// this function. Rebind them in the same lexical scopes during execution.
+    /// Rebind previously resolved local parameters in the same lexical scopes
+    /// during execution.
     parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
     constant_function: bool,
@@ -351,7 +350,7 @@ impl Evaluator<'_> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
     }
 
     /// Read a query operand for its type. Elaboration also needs to know
@@ -363,7 +362,7 @@ impl Evaluator<'_> {
         self.initializer_calls = initializer_calls;
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
-            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope))
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
         {
             return Self::poison();
         }
@@ -533,7 +532,20 @@ impl Evaluator<'_> {
         function: &ast::FunctionDecl,
         want: bool,
     ) -> Evaluated {
-        let node = call.syntax();
+        let args = Self::arguments(call);
+        self.call_at(call.syntax(), function, &args, want)
+    }
+
+    /// [`Self::call_function`] of a call written at `node`: the call itself,
+    /// or the name of a function called as a statement by its name alone.
+    pub(crate) fn call_at(
+        &mut self,
+        node: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        args: &[ast::Arg],
+        want: bool,
+    ) -> Evaluated {
+        let range = node.text_range();
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let return_type = self
             .in_scope(declaring_scope)
@@ -542,11 +554,9 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let Some(name) = function.name() else {
-            return self.error(node.text_range(), "the function has no name");
+            return self.error(range, "the function has no name");
         };
-        let args = Self::arguments(call);
-        let Some(variables) = self.bind_arguments(function, name, &args, node.text_range(), want)
-        else {
+        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
             return Self::poison();
         };
         if !want {
@@ -557,13 +567,13 @@ impl Evaluator<'_> {
                 }
             }
             if self.folding_skipped_predicates()
-                && !self.check_skipped_body(call, function, variables, &return_type)
+                && !self.check_skipped_body(node, function, variables, &return_type)
             {
                 return Self::poison();
             }
             return Evaluated::new(return_type, None);
         }
-        self.call_constant_body(node.text_range(), function, variables, return_type)
+        self.call_constant_body(range, function, variables, return_type)
     }
 
     fn call_constant_body(
@@ -605,7 +615,7 @@ impl Evaluator<'_> {
             Err(error) => return self.invalid_function_body(error),
         };
         // Declarations can call another constant function too, including
-        // while typing the foreach headers.
+        // while checking headers or argument types.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         if let Some(probe) = probe {
             probe
@@ -613,7 +623,7 @@ impl Evaluator<'_> {
                 .borrow_mut()
                 .push((function.clone(), variables.values().cloned().collect()));
         }
-        let result = match self.check_foreach_headers(function) {
+        let result = match self.check_body_declarations(function) {
             Ok(parameters) => {
                 let value = self
                     .frame(
@@ -638,7 +648,7 @@ impl Evaluator<'_> {
 
     fn check_skipped_body(
         &mut self,
-        call: &ast::Call,
+        call: &SyntaxNode,
         function: &ast::FunctionDecl,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
@@ -652,7 +662,7 @@ impl Evaluator<'_> {
                 return true;
             }
             reads.functions.push(function.clone());
-            reads.path.push(call.syntax().clone());
+            reads.path.push(call.clone());
             reads.site();
         }
         let mode = FrameMode::CheckSkipped;
@@ -681,7 +691,7 @@ impl Evaluator<'_> {
     /// found a value-dependent query. Keep the static checks for every arm.
     fn check_body_reachability(
         &self,
-        call: &ast::Call,
+        call: &SyntaxNode,
         function: &ast::FunctionDecl,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
@@ -698,7 +708,7 @@ impl Evaluator<'_> {
         let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         evaluator.skipped_call_probe = Some(&probe);
         let result = evaluator.call_constant_body(
-            call.syntax().text_range(),
+            call.text_range(),
             function,
             variables,
             return_type.clone(),
@@ -727,15 +737,15 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Header validity and local parameters depend on declarations in the
-    /// function's scope. Calls still bind fresh variables and execute the body.
-    fn check_foreach_headers(
+    /// Foreach headers and call argument types depend on declarations in the
+    /// function's scope. Each invocation still binds fresh values.
+    fn check_body_declarations(
         &mut self,
         function: &ast::FunctionDecl,
     ) -> Result<ResolvedParameters, ()> {
         let range = function.syntax().text_range();
         if let Some((_, parameters)) = self
-            .checked_foreach_headers
+            .checked_body_declarations
             .borrow()
             .get(&range)
             .and_then(|entries| entries.iter().find(|(decl, _)| decl == function))
@@ -743,21 +753,25 @@ impl Evaluator<'_> {
             return Ok(Rc::clone(parameters));
         }
 
-        let parameters = if function
-            .syntax()
-            .descendant(SyntaxKind::FOREACH_STMT)
-            .is_some()
-        {
+        let parameters = if function.syntax().descendants().any(|node| {
+            matches!(
+                node.kind(),
+                SyntaxKind::FOREACH_STMT
+                    | SyntaxKind::TASK_ENABLE
+                    | SyntaxKind::EXPR_STMT
+                    | SyntaxKind::ASSIGN_PATTERN
+            )
+        }) {
             // Nested calls made while checking declarations share the same
             // allowance, including calls that check headers of their own.
-            let checking = std::mem::replace(&mut self.checking_foreach_headers, true);
-            let result = self.check_body_types(function, FrameMode::CheckForeach);
-            self.checking_foreach_headers = checking;
+            let checking = std::mem::replace(&mut self.checking_body_declarations, true);
+            let result = self.check_body_types(function, FrameMode::CheckDeclarations);
+            self.checking_body_declarations = checking;
             result?
         } else {
             ResolvedParameters::default()
         };
-        self.checked_foreach_headers
+        self.checked_body_declarations
             .borrow_mut()
             .entry(range)
             .or_default()
@@ -789,13 +803,22 @@ impl Evaluator<'_> {
             let key = identifier_key(port_name);
             let ctx = Context::of_target(&port_type);
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
-            let evaluated = if let Some(argument) = supplied {
-                self.argument(argument, ctx, want)
-            } else {
-                let probing_constant = self.probing_constant;
-                let mut default = self.in_scope(declaring_scope);
-                default.probing_constant = probing_constant;
-                default.value_of_node(&port.default_value()?, ctx, want)
+            // The default of a port is read where the function was declared,
+            // a pattern at its top in the type of the port (§10.9).
+            let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
+                let default = port.default_value()?;
+                let probing_constant = evaluator.probing_constant;
+                let mut default_in = evaluator.in_scope(declaring_scope);
+                default_in.probing_constant = probing_constant;
+                Some(
+                    default_in
+                        .assignment_pattern(&default, Some(&port_type), want)
+                        .unwrap_or_else(|| default_in.value_of_node(&default, ctx, want)),
+                )
+            };
+            let evaluated = match supplied {
+                Some(argument) => self.argument_typed(argument, &port_type, want),
+                None => read_default(self, want)?,
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -819,11 +842,17 @@ impl Evaluator<'_> {
             }
             let value = if !want && self.folding_skipped_predicates() {
                 if let Some(argument) = supplied {
-                    self.skipped_value(|probe| probe.argument(argument, ctx, true).value)
+                    self.skipped_value(|probe| {
+                        probe.argument_typed(argument, &port_type, true).value
+                    })
                 } else {
-                    let default = port.default_value()?;
-                    self.in_scope(declaring_scope)
-                        .skipped_value(|probe| probe.value_of_node(&default, ctx, true).value)
+                    self.in_scope(declaring_scope).skipped_value(|probe| {
+                        let default = port.default_value()?;
+                        probe
+                            .assignment_pattern(&default, Some(&port_type), true)
+                            .unwrap_or_else(|| probe.value_of_node(&default, ctx, true))
+                            .value
+                    })
                 }
             } else {
                 evaluated.value
@@ -1015,7 +1044,7 @@ impl Evaluator<'_> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode != FrameMode::CheckForeach {
+                        if mode != FrameMode::CheckDeclarations {
                             frame.read_for_check(self, mode, |inner| {
                                 inner.check_assignment(&init, &item_type);
                             });
@@ -1185,12 +1214,12 @@ impl Frame {
                     inner.parameter(&assign, written.as_ref(), signing)
                 })
                 .ok_or(())?;
-            if mode == FrameMode::CheckForeach {
+            if mode == FrameMode::CheckDeclarations {
                 parameters.push((name.clone(), binding.clone()));
             }
             self.bind(&name, Local::ConstantOrType(binding));
         }
-        if mode == FrameMode::CheckForeach {
+        if mode == FrameMode::CheckDeclarations {
             Rc::make_mut(&mut self.parameters).insert(range, parameters);
         }
         Ok(())
@@ -1365,8 +1394,8 @@ impl Frame {
 
     /// Spends one step of the budget of the call.
     fn step(&self, evaluator: &mut Evaluator<'_>, range: TextRange) -> Ran {
-        let spent = if evaluator.checking_foreach_headers {
-            &evaluator.spendings.foreach_steps
+        let spent = if evaluator.checking_body_declarations {
+            &evaluator.spendings.declaration_steps
         } else {
             &evaluator.spendings.steps
         };
@@ -1430,8 +1459,8 @@ impl Frame {
 
     /// Visit each statement once, including both arms of a branch and the
     /// body of a loop. Blocks and loop headers introduce lexical bindings.
-    /// Before execution, check just the foreach headers and resolve the
-    /// declarations they can reference.
+    /// Before execution, check foreach headers, calls used as statements, and
+    /// calls that provide a target type for an assignment pattern.
     fn check_statement_types(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -1492,9 +1521,36 @@ impl Frame {
                     self.declare(evaluator, &node, mode)?;
                     continue;
                 }
-                BLOCKING_ASSIGN | INC_DEC_STMT | RETURN_STMT if mode == FrameMode::CheckForeach => {
+                TASK_ENABLE => {
+                    // A call of a function as a statement is checked as a
+                    // call read for a value is, each argument in the type of
+                    // its port; any other call has its arguments typed one by
+                    // one, as its children.
+                    let call = ast::TaskEnable::from_syntax(node.clone()).call();
+                    let callee = call
+                        .as_ref()
+                        .and_then(|call| call.callee())
+                        .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
+                    let args = call.as_ref().map(Evaluator::arguments).unwrap_or_default();
+                    if self.check_call_statement(evaluator, mode, &node, callee, &args)? {
+                        continue;
+                    }
+                }
+                EXPR_STMT if mode == FrameMode::CheckDeclarations => {
+                    if let Some(call) = void_call(&ast::ExprStmt::from_syntax(node.clone())) {
+                        self.read_declarations(evaluator, |inner| inner.call(&call, false));
+                        continue;
+                    }
+                }
+                // A disable target names a block and is not a value expression.
+                DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
+                _ if ast::is_expr(&node) => {
+                    self.check_expression_type(evaluator, mode, &node);
                     continue;
                 }
+                // Walk through the statement to its calls without reading unrelated
+                // values, which can depend on the parameter currently being defined.
+                _ if mode == FrameMode::CheckDeclarations => {}
                 BLOCKING_ASSIGN | INC_DEC_STMT => {
                     self.read_declarations(evaluator, |inner| inner.check_update(&node));
                     continue;
@@ -1538,24 +1594,6 @@ impl Frame {
                         continue;
                     }
                 }
-                // A disable target names a block and is not a value expression.
-                DISABLE_STMT | TF_PORT | ATTRIBUTE | TYPE_EXPR | TYPEDEF_DECL => continue,
-                _ if ast::is_expr(&node) => {
-                    // A pattern, constructor or type operand needs its enclosing context.
-                    if mode != FrameMode::CheckForeach
-                        && !std::iter::once(node.clone())
-                            .chain(node.descendants())
-                            .any(|child| {
-                                matches!(
-                                    child.kind(),
-                                    ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
-                                )
-                            })
-                    {
-                        self.read_for_check(evaluator, mode, |inner| inner.type_of(&node));
-                    }
-                    continue;
-                }
                 _ => {}
             }
             let start = pending.len();
@@ -1563,6 +1601,41 @@ impl Frame {
             pending[start..].reverse();
         }
         Ok(())
+    }
+
+    /// A call supplies its own formal types. Check its pattern arguments even
+    /// when another operand prevents typing the enclosing expression on its own.
+    fn check_expression_type(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        expression: &SyntaxNode,
+    ) {
+        use SyntaxKind::*;
+        let mut check_calls_only = mode == FrameMode::CheckDeclarations;
+        let mut calls = Vec::new();
+        let mut pending = vec![expression.clone()];
+        while let Some(node) = pending.pop() {
+            if let Some(call) = ast::Call::cast(node.clone()) {
+                calls.push(call);
+                continue;
+            }
+            check_calls_only |= matches!(
+                node.kind(),
+                ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM | NEW_EXPR
+            );
+            pending.extend(node.children());
+        }
+        if check_calls_only {
+            // Calls within an argument are checked by the outer call.
+            for call in calls.into_iter().rev() {
+                if call.syntax().descendant(ASSIGN_PATTERN).is_some() {
+                    self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
+                }
+            }
+        } else {
+            self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+        }
     }
 
     /// Bind a block or loop declaration. An untaken call checks the
@@ -1604,7 +1677,10 @@ impl Frame {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                _ if mode == FrameMode::CheckForeach => None,
+                Some(init) if mode == FrameMode::CheckDeclarations => {
+                    self.check_expression_type(evaluator, mode, &init);
+                    None
+                }
                 Some(init) if mode != FrameMode::Execute => {
                     self.read_for_check(evaluator, mode, |inner| {
                         inner.check_assignment(&init, &item_type)
@@ -1681,23 +1757,12 @@ impl Frame {
                     statement.then_branch()
                 };
                 if let Some(skipped) = skipped {
-                    // The running function's own body is checked already.
                     let node = skipped.syntax();
-                    let calls: Vec<_> = std::iter::once(node.clone())
-                        .chain(node.descendants())
-                        .filter_map(ast::Call::cast)
-                        .filter(|call| {
-                            let callee = call.callee();
-                            let segments: Vec<_> =
-                                callee.iter().flat_map(|c| c.segments()).collect();
-                            segments.as_slice() != [self.name.clone()]
-                        })
-                        .collect();
-                    for call in calls {
-                        let element = SyntaxElement::Node(call.syntax().clone());
-                        if !evaluator.check_untaken_expression(&element) {
-                            return Err(());
-                        }
+                    let bodies = self.read_declarations(evaluator, |inner| {
+                        validate::typed_call_tree(node, inner.scope, Some(&self.name))
+                    });
+                    if !evaluator.check_call_bodies(bodies) {
+                        return Err(());
                     }
                 }
                 match truth {
@@ -1822,16 +1887,22 @@ impl Frame {
                 // A method of a string that writes it is called as a
                 // statement (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
                 if let Some(call) = task.call() {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
+                    // A call of a function the scope knows is a statement
+                    // too: the function runs and its value is done without
+                    // (IEEE 1800-2017 §13.4, A.6.10).
+                    let callee = call.callee();
+                    if self.call_statement(
+                        evaluator,
+                        call.syntax(),
+                        callee.clone(),
+                        &Evaluator::arguments(&call),
+                    )? {
+                        return Ok(Flow::Next);
                     }
-                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(callee) = call.callee() {
+                    if let Some(callee) = callee {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
                         }
@@ -1843,6 +1914,10 @@ impl Frame {
                 {
                     if self.array_method(evaluator, &callee)? {
                         return Err(());
+                    }
+                    // A function called by its name alone takes no argument.
+                    if self.call_statement(evaluator, callee.syntax(), Some(callee.clone()), &[])? {
+                        return Ok(Flow::Next);
                     }
                 }
                 let name = task
@@ -1864,18 +1939,23 @@ impl Frame {
             }
             ast::StmtKind::Expr(statement) => {
                 // `void'(s.itoa(5));` calls the method as a statement does
-                // (IEEE 1800-2017 §6.24, §13.4).
+                // (IEEE 1800-2017 §6.24, §13.4), and so `void'(f(x));`
+                // calls a function the scope knows: it runs and the value
+                // the cast does without is not read (A.6.10).
                 if let Some(call) = void_call(statement) {
-                    if let Some(flow) = self.string_method(evaluator, &call)? {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
                         return Ok(flow);
                     }
-                    if let Some(flow) = self.array_write(evaluator, &call)? {
-                        return Ok(flow);
+                    let callee = call.callee();
+                    if self.call_statement(
+                        evaluator,
+                        call.syntax(),
+                        callee.clone(),
+                        &Evaluator::arguments(&call),
+                    )? {
+                        return Ok(Flow::Next);
                     }
-                    if let Some(flow) = self.iterator_statement(evaluator, &call)? {
-                        return Ok(flow);
-                    }
-                    if let Some(callee) = call.callee() {
+                    if let Some(callee) = callee {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
                         }
@@ -1920,15 +2000,18 @@ impl Frame {
         };
         let mut condition = None;
         let mut steps: Vec<SyntaxNode> = Vec::new();
-        let mut in_steps = false;
-        for child in spec.children() {
-            if child.kind() == SyntaxKind::EXPR && !in_steps {
-                condition = Some(child);
-                in_steps = true;
-            } else if in_steps {
-                steps.push(child);
-            } else {
-                self.step_of(evaluator, &child)?;
+        let mut clause = 0;
+        for element in spec.children_with_tokens() {
+            if element.kind() == SyntaxKind::SEMI {
+                clause += 1;
+            } else if let Some(child) = element.into_node() {
+                match clause {
+                    0 => {
+                        self.step_of(evaluator, &child)?;
+                    }
+                    1 => condition = Some(child),
+                    _ => steps.push(child),
+                }
             }
         }
         loop {
@@ -1951,8 +2034,8 @@ impl Frame {
         Ok(Flow::Next)
     }
 
-    /// A clause of a `for` header: an assignment, a declaration or an
-    /// increment.
+    /// A clause of a `for` header. In the step, a function can be called
+    /// for its side effects (IEEE 1800-2017 A.6.8).
     fn step_of(&mut self, evaluator: &mut Evaluator<'_>, clause: &SyntaxNode) -> Ran {
         match clause.kind() {
             SyntaxKind::BLOCKING_ASSIGN => {
@@ -1976,13 +2059,22 @@ impl Frame {
                 }
             }
             SyntaxKind::VAR_DECL => self.declare(evaluator, clause, FrameMode::Execute),
+            SyntaxKind::CALL | SyntaxKind::MEMBER_EXPR => {
+                if let Some(call) = ast::Call::cast(clause.clone()) {
+                    if let Some(flow) = self.method_statement(evaluator, &call)? {
+                        return Ok(flow);
+                    }
+                }
+                self.value_of(evaluator, clause, None)?;
+                Ok(Flow::Next)
+            }
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
             }
             _ => fail(
                 evaluator,
                 clause.text_range(),
-                "a clause of a `for` header is an assignment, a declaration or an increment",
+                "unrecognized clause of a `for` header",
             ),
         }
     }
@@ -2907,6 +2999,97 @@ impl Frame {
         let written = Value::Str(string_written(writing, bytes, &args));
         self.store(evaluator, &name, &path, written, at)
             .map(|_| Some(Flow::Next))
+    }
+
+    /// A call of a function the scope knows, written as a statement (IEEE
+    /// 1800-2017 §13.4, A.6.10): `f(x);`, `void'(f(x));` or `f;`. The
+    /// function runs as a call read for a value runs, and the value it
+    /// gives is done without; a function declared `void` is called this way
+    /// alone. `Ok(false)` when the callee names no function of the scope:
+    /// a task, a system call and a method keep their own diagnostics.
+    fn call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: &[ast::Arg],
+    ) -> Result<bool, ()> {
+        if !at.language().is_systemverilog() {
+            return Ok(false);
+        }
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        // A callee that reports an error where it runs ends where it stands,
+        // and its own caller gives no value: both end this function too.
+        let errors = evaluator.diags.error_count();
+        let evaluated = self.read(evaluator, |inner| inner.call_at(at, &function, args, true));
+        if evaluated.ty == DataType::Error || evaluator.diags.error_count() != errors {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// [`Self::call_statement`] where no value is read: the call is checked
+    /// with each argument in the type of its port, as a call read for a
+    /// value is. `Ok(false)` when the callee names no function.
+    fn check_call_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        mode: FrameMode,
+        at: &SyntaxNode,
+        callee: Option<ast::PathExpr>,
+        args: &[ast::Arg],
+    ) -> Result<bool, ()> {
+        let Some(function) = self.called_function(evaluator, callee) else {
+            return Ok(false);
+        };
+        if !at.language().is_systemverilog() {
+            let name = function.name().unwrap_or_default();
+            return report(
+                evaluator,
+                at.text_range(),
+                format!("a call of `{name}` in a constant function"),
+            );
+        }
+        let evaluated = self.read_for_check(evaluator, mode, |inner| {
+            inner.call_at(at, &function, args, false)
+        });
+        if evaluated.ty == DataType::Error {
+            return Err(());
+        }
+        Ok(true)
+    }
+
+    /// The function the callee of a statement names, `None` for a system
+    /// call, a task, a method or a name the scope does not know.
+    fn called_function(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: Option<ast::PathExpr>,
+    ) -> Option<ast::FunctionDecl> {
+        let callee = callee?;
+        if callee.is_system() {
+            return None;
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        self.read(evaluator, |inner| inner.scope.function(&names))
+    }
+
+    /// Methods that update the frame when the result of the call is discarded.
+    fn method_statement(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        if let Some(flow) = self.string_method(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        if let Some(flow) = self.array_write(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        self.iterator_statement(evaluator, call)
     }
 
     /// Reports a deferred or invalid method in a statement on a local

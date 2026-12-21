@@ -4725,6 +4725,49 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
 }
 
 #[test]
+fn subroutine_calls_in_for_steps_keep_their_position() {
+    let source = r#"module top;
+        integer i;
+        initial begin
+            for (int k = 0; k < 1; $sscanf("3", "%d", i)) k++;
+            for (int j = 0; j < 3; j++, $sscanf("7", "%d", i), i += j) $display("seen %0d %0d", j, i);
+            $display("final %0d", i);
+        end
+    endmodule"#;
+    let steps = [
+        "for (k = 0; k < 1; $sscanf(\"3\", \"%d\", i)) k = k + 1;",
+        "for (j = 0; j < 3; begin j = j + 1; $sscanf(\"7\", \"%d\", i); i = i + j; end) $display(\"seen %0d %0d\", j, i);",
+        "$display(\"final %0d\", i);",
+    ];
+    assert_eq!(
+        lowered_statements(source),
+        [format!("begin {} end", steps.join(" "))]
+    );
+
+    let work = Scratch::new("iapyx-elab", "for-step-calls");
+    let path = work.path().join("top.sv");
+    fs::write(&path, source).unwrap();
+    for (simulator, _, version) in references() {
+        if simulator == "iverilog" {
+            let error = run_iverilog(&path, work.path(), 0).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("top.sv:4: syntax error")
+                    && error.contains("top.sv:5: syntax error"),
+                "{version}: {error}"
+            );
+        } else {
+            let output = run_verilator(&path, work.path(), 0).unwrap();
+            assert_eq!(
+                lines(&output),
+                ["final 10", "seen 0 3", "seen 1 8", "seen 2 9"],
+                "{version}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "case-later-real");

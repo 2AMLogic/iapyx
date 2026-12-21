@@ -16011,8 +16011,8 @@ fn an_aggregate_given_to_a_type_parameter_declares_its_members_once() {
 // A type argument of a module instantiation is read with the names of the
 // instantiation, once the instance tree stands: the names inside the
 // aggregate are read where it is written, once. A member of a value of that
-// type is read in the class as the class is written, where the parameter
-// has its default; the type each instance gives it is not read there.
+// type is read in each instance of the module, in the type the
+// instantiation gives the parameter there.
 #[test]
 fn an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once() {
     let program =
@@ -16032,10 +16032,28 @@ fn an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once() {
         "typedef struct packed {int a;} S;\n",
         "module top; leaf #(S) u(); leaf #(.T(struct packed {int a;})) v(); endmodule\n",
     );
-    one_error(
-        &resolve(program),
-        &["`x` is a variable and has no member `a` (c.x.a)"],
-    );
+    let design = resolve(program);
+    clean(&design);
+    let member = reference(&design, "c.x.a");
+    assert_eq!(member.sites.len(), 2, "one reading for each instance");
+    let named = members_of(&design, "S")["a"];
+    let inline = design
+        .symbols()
+        .iter()
+        .position(|symbol| symbol.name == "a" && symbol.scope != design.symbol(named).scope)
+        .expect("the field of the aggregate written in place");
+    for (instance, field) in [
+        ("top.u", Some(Target::Member(named))),
+        ("top.v", Some(Target::Member(inline))),
+    ] {
+        assert!(
+            member
+                .sites
+                .iter()
+                .any(|site| site.instance == instance_at(&design, instance) && site.target == field),
+            "{instance}"
+        );
+    }
 }
 
 // A default referring to another type parameter is evaluated in the
@@ -19726,6 +19744,135 @@ fn parentheses_preserve_module_instance_bindings_of_a_dotted_name() {
                         && diagnostic.message.contains("has no member `x`")
                         && diagnostic.message.contains("in the instance `top.v`")
                 }));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_dotted_name_is_read_in_each_module_instance_as_its_parenthesized_spelling_is() {
+    // A member a plain dotted path reaches through a type parameter of a
+    // module is read in each instance of the module, with the type arguments
+    // of that instance (§6.20.3, §23.6): a member the type lacks is reported
+    // in the instances whose type lacks it alone, and the spelling of the
+    // receiver, dotted or parenthesized, changes only the text of the
+    // diagnostic. The first argument of a system call may name a type
+    // (§20.6), and a path there is read in each instance as a value is.
+    let source = concat!(
+        "typedef struct packed { int x; } ActualT;\n",
+        "class Box #(type E=int); E value; endclass\n",
+        "module leaf #(parameter type T=int);\n",
+        "  Box#(T) b;\n",
+        "  initial $display(b.value.x, (b).value.x, (b.value).x);\n",
+        "endmodule\n",
+    );
+    for (instances, good, bad) in [
+        ("leaf#(ActualT) u1(); leaf u2();", "top.u1", "top.u2"),
+        ("leaf u2(); leaf#(ActualT) u1();", "top.u1", "top.u2"),
+    ] {
+        let program = format!("{source}module top; {instances} endmodule\n");
+        let design = resolve(&program);
+        let field = Some(Target::Member(members_of(&design, "ActualT")["x"]));
+        assert_eq!(design.diagnostics().len(), 3, "{}", design.render());
+        for chain in ["b.value.x", "(b).value.x", "(b.value).x"] {
+            // The member `x` each spelling ends with: the reference of a
+            // dotted name is the whole path and the one of a chain is the
+            // member, so both are found by the name they end with.
+            let display = program.lines().nth(4).unwrap();
+            let at = display.find(chain).unwrap();
+            let name = program.find(display).unwrap() + at + chain.len() - 1;
+            let column = at + chain.len();
+            let member = design
+                .references()
+                .iter()
+                .find(|reference| {
+                    let (start, end) = reference.node.text_range().as_usize();
+                    start <= name && name < end
+                })
+                .unwrap();
+            assert_eq!(member.sites.len(), 2, "{chain}");
+            for (instance, target) in [(good, field), (bad, None)] {
+                assert!(
+                    member.sites.iter().any(|site| {
+                        site.instance == instance_at(&design, instance) && site.target == target
+                    }),
+                    "{chain} in {instance}"
+                );
+            }
+            let reported: Vec<String> = design
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| {
+                    let (start, end) = diagnostic.range.as_usize();
+                    start <= name && name < end
+                })
+                .map(|diagnostic| design.render_diagnostic(diagnostic))
+                .collect();
+            // Each spelling reports the member once, in the instance whose
+            // type lacks it alone. A hierarchical name names the instance
+            // within the parentheses quoting the name, a chain of members
+            // after them.
+            let expected = if chain.starts_with('(') {
+                format!(
+                    "t.sv:5:{column}: error: `value` is a variable and has no member `x` ({chain}) in the instance `{bad}`"
+                )
+            } else {
+                format!(
+                    "t.sv:5:{column}: error: `value` is a variable and has no member `x` ({chain} in the instance `{bad}`)"
+                )
+            };
+            assert_eq!(reported, vec![expected], "{chain}");
+        }
+    }
+}
+
+#[test]
+fn class_qualified_fields_use_the_enclosing_module_instance() {
+    for (class, receiver) in [
+        ("class C; T v;", "this.v"),
+        ("class B; T v; endclass class C extends B;", "super.v"),
+    ] {
+        let plain = format!("{receiver}.x");
+        let parenthesized = format!("({receiver}).x");
+        for instances in [
+            "leaf#(S) good(); leaf bad();",
+            "leaf bad(); leaf#(S) good();",
+        ] {
+            let program = format!(
+                "typedef struct packed {{ int x; }} S;\n\
+                 module leaf #(type T=int); {class}\n\
+                   function int f(); return {plain} + {parenthesized}; endfunction\n\
+                 endclass C c; initial begin c = new; $display(c.f()); end endmodule\n\
+                 module top; {instances} endmodule\n"
+            );
+            let design = resolve(&program);
+            let field = Some(Target::Member(members_of(&design, "S")["x"]));
+            assert_eq!(design.diagnostics().len(), 2, "{}", design.render());
+            // The dotted reference spans the whole path. The reference after
+            // the closing parenthesis spans only the final field name.
+            for (spelling, member) in [
+                (&plain, reference(&design, &plain)),
+                (&parenthesized, reference(&design, "x")),
+            ] {
+                assert_eq!(member.sites.len(), 2, "{spelling}");
+                for (instance, target) in [("top.good", field), ("top.bad", None)] {
+                    assert!(
+                        member.sites.iter().any(|site| {
+                            site.instance == instance_at(&design, instance) && site.target == target
+                        }),
+                        "{spelling} in {instance}"
+                    );
+                }
+                let end = program.find(spelling).unwrap() + spelling.len();
+                assert!(
+                    design.diagnostics().iter().any(|diagnostic| {
+                        diagnostic.range.as_usize() == (end - 1, end)
+                            && diagnostic.message.contains("has no member `x`")
+                            && diagnostic.message.contains("in the instance `top.bad`")
+                    }),
+                    "{}",
+                    design.render()
+                );
             }
         }
     }

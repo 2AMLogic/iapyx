@@ -32,7 +32,8 @@ use iapyx::typing::{
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
-    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, POP_OPERANDS,
+    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS,
+    POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -6743,6 +6744,66 @@ fn assignment_patterns_for_associative_arrays_match_verilator_at_runtime() {
     assert_eq!(comparisons, cases.len());
     eprintln!(
         "{comparisons} calls that give an associative array its entries by a pattern, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// An assignment pattern as an actual argument of a call takes the type of
+/// the formal argument (IEEE 1800-2017 §10.9, §13.5). Neither reference
+/// reads such a call as a constant; Verilator reads the forms at run time,
+/// and Icarus Verilog 13.0 does not parse a pattern where an argument
+/// stands.
+#[test]
+fn assignment_patterns_as_call_arguments_match_verilator_at_runtime() {
+    if !have_reference("verilator", "compare assignment patterns as call arguments") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: PATTERN_ARGUMENTS,
+    };
+    let cases = cases_of(&[
+        "pa_positional()",
+        "pa_keyed()",
+        "pa_pair()",
+        "pa_pair_default()",
+        "pa_nested()",
+        "pa_nested_keyed()",
+        "pa_unpacked()",
+        "pa_queue()",
+        "pa_table()",
+        "pa_vector()",
+        "pa_bits()",
+        "pa_bytes()",
+        "pa_omitted()",
+        "pa_omitted_keyed()",
+        "pa_through()",
+        "pa_replicated()",
+        "pa_converted()",
+        "pa_in_a_loop()",
+        "pa_in_a_branch(1)",
+        "pa_in_a_branch(0)",
+        "pa_by_name()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "pattern-arguments");
+    let output = run_verilator(&dir, "pattern_arguments", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that pass an assignment pattern as an argument, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {
