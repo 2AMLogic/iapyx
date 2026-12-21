@@ -109,7 +109,11 @@
 //! initialization or in its step: Verilator runs the loops as written and
 //! Icarus Verilog 13.0 refuses the header in every generation, and, read
 //! as Verilog-2005, a second assignment in a clause is an error here, as
-//! the standard gives each clause one.
+//! the standard gives each clause one. A twenty-seventh pins the
+//! initialization of a `for` header written with an increment, a decrement
+//! or an operator assignment alone: both references refuse each with a
+//! syntax error, read as IEEE 1800 and as 1364-2005, and each is an error
+//! at the operator here.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4603,6 +4607,121 @@ fn for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them() {
             );
         }
     }
+}
+
+/// The initialization of a `for` statement is a list of variable
+/// assignments, `variable_lvalue = expression` (IEEE 1800 Annex A.6.8); an
+/// increment, a decrement and an operator assignment are `for_step_assignment`
+/// alone. Icarus Verilog 13.0 and Verilator each refuse `for (++i; i < 1; i =
+/// i + 1)`, and `i++`, `--i`, `i--` and `i += 1` in its place, with a syntax
+/// error, read as IEEE 1800 and as 1364-2005, and each is an error at the
+/// operator here. The verdicts were measured with Verilator 5.050, the
+/// unpinned local release, on 2026-12-20; `tools/oracle/pins.toml` pins
+/// 5.054, which the `pinned-oracles` job runs. The same header with `=` is
+/// read by both.
+#[test]
+fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_references_refuse_it()
+{
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-header-initialization-operator");
+    let mut failures = Vec::new();
+    // Each header with `@` before the operator of its initialization, and
+    // that operator. The step assigns with `=`.
+    let headers = [
+        ("@++i; i < 1; i = i + 1", "++"),
+        ("i@++; i < 1; i = i + 1", "++"),
+        ("@--i; i < 1; i = i + 1", "--"),
+        ("i@--; i < 1; i = i + 1", "--"),
+        ("i @+= 1; i < 1; i = i + 1", "+="),
+    ];
+    let extension = |language: Language| {
+        if language == Language::Verilog2005 {
+            "v"
+        } else {
+            "sv"
+        }
+    };
+    for (index, (header, operator)) in headers.into_iter().enumerate() {
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let marked =
+                format!("module top;\n  integer i;\n  initial for ({header}) ;\nendmodule\n");
+            let at = marked.find('@').unwrap();
+            let line = marked[..at].matches('\n').count() + 1;
+            // The operator stands where `@` does once it is removed.
+            let column = at - marked[..at].rfind('\n').unwrap_or(0);
+            let written = format!("`for ({})`", header.replace('@', ""));
+            let program = marked.replace('@', "");
+            // Read as IEEE 1800, the parser reads the operator and
+            // elaboration refuses it; read as Verilog-2005, the parser does.
+            let expected = if language == Language::SystemVerilog {
+                format!(
+                    "top.sv:{line}:{column}: error: an assignment in the initialization of a \
+                     `for` header uses `=`, not `{operator}`"
+                )
+            } else {
+                format!("top.sv:{line}:{column}: error:")
+            };
+            match ours(&program, language) {
+                Err(reported) if reported.contains(&expected) => {}
+                Err(reported) => failures.push(format!(
+                    "{written} read as {language:?}: iapyx reports otherwise: {reported}"
+                )),
+                Ok(lines) => failures.push(format!(
+                    "{written} read as {language:?}: iapyx accepted the program: {lines:?}"
+                )),
+            }
+            let source = work
+                .path()
+                .join(format!("case{index}.{}", extension(language)));
+            fs::write(&source, &program).expect("the source");
+            for (simulator, _path, version) in &references {
+                // What each reference prints for the program, so that a
+                // moved pin which changes either reading makes the record
+                // be written again. As 1364-2005 Verilator names the `+` or
+                // the `-` alone.
+                let expected = if *simulator == "iverilog" || language == Language::Verilog2005 {
+                    "syntax error".to_owned()
+                } else {
+                    format!("syntax error, unexpected {operator}")
+                };
+                let model = work.path().join(format!("case{index}.vvp"));
+                let flags = generate_syntax_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if accepted || !printed.contains(&expected) {
+                    failures.push(format!(
+                        "{written} read as {language:?}: {simulator} {version} reads the program \
+                         otherwise than docs/elaboration-coverage.md records, which expects \
+                         `{expected}`; make the record again: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // The same header with `=` is read by both references in both languages.
+    let control =
+        "module top;\n  integer i;\n  initial for (i = 0; i < 1; i = i + 1) ;\nendmodule\n";
+    for language in [Language::SystemVerilog, Language::Verilog2005] {
+        let source = work.path().join(format!("control.{}", extension(language)));
+        fs::write(&source, control).expect("the source");
+        if let Err(reported) = ours(control, language) {
+            failures.push(format!(
+                "`for (i = 0; ...)` read as {language:?}: iapyx reports: {reported}"
+            ));
+        }
+        for (simulator, _path, version) in &references {
+            let model = work.path().join("control.vvp");
+            let flags = generate_syntax_flags(simulator, language);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if !accepted {
+                failures.push(format!(
+                    "`for (i = 0; ...)` read as {language:?}: {simulator} {version} refuses \
+                     it: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

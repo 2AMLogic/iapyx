@@ -400,11 +400,13 @@ impl Elaborator<'_> {
     /// the blocking assignment it stands for, the first assignment of the
     /// loop (IEEE 1800 §12.7.1). Every assignment of the initialization and
     /// of the step is lowered, in order; two or more of a clause are the
-    /// statements of a block without a name (IEEE 1800 Annex A.6.8). Read
-    /// as Verilog-2005, which gives each clause one assignment, a second is
-    /// an error at the comma before it. The loop's variables are not names
-    /// after the loop. Another clause of the header that is not an
-    /// assignment is of IEEE 1800 and is reported.
+    /// statements of a block without a name (IEEE 1800 Annex A.6.8). An
+    /// assignment of the initialization uses `=` alone: an increment, a
+    /// decrement or an operator assignment there is an error at its
+    /// operator and is not lowered. Read as Verilog-2005, which gives each
+    /// clause one assignment, a second is an error at the comma before it.
+    /// The loop's variables are not names after the loop. Another clause of
+    /// the header that is not an assignment is of IEEE 1800 and is reported.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
@@ -441,13 +443,6 @@ impl Elaborator<'_> {
                         }),
                 );
             }
-            // Determine whether the initialization is a list before
-            // lowering any of its assignments. Only separators in the
-            // initialization itself count.
-            let multiple_inits = spec
-                .children_with_tokens()
-                .take_while(|child| child.kind() != SEMI)
-                .any(|child| child.kind() == COMMA);
             let mut clause = 0;
             for child in spec.children_with_tokens() {
                 match child {
@@ -477,17 +472,16 @@ impl Elaborator<'_> {
                             cond = Some(self.lower_expr(ctx, &child));
                         } else if child.kind() == BLOCKING_ASSIGN
                             && clause == 0
-                            && multiple_inits
                             && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
                         {
-                            // Every variable assignment in an initialization
-                            // list uses `=` (IEEE 1800 Annex A.6.8).
+                            // Every variable assignment of the initialization
+                            // uses `=` (IEEE 1800 Annex A.6.8).
                             let operator = assignment_operator(&child).unwrap();
                             self.error(
                                 Code::Syntax,
                                 self.token_loc(&operator),
                                 format!(
-                                    "an assignment in a comma-separated initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                                    "an assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
                                     operator.text()
                                 ),
                             );
