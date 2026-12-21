@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T02:28:33Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T05:59:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -49,15 +49,13 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m();
-- **#650**: Stale remaining-scope item in #180: v.a.b after a held member is now reported, not accepted
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#649**: feat(elab): read a do...while loop into the design
-- **#651**: test(names): hold v.a.b in a typed body to each reference's verdict
+- **#657**: feat(names): report a range select past an interface array
+- **#659**: feat(typing): read `inside` and `case ... inside` over an unpacked value
 
 ## Approved (Awaiting Merge)
 
@@ -65,7 +63,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
-- **#642**: feat(syntax): read a method call through parentheses as a statement — closes #628
+- **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -74,8 +72,6 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m(); *(curated)*
-- **#650**: Stale remaining-scope item in #180: v.a.b after a held member is now reported, not accepted *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -93,15 +89,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
+| In Progress (`loom:building`) | 6 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 3 |
-| Curated | 5 |
+| Curated | 3 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
