@@ -8119,6 +8119,50 @@ fn a_bracket_with_clause_belongs_to_the_stream_expression() {
 }
 
 #[test]
+fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
+    let parsed = ok(r#"module top;
+        initial for (;; f, $random, p::f(1, 2), $unit::f(), (obj).m(), get().m(), a[i].m()) ;
+    endmodule"#);
+    let steps: Vec<_> = node(&parsed, FOR_SPEC)
+        .children()
+        .map(|child| child.kind())
+        .collect();
+    assert_eq!(
+        steps,
+        [CALL, CALL, CALL, CALL, MEMBER_EXPR, MEMBER_EXPR, CALL]
+    );
+
+    for (lang, statement) in [
+        (Language::Verilog2005, "initial for (i=0; i<3; step()) ;"),
+        (Language::SystemVerilog, "initial for (step(); i<3; i++) ;"),
+        (
+            Language::SystemVerilog,
+            "for (genvar i=0; i<3; step()) begin : g end",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step() + 1) ;",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()[0]) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; i[0]) ;"),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()++) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; 1) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; (i + 1)) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; step(),) ;"),
+    ] {
+        let source = format!("module top; integer i; {statement} endmodule");
+        let parsed = lang.parse(&source);
+        assert!(!parsed.is_ok(), "{statement}");
+    }
+}
+
+#[test]
 fn a_call_result_select_can_be_a_value_or_receiver_but_cannot_stand_alone() {
     for value in ["f()[0]", "c.m().args[0]"] {
         let source = format!("module m; initial begin {value}; c.m().t(); end endmodule");
