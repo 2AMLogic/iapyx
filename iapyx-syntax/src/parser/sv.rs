@@ -31,6 +31,12 @@ enum DescriptionStart {
     Item,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForClause {
+    Initialization,
+    Step,
+}
+
 impl<'s> Parser<'s> {
     // ---- what starts a construct only IEEE 1800 has ---------------------------
 
@@ -1641,9 +1647,8 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The first clause of a `for` header (§A.6.1, §12.7.1): a declaration
-    /// `int i = 0`, or assignments `name = value {, ...}` with any
-    /// assignment operator, `lvalue ++` among them.
+    /// The first clause of a `for` header (§A.6.8, §12.7.1): variable
+    /// declarations or a list of `variable_lvalue = expression` assignments.
     pub(super) fn for_init(&mut self) {
         if self.at(KW_var) || self.kind().is_data_type_keyword() || self.sv_at_declaration() {
             // Several declarations, each with its own type: `for (int i =
@@ -1660,21 +1665,22 @@ impl<'s> Parser<'s> {
             }
             return;
         }
-        self.for_assignment_list(false);
+        self.for_assignment_list(ForClause::Initialization);
     }
 
     /// Only the step list admits a function call (IEEE 1800-2017 A.6.8).
-    pub(super) fn for_assignment_list(&mut self, allow_calls: bool) {
+    pub(super) fn for_assignment_list(&mut self, clause: ForClause) {
         loop {
             let before = self.raw();
-            if allow_calls && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
+            if clause == ForClause::Step && !self.at_any(&[PLUS2, DASH2, LBRACE]) {
                 self.for_step_or_call();
             } else {
-                self.for_step_assignment();
+                self.for_header_assignment(clause);
             }
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
+            self.reset_suppress();
         }
     }
 
@@ -1721,13 +1727,27 @@ impl<'s> Parser<'s> {
         self.complete(start);
     }
 
-    /// One assignment of the step of a `for` header: `name = value`, with
-    /// any assignment operator, or pre- and post-increment/decrement.
-    pub(super) fn for_step_assignment(&mut self) {
+    /// Recover an invalid initializer as an error node so neither statement
+    /// lowering nor constant evaluation can mistake it for an assignment.
+    pub(super) fn for_header_assignment(&mut self, clause: ForClause) {
         let assign = self.start(BLOCKING_ASSIGN);
-        let prefix = self.eat(PLUS2) || self.eat(DASH2);
-        self.lvalue();
+        let prefix = self.at_any(&[PLUS2, DASH2]);
         if !prefix {
+            self.lvalue();
+        }
+        if clause == ForClause::Initialization
+            && (self.at_any(&[PLUS2, DASH2]) || is_compound_assignment(self.kind()))
+        {
+            self.error(format!(
+                "an assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
+                self.text()
+            ));
+            self.retype(assign, ERROR);
+        }
+        if prefix {
+            self.bump();
+            self.lvalue();
+        } else {
             self.for_assignment_tail();
         }
         self.complete(assign);

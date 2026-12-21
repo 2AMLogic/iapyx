@@ -2376,7 +2376,7 @@ impl<'s> Parser<'s> {
         self.expr();
         self.expect(SEMI);
         if self.is_sv() {
-            self.for_step_assignment();
+            self.for_header_assignment(sv::ForClause::Step);
         } else {
             self.for_assignment();
         }
@@ -3419,7 +3419,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         if !self.at(RPAREN) {
             if self.is_sv() {
-                self.for_assignment_list(true);
+                self.for_assignment_list(sv::ForClause::Step);
             } else {
                 self.for_clause();
             }
