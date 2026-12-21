@@ -305,32 +305,15 @@ impl Vec2 {
         self.known_binary(other, width, sign, limbs::mul)
     }
 
+    /// Division and modulus share [`limbs::divmod_signed`] with [`Vec4`]. As
+    /// there, the operands are never narrowed below their own width before
+    /// the operator runs: a narrower `width` truncates the result.
     fn divide(&self, other: &Vec2, width: u32, sign: Sign, want_remainder: bool) -> Option<Vec2> {
-        let a = self.resized(width, sign);
-        let b = other.resized(width, sign);
-        let mut va = a.words.clone().into_vec();
-        let mut vb = b.words.clone().into_vec();
-        let neg_a = sign == Sign::Signed && limbs::is_negative(&va, width);
-        let neg_b = sign == Sign::Signed && limbs::is_negative(&vb, width);
-        if neg_a {
-            va = limbs::negated_at(&va, width);
-        }
-        if neg_b {
-            vb = limbs::negated_at(&vb, width);
-        }
-        let (q, r) = limbs::divmod(&va, &vb)?;
-        let mut result = if want_remainder { r } else { q };
-        let flip = if want_remainder {
-            neg_a
-        } else {
-            neg_a != neg_b
-        };
-        if flip {
-            let mut t = vec![0u64; result.len()];
-            limbs::neg(&result, &mut t);
-            result = t;
-        }
-        Some(Vec2::from_words(width, result))
+        let eval = width.max(self.width).max(other.width);
+        let (a, b) = (self.resized(eval, sign), other.resized(eval, sign));
+        let (q, r) = limbs::divmod_signed(&a.words, &b.words, eval, sign)?;
+        let result = if want_remainder { r } else { q };
+        Some(Vec2::from_words(eval, result).resized(width, Sign::Unsigned))
     }
 
     /// Division at `width`; `None` when the divisor is zero.
@@ -346,36 +329,15 @@ impl Vec2 {
     }
 
     /// The power operator at `width`; `None` when a negative exponent meets a
-    /// zero base. The exponent is read with its own `exp_sign`.
+    /// zero base. The exponent is read with its own `exp_sign` and keeps its
+    /// own width, and the base is never narrowed below its own width before
+    /// the operator runs. The kernel is [`limbs::pow`], as for [`Vec4`].
     #[must_use]
     pub fn pow(&self, exp: &Vec2, width: u32, sign: Sign, exp_sign: Sign) -> Option<Vec2> {
-        let base = self.resized(width, sign);
-        let e = exp.clone();
-        let lanes = base.lanes();
-        let one = Vec2::from_u64(width, 1);
-        if exp_sign == Sign::Signed && limbs::is_negative(&e.words, e.width()) {
-            if base.is_zero() {
-                return None;
-            }
-            let minus_one = one.neg(width, Sign::Unsigned);
-            if base == one || (sign == Sign::Signed && base == minus_one) {
-                return Some(if e.bit(0) { base } else { one });
-            }
-            return Some(Vec2::zero(width));
-        }
-        let mut result = one;
-        // The exponent keeps its own width: every one of its bits takes part.
-        for i in (0..e.width()).rev() {
-            let mut t = vec![0u64; lanes];
-            limbs::mul(&result.words, &result.words, &mut t);
-            result = Vec2::from_words(width, t);
-            if e.bit(i) {
-                let mut t = vec![0u64; lanes];
-                limbs::mul(&result.words, &base.words, &mut t);
-                result = Vec2::from_words(width, t);
-            }
-        }
-        Some(result)
+        let eval = width.max(self.width);
+        let base = self.resized(eval, sign);
+        let power = limbs::pow(&base.words, eval, sign, &exp.words, exp.width, exp_sign)?;
+        Some(Vec2::from_words(eval, power).resized(width, Sign::Unsigned))
     }
 
     fn shift_amount(amount: &Vec2) -> usize {
