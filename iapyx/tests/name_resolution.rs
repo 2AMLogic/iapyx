@@ -23499,3 +23499,33 @@ fn an_interface_class_inherits_what_every_interface_class_it_extends_declares() 
         "`c` is a variable and has no member `zz` (c.zz)".to_owned(),
     );
 }
+
+#[test]
+fn an_interface_class_inherits_through_later_bases_at_each_level() {
+    // B2 is reachable only through the second base of C and the second
+    // base of M (§8.26, §8.26.3).
+    let design = resolve(concat!(
+        "interface class B1; pure virtual function int b1(); endclass\n",
+        "interface class B2; typedef int T; parameter P = 2; pure virtual function int b2(); endclass\n",
+        "interface class M extends B1, B2; endclass\n",
+        "interface class A0; pure virtual function int a0(); endclass\n",
+        "interface class C extends A0, M; pure virtual function T c(int x = b2() + P); endclass\n",
+        "module top; C c; C::T value; int y = C::P; initial y = c.b2(); endmodule\n",
+    ));
+    clean(&design);
+    let members = design.symbols_of(body(&design, "B2"));
+    for (written, member) in [
+        ("T", "T"),
+        ("P", "P"),
+        ("b2", "b2"),
+        ("C::T", "T"),
+        ("C::P", "P"),
+    ] {
+        assert_eq!(
+            target(&design, written),
+            Target::Symbol(members[member]),
+            "{written}"
+        );
+    }
+    assert_eq!(target(&design, "c.b2"), Target::Member(members["b2"]));
+}

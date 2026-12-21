@@ -11060,6 +11060,19 @@ fn interface_class_disagreements_with_verilator_follow_the_standard() {
             &[],
         ),
         (
+            "a_method_inherited_through_two_later_bases",
+            concat!(
+                "interface class B1; pure virtual function int b1(); endclass\n",
+                "interface class B2; pure virtual function int b2(); endclass\n",
+                "interface class M extends B1, B2; endclass\n",
+                "interface class A0; pure virtual function int a0(); endclass\n",
+                "interface class C extends A0, M; endclass\n",
+                "module top; C c; int y; initial y = c.b2(); endmodule\n",
+            ),
+            &["Class method 'b2' not found in class 'C'"],
+            &[],
+        ),
+        (
             "an_interface_class_extending_a_class",
             "class D; int d; endclass\ninterface class E extends D; endclass\nmodule top; E e; endmodule\n",
             &[],

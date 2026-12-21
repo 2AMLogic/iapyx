@@ -1164,31 +1164,29 @@ struct Tables<'a> {
 }
 
 impl Tables<'_> {
-    /// A member of a class, its base classes included. An interface class
-    /// inherits the members of every interface class it extends, after the
-    /// first (§8.26).
+    /// A member of a class, its base classes included.
     fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
-        self.chain_member(element, name).or_else(|| {
-            self.elements[element]
-                .further_bases
-                .iter()
-                .find_map(|&(base, _)| self.chain_member(base, name))
-        })
+        self.scopes[self.elements[element].scope]
+            .symbols
+            .get(name)
+            .copied()
+            .or_else(|| self.inherited_class_member(element, name))
     }
 
-    /// A member of a class, then of its base class and of that base's own
-    /// base, and so on.
-    fn chain_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
-        let mut element = Some(element);
+    /// Search each base and its ancestors before moving to the next base
+    /// (§8.26). Skip the starting class even if an invalid cycle reaches it.
+    fn inherited_class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
+        let mut pending: Vec<_> = self.elements[element].bases().rev().collect();
         let mut seen = BTreeSet::new();
-        while let Some(current) = element {
-            if !seen.insert(current) {
-                return None;
+        while let Some(base) = pending.pop() {
+            if base == element || !seen.insert(base) {
+                continue;
             }
-            if let Some(&symbol) = self.scopes[self.elements[current].scope].symbols.get(name) {
+            let class = &self.elements[base];
+            if let Some(&symbol) = self.scopes[class.scope].symbols.get(name) {
                 return Some(symbol);
             }
-            element = self.elements[current].base;
+            pending.extend(class.bases().rev());
         }
         None
     }
@@ -1325,20 +1323,13 @@ fn lookup(
                 later = later.or(Some(symbol));
             }
         }
-        // A name of the scope is found in what the class extends: its base
-        // class, then every other interface class an interface class
-        // extends (§8.26). One declared later in the scope itself is not.
-        if let Some(element) = t.scopes[id].element {
-            let first = t.elements[element]
-                .base
-                .and_then(|base| t.chain_member(base, name));
-            let further = t.elements[element]
-                .further_bases
-                .iter()
-                .find_map(|&(base, _)| t.chain_member(base, name));
-            if let Some(member) = first.or(further) {
-                return Ok((member, None));
-            }
+        // Inherited declarations are visible before the search reaches
+        // the enclosing scope (§8.15, §8.26).
+        if let Some(member) = current
+            .element
+            .and_then(|element| t.inherited_class_member(element, name))
+        {
+            return Ok((member, None));
         }
         if let Some(active) = active {
             return Ok((active.symbol, None));
@@ -6577,10 +6568,9 @@ impl Builder {
                 format!("`{}` {what}; {rule} (§8.26.2)", last.text),
             );
         }
-        // Member and parameter lookup follows the first base, and an
-        // interface class inherits what every interface class it extends
-        // declares (§8.26). The cycle check uses every resolved base, even
-        // if the first is unbound.
+        // An interface class inherits from every interface class it extends
+        // (§8.26). The cycle check uses every resolved base, even if the
+        // first is unbound.
         if clause == Clause::Extends && first {
             self.elements[element].base = Some(target);
             self.elements[element].base_arguments = arguments;
@@ -13416,13 +13406,7 @@ impl Builder {
             if current == owner {
                 return true;
             }
-            pending.extend(self.elements[current].base);
-            pending.extend(
-                self.elements[current]
-                    .further_bases
-                    .iter()
-                    .map(|&(base, _)| base),
-            );
+            pending.extend(self.elements[current].bases());
         }
         false
     }

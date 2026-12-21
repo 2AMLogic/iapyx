@@ -131,6 +131,15 @@ pub struct Element {
     pub interface_class: bool,
 }
 
+impl Element {
+    /// The direct bases of a class, in the order of its `extends` clause.
+    pub(super) fn bases(&self) -> impl DoubleEndedIterator<Item = ElementId> + '_ {
+        self.base
+            .into_iter()
+            .chain(self.further_bases.iter().map(|&(base, _)| base))
+    }
+}
+
 /// What a scope belongs to.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ScopeKind {
