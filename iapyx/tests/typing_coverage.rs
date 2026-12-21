@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 29] = [
+const PROBES: [Probe; 28] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -124,11 +124,6 @@ const PROBES: [Probe; 29] = [
         section: "§10.9",
         construct: "no type from its context",
         source: "localparam P = '{1, 2};",
-    },
-    Probe {
-        section: "§11.4.11",
-        construct: "an ambiguous condition with unpacked branches",
-        source: "localparam int A[2] = '{1, 2}; localparam int B[2] = 1'bx ? A : A;",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",

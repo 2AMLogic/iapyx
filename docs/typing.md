@@ -289,7 +289,10 @@ member or an array element. Earlier indices are evaluated once. With
 `q = '{1, 3, 7}`, the slice `q[q.pop_front():$]` gives `'{7}`.
 A string-width query such as `$bits(a[1].pop_front())` reads the selected
 string and preserves the queue when `a` is a const local.
-A branch of a conditional that is not taken pops nothing.
+A branch of a conditional that is not taken pops nothing. Under an
+ambiguous condition both arms are read, as the arms of a real or a string
+conditional are, and arms of an unpacked type give their common value when
+they agree and the default of the type otherwise (§11.4.11, Table 7-1).
 `Frame::refit` checks the evaluated index
 of an assignment against the length of the queue after the pop, also
 after a pop written inside the right-hand side of a compound assignment:

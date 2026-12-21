@@ -78,7 +78,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
-| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition. Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1). As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule. A real that is no number takes the branch a nonzero real takes | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional`, `string_branches`, `truth_of` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
+| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition. Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value, and two that differ give what Table 7-1 gives an aggregate, the default of each of its members and elements (Table 6-7), a dynamic array, a queue or an associative array holding none; an arm with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one give the default. Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1). As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule. A real that is no number takes the branch a nonzero real takes | done | | `conditional`, `ambiguous_branches`, `arms_agree`, `string_branches`, `truth_of` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_reads_both_arms`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
 | 1800-2017 | §11.4.13 | `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for; beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives; what the operators do not take is an error at the operand or at the member (§6.16). Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16). Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case` | done | | `inside`, `inside_type`, `compare_strings`, `operands_of` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`, `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`, `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`, `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`, `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::inside_of_strings_match_verilator`, `tests/typing_differential.rs::inside_of_string_literals_match_verilator`, `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -91,7 +91,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-55 rows: 43 done, 9 partial, 3 not started.
+55 rows: 44 done, 8 partial, 3 not started.
 
 ## Reference disagreements
 
@@ -661,6 +661,50 @@ and
 `tests/elaboration.rs::an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string`.
 Measured on 2026-12-20 with `iverilog -g2012` and `vvp -n`, and with
 `verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style --top-module top`.
+
+### An ambiguous condition with unpacked branches
+
+IEEE 1800-2017 §11.4.11 applies the rule of the string arms to arms of an
+unpacked type: under a predicate that is `x` or `z` both arms are evaluated
+and compared for logical equality (§11.4.5). Arms that agree give their
+common value. Arms that differ give the value Table 7-1 gives an aggregate,
+its default members and elements, which Table 6-7 gives each part: `x` in a
+four-state integral part, 0 in a two-state one, 0.0 in a real, the empty
+string and the first name of an enumeration; a dynamic array, a queue and an
+associative array hold no element. Each pair of parts compares under `==`, so
+an `x` or a `z` bit in either is not equal: for `logic [2]` holding
+`'{1'bx, 1'b0}`, two arms of that value give the default `'{1'bx, 1'bx}`,
+not the value itself. Two associative arrays agree when each key of one
+names an entry of the other whose element agrees, whatever the order of the
+entries.
+
+Both arms are evaluated, as the arms of a real or a string conditional are,
+so an arm that reads a variable, or pops a queue through its index, runs: for
+`int a[2][2]` and `idx` holding `{0, 1}`, `1'bx ? a[idx.pop_front()] :
+a[idx.pop_front()]` leaves `idx` empty and gives two rows that differ, so
+the default, and `1'b1 ? ... : ...` pops once and gives the first row. A
+known predicate reads the arm it selects and types the other alone.
+
+| Conditional, of `int D[2] = '{5, 6}` and `E[2] = '{7, 8}` | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `F = 1'bx ? D : E;` in an initial block | `error: Array D needs an array index here.` | `F` is `7 8`, the false arm | `F` is `0 0` |
+| `F = 1'bx ? D : D;` in an initial block | the same error | `5 6` | `5 6` |
+| `localparam int F[2] = 1'bx ? D : E;` | `sorry: unpacked array parameters are not supported yet` | `7 8` | `0 0` |
+| `F = 1'bz ? E : D;` | `error: Array E needs an array index here.` | `%Error-UNSUPPORTED: Unsupported: don't know how to deal with tristate logic in the conditional expression` | `0 0` |
+| the same with a `localparam logic X = 1'bx` for the condition | `error: Array D needs an array index here.` | the same unsupported error | `0 0` |
+| `G = 1'bx ? S : T;`, `s_t` an unpacked struct | `sorry: Unpacked structs not supported.` | the same unsupported error | the default of `s_t` |
+
+Verilator 5.054 treats `x` as 0 where both arms are names, as it does for a
+string conditional, and refuses the other forms. For `1'bx ?
+a[idx.pop_front()] : a[idx.pop_front()]` it pops once and gives the first
+row, `5 6`. For arms of a variable-size type it takes the false arm too:
+with `d` a dynamic array of two elements and `e` one of one element,
+`f = 1'bx ? d : e;` gives `f.size()` 1, where this crate gives 0. So the
+values are checked against the standard in `tests/typing_sv.rs` alone, and
+no differential case reads the form.
+
+Measured on 2026-12-21 with `iverilog -g2012` and `vvp -n`, and with
+`verilator --binary -Wno-fatal -Wno-lint -Wno-style --Mdir obj_dir`.
 
 ### An index outside the range of a constant array
 

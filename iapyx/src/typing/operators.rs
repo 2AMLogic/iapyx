@@ -862,7 +862,10 @@ impl Evaluator<'_> {
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
     /// The result has a two-state type when the condition and each branch
     /// are of two-state types, and gives a two-state type to the expression
-    /// it stands in when each of the three gives it one.
+    /// it stands in when each of the three gives it one. Under an ambiguous
+    /// condition, arms of an unpacked type give their common value when they
+    /// agree and the default of the type otherwise (IEEE 1800-2017 §11.4.11,
+    /// Table 7-1).
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -946,10 +949,16 @@ impl Evaluator<'_> {
             let selected = match truth {
                 Some(true) => if_true,
                 Some(false) => if_false,
+                // Under an ambiguous condition both arms are read and
+                // compared, as the arms of a real or a string conditional
+                // are.
                 None => {
-                    return self.unsupported(
-                        node.text_range(),
-                        "an ambiguous condition with unpacked branches",
+                    return self.ambiguous_branches(
+                        node,
+                        &condition.value,
+                        if_true,
+                        if_false,
+                        &true_type,
                     );
                 }
             };
@@ -1091,6 +1100,45 @@ impl Evaluator<'_> {
     /// branch the condition does not select is never evaluated.
     fn branch(&mut self, node: &SyntaxElement, ctx: Context, want: bool, run: bool) -> Evaluated {
         self.eval_element(node, ctx, want && run)
+    }
+
+    /// The arms of a conditional over unpacked values under an ambiguous
+    /// condition (IEEE 1800-2017 §11.4.11): both are read, as the arms of a
+    /// real or a string conditional are, and compared for logical equality
+    /// (§11.4.5). Arms that agree give their common value; arms that differ
+    /// give what Table 7-1 gives an aggregate, the default of each of its
+    /// members and elements (Table 6-7), a variable-size dimension holding
+    /// none. A condition that is no constant, or an arm that is one, gives
+    /// no value.
+    fn ambiguous_branches(
+        &mut self,
+        node: &SyntaxNode,
+        condition: &Option<Value>,
+        if_true: &SyntaxElement,
+        if_false: &SyntaxElement,
+        ty: &DataType,
+    ) -> Evaluated {
+        let left = self.branch(if_true, SELF, true, true);
+        if left.ty == DataType::Error {
+            return Self::poison();
+        }
+        let right = self.branch(if_false, SELF, true, true);
+        if right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let (Some(left), Some(right)) = (left.value, right.value) else {
+            return Evaluated::new(ty.clone(), None);
+        };
+        if arms_agree(&left, &right) {
+            return Evaluated::new(ty.clone(), Some(left));
+        }
+        if condition.is_none() {
+            return Evaluated::new(ty.clone(), None);
+        }
+        match Value::checked_initial(ty) {
+            Ok(default) => Evaluated::new(ty.clone(), Some(default)),
+            Err(message) => self.error(node.text_range(), message),
+        }
     }
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
@@ -1527,6 +1575,36 @@ pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
     match (string_of(first), string_of(second)) {
         (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
         _ => None,
+    }
+}
+
+/// Whether two values of one type are logically equal (IEEE 1800-2017
+/// §11.4.5): each pair of parts compares equal under `==`, so an `x` or a `z`
+/// bit in either is not equal. A real and a string compare their value and
+/// their bytes, the elements of an array and the members of a struct compare
+/// in order, and two associative arrays agree when each key of one names an
+/// entry of the other whose element agrees. Values of different kinds do not.
+fn arms_agree(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned) == Bit::One,
+        (Value::Real(left), Value::Real(right)) => left == right,
+        (Value::Str(left), Value::Str(right)) => left == right,
+        (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| arms_agree(left, right))
+        }
+        (Value::Assoc(left), Value::Assoc(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, value)| {
+                    right.iter().any(|(seen, element)| {
+                        Value::key_names(key, seen) && arms_agree(value, element)
+                    })
+                })
+        }
+        _ => false,
     }
 }
 
