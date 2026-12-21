@@ -1429,6 +1429,8 @@ impl Design {
             }
             StmtKind::DisableFork => out.push_str("disable fork;"),
             StmtKind::WaitFork => out.push_str("wait fork;"),
+            StmtKind::Break => out.push_str("break;"),
+            StmtKind::Continue => out.push_str("continue;"),
             StmtKind::Trigger {
                 event,
                 nonblocking,

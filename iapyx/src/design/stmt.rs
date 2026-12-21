@@ -205,6 +205,14 @@ pub enum StmtKind {
     /// `wait fork;` (IEEE 1800 clause 9): blocks the process that runs it
     /// until every descendant process of it has ended.
     WaitFork,
+    /// `break;` (IEEE 1800 §12.8): jumps out of the enclosing loop. It
+    /// stands in a loop, and not inside a fork-join block to control a
+    /// loop outside the block.
+    Break,
+    /// `continue;` (IEEE 1800 §12.8): jumps to the end of the statement of
+    /// the enclosing loop and runs the control of the loop, the step of a
+    /// `for`, when it has one.
+    Continue,
     /// `-> event;`, or `->> event;` with the delay or event control it
     /// may carry before the event (IEEE 1800 §15.5.1). A nonblocking
     /// trigger makes the event in the nonblocking assign region of the
@@ -252,6 +260,8 @@ impl Stmt {
             | StmtKind::Trigger { .. }
             | StmtKind::DisableFork
             | StmtKind::WaitFork
+            | StmtKind::Break
+            | StmtKind::Continue
             | StmtKind::ProceduralAssign { .. }
             | StmtKind::Assign { .. }
             | StmtKind::Call { .. }
@@ -302,6 +312,8 @@ impl Stmt {
             | StmtKind::Disable { .. }
             | StmtKind::DisableFork
             | StmtKind::WaitFork
+            | StmtKind::Break
+            | StmtKind::Continue
             | StmtKind::Unsupported => Vec::new(),
             StmtKind::If { cond, .. } => vec![*cond],
             StmtKind::Case { selector, arms, .. } => {

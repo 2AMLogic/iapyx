@@ -47,6 +47,9 @@ pub enum Code {
     Assignment,
     /// An edge in an event control has a non-integral operand.
     EventControl,
+    /// A `break` or a `continue` outside a loop, or inside a fork-join
+    /// block to control a loop outside the block.
+    Jump,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -74,6 +77,7 @@ impl Code {
             Code::Connection => "connection",
             Code::Assignment => "assignment",
             Code::EventControl => "event_control",
+            Code::Jump => "jump",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",
