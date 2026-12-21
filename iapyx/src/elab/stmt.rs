@@ -465,25 +465,13 @@ impl Elaborator<'_> {
                             ),
                         );
                     }
-                    SyntaxElement::Node(child) if child.kind() == VAR_DECL && clause == 0 => {}
+                    // Header declarations were handled above. For invalid
+                    // initializers the parser has already reported the operator.
+                    SyntaxElement::Node(child)
+                        if clause == 0 && matches!(child.kind(), VAR_DECL | ERROR) => {}
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
-                        } else if child.kind() == BLOCKING_ASSIGN
-                            && clause == 0
-                            && assignment_operator(&child).is_some_and(|op| op.kind() != EQ)
-                        {
-                            // Every variable assignment of the initialization
-                            // uses `=` (IEEE 1800 Annex A.6.8).
-                            let operator = assignment_operator(&child).unwrap();
-                            self.error(
-                                Code::Syntax,
-                                self.token_loc(&operator),
-                                format!(
-                                    "an assignment in the initialization of a `for` header uses `=`, not `{}` (IEEE 1800 Annex A.6.8)",
-                                    operator.text()
-                                ),
-                            );
                         } else if child.kind() == BLOCKING_ASSIGN && matches!(clause, 0 | 2) {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));

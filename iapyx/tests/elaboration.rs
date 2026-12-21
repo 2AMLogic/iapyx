@@ -17956,6 +17956,59 @@ fn a_for_initialization_assigns_with_equals_only() {
     }
 }
 
+#[test]
+fn a_constant_function_for_initialization_requires_equals() {
+    let call = |initializer: &str, step: &str| {
+        systemverilog(&format!(
+            "module top;
+  function automatic int f();
+    int i = 4;
+    for ({initializer}; i < 2; {step}) ;
+    return i;
+  endfunction
+  localparam int P = f();
+endmodule"
+        ))
+    };
+    for (initializer, operator, column) in [
+        ("++i", "++", 10),
+        ("i++", "++", 11),
+        ("--i", "--", 10),
+        ("i--", "--", 11),
+        ("i += 1", "+=", 12),
+        ("i = 0, i++", "++", 18),
+    ] {
+        let found = call(initializer, "i = i + 1");
+        let syntax: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Code::Syntax && d.severity == Severity::Error)
+            .collect();
+        let [diagnostic] = syntax.as_slice() else {
+            panic!(
+                "expected a syntax error for `{initializer}`: {}",
+                found.render()
+            );
+        };
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            format!("top.sv:4:{column}")
+        );
+        assert_eq!(found.design.sources().text(loc), Some(operator));
+        assert!(
+            top_parameter(&found, "P").is_none(),
+            "`{initializer}` produced a value"
+        );
+    }
+
+    let control = call("i = 0", "i++");
+    assert!(control.diagnostics.is_empty(), "{}", control.render());
+    assert!(
+        matches!(top_parameter(&control, "P"), Some(Const::Int { value, .. }) if value == Vec4::from_u64(32, 2))
+    );
+}
+
 /// Read as Verilog-2005, an increment, a decrement or an operator
 /// assignment in the initialization of a `for` header is a syntax error at
 /// the first character of its operator, as it is in IEEE 1800 (Annex

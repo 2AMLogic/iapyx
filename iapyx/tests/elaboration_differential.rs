@@ -4651,8 +4651,8 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
             let column = at - marked[..at].rfind('\n').unwrap_or(0);
             let written = format!("`for ({})`", header.replace('@', ""));
             let program = marked.replace('@', "");
-            // Read as IEEE 1800, the parser reads the operator and
-            // elaboration refuses it; read as Verilog-2005, the parser does.
+            // Both parsers report the operator. The SystemVerilog diagnostic
+            // also names the rule for the initialization clause.
             let expected = if language == Language::SystemVerilog {
                 format!(
                     "top.sv:{line}:{column}: error: an assignment in the initialization of a \
