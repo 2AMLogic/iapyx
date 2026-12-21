@@ -1383,6 +1383,13 @@ impl Design {
                 out.push_str(") ");
                 self.write_stmt(out, *body);
             }
+            StmtKind::DoWhile { cond, body } => {
+                out.push_str("do ");
+                self.write_stmt(out, *body);
+                out.push_str(" while (");
+                out.push_str(&self.expr_text(*cond));
+                out.push_str(");");
+            }
             StmtKind::Repeat { count, body } => {
                 out.push_str("repeat (");
                 out.push_str(&self.expr_text(*count));

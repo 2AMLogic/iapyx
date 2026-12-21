@@ -6410,6 +6410,186 @@ fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for()
     assert!(verilog.has_errors());
 }
 
+/// A `do` loop (IEEE 1800 §12.7.5) holds its statement and the condition
+/// tested after each pass. The statement is lowered once, with the names of
+/// the scope the loop stands in: a block of it opens a scope, a `disable`
+/// in it finds the block, and a name the statement declares is no name in
+/// the condition.
+#[test]
+fn a_do_loop_holds_its_statement_and_the_condition_tested_after_each_pass() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x, c;\n",
+        "  logic clk;\n",
+        "  initial begin\n",
+        "    x = 0; c = 0;\n",
+        "    do begin x = x + 1; c = c + 1; end while (x < 3);\n",
+        "    do x++; while (x < 0);\n",
+        "    do ; while (x > 0);\n",
+        "    do begin : again\n",
+        "      x = x + 1;\n",
+        "      if (x > 10) disable again;\n",
+        "    end while (c < 20);\n",
+        "    loop: do x = x - 1; while (x > 0);\n",
+        "    do @(posedge clk); while (x < 0);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin x = 0; c = 0; \
+         do begin x = x + 1; c = c + 1; end while (x < 3); \
+         do x = x + 1; while (x < 0); \
+         do ; while (x > 0); \
+         do begin : again x = x + 1; if (x > 10) disable again; end while (c < 20); \
+         begin : loop do x = x - 1; while (x > 0); end \
+         do @(posedge clk); while (x < 0); \
+         end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [_, _, counted, once, empty, again, labelled, timed, ..] = &stmts[..] else {
+        panic!("eight statements, found {stmts:?}");
+    };
+    let stmt_position = |id: StmtId| {
+        found
+            .design
+            .position(stmt(&found, id).loc)
+            .map(|position| position.to_string())
+    };
+    for r#loop in [counted, once, empty, again, timed] {
+        let StmtKind::DoWhile {
+            cond,
+            body: statement,
+        } = &stmt(&found, *r#loop).kind
+        else {
+            panic!("{} is a `do` loop", found.design.stmt_text(*r#loop));
+        };
+        assert_eq!(stmt(&found, *r#loop).children(), [*statement]);
+        assert_eq!(stmt(&found, *r#loop).exprs(), [*cond]);
+    }
+
+    let StmtKind::DoWhile {
+        cond,
+        body: statement,
+    } = &stmt(&found, *counted).kind
+    else {
+        unreachable!("checked above");
+    };
+    assert_eq!(stmt_position(*counted).as_deref(), Some("top.sv:6:5"));
+    assert_eq!(
+        found.design.stmt_text(*statement),
+        "begin x = x + 1; c = c + 1; end"
+    );
+    assert_eq!(found.design.expr_text(*cond), "x < 3");
+    assert_eq!(
+        found
+            .design
+            .position(expr(&found, *cond).loc)
+            .map(|position| position.to_string()),
+        Some("top.sv:6:47".to_owned())
+    );
+    // The statement is written before the condition and lowered first.
+    assert!(stmt(&found, *statement).loc.start < expr(&found, *cond).loc.start);
+    let Binary {
+        op: BinaryOp::Less,
+        lhs,
+        rhs,
+    } = &expr(&found, *cond).kind
+    else {
+        panic!("`x < 3` is a comparison");
+    };
+    assert_eq!(refers(&found, *lhs), "x");
+    assert_eq!(integer(&found, *rhs), (32, "0".repeat(30) + "11", true));
+
+    let StmtKind::DoWhile { body: bump, .. } = &stmt(&found, *once).kind else {
+        unreachable!("checked above");
+    };
+    assert_eq!(found.design.stmt_text(*bump), "x = x + 1;");
+    let StmtKind::DoWhile { body: null, .. } = &stmt(&found, *empty).kind else {
+        unreachable!("checked above");
+    };
+    assert!(matches!(stmt(&found, *null).kind, StmtKind::Null));
+
+    // A named block of the statement is a block `disable` targets.
+    let StmtKind::DoWhile { body: block, .. } = &stmt(&found, *again).kind else {
+        unreachable!("checked above");
+    };
+    let StmtKind::Block {
+        name: Some(name),
+        stmts,
+    } = &stmt(&found, *block).kind
+    else {
+        panic!("`again` names the block of the statement");
+    };
+    assert_eq!(name, "again");
+    let [bump, check] = &stmts[..] else {
+        panic!("two statements in `again`, found {stmts:?}");
+    };
+    assert_eq!(found.design.stmt_text(*bump), "x = x + 1;");
+    let StmtKind::If { then: disable, .. } = &stmt(&found, *check).kind else {
+        panic!("an `if` statement");
+    };
+    let StmtKind::Disable {
+        name,
+        target: Some(target),
+    } = &stmt(&found, *disable).kind
+    else {
+        panic!("a `disable` with a target");
+    };
+    assert_eq!(name, "again");
+    assert_eq!(*target, *block);
+
+    // A label before `do` names an enclosing block, as before any statement.
+    let StmtKind::Block {
+        name: Some(name),
+        stmts,
+    } = &stmt(&found, *labelled).kind
+    else {
+        panic!("`loop` names the block around the `do` loop");
+    };
+    assert_eq!(name, "loop");
+    let [inner] = &stmts[..] else {
+        panic!("one statement in `loop`, found {stmts:?}");
+    };
+    assert!(matches!(
+        stmt(&found, *inner).kind,
+        StmtKind::DoWhile { .. }
+    ));
+
+    let StmtKind::DoWhile { body: wait, .. } = &stmt(&found, *timed).kind else {
+        unreachable!("checked above");
+    };
+    assert!(matches!(stmt(&found, *wait).kind, StmtKind::Event { .. }));
+
+    // The condition stands outside the statement, so a name the statement
+    // declares is no name there, as neither reference reads one.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x;\n",
+        "  initial do begin int k = 1; x = k; end while (k);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:49: nothing declares `k`".to_owned()],
+        "{}",
+        found.render()
+    );
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| !diagnostic.message.contains("elaborated yet")),
+        "{}",
+        found.render()
+    );
+}
+
 #[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
