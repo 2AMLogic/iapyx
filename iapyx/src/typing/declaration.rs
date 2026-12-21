@@ -258,20 +258,9 @@ impl Evaluator<'_> {
     /// is a variable whatever the call supplied. `Err` is reported at the size.
     pub(super) fn cast_width(&mut self, size: &SyntaxElement) -> Result<u32, Evaluated> {
         const RULE: &str = "the size of a cast shall be a positive constant integer";
-        let prepared = match size {
-            SyntaxElement::Node(node) => self.prepared_operand(node, true),
-            SyntaxElement::Token(_) => None,
-        };
-        let evaluated = match prepared {
-            Some(operand) => operand,
-            None => {
-                // The width needs a value even when only the cast's type was
-                // requested. A reached call can supply its own return type.
-                let mut declaration = self.in_constant_scope();
-                declaration.call_value_for_type = declaration.constant_operands.is_some();
-                declaration.value_of_element(size, SELF, true)
-            }
-        };
+        // The width needs a value even when only the cast's type was
+        // requested.
+        let evaluated = self.in_constant_scope().value_of_element(size, SELF, true);
         if evaluated.ty == DataType::Error {
             return Err(Self::poison());
         }
