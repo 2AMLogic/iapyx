@@ -227,6 +227,20 @@ const PROGRAMS: &[&str] = &[
         "b */ 2\n",
         "module m; wire w = `M; endmodule\n",
     ),
+    concat!(
+        "`resetall\n",
+        "module m;\n",
+        "// one interface per port\n",
+        "endmodule\n",
+        "`resetall\n",
+    ),
+    concat!(
+        "`resetall\n",
+        "module m;\n",
+        "initial $display(\"the interface is up\");\n",
+        "endmodule\n",
+        "`resetall\n",
+    ),
 ];
 
 /// Programs with a block comment that never closes, on a directive's line
