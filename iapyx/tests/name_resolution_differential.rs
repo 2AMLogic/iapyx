@@ -195,6 +195,17 @@
 //! `parameterized_classes_agree_with_verilator`, Icarus Verilog 13.0
 //! reading no parameterized class.
 //!
+//! The programs with `super.new()` in the constructor of a class derived
+//! from a class that declares no constructor (IEEE 1800 §8.7) are among
+//! `ACCEPTED` and `REJECTED`: an implicit constructor is provided for the
+//! base, so both references accept the call, as they do when the base
+//! declares the constructor and when only a further ancestor declares one,
+//! and both refuse a member the base lacks after `super`. A parameterized
+//! base has Verilator 5.054 for its one reference, Icarus Verilog 13.0
+//! reading no parameterized class, which
+//! `super_new_after_a_parameterized_base_agrees_with_verilator` holds to
+//! accepting the call.
+//!
 //! The programs with a class that extends itself (IEEE 1800 §8.13) have
 //! Verilator 5.054 as their one reference as well. It refuses the class at
 //! the name in its `extends` clause, as the resolver does, and both accept
@@ -624,6 +635,36 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; X v; initial $display(v.f()); endmodule\n",
         ),
     ),
+    // A class that declares no constructor has an implicit one (§8.7),
+    // which `super.new()` calls from a constructor of a class derived from
+    // it, and which it names when only a further ancestor declares one; a
+    // constructor the base declares is what it calls then.
+    (
+        "super_new_after_a_base_without_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_after_a_base_that_declares_a_constructor",
+        concat!(
+            "class Base; int id; function new(); id = 3; endfunction\n",
+            "  function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_names_the_implicit_constructor_of_the_immediate_base",
+        concat!(
+            "class A; int id; function new(); id = 4; endfunction endclass\n",
+            "class Base extends A; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
     // A member is read through `.` after an instance or a value (IEEE 1800
     // §23.6, §7.2): through a value of a typedef of a typedef, and through
     // an instance named as its module and as the top-level instance, which
@@ -915,6 +956,20 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; initial $display(1); endmodule\n",
         ),
         &["`B` is not a class and cannot be extended"],
+    ),
+    // A class that declares no constructor has an implicit `new` alone
+    // (§8.7): another member the base lacks is reported after `super`.
+    (
+        "a_member_the_base_lacks_after_super",
+        concat!(
+            "class Base; endclass\n",
+            "class Derived extends Base;\n",
+            "  function new(); super.new(); endfunction\n",
+            "  function int f(); return super.missing; endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.f()); endmodule\n",
+        ),
+        &["`missing` is not declared in class `Base`"],
     ),
     // A hierarchical name starts with an instance (IEEE 1800 §23.6, §23.8):
     // the name of an interface, of a module or of a program names its
@@ -4012,6 +4067,43 @@ fn parameterized_classes_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A parameterized base that declares no constructor has an implicit one
+/// as well (IEEE 1800 §8.7, §8.25): `super.new()` in a constructor of a
+/// class extending a specialization of it calls it, and a constructor the
+/// base declares is what it calls then. Icarus Verilog 13.0 reads no
+/// parameterized class, so Verilator 5.054 is the one reference; the
+/// programs with a base that is not parameterized are among `ACCEPTED` and
+/// `REJECTED`.
+#[test]
+fn super_new_after_a_parameterized_base_agrees_with_verilator() {
+    check_with_verilator(
+        "super-new",
+        &[
+            (
+                "super_new_after_a_parameterized_base_without_a_constructor",
+                concat!(
+                    "class Base #(type T = int); T x;\n",
+                    "  function T get(); return x; endfunction endclass\n",
+                    "class Derived extends Base#(byte); function new(); super.new(); endfunction endclass\n",
+                    "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "super_new_after_a_parameterized_base_that_declares_a_constructor",
+                concat!(
+                    "class Base #(type T = int); T x; function new(); x = T'(0); endfunction endclass\n",
+                    "class Derived extends Base#(byte); function new(); super.new(); endfunction endclass\n",
+                    "module top; Derived d = new; initial $display(d.x); endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+        ],
+    );
 }
 
 /// Any type can be supplied as a type parameter (IEEE 1800 §8.25), an

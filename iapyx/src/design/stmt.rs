@@ -260,10 +260,16 @@ pub enum StmtKind {
         rhs: ExprId,
         control: Option<TimingControl>,
     },
-    /// A subroutine called as a statement, with its return value discarded.
+    /// A subroutine called as a statement, with its return value
+    /// discarded: a task, or a function (IEEE 1800 A.6.9).
     Call {
         call: ExprId,
     },
+    /// `return;` or `return expression;` (IEEE 1800 §13.4.1, §13.5.1):
+    /// ends the call of the task or the function it stands in. A function
+    /// returns the value of `value`; a task and a function declared `void`
+    /// return none.
+    Return(Option<ExprId>),
     /// A statement elaboration could not read. It is reported where it
     /// stands, and a design that holds one is not run.
     Unsupported,
@@ -289,6 +295,7 @@ impl Stmt {
             | StmtKind::ProceduralAssign { .. }
             | StmtKind::Assign { .. }
             | StmtKind::Call { .. }
+            | StmtKind::Return(_)
             | StmtKind::Unsupported => Vec::new(),
             StmtKind::Block { stmts, .. } | StmtKind::Parallel { stmts, .. } => stmts.to_vec(),
             StmtKind::If {
@@ -339,6 +346,7 @@ impl Stmt {
             | StmtKind::WaitFork
             | StmtKind::Break
             | StmtKind::Continue
+            | StmtKind::Return(_)
             | StmtKind::Unsupported => Vec::new(),
             StmtKind::If { cond, .. } => vec![*cond],
             StmtKind::Case { selector, arms, .. } => {

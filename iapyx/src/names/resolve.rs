@@ -13899,6 +13899,19 @@ impl Builder {
             .is_some_and(|q| q.is_static)
     }
 
+    /// Whether `segment` reads the `new` of the class whose scope is
+    /// `scope` while that class declares none: an implicit new is provided
+    /// for it (IEEE 1800 §8.7), which names no declaration, read after
+    /// `::` as after `this` or `super`.
+    fn implicit_new(&self, scope: ScopeId, segment: &Segment) -> bool {
+        self.scopes[scope].kind == ScopeKind::Class
+            && segment
+                .node
+                .first_token()
+                .is_some_and(|t| t.kind() == KW_new)
+            && !self.scopes[scope].symbols.contains_key("new")
+    }
+
     fn scope_member(
         &mut self,
         scope: ScopeId,
@@ -14036,10 +14049,9 @@ impl Builder {
                         );
                         return Some(Cursor::Builtin);
                     }
-                    // A class with no declared constructor has an implicit new (§8.8).
-                    if !self.scopes[scope].symbols.contains_key("new") {
-                        return Some(Cursor::Builtin);
-                    }
+                }
+                if self.implicit_new(scope, segment) {
+                    return Some(Cursor::Builtin);
                 }
                 let symbol = self.scope_member(scope, segment, file, path)?;
                 if self.scopes[scope].kind == ScopeKind::Class {
@@ -14219,30 +14231,35 @@ impl Builder {
             // After `this` or `super`, a member of the class is read as
             // `::` reads it: a static method has no object of its class
             // (§8.10), and the class the name is written in holds the
-            // member's access qualifier or does not (§8.18).
-            Cursor::Scope(scope, instance) => self
-                .scope_member(scope, segment, file, text)
-                .and_then(|symbol| {
-                    if self.scopes[scope].kind == ScopeKind::Class
-                        && !self.check_static_method_member(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                        )
-                    {
-                        self.check_member_access(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                            || None,
-                        );
-                    }
-                    self.config_member(symbol, instance, segment, file, text, entered.as_ref())
-                }),
+            // member's access qualifier or does not (§8.18). A `new` the
+            // class does not declare is its implicit one (§8.7).
+            Cursor::Scope(scope, instance) => {
+                if self.implicit_new(scope, segment) {
+                    return Some(Cursor::Builtin);
+                }
+                self.scope_member(scope, segment, file, text)
+                    .and_then(|symbol| {
+                        if self.scopes[scope].kind == ScopeKind::Class
+                            && !self.check_static_method_member(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                            )
+                        {
+                            self.check_member_access(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                                || None,
+                            );
+                        }
+                        self.config_member(symbol, instance, segment, file, text, entered.as_ref())
+                    })
+            }
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {

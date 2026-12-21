@@ -187,9 +187,9 @@ pub enum Select {
 pub enum Callee {
     /// A system task or function, by the name after the `$`.
     System(String),
-    /// A function of the design, by name. Elaboration does not resolve
-    /// it until tasks and functions are elaborated; it is reported.
-    Function(String),
+    /// A task or a function of the design (IEEE 1364-2005 clause 10; IEEE
+    /// 1800 clause 13).
+    Function(super::SubroutineId),
 }
 
 /// What an expression does.
