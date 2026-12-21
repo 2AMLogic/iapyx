@@ -25368,3 +25368,311 @@ fn a_time_literal_keeps_the_scale_of_time_inside_a_query() {
         found.render()
     );
 }
+
+/// `disable fork` and `wait fork` (IEEE 1800 clause 9) and the nonblocking
+/// event trigger `->>` (IEEE 1800 §15.5.1) are held on the statement, where
+/// each was reported as not elaborated yet. `disable fork` and `wait fork`
+/// hold nothing else. `->>` holds its event and the delay or event control
+/// written before it, lowered as the control of an assignment is, with the
+/// expressions of the control among those of the statement; a `->` holds
+/// its event alone. A `wait` whose statement is a `fork` block is a `wait`
+/// on its condition still.
+#[test]
+fn disable_fork_wait_fork_and_nonblocking_triggers_are_held_as_written() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  event ev, ready;\n",
+        "  logic clk, en, a, b;\n",
+        "  int n;\n",
+        "  initial begin : run\n",
+        "    fork : jobs\n",
+        "      begin #5 n = n + 1; end\n",
+        "      begin #7 n = n + 10; end\n",
+        "    join_none\n",
+        "    #3 disable fork;\n",
+        "    fork\n",
+        "      begin #5 a = 1; end\n",
+        "    join_none\n",
+        "    wait fork;\n",
+        "    ->> ev;\n",
+        "    ->> #2 ev;\n",
+        "    ->> @(posedge clk iff en) ready;\n",
+        "    ->> repeat (2) @(posedge clk) ready;\n",
+        "    -> ev;\n",
+        "    wait (en) fork b = 1; b = 0; join\n",
+        "    disable fork;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin : run ",
+            "fork : jobs begin #5 n = n + 1; end begin #7 n = n + 10; end join_none ",
+            "#3 disable fork; ",
+            "fork begin #5 a = 1; end join_none ",
+            "wait fork; ",
+            "->> ev; ->> #2 ev; ->> @(posedge clk iff en) ready; ",
+            "->> repeat (2) @(posedge clk) ready; -> ev; ",
+            "wait (en) fork b = 1; b = 0; join ",
+            "disable fork; ",
+            "end"
+        )
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(stmts.len(), 11);
+    let at = |index: usize| {
+        found
+            .design
+            .position(stmt(&found, stmts[index]).loc)
+            .expect("a position")
+            .to_string()
+    };
+    assert_eq!(
+        (0..11).map(at).collect::<Vec<_>>(),
+        [
+            "top.sv:6:5",
+            "top.sv:10:5",
+            "top.sv:11:5",
+            "top.sv:14:5",
+            "top.sv:15:5",
+            "top.sv:16:5",
+            "top.sv:17:5",
+            "top.sv:18:5",
+            "top.sv:19:5",
+            "top.sv:20:5",
+            "top.sv:21:5",
+        ]
+    );
+
+    let StmtKind::Delay {
+        delay,
+        body: Some(disabled),
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("`#3 disable fork;` is a delay control over the statement");
+    };
+    assert_eq!(integer(&found, delay.values[0]).0, 32);
+    assert!(matches!(
+        stmt(&found, *disabled).kind,
+        StmtKind::DisableFork
+    ));
+    assert_eq!(
+        found
+            .design
+            .position(stmt(&found, *disabled).loc)
+            .map(|position| position.to_string()),
+        Some("top.sv:10:8".to_owned())
+    );
+    assert!(matches!(
+        stmt(&found, stmts[10]).kind,
+        StmtKind::DisableFork
+    ));
+    assert!(matches!(stmt(&found, stmts[3]).kind, StmtKind::WaitFork));
+    for index in [3, 10] {
+        assert!(stmt(&found, stmts[index]).children().is_empty());
+        assert!(stmt(&found, stmts[index]).exprs().is_empty());
+    }
+
+    let StmtKind::Trigger {
+        event,
+        nonblocking,
+        control,
+    } = &stmt(&found, stmts[4]).kind
+    else {
+        panic!("`->> ev;` is a trigger");
+    };
+    assert!(refers(&found, *event) == "ev");
+    assert!(*nonblocking);
+    assert!(control.is_none());
+    assert!(stmt(&found, stmts[4]).children().is_empty());
+    assert_eq!(stmt(&found, stmts[4]).exprs(), [*event]);
+
+    let StmtKind::Trigger {
+        event,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Delay(delay)),
+    } = &stmt(&found, stmts[5]).kind
+    else {
+        panic!("`->> #2 ev;` is a trigger with a delay control");
+    };
+    assert!(refers(&found, *event) == "ev");
+    assert_eq!(delay.values.len(), 1);
+    assert_eq!(
+        integer(&found, delay.values[0]),
+        (32, "00000000000000000000000000000010".to_owned(), true)
+    );
+    assert_eq!(stmt(&found, stmts[5]).exprs(), [*event, delay.values[0]]);
+
+    let StmtKind::Trigger {
+        event: ready,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Event(control)),
+    } = &stmt(&found, stmts[6]).kind
+    else {
+        panic!("`->> @(posedge clk iff en) ready;` is a trigger with an event control");
+    };
+    assert!(refers(&found, *ready) == "ready");
+    assert!(control.repeat.is_none());
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(control.items[0].edge, Some(Edge::Posedge));
+    assert!(refers(&found, control.items[0].expr) == "clk");
+    let cond = control.items[0].cond.expect("the `iff` condition");
+    assert!(refers(&found, cond) == "en");
+    assert_eq!(
+        stmt(&found, stmts[6]).exprs(),
+        [*ready, control.items[0].expr, cond]
+    );
+
+    let StmtKind::Trigger {
+        event: ready,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Event(control)),
+    } = &stmt(&found, stmts[7]).kind
+    else {
+        panic!("`->> repeat (2) @(posedge clk) ready;` is a trigger with a repeated control");
+    };
+    assert!(refers(&found, *ready) == "ready");
+    let count = control.repeat.expect("the repeat count");
+    assert_eq!(integer(&found, count).1, "00000000000000000000000000000010");
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(control.items[0].edge, Some(Edge::Posedge));
+    assert!(refers(&found, control.items[0].expr) == "clk");
+    assert!(control.items[0].cond.is_none());
+    assert_eq!(
+        stmt(&found, stmts[7]).exprs(),
+        [*ready, count, control.items[0].expr]
+    );
+
+    let StmtKind::Trigger {
+        event,
+        nonblocking: false,
+        control: None,
+    } = &stmt(&found, stmts[8]).kind
+    else {
+        panic!("`-> ev;` is a blocking trigger");
+    };
+    assert!(refers(&found, *event) == "ev");
+    assert_eq!(stmt(&found, stmts[8]).exprs(), [*event]);
+
+    let StmtKind::Wait {
+        cond,
+        body: Some(waited),
+    } = &stmt(&found, stmts[9]).kind
+    else {
+        panic!("`wait (en) fork ... join` waits on its condition");
+    };
+    assert!(refers(&found, *cond) == "en");
+    assert!(matches!(
+        stmt(&found, *waited).kind,
+        StmtKind::Parallel { .. }
+    ));
+
+    let objects = |id: StmtId| {
+        let mut found_objects = Vec::new();
+        references(&found, id, &mut found_objects);
+        found_objects
+            .iter()
+            .map(|object| found.design.object_path(*object))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(objects(stmts[6]), ["top.ready", "top.clk", "top.en"]);
+    assert_eq!(objects(stmts[4]), ["top.ev"]);
+}
+
+/// `disable fork`, `wait fork` and `->>` are of IEEE 1800: read as
+/// Verilog-2005, each is a syntax error of the parser, as IEEE 1364-2005
+/// gives none of them. A `disable` of a named block, a `wait` on a
+/// condition and a blocking trigger are statements of Verilog-2005 and are
+/// lowered there as they are in IEEE 1800. What the references make of the
+/// three read as 1364-2005 is in the differential test.
+#[test]
+fn disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog() {
+    for statement in [
+        "disable fork;",
+        "wait fork;",
+        "->> ev;",
+        "->> #2 ev;",
+        "->> @(posedge en) ev;",
+    ] {
+        let text = format!(
+            "module top;\n  reg en;\n  event ev;\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let parsed = Language::Verilog2005.parse(&text);
+        assert!(!parsed.is_ok(), "{statement} read as Verilog-2005");
+        let rendered = parsed.render("top.v");
+        assert!(
+            rendered
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("error")),
+            "{statement} read as Verilog-2005 reports no error:\n{rendered}"
+        );
+    }
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg en, b;\n",
+        "  event ev;\n",
+        "  initial begin : run\n",
+        "    fork b = 1; join\n",
+        "    -> ev;\n",
+        "    wait (en) fork b = 0; b = 1; join\n",
+        "    disable run;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin : run fork b = 1; join -> ev; wait (en) fork b = 0; b = 1; join disable run; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert!(matches!(
+        stmt(&found, stmts[1]).kind,
+        StmtKind::Trigger {
+            nonblocking: false,
+            control: None,
+            ..
+        }
+    ));
+    assert!(matches!(stmt(&found, stmts[2]).kind, StmtKind::Wait { .. }));
+}
+
+/// In the body of a constant function, `disable fork`, `wait fork` and `->>`
+/// are reported where they stand, as a `disable` of no block, a `wait` and
+/// an event trigger are.
+#[test]
+fn a_constant_function_refuses_disable_fork_wait_fork_and_a_nonblocking_trigger() {
+    for (statement, problem) in [
+        (
+            "disable fork;",
+            "`disable` in a constant function must target an enclosing named block",
+        ),
+        ("wait fork;", "a wait in a constant function"),
+        ("->> ev;", "an event trigger in a constant function"),
+        ("->> #1 ev;", "an event trigger in a constant function"),
+    ] {
+        let text = format!(
+            "module top;\n  event ev;\n  localparam P = f();\n  function f;\n    begin {statement} f = 1; end\n  endfunction\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        assert!(found.has_errors(), "{statement}");
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(problem)),
+            "{statement}: {}",
+            found.render()
+        );
+    }
+}

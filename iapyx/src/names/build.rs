@@ -342,6 +342,9 @@ pub(crate) struct Builder {
     /// Constructors whose target or visibility depends on the reader's
     /// class specialization (§8.7, §8.18, §8.25).
     pub(super) dependent_news: BTreeMap<resolve::Use, resolve::DependentNew>,
+    /// A `new` assigned through a dotted path whose names are held for the
+    /// specializations of a generic class, read once they resolve there.
+    pub(super) held_news: Vec<(ScopeId, FileId, SyntaxNode)>,
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,
@@ -502,6 +505,7 @@ impl Builder {
             scoped_members: BTreeMap::new(),
             dependent_members: BTreeMap::new(),
             dependent_news: BTreeMap::new(),
+            held_news: Vec::new(),
             member_bindings: BTreeMap::new(),
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),

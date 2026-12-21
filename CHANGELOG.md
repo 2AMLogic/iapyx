@@ -38,6 +38,13 @@ The entry format and the release steps are in
   or an `iff` qualifier, and rejects the `edge [01]` descriptor of a
   timing check.
 
+- The nonblocking event trigger `->>`, with the delay or event control
+  written before its event, and the `disable fork` and `wait fork`
+  statements are elaborated (IEEE 1800-2017 §15.5.1, clause 9), where each
+  was reported as not elaborated yet: the trigger holds its event and its
+  control, and each of the two statements is held on its own. Read as
+  Verilog-2005, each is a syntax error.
+
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
   a subroutine call statement with the parentheses for the receiver
