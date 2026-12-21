@@ -447,6 +447,10 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Copies `[start..end)` of the top level to the output, without reading
+    /// it for design-element keywords: `step` does that for the source text
+    /// it copies, and a directive that is passed through has none, in its
+    /// arguments or in the comments on its line.
     fn copy(&mut self, start: usize, end: usize) {
         let text = self.top_text();
         let string_literal = text.as_bytes()[start] == b'"';
@@ -460,9 +464,6 @@ impl<'a> Engine<'a> {
             }
         }
         self.set_pos(&Cursor::new(&text, end));
-        if !self.squash {
-            self.note_words(&text[start..end]);
-        }
     }
 
     fn step(&mut self) {
@@ -491,13 +492,22 @@ impl<'a> Engine<'a> {
             self.emit("\\\"", origin);
             return;
         }
-        let length = match byte {
-            b'"' => scan::string_len(rest).0,
-            b'/' => scan::comment_len(rest).map_or(scan::plain_len(rest), |(length, _)| length),
-            _ if scan::is_space_or_newline(byte) => scan::blank_len(rest),
-            _ => scan::plain_len(rest),
+        // A design-element keyword opens or closes one only as a token of the
+        // source. The text of a string literal, of a comment and of a macro
+        // string is copied without being read for one.
+        let (length, source) = match byte {
+            b'"' => (scan::string_len(rest).0, false),
+            b'/' => match scan::comment_len(rest) {
+                Some((length, _)) => (length, false),
+                None => (scan::plain_len(rest), true),
+            },
+            _ if scan::is_space_or_newline(byte) => (scan::blank_len(rest), true),
+            _ => (scan::plain_len(rest), true),
         };
         self.copy(start, start + length);
+        if source && self.string_depth == 0 && !self.squash {
+            self.note_words(&rest[..length]);
+        }
     }
 
     fn pop_level(&mut self) {

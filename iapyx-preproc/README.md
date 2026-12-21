@@ -117,13 +117,17 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics. `tests/differential.rs` preprocesses twenty-two
+the map and the diagnostics. `tests/differential.rs` preprocesses twenty-four
 programs this crate, `iverilog -E` and `verilator -E` all accept, and
 compares the token sequences; five more, each with a block comment that
 never closes, on a directive line or in skipped conditional text, both
 references refuse to compile, and this crate reports each one. Run on
 2026-12-15 against Icarus Verilog 13.0 (stable) and Verilator 5.054: every
-program matches both references except where recorded below.
+program matches both references except where recorded below. The last two
+of the twenty-four, added on 2026-12-21 with a design-element keyword in a
+comment and in a string literal, were run against Icarus Verilog 13.0
+(stable) and Verilator 5.050 and match both; the `pinned-oracles` CI job
+runs every program against the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
