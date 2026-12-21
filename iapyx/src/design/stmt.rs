@@ -177,7 +177,7 @@ pub enum StmtKind {
         rhs: ExprId,
         control: Option<TimingControl>,
     },
-    /// A system task called as a statement.
+    /// A subroutine called as a statement, with its return value discarded.
     Call {
         call: ExprId,
     },

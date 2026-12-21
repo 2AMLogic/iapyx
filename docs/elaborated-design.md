@@ -626,7 +626,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1800 §6.21). A `for` header that declares
   opens a scope without a name for the loop, and each initializer is the
   blocking assignment it stands for, the first statement of the loop, made
-  on each entry (IEEE 1800 §12.7.1). A variable of a scope without a name, a
+  on each entry (IEEE 1800 §12.7.1). Two or more assignments of the
+  initialization or of the step of a `for` header are lowered in the order
+  they are written, as the statements of a block without a name that opens
+  no scope (IEEE 1800 Annex A.6.8), each an operator assignment or an
+  increment as the blocking assignment it stands for. Verilator 5.054 runs
+  the loops as written; Icarus Verilog 13.0 refuses the header with a
+  syntax error in every generation, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. Read as Verilog-2005, whose grammar gives each clause one
+  assignment (IEEE 1364-2005 Annex A.6.8), a second assignment in a clause
+  is an error at the comma before it. A variable of a scope without a name, a
   loop's or a block's, is named through the `unnamedblk<n>` segment of that
   scope (for example, `top.unnamedblk1.i`). Numbering skips names already
   declared in the enclosing named scope, including declarations later in the

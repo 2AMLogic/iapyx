@@ -1677,6 +1677,205 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
 }
 
 #[test]
+fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
+    // A.8.5 gives no left-hand side in parentheses, and a member or a
+    // method after a parenthesized expression is not read at the start of
+    // a statement. Each form is one error node up to its `;`, reported
+    // once at its `(`, and the statement after it parses on its own.
+    let member =
+        "a member after a parenthesized expression at the start of a statement is not read yet";
+    let lvalue = "a parenthesized expression is not a left-hand side";
+    let bare = "a parenthesized expression is not a statement";
+    let cases = [
+        ("(v).a = 1;", member),
+        ("(c).m();", member),
+        ("(c).m(1);", member),
+        ("(c).randomize() with { x == 1; y == 2; };", member),
+        (
+            "(c).randomize() with { if (x) y == 1; else y == 2; };",
+            member,
+        ),
+        ("(make()).x = 1;", member),
+        ("((v)).a = 1;", member),
+        ("(v.a).b = 1;", member),
+        ("(make().x).y = 1;", member),
+        ("(a) = 1;", lvalue),
+        ("(a) <= #1 1;", lvalue),
+        ("(a) += 1;", lvalue),
+        ("(a)++;", lvalue),
+        ("(a)--;", lvalue),
+        ("((a)) = 1;", lvalue),
+        ("({a, b}) = 2;", lvalue),
+        ("(a[0]) = 1;", lvalue),
+        ("(a);", bare),
+        ("(a) (b);", "expected a statement, found `(`"),
+        ("(a;", "expected a statement, found `(`"),
+    ];
+    for (statement, message) in cases {
+        let source = format!(
+            "module m;\n  int a, b;\n  initial begin\n    setup();\n    {statement}\n    next();\n  end\nendmodule\n"
+        );
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, statement);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: {message}\n"),
+            "{statement}"
+        );
+        let statements = initial_statements(&parsed);
+        assert_eq!(
+            statements
+                .iter()
+                .map(|stmt| stmt.kind().name())
+                .collect::<Vec<_>>(),
+            ["task", "unclassified", "task"],
+            "{statement}"
+        );
+        assert_eq!(statements[0].syntax().text(), "setup();");
+        let error = statements[1].syntax().child_node(ERROR).unwrap();
+        assert_eq!(error.text(), statement, "{statement}");
+        assert_eq!(statements[2].syntax().text(), "next();");
+    }
+    // Read as Verilog-2005 the statement is reported the same way.
+    let source =
+        "module m;\n  reg a;\n  initial begin\n    (a) = 1;\n    a = 2;\n  end\nendmodule\n";
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(
+        parsed.syntax().text(),
+        source,
+        "the tree does not round-trip"
+    );
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:4:5: error: a parenthesized expression is not a left-hand side\n"
+    );
+    assert_eq!(node(&parsed, ERROR).text(), "(a) = 1;");
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "a = 2;");
+    // A label, an attribute instance and a statement header come before it,
+    // and without its `;` the statement ends at the closer that follows.
+    for (body, after) in [
+        ("lbl: (a) = 1;", "unclassified"),
+        ("(* keep *) (a) = 1;", "unclassified"),
+        ("if (a) (a) = 1; else a = 0;", "if"),
+        ("begin (a) = 1; a = 2; end", "seq"),
+        ("begin (a) = 1 end", "seq"),
+        ("(a) = 1", "unclassified"),
+    ] {
+        let source = format!("module m;\n  int a;\n  initial {body}\nendmodule\n");
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, "(a) = 1");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:{line}:{column}: error: a parenthesized expression is not a left-hand side\n"
+            ),
+            "{body}"
+        );
+        let initial = ast::Initial::cast(node(&parsed, INITIAL)).unwrap();
+        assert_eq!(initial.statement().unwrap().kind().name(), after, "{body}");
+    }
+    // Without its `;` the statement ends before the closer that follows,
+    // which still closes its own construct.
+    for (source, kind, closer) in [
+        (
+            "module m;\n  int a;\n  initial (a) = 1\nendmodule\n",
+            MODULE_DECL,
+            KW_endmodule,
+        ),
+        (
+            "module m;\n  function void f();\n    int a;\n    (a) = 1\n  endfunction\nendmodule\n",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m;\n  task t();\n    int a;\n    (a).m()\n  endtask\nendmodule\n",
+            TASK_DECL,
+            KW_endtask,
+        ),
+    ] {
+        let parsed = round_trip(source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            1,
+            "{source}\n{}",
+            parsed.render("test.sv")
+        );
+        assert!(closes_with(&node(&parsed, kind), closer), "{source}");
+    }
+    let source =
+        "module m;\n  function void f();\n    int a;\n    (a) = 1;\n    a = 2;\n  endfunction\nendmodule\n";
+    let parsed = round_trip(source);
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:4:5: error: a parenthesized expression is not a left-hand side\n"
+    );
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "a = 2;");
+    ok(concat!(
+        "module m;\n",
+        "  int a;\n",
+        "  initial begin\n",
+        "    a = (a + 1) * 2;\n",
+        "    void'(f(a));\n",
+        "    task1((a));\n",
+        "  end\n",
+        "endmodule\n"
+    ));
+}
+
+#[test]
+fn consecutive_parenthesized_statements_each_have_one_error_node() {
+    let parsed = round_trip(concat!(
+        "module m; initial begin\n",
+        "  a = 0;\n",
+        "  (v).a = 1;\n",
+        "  (a) = 1;\n",
+        "  next();\n",
+        "end endmodule",
+    ));
+    assert_eq!(
+        parsed.render("test.sv"),
+        concat!(
+            "test.sv:3:3: error: a member after a parenthesized expression at the start of a statement is not read yet\n",
+            "test.sv:4:3: error: a parenthesized expression is not a left-hand side\n",
+        )
+    );
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 4);
+    for (stmt, (kind, text)) in statements.iter().zip([
+        (BLOCKING_ASSIGN, "a = 0;"),
+        (ERROR, "(v).a = 1;"),
+        (ERROR, "(a) = 1;"),
+        (TASK_ENABLE, "next();"),
+    ]) {
+        assert_eq!(stmt.syntax().child_node(kind).unwrap().text(), text);
+    }
+}
+
+#[test]
+fn a_parenthesized_statement_without_its_semicolon_leaves_the_else_branch() {
+    let parsed = round_trip("module m; initial if (p)\n  (a) = 1 else b = 2; endmodule");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:2:3: error: a parenthesized expression is not a left-hand side\n"
+    );
+    let conditional = ast::IfStmt::cast(node(&parsed, IF_STMT)).unwrap();
+    let then_branch = conditional.then_branch().unwrap();
+    assert_eq!(
+        then_branch.syntax().child_node(ERROR).unwrap().text(),
+        "(a) = 1"
+    );
+    let else_branch = conditional.else_branch().unwrap();
+    assert_eq!(
+        else_branch
+            .syntax()
+            .child_node(BLOCKING_ASSIGN)
+            .unwrap()
+            .text(),
+        "b = 2;"
+    );
+}
+
+#[test]
 fn a_unit_scoped_task_rejects_a_parameterized_type_as_an_argument() {
     let parsed = round_trip(concat!(
         "class C #(type T = int); endclass\n",
@@ -7916,6 +8115,50 @@ fn a_bracket_with_clause_belongs_to_the_stream_expression() {
             "test.sv:1:{}: error: expected `;`, found `with`",
             position(&source, "with").1
         )));
+    }
+}
+
+#[test]
+fn for_step_calls_are_confined_to_procedural_systemverilog_steps() {
+    let parsed = ok(r#"module top;
+        initial for (;; f, $random, p::f(1, 2), $unit::f(), (obj).m(), get().m(), a[i].m()) ;
+    endmodule"#);
+    let steps: Vec<_> = node(&parsed, FOR_SPEC)
+        .children()
+        .map(|child| child.kind())
+        .collect();
+    assert_eq!(
+        steps,
+        [CALL, CALL, CALL, CALL, MEMBER_EXPR, MEMBER_EXPR, CALL]
+    );
+
+    for (lang, statement) in [
+        (Language::Verilog2005, "initial for (i=0; i<3; step()) ;"),
+        (Language::SystemVerilog, "initial for (step(); i<3; i++) ;"),
+        (
+            Language::SystemVerilog,
+            "for (genvar i=0; i<3; step()) begin : g end",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step() + 1) ;",
+        ),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()[0]) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; i[0]) ;"),
+        (
+            Language::SystemVerilog,
+            "initial for (i=0; i<3; step()++) ;",
+        ),
+        (Language::SystemVerilog, "initial for (i=0; i<3; 1) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; (i + 1)) ;"),
+        (Language::SystemVerilog, "initial for (i=0; i<3; step(),) ;"),
+    ] {
+        let source = format!("module top; integer i; {statement} endmodule");
+        let parsed = lang.parse(&source);
+        assert!(!parsed.is_ok(), "{statement}");
     }
 }
 
