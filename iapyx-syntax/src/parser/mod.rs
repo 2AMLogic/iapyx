@@ -1836,7 +1836,7 @@ impl<'s> Parser<'s> {
     /// 1800 §9.4.2). A checker argument reserves commas for the
     /// surrounding list, except inside a parenthesized event group. The
     /// `iff` qualifier belongs to an item of `@ ( event_expression )` and
-    /// of a checker argument (§9.4.2.3; A.9.3); an unparenthesized `@`
+    /// of a checker argument (§9.4.2.3; A.6.5); an unparenthesized `@`
     /// takes none.
     fn event_expr(&mut self, commas: bool, groups: bool, iff: bool) {
         let mark = self.start(EVENT_EXPR);
@@ -1844,8 +1844,8 @@ impl<'s> Parser<'s> {
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             } else if self.is_sv() && self.at(KW_edge) {
-                // The `edge [01]` of a timing check is no form of an event
-                // control (A.9.3): `[` is left for the error it is.
+                // The `edge [01]` of a timing check (A.7.5.3) is no form of
+                // an event control (A.6.5): `[` is left for the error it is.
                 self.bump();
             }
             if groups

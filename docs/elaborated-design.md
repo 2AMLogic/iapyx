@@ -644,13 +644,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   does not yet. Both are of IEEE 1800: read as Verilog-2005, `edge` is a
   keyword that opens no event and `iff` an identifier, and the control is
   a syntax error. An `iff` belongs to the form in parentheses, an
-  unparenthesized `@` names one event, and the `edge [01]` of a timing
-  check is no form of an event control (A.9.3): each is a syntax error of
-  the parser, which read the last one before. With the pinned references,
-  both read `edge` as IEEE 1800 alike; Verilator 5.054 reads `iff` and
-  Icarus Verilog 13.0 refuses every `iff` with a syntax error, and read as
-  1364-2005 Icarus Verilog 13.0 refuses `edge` where Verilator 5.054 reads
-  it. [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  unparenthesized `@` takes none, and the `edge [01]` of a timing check
+  (A.7.5.3) is no form of an event control (A.6.5): each is a syntax
+  error of the parser, which read the last one before. With the pinned
+  references, both read `edge` as IEEE 1800 alike; Verilator 5.054 reads
+  `iff` and Icarus Verilog 13.0 refuses every `iff` with a syntax error,
+  and read as 1364-2005 Icarus Verilog 13.0 refuses `edge` where Verilator
+  5.054 reads it.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records both.
 - **Generate constructs.** The initialization and the step of a loop
   generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and

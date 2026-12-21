@@ -6888,7 +6888,7 @@ fn an_event_control_item_holds_its_edge_and_its_iff_condition() {
 /// (§9.4.2): read as Verilog-2005, each is a syntax error of the parser,
 /// as both references refuse them read as 1364-2005, and `iff` is an
 /// identifier there. An `iff` after an unparenthesized `@`, which names
-/// one event (A.9.3), and the `edge [01]` of a timing check, which no
+/// one event (A.6.5), and the `edge [01]` of a timing check, which no
 /// event control takes, are syntax errors of IEEE 1800 as well.
 #[test]
 fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors() {

@@ -5357,7 +5357,7 @@ fn iff_qualifies_the_item_it_follows_as_verilator_reads_it() {
 }
 
 /// `edge` in an event control and the `iff` qualifier are of IEEE 1800
-/// (§9.4.2; A.9.3), and two forms are of no event control: an `iff` after
+/// (§9.4.2; A.6.5), and two forms are of no event control: an `iff` after
 /// an unparenthesized `@`, which names one event, and the `edge [01]` of
 /// a timing check. Each is a syntax error here. Icarus Verilog 13.0 and
 /// Verilator 5.054 refuse `iff` read as 1364-2005, and both misplaced
