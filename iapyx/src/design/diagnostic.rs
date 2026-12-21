@@ -45,6 +45,8 @@ pub enum Code {
     Connection,
     /// An assignment or driver targets a read-only object.
     Assignment,
+    /// An edge in an event control has a non-integral operand.
+    EventControl,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -71,6 +73,7 @@ impl Code {
             Code::Port => "port",
             Code::Connection => "connection",
             Code::Assignment => "assignment",
+            Code::EventControl => "event_control",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",
@@ -322,7 +325,7 @@ impl Section {
             }
             Section::LocalDeclarations => "IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1",
             Section::SvStatements => {
-                "IEEE 1800 clause 12, clause 14, clause 15, clause 16, clause 18"
+                "IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18"
             }
             Section::TasksFunctions => "IEEE 1364-2005 clause 10; IEEE 1800 clause 13",
             Section::Gates => "IEEE 1364-2005 clause 7; IEEE 1800 clause 28",

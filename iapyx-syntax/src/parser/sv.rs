@@ -2101,8 +2101,8 @@ impl<'s> Parser<'s> {
         self.eat(TIME_UNIT);
     }
 
-    /// The `iff ( expression )` after an expression of an event control
-    /// (§9.4.2).
+    /// The `iff expression` after an item of an event control, its
+    /// condition (§9.4.2.3).
     pub(super) fn opt_iff(&mut self) {
         if self.eat(KW_iff) {
             self.expr();

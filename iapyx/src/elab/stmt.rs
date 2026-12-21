@@ -10,12 +10,14 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use iapyx_value::Vec4;
 
 use super::expr::binary_op;
+use super::plan;
 use super::{Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
-    ExprKind, Join, Loc, ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity, Stmt,
-    StmtId, StmtKind, TimingControl,
+    ExprKind, Join, Loc, ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity,
+    Severity, Stmt, StmtId, StmtKind, TimingControl,
 };
+use crate::typing::data_type::DataType;
 
 impl Elaborator<'_> {
     /// Lowers a statement node to a statement of the design.
@@ -922,6 +924,9 @@ impl Elaborator<'_> {
 
     /// An event control: what it is sensitive to, or `@*`, which is
     /// sensitive to everything the statement reads (IEEE 1364-2005 §9.7).
+    /// An item waits for the edge written before it, `posedge`, `negedge`
+    /// or `edge`, and only while the condition written after it with `iff`
+    /// is true (IEEE 1800 §9.4.2, §9.4.2.3).
     pub(crate) fn event_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> EventControl {
         // The parser wraps the count and the actual @ control in an outer
         // EVENT_CONTROL for an intra-assignment repeat (IEEE 1364-2005 §9.7).
@@ -941,40 +946,61 @@ impl Elaborator<'_> {
         }
         let mut items = Vec::new();
         if let Some(event) = node.child_node(EVENT_EXPR).and_then(ast::EventExpr::cast) {
-            if event
-                .syntax()
-                .descendant_tokens()
-                .any(|token| matches!(token.kind(), KW_iff | KW_edge))
-            {
-                self.unsupported(
-                    Section::SvStatements,
-                    self.loc(event.syntax()),
-                    "an `iff` qualifier or an `edge` keyword",
-                );
-                return EventControl {
-                    repeat: None,
-                    items: items.into_boxed_slice(),
-                    implicit: false,
-                };
-            }
-            let expressions: Vec<SyntaxNode> = event.expressions().collect();
-            let edges: Vec<Option<&str>> = event.edges().collect();
-            for (expression, edge) in expressions.iter().zip(edges) {
-                let edge = match edge {
+            for item in event.items() {
+                let edge = match item.edge {
                     Some("posedge") => Some(Edge::Posedge),
                     Some("negedge") => Some(Edge::Negedge),
+                    Some("edge") => Some(Edge::Both),
                     _ => None,
                 };
-                items.push(Sensitivity {
-                    edge,
-                    expr: self.lower_expr(ctx, expression),
-                });
+                let expr = self.lower_expr(ctx, &item.expr);
+                if let Some(edge) = edge {
+                    self.check_edge_operand(ctx, edge, &item.expr);
+                }
+                let cond = item.cond.map(|cond| self.lower_expr(ctx, &cond));
+                items.push(Sensitivity { edge, expr, cond });
             }
         }
         EventControl {
             repeat: None,
             items: items.into_boxed_slice(),
             implicit: false,
+        }
+    }
+
+    /// An edge detects a transition on the low bit of the expression's
+    /// result (IEEE 1800 §6.12.1, §9.4.2).
+    fn check_edge_operand(&mut self, ctx: Ctx, edge: Edge, operand: &SyntaxNode) {
+        let loc = self.loc(operand);
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        match plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, operand, site) {
+            Ok(ty) if ty != DataType::Error && !ty.is_integral() => self.error(
+                Code::EventControl,
+                loc,
+                format!(
+                    "`{}` requires an integral expression, found `{ty}`",
+                    edge.keyword()
+                ),
+            ),
+            Err(problems) => {
+                // Lowering already reports unresolved names and unsupported syntax.
+                if self.diagnostics.iter().any(|d| {
+                    d.severity == Severity::Error && d.loc.is_some_and(|at| loc.contains(at))
+                }) {
+                    return;
+                }
+                for mut problem in problems {
+                    if problem.code == Code::Parameter {
+                        problem.code = Code::EventControl;
+                    }
+                    self.hierarchy_diagnostic(&problem);
+                }
+            }
+            Ok(_) => {}
         }
     }
 
