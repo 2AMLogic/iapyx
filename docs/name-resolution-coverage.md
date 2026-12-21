@@ -1555,7 +1555,7 @@ neither, so an abstract class was constructed without a report.
 
 `objects_of_abstract_classes_are_not_constructed_as_verilator_refuses_them`
 holds Verilator 5.054 and the resolver to the verdicts of all but the
-third row from the end, and
+fourth row from the end, and
 `an_abstract_class_constructed_in_its_class_follows_the_standard` holds
 each to its own verdict on that row, where Verilator accepts what §8.21
 refuses. `$unit::V::new` has a rule test only: Verilator 5.054 refuses it
