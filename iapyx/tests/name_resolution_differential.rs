@@ -9221,6 +9221,120 @@ fn members_after_a_constant_cast_agree_with_verilator() {
     check_with_verilator("member-after-constant-cast", programs);
 }
 
+/// Parentheses and constant casts around a chain change only its spelling
+/// (IEEE 1800 §6.24.2, A.8.1), so `(const'(make().p)).x` starts from
+/// `make().p`, as `const'(make().p).x` and `(make().p).x` do. Icarus
+/// Verilog 13.0 refuses `const'` at syntax, so Verilator 5.054 is the one
+/// reference: it reads the member after a chain in parentheses within the
+/// cast, the chain itself in parentheses, two casts and a select of a
+/// result, and refuses a member the type lacks and a member of a member
+/// that is an `int`.
+#[test]
+fn members_after_a_constant_cast_of_a_chain_in_parentheses_agree_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_chain_in_parentheses_within_the_cast",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(make().p)).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "the_chain_in_parentheses_within_the_cast",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display(const'((make().p)).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "parentheses_within_and_around_the_cast",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'((make().p))).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "two_casts_in_parentheses",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(const'(make().p))).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_select_of_a_result_in_parentheses",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(rows()[0])).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_of_a_class_handle_in_parentheses",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; C c; initial $display((const'(c.p)).x, ((const'(c.p))).x); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_a_chain_in_parentheses_lacks",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(make().p)).bad); endmodule\n",
+            ),
+            &["Member 'bad' not found in structure"],
+            &["`p` is a variable and has no member `bad` ((const'(make().p)).bad)"],
+        ),
+        (
+            "a_member_a_selected_result_in_parentheses_lacks",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(rows()[0])).bad); endmodule\n",
+            ),
+            &["Member 'bad' not found in structure"],
+            &["`rows()` returns `rows_t`, which has no member `bad` ((const'(rows()[0])).bad)"],
+        ),
+        (
+            "a_member_of_a_member_in_parentheses",
+            concat!(
+                "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+                "class C; S p; endclass\n",
+                "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+                "module top; initial $display((const'(make().p)).x.q); endmodule\n",
+            ),
+            &["Unsupported: Member call on object"],
+            &["`x` is a variable and has no member `q` ((const'(make().p)).x.q)"],
+        ),
+    ];
+    check_with_verilator("member-after-constant-cast-in-parentheses", programs);
+}
+
 /// Runs each program through name resolution and Verilator and collects
 /// what is not as expected of them: name resolution reports one diagnostic
 /// per fragment expected of it, and Verilator elaborates a program nothing

@@ -20,7 +20,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::declaration::bind_typedef;
+use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{
@@ -1014,6 +1014,11 @@ impl Evaluator<'_> {
             if ty == DataType::Error {
                 return None;
             }
+            // The names of an enum written as the type of the variables are
+            // the function's before an initializer reads them (§6.19).
+            if declares_enum(decl.syntax()).is_some() {
+                frame.bind_enum(&ty);
+            }
             for declared in decl.names() {
                 let Some(declared_name) = declared.name() else {
                     continue;
@@ -1180,6 +1185,14 @@ impl Frame {
         }
     }
 
+    /// Binds the names of the enum that `ty` is, as a typedef of the
+    /// function binds them (IEEE 1800-2017 §6.19).
+    fn bind_enum(&mut self, ty: &DataType) {
+        bind_enum_names(ty, |name, binding| {
+            self.bind(name, Local::ConstantOrType(binding));
+        });
+    }
+
     /// Parameters are constants in both views of the frame. Read their
     /// declarations in order, with the arguments and variables only typed.
     fn declare_parameters(
@@ -1205,6 +1218,17 @@ impl Frame {
             (signing, written)
         });
         let mut parameters = Vec::new();
+        // The names of an enum written as the type of the parameters are the
+        // function's before a value reads them (§6.19).
+        if let Some(ty) = written
+            .as_ref()
+            .filter(|_| declares_enum(decl.syntax()).is_some())
+        {
+            bind_enum_names(ty, |name, binding| {
+                self.bind(name, Local::ConstantOrType(binding.clone()));
+                parameters.push((name.to_owned(), binding));
+            });
+        }
         for assign in decl.assignments() {
             let (name, binding) = self
                 .read_declarations(evaluator, |inner| {
@@ -1667,6 +1691,11 @@ impl Frame {
             .unwrap_or_else(DataType::logic);
         if ty == DataType::Error {
             return Err(());
+        }
+        // The names of an enum written as the type of the variables are the
+        // block's before an initializer reads them, and leave with it (§6.19).
+        if declares_enum(decl.syntax()).is_some() {
+            self.bind_enum(&ty);
         }
         for declared in decl.names() {
             let Some(name) = declared.name() else {

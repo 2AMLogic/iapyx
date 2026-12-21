@@ -1994,6 +1994,90 @@ fn enum_name_ranges_match_both_references() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The names of an enum a declaration writes as its type are the scope's
+/// (IEEE 1800-2017 §6.19): a variable, an array of them, a `const`
+/// variable, a net, a parameter and a function's return type bind them as a
+/// typedef does, and the initializer of the same declaration reads them.
+/// Both references read these forms alike. Icarus Verilog 13.0 reads no
+/// method of an enum value and keeps the carry of a sum past the width
+/// Table 5-22 gives it, so the cases are names and values alone.
+const DECLARED_ENUMS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "enum { de_a, de_b = 5, de_c } de_v; \
+         enum { de_d[2] = 6, de_e } de_arr [2]; \
+         enum logic [3:0] { de_f = 4'd3, de_g } de_four; \
+         enum { de_h, de_i } de_init = de_i, de_other = de_h; \
+         const enum { de_k0 = 4, de_k1 } de_const = de_k1; \
+         wire enum logic [1:0] { de_n0, de_n1 } de_net = de_n0; \
+         parameter enum { de_u = 3, de_v2 } de_par = de_u; \
+         localparam enum { de_x = 8, de_y } de_lpar = de_y; \
+         function automatic enum { de_r = 7, de_s } de_ret(); return de_r; endfunction",
+    functions: "",
+};
+
+#[test]
+fn enums_written_in_declarations_match_both_references() {
+    let needs_both =
+        "the run compares the names of an enum a declaration writes with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "de_a",
+        "de_b",
+        "de_c",
+        "$bits(de_a)",
+        "$bits(de_v)",
+        "de_d0",
+        "de_d1",
+        "de_e",
+        "$size(de_arr)",
+        "de_f",
+        "de_g",
+        "$bits(de_f)",
+        "de_h",
+        "de_i",
+        "de_k0",
+        "de_k1",
+        "de_n0",
+        "de_n1",
+        "$bits(de_n1)",
+        "$bits(de_net)",
+        "de_u",
+        "de_v2",
+        "int'(de_par)",
+        "$bits(de_par)",
+        "de_x",
+        "de_y",
+        "de_r",
+        "de_s",
+        "int'(de_ret())",
+        "$bits(de_ret())",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "declared-enums");
+    let source = module(&DECLARED_ENUMS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "declared_enums", &source)),
+        ("verilator", run_verilator(&dir, "declared_enums", &source)),
+    ] {
+        let (found, count) = compare(name, &DECLARED_ENUMS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the names of an enum a declaration writes, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The cases of the texts, numbered in order.
 fn cases_of(texts: &[&str]) -> Vec<Case> {
     texts
@@ -3678,12 +3762,24 @@ fn known_expressions_match_both_references() {
         mismatches.len()
     );
     let doc = "docs/typing-coverage.md";
-    let document = read(doc).replace('\n', " ");
+    let document = read(doc);
+    let (_, records) = document
+        .split_once("\n## How the table is kept true\n")
+        .expect("the typing coverage reproduction section");
+    // Read both totals from the bullet that records this test. Other tests
+    // report their own comparison counts throughout the document.
+    let record = records
+        .split("\n- ")
+        .find(|entry| entry.contains("`known_expressions_match_both_references`"))
+        .expect("the known-expression comparison record")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let recorded = |what: &str| -> usize {
-        let at = document
+        let at = record
             .find(what)
             .unwrap_or_else(|| panic!("{doc} does not say `{what}`"));
-        document[..at]
+        record[..at]
             .trim_end()
             .chars()
             .rev()
