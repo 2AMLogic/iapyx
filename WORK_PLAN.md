@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-20T22:44:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T01:00:31Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,17 +49,18 @@ Issues currently being built (`loom:building`).
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a
 - **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m();
-- **#632**: Typed parameter concatenations report a function used only in $bits as unread
+- **#635**: A single increment or operator assignment in a `for` initialization is accepted, where both references refuse it
+- **#639**: Remove the typing evaluator's dead elaboration adapter hooks (ConstantOperands, StandaloneOperands)
+- **#640**: names: read a member of an upward-found value of an enclosing type-parameter module in each instance
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#617**: feat(syntax): read a member after parentheses or after a cast
-- **#626**: feat(elab): read every assignment of a for header
-- **#631**: fix(syntax): report a statement that opens with a parenthesis once
+- **#642**: feat(syntax): read a method call through parentheses as a statement
+- **#643**: fix: resolve upward member reads in the declaring instance
+- **#644**: refactor(typing): remove the evaluator's dead elaboration hooks
 
 ## Approved (Awaiting Merge)
 
@@ -75,9 +76,10 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#608**: syntax: read a member or a method call after a parenthesized expression and after a cast, (v).a and s_t'(y).a *(curated)*
 - **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m(); *(curated)*
-- **#632**: Typed parameter concatenations report a function used only in $bits as unread *(curated)*
+- **#635**: A single increment or operator assignment in a `for` initialization is accepted, where both references refuse it *(curated)*
+- **#639**: Remove the typing evaluator's dead elaboration adapter hooks (ConstantOperands, StandaloneOperands) *(curated)*
+- **#640**: names: read a member of an upward-found value of an enclosing type-parameter module in each instance *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -99,11 +101,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
-| Held, no other bucket | 2 |
+| In Progress (`loom:building`) | 10 |
+| Held, no other bucket | 0 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 6 |
+| Curated | 7 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
