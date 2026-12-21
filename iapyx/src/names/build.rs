@@ -2161,9 +2161,16 @@ impl Builder {
 
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
         let file = self.scopes[scope].file;
+        // Whether the class is an interface class is read once, from the
+        // flag its element stores: finding the keyword walks the children of
+        // the class, its items included, so asking per item is quadratic in
+        // the items of every class.
+        let interface = self.scopes[scope]
+            .element
+            .is_some_and(|element| self.elements[element].interface_class);
         // An interface class shall not be nested within another class
         // (§8.26).
-        if class.is_interface() {
+        if interface {
             let outer = self.scopes[scope]
                 .parent
                 .filter(|&outer| self.scopes[outer].kind == ScopeKind::Class);
@@ -2183,9 +2190,10 @@ impl Builder {
         if let Some(params) = class.parameters() {
             self.declare_params(scope, file, &params, false);
         }
+        let name = class.name().unwrap_or_default();
         for item in class.items().collect::<Vec<_>>() {
-            if class.is_interface() {
-                self.check_interface_class_item(file, class.name().unwrap_or_default(), &item);
+            if interface {
+                self.check_interface_class_item(file, name, &item);
             }
             match item.kind() {
                 ast::ClassItemKind::Method(method) => {
