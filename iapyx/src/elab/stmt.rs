@@ -106,6 +106,7 @@ impl Elaborator<'_> {
             WrittenKind::Break => self.jump(true, loc),
             WrittenKind::Continue => self.jump(false, loc),
             WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
+            WrittenKind::Return(statement) => self.return_stmt(ctx, statement.syntax()),
             WrittenKind::Null => StmtKind::Null,
             WrittenKind::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded");
@@ -1004,43 +1005,47 @@ impl Elaborator<'_> {
         })
     }
 
-    /// A task call as a statement: a system task by name; a task of the
-    /// design is reported until tasks are elaborated.
+    /// A subroutine called as a statement (IEEE 1364-2005 §10.2.2;
+    /// IEEE 1800 A.6.9): a system task by name, or the task or the
+    /// function of the design a name declares, with or without its
+    /// parentheses when it takes no arguments, `nop;`.
     fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
         let statement = ast::TaskEnable::from_syntax(node.clone());
-        let Some(call) = statement.call() else {
-            return match node.descendant_text(PATH_NAME) {
-                Some(name) if name.starts_with('$') => StmtKind::Call {
-                    call: self.builder.add_expr(Expr {
-                        kind: ExprKind::Call {
-                            callee: Callee::System(name.trim_start_matches('$').to_owned()),
-                            args: Box::from([]),
-                        },
-                        loc,
-                    }),
-                },
-                _ => {
-                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
-                    StmtKind::Unsupported
+        let verilog_2005 = !node.language().is_systemverilog();
+        let call = match statement.call() {
+            Some(call) => {
+                let system = call.callee().is_some_and(|path| path.is_system());
+                match system {
+                    true => self.lower_expr(ctx, call.syntax()),
+                    false => {
+                        let name = call
+                            .callee()
+                            .map(|path| path.segments().collect::<Vec<String>>().join("."))
+                            .unwrap_or_default();
+                        self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
+                    }
                 }
-            };
+            }
+            None => match node.descendant_text(PATH_NAME) {
+                Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::System(name.trim_start_matches('$').to_owned()),
+                        args: Box::from([]),
+                    },
+                    loc,
+                }),
+                Some(name) => {
+                    let name = name.to_owned();
+                    self.user_call(ctx, &name, None, loc, true, verilog_2005)
+                }
+                None => {
+                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
+                    return StmtKind::Unsupported;
+                }
+            },
         };
-        if call.callee().is_some_and(|path| path.is_system()) {
-            return StmtKind::Call {
-                call: self.lower_expr(ctx, call.syntax()),
-            };
-        }
-        let name = call
-            .callee()
-            .and_then(|path| path.name().map(str::to_owned))
-            .unwrap_or_default();
-        self.unsupported(
-            Section::TasksFunctions,
-            loc,
-            &format!("a call of a task `{name}`"),
-        );
-        StmtKind::Unsupported
+        StmtKind::Call { call }
     }
 
     // ---- parts of statements --------------------------------------------
@@ -1317,7 +1322,6 @@ fn qualifier(written: Option<&str>) -> Option<Qualifier> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
         WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),

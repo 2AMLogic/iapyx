@@ -17,6 +17,7 @@ pub mod decl;
 pub mod expr;
 pub mod items;
 pub mod stmt;
+pub(crate) mod subroutine;
 
 pub(crate) mod plan;
 
@@ -37,8 +38,8 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
-    TypeId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
+    SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
 
@@ -131,17 +132,24 @@ enum NonValueName {
     GenerateBlock,
     Instance,
     Genvar,
+    /// A task or a function of the scope.
+    Subroutine(SubroutineId),
 }
 
-impl NonValueName {
-    fn value_error(self, name: &str) -> String {
-        let kind = match self {
-            Self::Block(_) => return block_value_error(name),
-            Self::GenerateBlock => "a generate block",
-            Self::Instance => "an instance",
-            Self::Genvar => "a genvar outside its generate loop",
+impl Elaborator<'_> {
+    /// Why a name that is no value cannot be used as one.
+    fn value_error(&self, kind: NonValueName, name: &str) -> String {
+        let the = match kind {
+            NonValueName::Block(_) => return block_value_error(name),
+            NonValueName::GenerateBlock => "a generate block".to_owned(),
+            NonValueName::Instance => "an instance".to_owned(),
+            NonValueName::Genvar => "a genvar outside its generate loop".to_owned(),
+            NonValueName::Subroutine(id) => match self.design().subroutine(id).kind {
+                crate::design::SubroutineKind::Task => "a task".to_owned(),
+                crate::design::SubroutineKind::Function { .. } => "a function".to_owned(),
+            },
         };
-        format!("`{name}` names {kind} and cannot be used as a value")
+        format!("`{name}` names {the} and cannot be used as a value")
     }
 }
 
@@ -156,6 +164,9 @@ fn block_value_error(name: &str) -> String {
 enum JumpScope {
     Loop,
     Fork,
+    /// The body of a task or a function: what a `return` ends (IEEE 1800
+    /// §13.4.1, §13.5.1).
+    Subroutine,
 }
 
 /// The state of the directives that apply where a construct stands.
@@ -226,9 +237,23 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
-    /// The declarations whose bodies were checked as constant functions.
-    constant_functions: std::collections::HashSet<Loc>,
-    function_declarations: Vec<Loc>,
+    /// The tasks and functions whose bodies are being lowered, innermost
+    /// last: the subroutine a `return` stands in.
+    bodies: Vec<SubroutineId>,
+    /// The subroutines a call the design lowers names: their bodies run,
+    /// so they are lowered; a subroutine no call reaches keeps its body
+    /// out of the design.
+    called: std::collections::HashSet<SubroutineId>,
+    /// The diagnostics of the declarations of the subroutines, reported
+    /// only if a call the design lowers reaches them: a default value of an
+    /// argument, an initializer of one of its variables, or a type it does
+    /// not read.
+    deferred: HashMap<SubroutineId, Vec<Diagnostic>>,
+    /// The diagnostics of the subroutine being declared, held back until a
+    /// call reaches it.
+    deferring: Option<Vec<Diagnostic>>,
+    /// The syntax node each task and function was read from.
+    subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -252,7 +277,6 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
     for file in &hierarchy.files {
         sources.add(file.source());
     }
-    let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
         hierarchy,
         builder: Builder::new(sources),
@@ -274,8 +298,11 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         block_scopes: std::collections::HashSet::new(),
         procedural_blocks: HashMap::new(),
         reported: std::collections::HashSet::new(),
-        constant_functions,
-        function_declarations: Vec::new(),
+        bodies: Vec::new(),
+        called: std::collections::HashSet::new(),
+        deferred: HashMap::new(),
+        deferring: None,
+        subroutine_nodes: HashMap::new(),
     };
     elaborator.run();
     (
@@ -344,12 +371,6 @@ impl Elaborator<'_> {
         }
         for &root in &hierarchy.roots {
             self.lower_scope(hierarchy, root, None);
-        }
-        // A later instance can be the first to use a function in a bound.
-        for loc in std::mem::take(&mut self.function_declarations) {
-            if !self.constant_functions.contains(&loc) {
-                self.unsupported(Section::TasksFunctions, loc, "a function declaration");
-            }
         }
     }
 
@@ -424,6 +445,12 @@ impl Elaborator<'_> {
     /// Reports a diagnostic. A module elaborated for several instances
     /// reports each of its constructs once. Returns true on the first report.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
+        // The declaration of a subroutine reports only if a call reaches it.
+        if let Some(deferred) = &mut self.deferring {
+            // Reported once when a call reaches the subroutine.
+            deferred.push(diagnostic);
+            return true;
+        }
         let key = (
             diagnostic.severity,
             diagnostic.code,
@@ -1354,6 +1381,10 @@ impl Elaborator<'_> {
         } else {
             self.builder.sort_scope(ctx.scope);
         }
+        // The tasks and functions are declared before the processes, which
+        // call them wherever they stand; the bodies the calls reach are
+        // lowered after.
+        let subroutines = self.declare_subroutines(ctx, &scope.items);
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
@@ -1376,7 +1407,8 @@ impl Elaborator<'_> {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
         }
-        if !scope.processes.is_empty() {
+        let bodies = self.lower_subroutine_bodies(ctx, subroutines);
+        if !scope.processes.is_empty() || bodies > 0 {
             // Port connections and continuous assignments can have introduced
             // implicit nets. Reserve their names along with explicit declarations.
             let design = self.design();
@@ -1598,7 +1630,7 @@ impl Elaborator<'_> {
             LexicalDeclaration::Object(id) => self.check_reference_order(id, loc).then_some(id),
             LexicalDeclaration::NonValue(kind) => {
                 let mut diagnostic =
-                    Diagnostic::error(Code::Undeclared, loc, kind.value_error(name));
+                    Diagnostic::error(Code::Undeclared, loc, self.value_error(kind, name));
                 if let NonValueName::Block(declared) = kind {
                     diagnostic = diagnostic.with_note(declared, "block declared here");
                 }
@@ -1867,13 +1899,13 @@ impl Elaborator<'_> {
             Item::Param(_)
             | Item::Defparam(_)
             | Item::Instantiation(_)
+            | Item::Function(_)
+            | Item::Task(_)
             | Item::Event(_)
             | Item::Timeunit(_)
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
-            Item::Function(_) => self.function_declarations.push(loc),
-            Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
             Item::Specify(block) => self.specify_block(ctx, &block),
             Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {

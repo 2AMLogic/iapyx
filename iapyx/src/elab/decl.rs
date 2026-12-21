@@ -53,7 +53,7 @@ pub(crate) struct View {
 
 /// What the tokens of a declaration say before its names.
 #[derive(Debug, Default)]
-struct Scan {
+pub(super) struct Scan {
     element: Option<Element>,
     /// An explicit variable kind, or a Verilog-2005 `reg` port.
     variable: bool,
@@ -994,9 +994,32 @@ impl Elaborator<'_> {
         view
     }
 
+    /// The view of the type a function's header writes before its name,
+    /// a bit when it writes none (IEEE 1364-2005 §10.3.1; IEEE 1800
+    /// §13.4): `None` for a function declared `void`. The lifetime keyword
+    /// of the header is no qualifier of a variable.
+    pub(super) fn return_view(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<View> {
+        if node
+            .children_with_tokens()
+            .take_while(|element| element.kind() != NAME)
+            .any(|element| element.kind() == KW_void)
+        {
+            return None;
+        }
+        let mut scan = self.scan(node);
+        scan.qualifiers.clear();
+        Some(self.view(ctx, node, &scan, None))
+    }
+
     /// The view of a declaration from what its tokens say and the net
     /// type it declares, when it declares one.
-    fn view(&mut self, ctx: Ctx, node: &SyntaxNode, scan: &Scan, net: Option<NetType>) -> View {
+    pub(super) fn view(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        scan: &Scan,
+        net: Option<NetType>,
+    ) -> View {
         let loc = self.name_loc(node);
         for qualifier in &scan.qualifiers {
             let what = match *qualifier {
@@ -1087,7 +1110,7 @@ impl Elaborator<'_> {
 
     /// The view with the unpacked dimensions a name of the declaration
     /// adds, `reg mem [0:255]`.
-    fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
+    pub(super) fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
         let ty = match self.unpacked_dims(ctx, item) {
             Some(dims) if dims.is_empty() => view.ty,
             Some(dims) => {
@@ -1112,7 +1135,7 @@ impl Elaborator<'_> {
     }
 
     /// Reads the tokens of a declaration before its names.
-    fn scan(&self, node: &SyntaxNode) -> Scan {
+    pub(super) fn scan(&self, node: &SyntaxNode) -> Scan {
         fn read(scan: &mut Scan, node: &SyntaxNode) {
             for element in node.children_with_tokens() {
                 match element {
@@ -1519,9 +1542,11 @@ impl Elaborator<'_> {
                     ))
                 })
             }
-            LexicalDeclaration::NonValue(kind) => {
-                Some(super::plan::Declaration::NoValue(kind.value_error(name)))
-            }
+            // A task or a function is the plan's to declare, with its body.
+            LexicalDeclaration::NonValue(super::NonValueName::Subroutine(_)) => None,
+            LexicalDeclaration::NonValue(kind) => Some(super::plan::Declaration::NoValue(
+                self.value_error(kind, name),
+            )),
         }
     }
 }
@@ -1554,10 +1579,8 @@ impl RangeConstants<'_, '_> {
     }
 
     /// What the typing evaluator read of a constant expression of the
-    /// finished plan: its diagnostics are reported and the constant
-    /// functions it ran are recorded as read.
+    /// finished plan: its diagnostics are reported.
     fn record(&mut self, result: super::plan::ExpressionResult) -> Read {
-        self.elaborator.constant_functions.extend(result.ran);
         for diagnostic in &result.diagnostics {
             // A construct elaboration does not read keeps its section, and
             // an escape a literal writes is the literal's, reported once with
@@ -1612,18 +1635,15 @@ impl Expressions for RangeConstants<'_, '_> {
     /// The value a parameter or a loop index of this scope denotes, when the
     /// name is one; reports nothing.
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        let mut ran = Vec::new();
-        let value = super::plan::lookup_resolved(
+        super::plan::lookup_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
             name,
             self.reference_position(),
             &|name| self.site_declaration(name),
             self.site.allows_specparam_values(),
-            |function| ran.push(function),
-        );
-        self.elaborator.constant_functions.extend(ran);
-        value
+            |_| {},
+        )
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {

@@ -10670,10 +10670,7 @@ fn a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_th
         .collect();
     assert_eq!(
         errors,
-        [
-            "a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
-            "a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
-        ],
+        ["nothing declares `break`", "nothing declares `continue`"],
         "{}",
         found.render()
     );
@@ -11438,6 +11435,293 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
             as_recorded,
             "{simulator} {version} reads a `foreach` as Verilog-2005 otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// A task and a function declared in a module are held in the design with
+/// their arguments and the body a call reaches, and each call names the
+/// subroutine with its actuals in the order the declaration lists its
+/// arguments (IEEE 1364-2005 clause 10; IEEE 1800 clause 13). With the
+/// pinned references, both run the two programs alike; the lines are the
+/// values the bodies compute.
+#[test]
+fn tasks_and_functions_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "tasks-functions");
+    // A program, its language, the generation Icarus Verilog reads it as,
+    // the lines both references print, and the statements iapyx lowers.
+    type Program<'a> = (&'a str, Language, &'a str, &'a [&'a str], &'a [&'a str]);
+    let programs: [Program; 2] = [
+        (
+            concat!(
+                "module top;\n",
+                "  reg [7:0] r;\n",
+                "  reg q;\n",
+                "  function [7:0] f;\n",
+                "    input [7:0] a;\n",
+                "    input b;\n",
+                "    reg [3:0] c;\n",
+                "    begin c = a[3:0]; f = a + b + c; end\n",
+                "  endfunction\n",
+                "  function integer g(input integer x, input integer y);\n",
+                "    g = x * y;\n",
+                "  endfunction\n",
+                "  task t;\n",
+                "    input [3:0] p;\n",
+                "    output q;\n",
+                "    reg q;\n",
+                "    integer i;\n",
+                "    begin\n",
+                "      q = p == 5;\n",
+                "      for (i = 0; i < 2; i = i + 1) $display(\"t %0d %0d\", i, p);\n",
+                "    end\n",
+                "  endtask\n",
+                "  task nop;\n",
+                "    begin end\n",
+                "  endtask\n",
+                "  initial begin\n",
+                "    r = f(1, 2) + g(3, 4);\n",
+                "    t(4'd5, q);\n",
+                "    nop;\n",
+                "    $display(\"top %0d %0d\", r, q);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            "-g2005",
+            &["t 0 5", "t 1 5", "top 14 1"],
+            &[
+                "begin r = f(1, 2) + g(3, 4); t(4'd5, q); nop(); $display(\"top %0d %0d\", r, q); end",
+            ],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  int r;\n",
+                "  function automatic int add(input int x, input int y); return x + y; endfunction\n",
+                "  task automatic double(output int q, input int a);\n",
+                "    q = a * 2;\n",
+                "    return;\n",
+                "  endtask\n",
+                "  function void show(int n); $display(\"v %0d\", n); endfunction\n",
+                "  initial begin\n",
+                "    r = add(.y(20), .x(3));\n",
+                "    double(.a(r), .q(r));\n",
+                "    show(r);\n",
+                "    $display(\"top %0d\", r);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            "-g2012",
+            &["v 46", "top 46"],
+            &[
+                "begin r = add(3, 20); double(r, r); show(r); $display(\"top %0d\", r); end",
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (source, language, generation, expected, lowered)) in programs.iter().enumerate() {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        if found.has_errors() || !found.design.is_complete() {
+            failures.push(format!("case {index}: iapyx reports: {}", found.render()));
+        }
+        let statements = found
+            .design
+            .roots()
+            .iter()
+            .flat_map(|root| found.design.processes_of(*root))
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(found.design.stmt_text(*body)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let lowered: Vec<String> = lowered
+            .iter()
+            .map(|statement| statement.to_string())
+            .collect();
+        if statements != lowered {
+            failures.push(format!(
+                "case {index}: lowered {statements:?}, wanted {lowered:?}"
+            ));
+        }
+        let path = work.path().join(format!("case{index}.v"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let output = match *simulator {
+                "iverilog" => run_iverilog_as(generation, &path, work.path(), index),
+                _ => run_verilator_as(
+                    Some(if *generation == "-g2005" {
+                        "1364-2005"
+                    } else {
+                        "1800-2017"
+                    }),
+                    &path,
+                    work.path(),
+                    index,
+                ),
+            }
+            .unwrap_or_else(|error| {
+                failures.push(format!("case {index}, {simulator}: {error}"));
+                String::new()
+            });
+            // `lines` sorts and drops the report a simulator prints.
+            let mut expected: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
+            expected.sort();
+            if lines(&output) != expected {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: printed {output:?}, wanted {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A call that does not fit the task or the function it names: the wrong
+/// number of arguments, an argument it does not have, an actual of an
+/// output argument that is no lvalue, a task or a function declared `void`
+/// called in an expression, a function read as a value, and a `return`
+/// that stands outside a subroutine, inside a fork-join block of one, or
+/// with a value a task does not return (IEEE 1364-2005 §10.2.2, §10.3.3;
+/// IEEE 1800 §13.4.1, §13.5.1, §13.5.2). Both references refuse each, and
+/// each is an error at the call or at the keyword here.
+#[test]
+fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "bad-calls");
+    const DECLARATIONS: &str = concat!(
+        "  reg [7:0] r;\n",
+        "  function [7:0] f(input [7:0] a, input [7:0] b); f = a + b; endfunction\n",
+        "  task t(input [7:0] a, output [7:0] q); q = a; endtask\n",
+        "  function void v(); ; endfunction\n",
+    );
+    let cases: [(&str, &str, &str); 9] = [
+        ("r = f(1);", "top.sv:7:9: error: the argument `b` of the function `f` is not given by the call", "missing"),
+        ("t(1, r, 3);", "top.sv:7:5: error: the task `t` takes 2 arguments, and the call gives 3", "Too many"),
+        ("r = f(1, .c(2));", "top.sv:7:14: error: the function `f` has no argument `c`", "No argument called `c`"),
+        (
+            "t(1, 2);",
+            "top.sv:7:10: error: the actual of an output argument `q` of the task `t` shall be an lvalue",
+            "l-value",
+        ),
+        ("r = t(1, r) + 1;", "top.sv:7:9: error: `t` is a task and cannot be called in an expression", "No function named `t'"),
+        ("r = f + 1;", "top.sv:7:9: error: `f` names a function and cannot be used as a value", "Unable to bind wire/reg/memory `f'"),
+        ("r = v() + 1;", "top.sv:7:9: error: `v` is a function declared `void` and cannot be called in an expression", "void"),
+        ("return;", "top.sv:7:5: error: `return` can only be used in the body of a task or a function", "\"return\""),
+        (
+            "r = forked(); r = bare();",
+            "top.sv:7:30: error: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)",
+            "Return",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (statement, error, icarus)) in cases.iter().enumerate() {
+        let extra = if statement.starts_with("r = forked") {
+            "  function int forked(); fork return 1; join_none endfunction\n  function int bare(); begin return; end endfunction\n"
+        } else {
+            ""
+        };
+        let source = format!("module top;\n{DECLARATIONS}{extra}  initial begin\n    {statement}\n  end\nendmodule\n");
+        let Err(reported) = ours(&source, Language::SystemVerilog) else {
+            failures.push(format!("case {index}: iapyx accepted `{statement}`"));
+            continue;
+        };
+        if !reported.contains(error) {
+            failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted `{error}`"
+            ));
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            // `lint` is `Ok` when Verilator refuses the program.
+            let printed = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index).unwrap_err(),
+                _ => match lint("verilator", &path) {
+                    Ok(()) => String::new(),
+                    Err(error) => {
+                        failures.push(format!("case {index}, verilator: {error}"));
+                        String::new()
+                    }
+                },
+            };
+            let wanted = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                ""
+            };
+            if !wanted.is_empty() && !printed.contains(wanted) {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
+                     make the record in docs/elaboration-coverage.md again"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Read as Verilog-2005, a function cannot be called as a statement: the
+/// grammar gives the statement to a task alone (IEEE 1364-2005 A.6.3).
+/// Icarus Verilog 13.0 refuses it and Verilator 5.054 reads it; elaboration
+/// follows the standard with Icarus Verilog, and read as IEEE 1800 the call
+/// stands (A.6.9). The disagreement is recorded in `elaboration-coverage.md`.
+#[test]
+fn a_function_called_as_a_statement_read_as_verilog_2005_follows_icarus() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "function-statement");
+    let source = concat!(
+        "module top;\n",
+        "  reg r;\n",
+        "  function f(input a); f = a; endfunction\n",
+        "  initial begin r = 1; f(r); $display(\"done %0d\", r); end\n",
+        "endmodule\n",
+    );
+    for (language, wanted) in [
+        (
+            Language::Verilog2005,
+            "a function called as a statement requires SystemVerilog",
+        ),
+        (Language::SystemVerilog, ""),
+    ] {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+        let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+        let rendered = found.render();
+        assert_eq!(
+            !found.has_errors(),
+            wanted.is_empty(),
+            "read as {language:?}: {rendered}"
+        );
+        assert!(
+            rendered.contains(wanted),
+            "read as {language:?}: {rendered}"
+        );
+    }
+    let path = work.path().join("top.v");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let error = match *simulator {
+            "iverilog" => run_iverilog_as("-g2005", &path, work.path(), 0).unwrap_err(),
+            _ => String::new(),
+        };
+        let _ = &version;
+        if *simulator != "iverilog" {
+            assert!(
+                lint("verilator", &path).is_err(),
+                "{simulator} {version} refuses a function called as a statement otherwise than \
+                 docs/elaboration-coverage.md records"
+            );
+            continue;
+        }
+        assert!(
+            error.contains("Enable of unknown task ``f''"),
+            "{simulator} {version} reads the statement otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {error}"
         );
     }
 }

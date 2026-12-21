@@ -188,7 +188,18 @@ impl Plan {
     ) -> HashMap<TextRange, usize> {
         let scope = &self.scopes[scope];
         let mut spaces = vec![Namespace::default()];
-        for process in &scope.processes {
+        // The processes of the scope, and the bodies of its tasks and
+        // functions, whose blocks without a name are told apart the same way.
+        let bodies: Vec<&SyntaxNode> = scope
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                GenerateKind::Item(Item::Function(decl)) => Some(decl.syntax()),
+                GenerateKind::Item(Item::Task(decl)) => Some(decl.syntax()),
+                _ => None,
+            })
+            .collect();
+        for process in scope.processes.iter().chain(bodies) {
             let mut parents = Vec::<OpenBlock>::new();
             for (node, label) in scoped_blocks(process) {
                 let range = node.text_range();
