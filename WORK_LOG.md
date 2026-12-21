@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-21
 
+- **PR #656**: feat(typing): read `==` and `!=` over two unpacked values
+- **PR #649**: feat(elab): read a do...while loop into the design
+- **PR #654**: fix(syntax): diagnose class new in returns and call arguments
+- **PR #651**: test(names): hold v.a.b in a typed body to each reference's verdict
+- **PR #653**: feat(typing): read unpacked arms under an ambiguous condition
+- **PR #642**: feat(syntax): read a method call through parentheses as a statement
+- **Issue #650** (closed): Stale remaining-scope item in #180: v.a.b after a held member is now reported, not accepted
+- **Issue #628** (closed): syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m();
 - **PR #646**: fix(elab): require equals in every for initialization assignment
 - **PR #648**: feat(typing): read assignment pattern type keys with dimensions
 - **PR #634**: feat(names): read a member of an element's body per instantiation
