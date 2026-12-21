@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T05:59:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T14:44:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -54,8 +54,7 @@ Issues currently being built (`loom:building`).
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#657**: feat(names): report a range select past an interface array
-- **#659**: feat(typing): read `inside` and `case ... inside` over an unpacked value
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -64,6 +63,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
 - **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
+- **#672**: feat(elab): read break and continue into the design
 
 ## Proposed
 
@@ -94,9 +94,9 @@ Issues carrying `loom:curated`.
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 6 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 3 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 4 |
 | Curated | 3 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
