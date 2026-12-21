@@ -1097,6 +1097,34 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// The enclosing instance gives x a struct type (§6.20.3, §23.8). Neither
+/// reference binds the upward name, even when every reader has the field.
+#[test]
+fn an_upward_value_with_a_struct_type_follows_the_standard() {
+    let program = concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); T x; leaf l(); endmodule\n",
+        "module leaf; int y = x.a; endmodule\n",
+        "module top; mid #(s_t) good(); endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let work = Scratch::new("iapyx-names", "upward-type-parameter");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        if name == "iverilog" {
+            let error = iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(
+                error.contains("Unable to bind wire/reg/memory `x.a' in `top.good.l'"),
+                "{version}: {error}"
+            );
+        } else {
+            let error = verilator(&source).unwrap_err();
+            assert!(error.contains("scope/variable: 'x'"), "{version}: {error}");
+        }
+    }
+}
+
 /// A net or a variable is declared before it is used, wherever the use is
 /// (§6.5). Icarus Verilog follows the clause and refuses each program.
 /// Verilator 5.054 reads a name as visible in its whole scope and accepts
@@ -3606,8 +3634,9 @@ fn parameterized_classes_agree_with_verilator() {
 /// method of the generic class reads for a specialization giving the
 /// parameter an aggregate included. It passes a member read through a type
 /// parameter of a module that an instantiation gives a typedef of a struct,
-/// where the resolver reads the class as it is written: that program holds
-/// to its own verdict.
+/// and reports it in a second instance whose parameter keeps a built-in
+/// default by that instance alone, as the resolver reads the member in each
+/// instance (§6.20.3); the wording of its refusal is Verilator's own.
 #[test]
 fn aggregates_given_to_type_parameters_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -3820,7 +3849,28 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n\
              module top; typedef struct packed {int a;} S; leaf #(S) u(); endmodule\n",
             &[],
-            &["`x` is a variable and has no member `a` (c.x.a)"],
+            &[],
+        ),
+        // Read in each instance of the module (§6.20.3): the instance whose
+        // parameter keeps the default lacks the member, and it alone.
+        (
+            "a_member_read_through_a_type_parameter_in_the_instance_lacking_it_alone",
+            "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n\
+             module top; typedef struct packed {int a;} S; leaf #(S) u(); leaf v(); endmodule\n",
+            &["In instance 'top.v'"],
+            &["`x` is a variable and has no member `a` (c.x.a in the instance `top.v`)"],
+        ),
+        (
+            "a_class_field_read_through_this_in_each_enclosing_module_instance",
+            "module leaf #(type T = int); class Local; T v;\n\
+               function int f(); return this.v.x + (this.v).x; endfunction endclass\n\
+               Local c; initial begin c = new; $display(c.f()); end endmodule\n\
+             module top; typedef struct packed {int x;} S; leaf #(S) good(); leaf bad(); endmodule\n",
+            &["In instance 'top.bad'"],
+            &[
+                "(this.v.x in the instance `top.bad`)",
+                "((this.v).x) in the instance `top.bad`",
+            ],
         ),
     ];
     let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
