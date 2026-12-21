@@ -9603,6 +9603,62 @@ fn members_of_a_dotted_path_a_generic_class_holds_agree_with_verilator() {
     check_with_verilator("members-of-a-held-dotted-path", programs);
 }
 
+/// A signing cast gives the value of its operand the signedness written and
+/// keeps its size; IEEE 1800 §6.24.1 says no more of the result than that, so
+/// it is read as a cast to a vector of the bits of the operand, and a member
+/// after it is reported. Neither reference reads the form: Verilator 5.054
+/// refuses a signing cast written before a dot at parsing, and Icarus
+/// Verilog 13.0 at syntax, so each is held to its refusal and the resolver to
+/// its report. The shape Verilator 5.054 gives the cast is what it prints for
+/// `$dimensions(signed'(V))`, `$size(signed'(V))` and `$left(signed'(V))`
+/// with `V` an array of two 4-bit packed structs: 1, 8 and 7, a vector,
+/// where it prints 2, 2 and 3 for the array. Icarus Verilog 13.0 misreads the
+/// array itself, `$size` 8 and `$dimensions` 0, so it does not say.
+#[test]
+fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() {
+    let (signed_form, unsigned_form) = (
+        "Not expecting SIGNED under a DOT in dotted expression",
+        "Not expecting UNSIGNED under a DOT in dotted expression",
+    );
+    let programs = [
+        Typed {
+            name: "a_member_the_operand_type_declares",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(signed'(v).a); endmodule\n",
+            ),
+            verilator: signed_form,
+            iverilog: "syntax error",
+            ours: &[
+                "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+            ],
+        },
+        Typed {
+            name: "the_other_signing_in_parentheses",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display((unsigned'(v)).b); endmodule\n",
+            ),
+            verilator: unsigned_form,
+            iverilog: "syntax error",
+            ours: &[
+                "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` ((unsigned'(v)).b)",
+            ],
+        },
+        Typed {
+            name: "a_signing_cast_no_member_follows",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; int r; initial r = unsigned'(v); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+    ];
+    check_typed("member-after-signing-cast", &programs);
+}
+
 /// Runs each program through name resolution and Verilator and collects
 /// what is not as expected of them: name resolution reports one diagnostic
 /// per fragment expected of it, and Verilator elaborates a program nothing

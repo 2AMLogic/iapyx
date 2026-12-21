@@ -279,8 +279,8 @@ struct CastValue {
     /// The cast as written, without white space.
     text: String,
     written: String,
-    /// `None` for a built-in type or a size, whose values have no member a
-    /// name reads.
+    /// `None` for a built-in type, a size or a signing, whose values have
+    /// no member a name reads.
     ty: Option<TypeRef>,
 }
 
@@ -7453,9 +7453,13 @@ impl Builder {
     /// members. A built-in type and a size have none a name reads, which is
     /// reported at the member. The constant cast gives the operand its own
     /// type (§6.24.2), so a member after it is read as one after the
-    /// operand in parentheses is. A signing alone and `type ( ... )` give
-    /// the operand its own type too, which is not computed, and a member
-    /// after either is not read.
+    /// operand in parentheses is. A signing cast gives the value of its
+    /// operand the signedness written and keeps its size; the clause says
+    /// no more of the result than that (§6.24.1), so it is read as a cast
+    /// to a vector of the bits of the operand, and a member after it is
+    /// reported as one after a size is.
+    /// `type ( ... )` gives the operand its own type, which is not
+    /// computed, and a member after it is not read.
     fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
         let written = compact(cast);
         let before: Vec<SyntaxElement> = cast
@@ -7540,8 +7544,21 @@ impl Builder {
                     written: "a vector type".to_owned(),
                     ty: None,
                 }),
-                // A signing alone or `type ( ... )`: the type of the
-                // operand, which is not computed.
+                // A signing cast: the signedness written for the bits of
+                // the operand, as many as it holds (§6.24.1).
+                [SyntaxElement::Node(signing)] if signing.kind() == SIGNING => {
+                    let vector = cast.child_node(PAREN_EXPR).map(enclosed).map_or_else(
+                        || "a vector of the bits of its operand".to_owned(),
+                        |operand| format!("a vector of `$bits({})` bits", compact(&operand)),
+                    );
+                    Some(CastValue {
+                        text: written.clone(),
+                        written: vector,
+                        ty: None,
+                    })
+                }
+                // `type ( ... )`: the type of the operand, which is not
+                // computed.
                 _ => None,
             }
         };
