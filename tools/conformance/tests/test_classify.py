@@ -247,6 +247,63 @@ class ClassifyTest(unittest.TestCase):
             self.tool.classify("pass", build, run, self.patterns), (FAIL, "rejected")
         )
 
+    def test_a_named_exit_status_is_unsupported_whatever_the_step_printed(self):
+        named = phase(3, "top.sv:2:3: error: classes are not elaborated yet")
+        other = phase(1, "top.sv:2:3: error: nothing declares `a`")
+        for build in (None, phase()):
+            with self.subTest(build=build):
+                self.assertEqual(
+                    self.classify("pass", build, named, self.patterns, 3),
+                    (UNSUPPORTED, "unsupported"),
+                )
+                self.assertEqual(
+                    self.classify("fail", build, named, self.patterns, 3),
+                    (PASS, "unsupported"),
+                )
+                self.assertEqual(
+                    self.classify("pass", build, phase(3, ""), self.patterns, 3),
+                    (UNSUPPORTED, "unsupported"),
+                )
+                self.assertEqual(
+                    self.classify("pass", build, other, self.patterns, 3),
+                    (FAIL, "rejected"),
+                )
+                self.assertEqual(
+                    self.classify("fail", build, other, self.patterns, 3),
+                    (PASS, "rejected"),
+                )
+
+    def test_without_a_named_exit_status_every_nonzero_exit_is_a_rejection(self):
+        for returncode in (1, 3):
+            with self.subTest(returncode=returncode):
+                run = phase(returncode, "top.sv:2:3: error: not elaborated yet")
+                self.assertEqual(self.outcome_of("pass", None, run), (FAIL, "rejected"))
+                self.assertEqual(
+                    self.classify("pass", None, run, self.patterns, None),
+                    (FAIL, "rejected"),
+                )
+
+    def test_a_named_exit_status_leaves_the_other_states_as_they_are(self):
+        self.assertEqual(
+            self.classify("pass", None, phase(), self.patterns, 3), (PASS, "accepted")
+        )
+        self.assertEqual(
+            self.classify("pass", None, phase(1, "sorry: nope"), self.patterns, 3),
+            (UNSUPPORTED, "unsupported"),
+        )
+        self.assertEqual(
+            self.classify("pass", phase(2, "syntax error"), None, self.patterns, 3),
+            (UNSUPPORTED, "unsupported"),
+        )
+        self.assertEqual(
+            self.classify("pass", None, phase(-11, ""), self.patterns, 3),
+            (FAIL, "crashed"),
+        )
+        self.assertEqual(
+            self.classify("pass", None, phase(3, "", timed_out=True), self.patterns, 3),
+            (TIMEOUT, "timeout"),
+        )
+
 
 class ExpandTest(unittest.TestCase):
     def setUp(self):
