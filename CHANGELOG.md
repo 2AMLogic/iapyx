@@ -16,6 +16,11 @@ The entry format and the release steps are in
   condition tested after each pass, so the statement runs at least once
   (IEEE 1800-2017 §12.7.5).
 
+- The `unique`, `unique0` and `priority` written before an `if` or a
+  `case` statement are elaborated as the statement's qualifier (IEEE
+  1800-2017 §12.4.2, §12.5.3), where they were reported as not elaborated
+  yet; the statement is lowered as it is without one.
+
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
   a subroutine call statement with the parentheses for the receiver

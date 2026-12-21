@@ -175,6 +175,13 @@ enum PathStart {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementForm {
+    Statement,
+    StatementOrNull,
+    IfElseBranch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExprContext {
     Normal,
     /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
@@ -3031,18 +3038,22 @@ impl<'s> Parser<'s> {
 impl<'s> Parser<'s> {
     /// A statement, or a lone `;` (§A.6.1).
     fn statement_or_null(&mut self) {
-        if self.at(SEMI) {
-            let mark = self.start(NULL_STMT);
-            self.bump();
-            self.complete(mark);
-        } else {
-            self.statement();
-        }
+        self.parse_statement(StatementForm::StatementOrNull);
     }
 
     /// One statement (§9), each construct in a node of its own inside; in
     /// IEEE 1800 with the label before it (§A.6.3).
     fn statement(&mut self) {
+        self.parse_statement(StatementForm::Statement);
+    }
+
+    fn parse_statement(&mut self, form: StatementForm) {
+        if form != StatementForm::Statement && self.at(SEMI) {
+            let mark = self.start(NULL_STMT);
+            self.bump();
+            self.complete(mark);
+            return;
+        }
         self.reset_suppress();
         let mark = self.start(STMT);
         let label = if self.is_sv() {
@@ -3052,6 +3063,19 @@ impl<'s> Parser<'s> {
         };
         self.attributes();
         if self.enter_nest() {
+            // A qualifier belongs at the start of the entire chain (§12.4.2).
+            // A label makes the `if` the body of an implicit named block
+            // (§9.3.5), so it starts a chain of its own.
+            if form == StatementForm::IfElseBranch
+                && label.is_none()
+                && self.kind().is_uniqueness_qualifier()
+                && self.nth(1) == KW_if
+            {
+                let keyword = self.text();
+                self.error(format!(
+                    "a `{keyword}` qualifier is only allowed on the first `if` in an `if`–`else if` chain"
+                ));
+            }
             self.stmt_content(label);
             self.leave_nest();
         }
@@ -3059,6 +3083,21 @@ impl<'s> Parser<'s> {
     }
 
     fn stmt_content(&mut self, label: Option<&'s str>) {
+        // A qualifier introduces only an if or case statement (§12.4.2, §12.5.3).
+        while self.kind().is_uniqueness_qualifier() {
+            match self.nth(1) {
+                KW_if => return self.if_stmt(),
+                kind if kind.is_case_keyword() => return self.case_stmt(),
+                _ => {
+                    // Leave the misplaced token in STMT, outside the recovered statement's node.
+                    self.bump();
+                    self.error(format!(
+                        "expected `if`, `case`, `casez` or `casex` after a qualifier, found {}",
+                        self.found()
+                    ));
+                }
+            }
+        }
         if self.is_sv() && self.sv_statement() {
             return;
         }
@@ -3071,14 +3110,6 @@ impl<'s> Parser<'s> {
             KW_begin => self.seq_block(label),
             KW_fork => self.par_block(label),
             KW_if => self.if_stmt(),
-            kind if kind.is_uniqueness_qualifier() => {
-                // `unique if`, `priority case` and the like (§12.4.2).
-                if matches!(self.nth(1), KW_case | KW_casez | KW_casex) {
-                    self.case_stmt();
-                } else {
-                    self.if_stmt();
-                }
-            }
             kind if kind.is_case_keyword() => self.case_stmt(),
             KW_for => self.for_stmt(),
             KW_while => {
@@ -3371,7 +3402,7 @@ impl<'s> Parser<'s> {
         if self.paren_predicate() {
             self.statement_or_null();
             if self.eat(KW_else) {
-                self.statement_or_null();
+                self.parse_statement(StatementForm::IfElseBranch);
             }
         }
         self.complete(mark);

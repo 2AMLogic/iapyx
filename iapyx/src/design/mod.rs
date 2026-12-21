@@ -1311,11 +1311,15 @@ impl Design {
                 });
             }
             StmtKind::If {
+                qualifier,
                 cond,
                 then,
                 otherwise,
-                ..
             } => {
+                if let Some(qualifier) = qualifier {
+                    out.push_str(qualifier.keyword());
+                    out.push(' ');
+                }
                 out.push_str("if (");
                 out.push_str(&self.expr_text(*cond));
                 out.push_str(") ");
@@ -1327,11 +1331,15 @@ impl Design {
             }
             StmtKind::Case {
                 kind,
+                qualifier,
                 selector,
                 arms,
                 default,
-                ..
             } => {
+                if let Some(qualifier) = qualifier {
+                    out.push_str(qualifier.keyword());
+                    out.push(' ');
+                }
                 out.push_str(match kind {
                     CaseKind::Case => "case (",
                     CaseKind::CaseZ => "casez (",
