@@ -1340,9 +1340,10 @@ unsupported and Icarus Verilog 13.0 reports the member once.
 
 `members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_references`
 holds both references and the resolver to the verdicts of the first three
-rows, and `a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator`
-holds Verilator 5.054 to the last, Icarus Verilog 13.0 reading no class. The
-fourth row records the reference disagreement and the resolver’s diagnostic.
+rows, and to the fourth row's disagreement, Verilator 5.054 refusing and
+Icarus Verilog 13.0 accepting, and
+`a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator`
+holds Verilator 5.054 to the last, Icarus Verilog 13.0 reading no class.
 
 A `bind` instantiation reads its type arguments in the target instance
 (§23.11). The bound member and constructor probes check both omitted and

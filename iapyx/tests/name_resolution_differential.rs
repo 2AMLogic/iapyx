@@ -292,10 +292,13 @@
 //! in a procedure of the body, for an instance array and for an instance a
 //! loop generate block repeats. Where the type lacks the member Verilator
 //! 5.054 reports the read unsupported and Icarus Verilog 13.0 reports the
-//! member once; the resolver agrees with both on the verdict, which
+//! member once; the resolver agrees with both on the verdict. A member of a
+//! member, `v.a.b` for `a` an `int`, the resolver reads `a` in the type the
+//! instantiation gives and reports at `b`; there Verilator 5.054 refuses the
+//! read as unsupported and Icarus Verilog 13.0 accepts the program, which
 //! `members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_references`
-//! holds all three to. A `new` in such a body has Verilator for its one
-//! reference, Icarus Verilog reading no class, which
+//! holds all three to, each to its own verdict. A `new` in such a body has
+//! Verilator for its one reference, Icarus Verilog reading no class, which
 //! `a_new_in_the_body_of_an_element_with_a_type_parameter_agrees_with_verilator`
 //! holds to refusing a constructor declared `local` (§8.7, §8.18).
 //!
@@ -9199,8 +9202,12 @@ fn body_leaf(read: &str) -> String {
 /// the body, for an instance array and for an instance a loop generate block
 /// repeats, and refuse it in an instance given `int` or nothing; Verilator
 /// 5.054 says the read is unsupported there, and Icarus Verilog 13.0 reports
-/// the member once. Before, the resolver read the body once, in the default
-/// of the parameter, and refused the programs both references accept.
+/// the member once. A member of a member, `v.a.b` for `a` an `int`, the
+/// resolver reads `a` in the struct the instance gives and reports at `b`
+/// that `int` has no member; there Verilator 5.054 refuses the read as
+/// unsupported and Icarus Verilog 13.0 accepts the program, and each is held
+/// to its own verdict. Before, the resolver read the body once, in the
+/// default of the parameter, and refused the programs both references accept.
 #[test]
 fn members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_references() {
     let missing = "`v` is a variable and has no member `a` where `T` is `int` (v.a)";
@@ -9332,6 +9339,17 @@ fn members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_refere
             verilator: "Member 'c' not found in structure",
             iverilog: "Member c is not a member of struct type",
             ours: &["`v` is a variable and has no member `c` where `T` is `s_t` (v.c)"],
+        },
+        Typed {
+            name: "a_member_of_a_member",
+            program: &format!(
+                "{}{}",
+                body_leaf("v.a.b"),
+                top("leaf #(s_t) l(); int y = l.f();")
+            ),
+            verilator: unsupported,
+            iverilog: "",
+            ours: &["`a` is a variable and has no member `b` (v.a.b)"],
         },
     ];
     check_typed("members-in-bodies", &programs);
