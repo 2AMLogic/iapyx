@@ -105,3 +105,12 @@ The entry format and the release steps are in
 - `$unit::` is read before a type, as the base of an `extends` clause and in
   the class scope of a method declared outside its class, and the class the
   declaration names is resolved (IEEE 1800-2017 §3.12.1, §8.24).
+- An `edge [01, 10]` list before the event of a timing check argument, the
+  `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and IEEE 1800 A.7.5.3,
+  is parsed with its ten edge descriptors, where it was refused with a
+  cascade of parse errors. A list with no descriptor, a bare `edge` and a
+  list before a limit argument are each reported once, at the construct,
+  and the timing check after each is read (A.7.5.1, A.7.5.2). Icarus
+  Verilog 13.0 and Verilator 5.054 read the list alike; where Verilator
+  5.054 reads the forms the grammar does not derive, Icarus Verilog refuses
+  them, as the parser does.
