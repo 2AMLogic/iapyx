@@ -11893,19 +11893,24 @@ fn default_argument_values_run_as_the_references_run_them() {
         );
         let path = work.path().join(format!("later{index}.sv"));
         fs::write(&path, &source).expect("the source");
-        let printed = run_iverilog(&path, work.path(), 12 + index).unwrap_err();
-        assert!(
-            printed.contains("Check for declaration after use"),
-            "iverilog reads a default that names a later variable otherwise than \
-             docs/elaboration-coverage.md records; make the record again: {printed}"
-        );
-        // `lint` is `Ok` when Verilator refuses the program.
-        assert_eq!(
-            lint("verilator", &path).is_ok(),
-            *verilator_refuses,
-            "verilator reads a default that names a later variable otherwise than \
-             docs/elaboration-coverage.md records; make the record again"
-        );
+        for (simulator, _, version) in &references {
+            if *simulator == "iverilog" {
+                let printed = run_iverilog(&path, work.path(), 12 + index).unwrap_err();
+                assert!(
+                    printed.contains("Check for declaration after use"),
+                    "{simulator} {version} reads a default that names a later variable otherwise \
+                     than docs/elaboration-coverage.md records; make the record again: {printed}"
+                );
+            } else {
+                // `lint` is `Ok` when Verilator refuses the program.
+                assert_eq!(
+                    lint(simulator, &path).is_ok(),
+                    *verilator_refuses,
+                    "{simulator} {version} reads a default that names a later variable otherwise \
+                     than docs/elaboration-coverage.md records; make the record again"
+                );
+            }
+        }
     }
 }
 
