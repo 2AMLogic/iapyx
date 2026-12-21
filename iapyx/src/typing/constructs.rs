@@ -886,9 +886,10 @@ impl Evaluator<'_> {
                         Ok(true) => {
                             self.assoc_pattern(pattern, target, array, &element, &items, want)
                         }
-                        Ok(false) if items.is_empty() => {
-                            Evaluated::new(target.clone(), want.then(|| Value::Assoc(Vec::new())))
-                        }
+                        Ok(false) if items.is_empty() => Evaluated::new(
+                            target.clone(),
+                            want.then(|| Value::Assoc(Vec::new(), None)),
+                        ),
                         Ok(false) => self.error(
                             node.text_range(),
                             "an assignment pattern for an associative array gives each entry its \
@@ -1127,12 +1128,15 @@ impl Evaluator<'_> {
     /// by key gives one. A key that is not known, and one an entry before
     /// it gave its value, are errors at the key, as in a pattern for a
     /// fixed-size array, and a value that cannot take the element type is
-    /// an error at the value. A `default` entry and a data type as a key
-    /// name the elements no entry names, and the array holds none a write
-    /// did not give one: what the first gives a key no entry names is not
-    /// read, and both are reported as unsupported where they are written.
-    /// Each entry is charged to the width of the constant as a write by
-    /// key charges it.
+    /// an error at the value. A `default: value` entry gives no key an
+    /// entry: its value, read in the element type, is what a read of a
+    /// key without an entry takes from then on, in place of the default
+    /// value of the element type, and a second one is an error where it
+    /// is written. A data type as a key names the elements no entry names
+    /// too, and is reported as unsupported where it is written. Each
+    /// entry is charged to the width of the constant as a write by key
+    /// charges it, and the value of a `default` as an element without a
+    /// key.
     fn assoc_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1144,15 +1148,30 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = pattern.syntax();
         let mut entries = Vec::new();
+        let mut default = None;
         let mut bits: u128 = 0;
         for item in items {
             let key = match key_of(item) {
                 Key::Expression(key) => key,
                 Key::Default => {
-                    return self.unsupported(
-                        item.syntax().text_range(),
-                        "a `default` entry of an assignment pattern for an associative array",
-                    );
+                    if default.is_some() {
+                        return self.error(
+                            item.syntax().text_range(),
+                            "the assignment pattern has a `default` entry already",
+                        );
+                    }
+                    let evaluated = self.pattern_value(item, element, want);
+                    if evaluated.ty == DataType::Error {
+                        return evaluated;
+                    }
+                    if let Some(value) = &evaluated.value {
+                        bits += value.unaccounted_bits_of(element, false);
+                        if let Err(message) = checked_total(bits, "the constant") {
+                            return self.error(node.text_range(), message);
+                        }
+                    }
+                    default = Some(evaluated.value);
+                    continue;
                 }
                 _ => {
                     return self.unsupported(
@@ -1218,6 +1237,7 @@ impl Evaluator<'_> {
                     .into_iter()
                     .filter_map(|(key, value)| value.map(|value| (key, value)))
                     .collect(),
+                default.flatten().map(Box::new),
             )
         });
         Evaluated::new(target.clone(), value)
@@ -2479,7 +2499,7 @@ fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
                 flatten_elements(element, into);
             }
         }
-        Value::Assoc(entries) => {
+        Value::Assoc(entries, _) => {
             for (_, element) in entries {
                 flatten_elements(element, into);
             }

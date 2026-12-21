@@ -2463,7 +2463,7 @@ impl Frame {
                         }),
                     Slot::Key(variable, ..) => {
                         frame.value(variable.text()).and_then(|key| match value {
-                            Value::Assoc(entries) => Value::entry(entries, &key),
+                            Value::Assoc(entries, _) => Value::entry(entries, &key),
                             _ => None,
                         })
                     }
@@ -2511,7 +2511,7 @@ impl Frame {
         let name = variable.text();
         let ty = ty.clone();
         let Some(keys) = self.foreach_selected(evaluator, loops, level, |value| match value {
-            Value::Assoc(entries) => Some(sorted_keys(entries)),
+            Value::Assoc(entries, _) => Some(sorted_keys(entries)),
             _ => None,
         })?
         else {
@@ -3360,7 +3360,7 @@ impl Frame {
         // receiver. Read its current value through the saved selections.
         let current = receiver_path.map(|path| path.read(evaluator));
         let receiver = current.as_ref().unwrap_or(receiver);
-        let Some(Value::Assoc(entries)) = receiver.value.as_ref() else {
+        let Some(Value::Assoc(entries, _)) = receiver.value.as_ref() else {
             return Err(());
         };
         let keys = sorted_keys(entries);
@@ -3589,8 +3589,8 @@ impl Frame {
                 (Part::Element(position), Value::Array(elements)) => elements.get_mut(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last_mut(),
                 (Part::Member(index), Value::Struct(members)) => members.get_mut(*index),
-                (Part::Key(Some(key), ty), Value::Assoc(entries)) => Some(
-                    Self::ensure_entry(entries, key, ty, Some(size))
+                (Part::Key(Some(key), ty), Value::Assoc(entries, default)) => Some(
+                    Self::ensure_entry(entries, default.as_deref(), key, ty, Some(size))
                         .map_err(|message| evaluator.diags.error(range, message))?,
                 ),
                 _ => None,
@@ -3601,7 +3601,7 @@ impl Frame {
             current = next;
         }
         let (popped, added) = match current {
-            Value::Assoc(entries) => {
+            Value::Assoc(entries, _) => {
                 let key = args.first().and_then(Option::as_ref);
                 (None, -Self::delete_entries(entries, key, &element))
             }
@@ -3650,9 +3650,13 @@ impl Frame {
         removed as i128
     }
 
-    /// A write through a key creates and charges its default element once (§7.8).
+    /// A write through a key creates and charges its default element once
+    /// (§7.8): the value the `default` of an assignment pattern gave the
+    /// array, where one did, as a read of the key takes it (§10.9), and the
+    /// default value of the element type otherwise.
     fn ensure_entry<'a>(
         entries: &'a mut Vec<(Value, Value)>,
+        default: Option<&Value>,
         key: &Value,
         ty: &DataType,
         size: Option<&mut AggregateSize>,
@@ -3660,7 +3664,9 @@ impl Frame {
         if let Some(position) = Value::entry_position(entries, key) {
             return Ok(&mut entries[position].1);
         }
-        let initial = Value::initial(ty)
+        let initial = default
+            .cloned()
+            .or_else(|| Value::initial(ty))
             .ok_or_else(|| "the array element has no default constant value".to_owned())?;
         if let Some(size) = size {
             size.grow_by(Value::entry_bits(key, &initial, ty) as i128)?;
@@ -3678,8 +3684,8 @@ impl Frame {
             let next = match (part, current) {
                 (Part::Element(position), Value::Array(elements)) => elements.get(*position),
                 (Part::Last { .. }, Value::Array(elements)) => elements.last(),
-                (Part::Key(key, _), Value::Assoc(entries)) => {
-                    key.as_ref().and_then(|key| Value::entry(entries, key))
+                (Part::Key(key, _), Value::Assoc(entries, default)) => {
+                    Value::entry_or_default(entries, default, key.as_ref())
                 }
                 (Part::Append(..) | Part::Missing(_), _) => None,
                 (Part::Member(index), Value::Struct(members)) => members.get(*index),
@@ -3887,10 +3893,10 @@ impl Frame {
                         return;
                     };
                     let element = array.element_type();
-                    let Some(Value::Assoc(entries)) = reached else {
+                    let Some(Value::Assoc(entries, default)) = reached else {
                         return;
                     };
-                    reached = key.as_ref().and_then(|key| Value::entry(entries, key));
+                    reached = Value::entry_or_default(entries, default, key.as_ref());
                     ty = element;
                 }
                 Part::Member(index) => {
@@ -3959,10 +3965,12 @@ impl Frame {
                     }
                 },
                 (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
-                // A key no write has given an element reads the default
-                // value of the element type (IEEE 1800-2017 §7.8).
-                (Part::Key(key, ty), Value::Assoc(entries)) => {
-                    match key.as_ref().and_then(|key| Value::entry(entries, key)) {
+                // A key no write has given an element reads the value the
+                // `default` of an assignment pattern gave the array, and
+                // without one the default value of the element type (IEEE
+                // 1800-2017 §7.8, §10.9).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
+                    match Value::entry_or_default(entries, default, key.as_ref()) {
                         Some(value) => value,
                         None => {
                             initial = Value::initial(ty).ok_or_else(|| {
@@ -4097,7 +4105,7 @@ impl Frame {
             && (ty.value_bits().is_none()
                 || matches!(
                     value,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_)
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..)
                 ))
         {
             *size = Some(AggregateSize::of(ty, current));
@@ -4160,13 +4168,14 @@ impl Frame {
                     members.get_mut(*index).ok_or(())?
                 }
                 // A write gives the key an entry if it has none, its
-                // element the default value of the element type, charged
-                // for the key and for it (IEEE 1800-2017 §7.8).
-                (Part::Key(key, ty), Value::Assoc(entries)) => {
+                // element the value a read of the key takes, the array's
+                // `default` or else the default value of the element type,
+                // charged for the key and for it (IEEE 1800-2017 §7.8).
+                (Part::Key(key, ty), Value::Assoc(entries, default)) => {
                     let Some(key) = key else {
                         return Ok(Flow::Next);
                     };
-                    Self::ensure_entry(entries, key, ty, size.as_mut())
+                    Self::ensure_entry(entries, default.as_deref(), key, ty, size.as_mut())
                         .map_err(|message| evaluator.diags.error(range, message))?
                 }
                 (Part::StringByte(index), Value::Str(bytes)) => {

@@ -544,7 +544,7 @@ fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
                     collect(part, stream)?;
                 }
             }
-            Value::Assoc(entries) => {
+            Value::Assoc(entries, _) => {
                 for (_, part) in entries {
                     collect(part, stream)?;
                 }
