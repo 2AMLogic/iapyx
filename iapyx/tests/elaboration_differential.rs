@@ -160,6 +160,21 @@
 //! `break` inside a fork-join block to control the loop outside it is an
 //! error here, as the standard gives; Verilator breaks the loop and Icarus
 //! Verilog ends the branch alone.
+//! A thirty-fifth holds `foreach` (IEEE 1800 §12.7.3): both references
+//! print the same for loops over unpacked and packed dimensions, an empty
+//! slot, a header with no loop variable, an integer atom, a net, loops one
+//! inside another, loops with delays and in the branches of a `fork`, and
+//! the arrays of two instances, and the lines follow from the dimensions
+//! elaboration holds for each loop variable. Both refuse a loop variable
+//! past the dimensions of the array and one named twice, and neither reads
+//! a loop over a scalar, a `real` or an event that names no loop variable,
+//! an error here at the name. Both read a loop
+//! variable that is written and one with the name of the array, where each
+//! is an error here, as the standard gives. A select of an array and an
+//! array through a hierarchy as the array, which Verilator reads and
+//! Icarus Verilog refuses, and a loop over the characters of a string are
+//! reported here as not elaborated yet. Read as 1364-2005, Icarus Verilog
+//! refuses the statement and Verilator reads it.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -170,7 +185,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use iapyx::design::{Code, Direction, Element, Found, ObjKind, ProcessKind, Severity};
+use iapyx::design::{
+    Code, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity, StmtKind,
+};
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
@@ -10690,6 +10707,736 @@ fn a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_th
         assert!(
             !accepted && refused.iter().all(|message| printed.contains(message)),
             "{simulator} {version} reads a `break` as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// The loops of the `foreach` comparison: every form both references run.
+const FOREACH_LOOPS: &str = concat!(
+    "module child #(parameter W = 2, parameter D = 1) ();\n",
+    "  logic [W-1:0] m [D:0];\n",
+    "  int n;\n",
+    "  initial begin\n",
+    "    n = 0;\n",
+    "    foreach (m[i, j]) n = n + 1;\n",
+    "    $display(\"%m n=%0d\", n);\n",
+    "  end\n",
+    "endmodule\n",
+    "module top;\n",
+    "  int A [2][3];\n",
+    "  bit [3:0][2:1] B [5:1][4];\n",
+    "  logic [7:4] v;\n",
+    "  int up [1:3];\n",
+    "  wire [3:0] w [1:2];\n",
+    "  int i = 77;\n",
+    "  int n;\n",
+    "  child u0 ();\n",
+    "  child #(.W(4), .D(2)) u1 ();\n",
+    "  initial begin\n",
+    "    foreach (A[i, j]) $display(\"A %0d %0d\", i, j);\n",
+    "    n = 0;\n",
+    "    foreach (B[q, r, , s]) begin\n",
+    "      if (n < 6) $display(\"B %0d %0d %0d\", q, r, s);\n",
+    "      n = n + 1;\n",
+    "    end\n",
+    "    $display(\"B count %0d\", n);\n",
+    "    foreach (v[k]) $display(\"v %0d\", k);\n",
+    "    foreach (up[k]) $display(\"up %0d\", k);\n",
+    "    n = 0;\n",
+    "    foreach (B[q]) n = n * 10 + q;\n",
+    "    $display(\"B outer %0d\", n);\n",
+    "    n = 0;\n",
+    "    foreach (B[, r]) n = n * 10 + r;\n",
+    "    $display(\"B second %0d\", n);\n",
+    "    n = 0;\n",
+    "    foreach (A[]) n = n + 1;\n",
+    "    $display(\"A none %0d\", n);\n",
+    "    foreach (n[b]) if (b > 29 || b < 2) $display(\"atom %0d\", b);\n",
+    "    n = 0;\n",
+    "    foreach (w[a, b]) n = n * 10 + a + b;\n",
+    "    $display(\"net %0d\", n);\n",
+    "    n = 0;\n",
+    "    foreach (A[i]) foreach (A[i]) n = n * 10 + i + 1;\n",
+    "    $display(\"nested %0d\", n);\n",
+    "    n = 0;\n",
+    "    foreach (up[i]) #1 n = n * 10 + i;\n",
+    "    $display(\"timed %0d at %0t\", n, $time);\n",
+    "    fork\n",
+    "      foreach (up[i]) #2 n = n + i;\n",
+    "      foreach (up[i]) #3 n = n + 10 * i;\n",
+    "    join\n",
+    "    $display(\"forked %0d at %0t i=%0d\", n, $time, i);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// What Icarus Verilog 13.0 and Verilator 5.054 both print for
+/// `FOREACH_LOOPS`, in the order `lines` sorts them.
+const FOREACH_LINES: &[&str] = &[
+    "A 0 0",
+    "A 0 1",
+    "A 0 2",
+    "A 1 0",
+    "A 1 1",
+    "A 1 2",
+    "A none 0",
+    "B 5 0 1",
+    "B 5 0 2",
+    "B 5 1 1",
+    "B 5 1 2",
+    "B 5 2 1",
+    "B 5 2 2",
+    "B count 40",
+    "B outer 54321",
+    "B second 123",
+    "atom 0",
+    "atom 1",
+    "atom 30",
+    "atom 31",
+    "forked 189 at 12 i=77",
+    "nested 1212",
+    "net 43215432",
+    "timed 123 at 3",
+    "top.u0 n=4",
+    "top.u1 n=12",
+    "up 1",
+    "up 2",
+    "up 3",
+    "v 4",
+    "v 5",
+    "v 6",
+    "v 7",
+];
+
+/// The `foreach` loops the design holds in the processes of one instance,
+/// in the order they are written, a loop inside another after it: the
+/// header of each as the design prints it, and the dimension of each slot
+/// of its header, `None` for an empty one.
+fn foreach_loops(
+    found: &iapyx::elab::Elaborated,
+    instance: InstanceId,
+) -> Vec<(String, Vec<Option<Dim>>)> {
+    let design = &found.design;
+    let mut loops = Vec::new();
+    for process in design.processes_of(instance) {
+        let ProcessKind::Procedural { body, .. } = &design.process(process).kind else {
+            continue;
+        };
+        let mut pending = vec![*body];
+        while let Some(id) = pending.pop() {
+            let statement = design.stmt(id);
+            if let StmtKind::Foreach { vars, .. } = &statement.kind {
+                let text = design.stmt_text(id);
+                let header = text
+                    .split_once(") ")
+                    .map_or(text.as_str(), |(header, _)| header);
+                loops.push((
+                    format!("{header})"),
+                    vars.iter().map(|var| var.map(|var| var.dim)).collect(),
+                ));
+            }
+            pending.extend(statement.children().into_iter().rev());
+        }
+    }
+    loops
+}
+
+/// The indices the loop variables of a `foreach` take, in the order the
+/// statement runs: each dimension from its left bound to its right bound,
+/// the first loop variable the outermost loop, an empty slot left out
+/// (IEEE 1800 §12.7.3). A header that names no loop variable gives none.
+fn foreach_indices(slots: &[Option<Dim>]) -> Vec<Vec<i64>> {
+    let dims: Vec<Dim> = slots.iter().flatten().copied().collect();
+    if dims.is_empty() {
+        return Vec::new();
+    }
+    let mut indices = vec![Vec::new()];
+    for dim in dims {
+        let step = if dim.left <= dim.right { 1 } else { -1 };
+        let count = dim.size() as i64;
+        indices = indices
+            .into_iter()
+            .flat_map(|outer: Vec<i64>| {
+                (0..count).map(move |pass| {
+                    let mut inner = outer.clone();
+                    inner.push(dim.left + step * pass);
+                    inner
+                })
+            })
+            .collect();
+    }
+    indices
+}
+
+/// A `foreach` runs its statement once for each combination of the indices
+/// its loop variables take, in nested loops, the first variable the
+/// outermost, each dimension from its left bound to its right bound (IEEE
+/// 1800 §12.7.3). The arrays `A` and `B` are declared with the dimensions
+/// of the example of that clause, whose text gives the indices `q`, `r`
+/// and `s` take. Icarus Verilog 13.0 and Verilator 5.054 print the same
+/// for unpacked and packed dimensions, an empty slot, a header with no loop
+/// variable, an integer atom, a net, a loop inside another whose variable
+/// hides the outer one, loops with delays, two loops with a variable of one
+/// name in the branches of a `fork`, and the arrays of two instances.
+/// Elaboration holds each loop with the dimension of each loop variable,
+/// and the lines the references print are the ones those dimensions give.
+#[test]
+fn foreach_loops_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "foreach-loops");
+    let parsed = Language::SystemVerilog.parse(FOREACH_LOOPS);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let instance = |path: &str| match found.design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
+    };
+    let top = foreach_loops(&found, instance("top"));
+    let headers: Vec<&str> = top.iter().map(|(header, _)| header.as_str()).collect();
+    assert_eq!(
+        headers,
+        [
+            "foreach (A[i, j])",
+            "foreach (B[q, r, , s])",
+            "foreach (v[k])",
+            "foreach (up[k])",
+            "foreach (B[q])",
+            "foreach (B[, r])",
+            "foreach (A[])",
+            "foreach (n[b])",
+            "foreach (w[a, b])",
+            "foreach (A[i])",
+            "foreach (A[i])",
+            "foreach (up[i])",
+            "foreach (up[i])",
+            "foreach (up[i])",
+        ]
+    );
+    let indices = |position: usize| foreach_indices(&top[position].1);
+    let digits = |values: &mut dyn Iterator<Item = i64>| values.fold(0, |n, value| n * 10 + value);
+    // What the dimensions the design holds make each loop print.
+    let mut expected = Vec::new();
+    expected.extend(
+        indices(0)
+            .iter()
+            .map(|index| format!("A {} {}", index[0], index[1])),
+    );
+    let skipped = indices(1);
+    expected.extend(
+        skipped
+            .iter()
+            .take(6)
+            .map(|index| format!("B {} {} {}", index[0], index[1], index[2])),
+    );
+    expected.push(format!("B count {}", skipped.len()));
+    expected.extend(indices(2).iter().map(|index| format!("v {}", index[0])));
+    expected.extend(indices(3).iter().map(|index| format!("up {}", index[0])));
+    expected.push(format!(
+        "B outer {}",
+        digits(&mut indices(4).iter().map(|index| index[0]))
+    ));
+    expected.push(format!(
+        "B second {}",
+        digits(&mut indices(5).iter().map(|index| index[0]))
+    ));
+    expected.push(format!("A none {}", indices(6).len()));
+    expected.extend(
+        indices(7)
+            .iter()
+            .filter(|index| index[0] > 29 || index[0] < 2)
+            .map(|index| format!("atom {}", index[0])),
+    );
+    expected.push(format!(
+        "net {}",
+        digits(&mut indices(8).iter().map(|index| index[0] + index[1]))
+    ));
+    // The statement of the outer loop is the inner loop, whose variable
+    // hides the outer one: each pass of the outer loop adds the digits of
+    // the inner one.
+    let (outer, inner) = (indices(9), indices(10));
+    expected.push(format!(
+        "nested {}",
+        digits(
+            &mut outer
+                .iter()
+                .flat_map(|_| inner.iter().map(|index| index[0] + 1))
+        )
+    ));
+    // A pass of the loop with a delay takes one time unit, and the two
+    // loops of the `fork` end after three passes of three time units.
+    let timed = indices(11);
+    let passes = timed.len() as i64;
+    let counted = digits(&mut timed.iter().map(|index| index[0]));
+    expected.push(format!("timed {counted} at {passes}"));
+    let forked: i64 = indices(12).iter().map(|index| index[0]).sum::<i64>()
+        + 10 * indices(13).iter().map(|index| index[0]).sum::<i64>();
+    expected.push(format!(
+        "forked {} at {} i=77",
+        counted + forked,
+        passes + 3 * indices(13).len() as i64
+    ));
+    for path in ["top.u0", "top.u1"] {
+        let loops = foreach_loops(&found, instance(path));
+        let [(header, slots)] = loops.as_slice() else {
+            panic!("one loop in `{path}`, found {loops:?}");
+        };
+        assert_eq!(header, "foreach (m[i, j])");
+        expected.push(format!("{path} n={}", foreach_indices(slots).len()));
+    }
+    expected.sort();
+    assert_eq!(
+        expected, FOREACH_LINES,
+        "the dimensions elaboration holds do not give the lines the references print"
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, FOREACH_LOOPS).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        };
+        let printed = lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+        assert_eq!(
+            printed, FOREACH_LINES,
+            "{simulator} {version} runs a `foreach` otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
+}
+
+/// A `foreach` is a loop a `break` and a `continue` control (IEEE 1800
+/// §12.8), and the scope it opens for its loop variables has no name
+/// (§12.7.3, §9.3.5). Icarus Verilog 13.0 and Verilator 5.054 print the
+/// same for a jump that is the statement of the loop and for one in a
+/// block of it. Each names the scope of the loop, Icarus Verilog
+/// `$ivl_foreach<n>` and Verilator `unnamedblk<n>`; elaboration leaves it
+/// out of a path, and tells the second of two blocks of one name apart by
+/// the `unnamedblk<n>` segment of its loop, as for a block without a name.
+/// A statement label before the loop Icarus Verilog refuses with a syntax
+/// error; Verilator and elaboration read it as a block around the loop.
+#[test]
+fn a_foreach_is_a_loop_whose_scope_the_references_name_apart() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "foreach-scope");
+    let jumps = concat!(
+        "module top;\n",
+        "  int up [1:5];\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    n = 0;\n",
+        "    foreach (up[i]) if (i == 2) continue; else if (i == 4) break; else n = n * 10 + i;\n",
+        "    $display(\"plain %0d\", n);\n",
+        "    n = 0;\n",
+        "    foreach (up[i]) begin\n",
+        "      if (i == 2) continue;\n",
+        "      if (i == 4) break;\n",
+        "      n = n * 10 + i;\n",
+        "    end\n",
+        "    $display(\"block %0d\", n);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let names = concat!(
+        "module top;\n",
+        "  int A [1];\n",
+        "  initial begin\n",
+        "    foreach (A[i]) begin : b $display(\"%m\"); end\n",
+        "    foreach (A[i]) begin : b $display(\"%m\"); end\n",
+        "    foreach (A[i]) begin : c $display(\"%m\"); end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let held = lowered_statements(jumps).join("\n");
+    for statement in [
+        "foreach (up[i]) if (i == 2) continue; else if (i == 4) break; else n = n * 10 + i;",
+        "foreach (up[i]) begin if (i == 2) continue; if (i == 4) break; n = n * 10 + i; end",
+    ] {
+        assert!(
+            held.contains(statement),
+            "elaboration does not hold `{statement}` as it is written: {held}"
+        );
+    }
+    assert_eq!(
+        ours(names, Language::SystemVerilog).unwrap(),
+        ["top.b", "top.c", "top.unnamedblk2.b"]
+    );
+    for (index, (program, icarus, verilator)) in [
+        (
+            jumps,
+            &["block 13", "plain 13"][..],
+            &["block 13", "plain 13"][..],
+        ),
+        (
+            names,
+            &[
+                "top.$ivl_foreach0.b",
+                "top.$ivl_foreach1.b",
+                "top.$ivl_foreach2.c",
+            ][..],
+            &[
+                "top.unnamedblk1.b",
+                "top.unnamedblk2.b",
+                "top.unnamedblk3.c",
+            ][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (ran, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&source, work.path(), index), icarus)
+            } else {
+                (run_verilator(&source, work.path(), index), verilator)
+            };
+            let printed =
+                lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+            assert_eq!(
+                printed, expected,
+                "{simulator} {version} runs a `foreach` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            );
+        }
+    }
+    // A statement label before the loop, which IEEE 1800 §12.7.3 has name
+    // the block of the loop: Icarus Verilog refuses the label, Verilator
+    // names the scope of the loop inside the block of the label, and
+    // elaboration leaves it out of the path, as for a label before a `for`.
+    let labelled = concat!(
+        "module top;\n",
+        "  int A [1];\n",
+        "  initial begin\n",
+        "    lbl: foreach (A[i]) begin : b $display(\"%m\"); end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(labelled, Language::SystemVerilog).unwrap(),
+        ["top.lbl.b"]
+    );
+    let source = work.path().join("case2.sv");
+    let model = work.path().join("case2.vvp");
+    fs::write(&source, labelled).expect("the source");
+    for (simulator, _path, version) in &references {
+        let (as_recorded, printed) = if *simulator == "iverilog" {
+            let (accepted, printed) =
+                reference_stderr(simulator, &["-g2012", "-s", "top"], &source, &model);
+            (!accepted && printed.contains("syntax error"), printed)
+        } else {
+            let ran = run_verilator(&source, work.path(), 2);
+            let printed =
+                lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+            (printed == ["top.lbl.unnamedblk1.b"], printed.join("\n"))
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} reads a label before a `foreach` otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// A header of the `foreach` comparison: its name, its text, what
+/// elaboration reports for it, and what each reference does with it,
+/// Icarus Verilog 13.0 then Verilator 5.054: `Ok` when it reads the
+/// program, and the message it refuses it with.
+type ForeachHeader<'a> = (
+    &'a str,
+    &'a str,
+    &'a [&'a str],
+    Result<(), &'a str>,
+    Result<(), &'a str>,
+);
+
+/// What the header of a `foreach` may write (IEEE 1800 §12.7.3). Both
+/// references refuse a loop variable past the dimensions of the array, on
+/// an array and on a scalar, and a loop variable named twice, as
+/// elaboration does. A `real` has no dimension: Verilator 5.054 refuses the
+/// loop and Icarus Verilog 13.0 reads it. The identifier designates an
+/// array whatever the header names, and what has no dimension is an error
+/// at its name here: with no loop variable, both refuse a scalar and an
+/// event, and over a `real` Verilator refuses the loop and Icarus Verilog
+/// stops with a fault of the tool. An array of `real` is read by all
+/// three. The characters of a string are one dimension, counted once: a
+/// loop variable past them, also past an empty slot that skips them, is
+/// past the dimensions of the array here and to Verilator, and Icarus
+/// Verilog refuses each header of more than one slot over a string as not
+/// supported. Both read a statement that writes
+/// its loop variable and a loop variable with the name of the array, where
+/// the standard makes a loop variable read-only and the second an error,
+/// and each is an error here. A select of an array and an array through a
+/// hierarchy as the array are read by Verilator and refused by Icarus
+/// Verilog with a syntax error, and both read a loop over a string, whose
+/// characters Verilator iterates where Icarus Verilog runs the statement
+/// once; elaboration reports the three as not elaborated yet. Read as
+/// 1364-2005, `foreach` is an identifier: Icarus
+/// Verilog refuses the statement under `-g2005`, and Verilator reads it.
+#[test]
+fn a_foreach_header_is_checked_as_the_standard_gives_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "foreach-headers");
+    let rule = "a `foreach` names no more loop variables than its array has dimensions \
+                (IEEE 1800 §12.7.3)";
+    let statements = "(IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18) \
+                      is not elaborated yet";
+    let past_an_array = format!(
+        "top.sv:4:25: `j` is the loop variable of dimension 2 and `L` has 1 dimension: {rule}"
+    );
+    let array = "the array of a `foreach` is an identifier that designates an array \
+                 (IEEE 1800 §12.7.3)";
+    let a_scalar = format!("top.sv:4:20: `s` has no dimension: {array}");
+    let a_real = format!("top.sv:4:20: `r` has no dimension: {array}");
+    let an_event = format!("top.sv:4:20: `e` has no dimension: {array}");
+    let past_the_characters = format!(
+        "top.sv:4:31: `k` is the loop variable of dimension 3 and `names` has 2 dimensions: {rule}"
+    );
+    let past_skipped_characters = format!(
+        "top.sv:4:26: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"
+    );
+    let select = format!("top.sv:4:20: a `foreach` over a select of an array {statements}");
+    let string = format!("top.sv:4:24: a `foreach` over the characters of a string {statements}");
+    let headers: [ForeachHeader<'_>; 15] = [
+        (
+            "a loop variable past the dimensions of an array",
+            "module top;\n  logic L [2];\n  int n;\n  initial foreach (L[i, j]) n = n + 1;\nendmodule\n",
+            &[past_an_array.as_str()],
+            Err("Number of foreach loop variables(2) must not exceed number of array dimensions (1)."),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'logic' data type"),
+        ),
+        (
+            "a loop variable of a scalar",
+            "module top;\n  logic s;\n  int n;\n  initial foreach (s[i]) n = n + 1;\nendmodule\n",
+            &[a_scalar.as_str()],
+            Err("Number of foreach loop variables(1) must not exceed number of array dimensions (0)."),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'logic' data type"),
+        ),
+        (
+            "a loop variable of a real",
+            "module top;\n  real r;\n  int n;\n  initial foreach (r[i]) n = n + 1;\nendmodule\n",
+            &[a_real.as_str()],
+            Ok(()),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'real' data type"),
+        ),
+        (
+            "a scalar with no loop variable",
+            "module top;\n  logic s;\n  int n;\n  initial foreach (s[]) n = n + 1;\nendmodule\n",
+            &[a_scalar.as_str()],
+            Err("Number of foreach loop variables(1) must not exceed number of array dimensions (0)."),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'logic' data type"),
+        ),
+        (
+            // Icarus Verilog 13.0 stops with a fault of the tool and prints
+            // nothing of its own; only its refusal is compared.
+            "a real with no loop variable",
+            "module top;\n  real r;\n  int n;\n  initial foreach (r[]) n = n + 1;\nendmodule\n",
+            &[a_real.as_str()],
+            Err(""),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'real' data type"),
+        ),
+        (
+            "an event with no loop variable",
+            "module top;\n  event e;\n  int n;\n  initial foreach (e[]) n = n + 1;\nendmodule\n",
+            &[an_event.as_str()],
+            Err("Unable to find foreach array e"),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'event' data type"),
+        ),
+        (
+            "a loop variable of an array of real",
+            "module top;\n  real r [2];\n  int n;\n  initial foreach (r[i]) n = n + 1;\nendmodule\n",
+            &[],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a loop variable past the characters of a string",
+            "module top;\n  string names [2];\n  int n;\n  initial foreach (names[i, , k]) n = n + 1;\nendmodule\n",
+            &[past_the_characters.as_str()],
+            Err("Multi-index foreach loops not supported."),
+            Err("foreach loop variables exceed number of indices of array"),
+        ),
+        (
+            "a loop variable past the skipped characters of a string",
+            "module top;\n  string str;\n  int n;\n  initial foreach (str[, j]) n = n + 1;\nendmodule\n",
+            &[past_skipped_characters.as_str()],
+            Err("Multi-index foreach loops not supported."),
+            Err("foreach loop variables exceed number of indices of array"),
+        ),
+        (
+            "a loop variable named twice",
+            "module top;\n  int m [2][3];\n  int n;\n  initial foreach (m[i, i]) n = n + 1;\nendmodule\n",
+            &["top.sv:4:25: `i` is declared twice in one scope"],
+            Err("'i' has already been declared in this scope."),
+            Err("Duplicate declaration of variable: 'i'"),
+        ),
+        (
+            "a loop variable that is written",
+            "module top;\n  int A [2];\n  int n;\n  initial foreach (A[i]) begin n = n + 1; i = i; end\nendmodule\n",
+            &["top.sv:4:43: `i` is a loop variable of a `foreach` and cannot be written"],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a loop variable with the name of the array",
+            "module top;\n  int A [2];\n  int n;\n  initial foreach (A[A]) n = n + 1;\nendmodule\n",
+            &["top.sv:4:22: `A` is a loop variable with the name of the array of its `foreach` (IEEE 1800 §12.7.3)"],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a select of an array as the array",
+            "module top;\n  int m [2][3];\n  int n;\n  initial foreach (m[1][j]) n = n + j;\nendmodule\n",
+            &[select.as_str()],
+            Err("Errors in foreach loop variables list."),
+            Ok(()),
+        ),
+        (
+            "an array through a hierarchy",
+            "module child; int a [3]; endmodule\nmodule top;\n  child u ();\n  int n;\n  initial foreach (u.a[j]) n = n + j;\nendmodule\n",
+            &["top.sv:5:20: a hierarchical reference (IEEE 1364-2005 §12.5; IEEE 1800 clause 23) is not elaborated yet"],
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "the characters of a string",
+            "module top;\n  string str = \"abc\";\n  int n;\n  initial foreach (str[i]) n = n + i;\nendmodule\n",
+            &[string.as_str()],
+            Ok(()),
+            Ok(()),
+        ),
+    ];
+    for (index, (name, program, reported, icarus, verilator)) in headers.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{name}: {}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let errors: Vec<String> = elaborated
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(|diagnostic| {
+                let position = diagnostic
+                    .loc
+                    .and_then(|loc| elaborated.design.position(loc));
+                format!(
+                    "{}: {}",
+                    position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        assert_eq!(errors, *reported, "{name}: {}", elaborated.render());
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let (flags, expected): (&[&str], _) = match *simulator {
+                "iverilog" => (["-g2012", "-s", "top"].as_slice(), icarus),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    verilator,
+                ),
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let as_recorded = match expected {
+                Ok(()) => accepted,
+                Err(message) => !accepted && printed.contains(message),
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads {name} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+    // What each reference makes of the loop over a string it reads:
+    // Verilator runs the statement once for each character, and Icarus
+    // Verilog once, printing that it cannot find the bounds.
+    let characters = concat!(
+        "module top;\n",
+        "  string str = \"abc\";\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    n = 0;\n",
+        "    foreach (str[i]) n = n * 10 + i + 1;\n",
+        "    $display(\"string %0d\", n);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let source = work.path().join("string0.sv");
+    fs::write(&source, characters).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), headers.len())
+        } else {
+            run_verilator(&source, work.path(), headers.len())
+        };
+        let printed = lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+        let (sorry, printed): (Vec<String>, Vec<String>) = printed
+            .into_iter()
+            .partition(|line| line.starts_with("SORRY:"));
+        let as_recorded = match *simulator {
+            "iverilog" => !sorry.is_empty() && printed == ["string 1"],
+            _ => sorry.is_empty() && printed == ["string 123"],
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} runs a `foreach` over a string otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {sorry:?} {printed:?}"
+        );
+    }
+    // Read as Verilog-2005, `foreach` is an identifier, and the statement
+    // a call of a task followed by a syntax error.
+    let verilog = concat!(
+        "module top;\n",
+        "  reg [3:0] A;\n",
+        "  integer c;\n",
+        "  initial begin\n",
+        "    c = 0;\n",
+        "    foreach (A[i]) c = c + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(
+        !parsed.is_ok(),
+        "read as Verilog-2005, a `foreach` statement is a syntax error"
+    );
+    let source = work.path().join("verilog0.v");
+    let model = work.path().join("verilog0.vvp");
+    fs::write(&source, verilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
+            _ => [
+                "--lint-only",
+                "--default-language",
+                "1364-2005",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ]
+            .as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let as_recorded = match *simulator {
+            "iverilog" => !accepted && printed.contains("syntax error"),
+            _ => accepted,
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} reads a `foreach` as Verilog-2005 otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }

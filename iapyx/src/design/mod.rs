@@ -41,8 +41,8 @@ pub use diagnostic::{render_all, Code, Diagnostic, Note, Section, Severity};
 pub use expr::{BinaryOp, Callee, Const, Expr, ExprKind, Select, UnaryOp};
 pub use source::{Expansion, Loc, Place, Position, SourceUnit, Sources};
 pub use stmt::{
-    CaseArm, CaseKind, Delay, Edge, EventControl, Join, ProcdAssignKind, Qualifier, Sensitivity,
-    Stmt, StmtKind, TimingControl,
+    CaseArm, CaseKind, Delay, Edge, EventControl, Join, LoopVariable, ProcdAssignKind, Qualifier,
+    Sensitivity, Stmt, StmtKind, TimingControl,
 };
 pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
@@ -1402,6 +1402,21 @@ impl Design {
                 out.push_str("repeat (");
                 out.push_str(&self.expr_text(*count));
                 out.push_str(") ");
+                self.write_stmt(out, *body);
+            }
+            StmtKind::Foreach { array, vars, body } => {
+                out.push_str("foreach (");
+                out.push_str(&self.expr_text(*array));
+                out.push('[');
+                for (index, var) in vars.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    if let Some(var) = var {
+                        Self::write_identifier(out, &self.object(var.var).name);
+                    }
+                }
+                out.push_str("]) ");
                 self.write_stmt(out, *body);
             }
             StmtKind::Forever { body } => {
