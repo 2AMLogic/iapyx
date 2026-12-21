@@ -493,6 +493,48 @@ fn includes_are_inlined_and_found_by_the_search_order() {
 }
 
 #[test]
+fn root_and_include_reads_of_the_same_path_are_cached_separately() {
+    struct Views(Memory);
+
+    impl Loader for Views {
+        fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+            self.0.load(path)
+        }
+
+        fn load_include(&self, path: &Path) -> io::Result<Vec<u8>> {
+            assert_eq!(path, Path::new("shared.v"));
+            Ok(b"wire include_view;\n".to_vec())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.0.exists(path)
+        }
+    }
+
+    let loader = Views(Memory::new(&[
+        ("shared.v", "wire root_view;\n"),
+        ("top.v", "`include \"shared.v\"\n`include \"shared.v\"\n"),
+    ]));
+    for (files, expected) in [
+        (
+            ["shared.v", "top.v", "shared.v"],
+            "wire root_view;\nwire include_view;\nwire include_view;\nwire root_view;",
+        ),
+        (
+            ["top.v", "shared.v", "shared.v"],
+            "wire include_view;\nwire include_view;\nwire root_view;\nwire root_view;",
+        ),
+    ] {
+        let out = run(&loader, Options::default(), &files);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), expected);
+        assert!(out.map.check().is_ok());
+        // Two views of shared.v and one of top.v, even with repeated reads.
+        assert_eq!(out.map.sources().files().len(), 3);
+    }
+}
+
+#[test]
 fn an_include_file_that_cannot_be_read_is_reported_at_the_include_directive() {
     let locked = Locked {
         readable: Memory::new(&[
@@ -567,6 +609,46 @@ fn an_include_of_dev_null_is_the_empty_file_and_a_directory_is_not_found() {
             top.display()
         )]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_loader_lookup_still_skips_special_files() {
+    use std::os::unix::fs::symlink;
+
+    struct DefaultLoader;
+
+    impl Loader for DefaultLoader {
+        fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+            fs::read(path)
+        }
+    }
+
+    let work = Scratch::new("iapyx-preproc", "custom-loader");
+    let first = work.path().join("first");
+    let second = work.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    symlink("/dev/null", first.join("kind.vh")).unwrap();
+    fs::write(second.join("kind.vh"), "wire from_second;\n").unwrap();
+    let top = work.path().join("top.v");
+    fs::write(&top, "`include \"/dev/null\"\n`include <kind.vh>\n").unwrap();
+    let options = Options {
+        include_paths: vec![first, second],
+        ..Options::default()
+    };
+
+    let out = preprocess_with(&DefaultLoader, std::slice::from_ref(&top), &options);
+    let errors: Vec<_> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        errors,
+        [format!(
+            "{}:1:1: error: cannot find the include file `/dev/null`",
+            top.display()
+        )]
+    );
+    assert_eq!(squeezed(&out.text), "wire from_second;");
+    assert!(out.map.check().is_ok());
 }
 
 /// A special file found on the include path gets an error at the directive.
