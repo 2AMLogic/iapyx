@@ -23305,7 +23305,13 @@ fn an_interface_class_contains_only_pure_virtual_methods_types_and_parameters() 
     // virtual, a constraint block, a covergroup, a nested class and a package
     // import are each reported at the item. Verilator 5.054 reports a
     // property, a method that is not pure virtual, a constraint block and a
-    // covergroup, and reads a nested class.
+    // covergroup, and reads a nested class. An event is a data type (§6.17),
+    // so a declaration of one is a property, and an item of no class, a net
+    // or a process, is reported as the item it is. A method is `pure virtual
+    // method_prototype ;`: `pure` alone, a constructor, another qualifier
+    // and the keywords in another order are each reported at the name.
+    // Verilator 5.054 refuses each of them but a `local` or `protected`
+    // method.
     let legal = concat!(
         "interface class A;\n",
         "  typedef int U;\n",
@@ -23324,11 +23330,63 @@ fn an_interface_class_contains_only_pure_virtual_methods_types_and_parameters() 
         assert_eq!(target(&design, written), Target::Symbol(members[name]));
     }
     let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let no_item =
+        format!("an item of interface class `A` that an interface class may not contain; {only}");
     for (item, at, expected) in [
         (
             "int prop;",
             "int prop;",
             format!("a property of interface class `A`; {only}"),
+        ),
+        (
+            "event ev;",
+            "event ev;",
+            format!("a property of interface class `A`; {only}"),
+        ),
+        ("wire w;", "wire w;", no_item.clone()),
+        ("initial ;", "initial ;", no_item.clone()),
+        ("export p::*;", "export", no_item.clone()),
+        (
+            "pure function int f();",
+            "f()",
+            format!("`f` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure task t();",
+            "t()",
+            format!("`t` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "extern function int x();",
+            "x()",
+            format!("`x` is a method of interface class `A` that is not pure virtual; {only}"),
+        ),
+        (
+            "pure virtual function new();",
+            "new()",
+            format!("`new` is a constructor of interface class `A`; a constructor is not the prototype of a function or a task, and {method}"),
+        ),
+        (
+            "pure virtual static function int s();",
+            "s()",
+            format!("`s` is a method of interface class `A` written `pure virtual static`; {method}"),
+        ),
+        (
+            "pure virtual local function int l();",
+            "l()",
+            format!("`l` is a method of interface class `A` written `pure virtual local`; {method}"),
+        ),
+        (
+            "pure virtual protected task k();",
+            "k()",
+            format!("`k` is a method of interface class `A` written `pure virtual protected`; {method}"),
+        ),
+        (
+            "virtual pure function int o();",
+            "o()",
+            format!("`o` is a method of interface class `A` written `virtual pure`; {method}"),
         ),
         (
             "function int f(); return 1; endfunction",

@@ -10948,9 +10948,17 @@ fn interface_classes_agree_with_verilator() {
     // An interface class shall only contain pure virtual methods, type
     // declarations and parameter declarations (§8.26, Syntax 8-3). A class
     // or a virtual class may not extend an interface class and implements
-    // interface classes only (§8.26.2). Verilator 5.054 gives the same
-    // verdicts; Icarus Verilog 13.0 reads no class.
+    // interface classes only (§8.26.2). An event is a property (§6.17), a
+    // net and a process are items of no class, and a method is `pure
+    // virtual method_prototype ;`, which `pure` alone, a constructor and a
+    // `static` method are not. Verilator 5.054 gives the same verdicts, the
+    // forms its grammar does not read as syntax errors; Icarus Verilog 13.0
+    // reads no class.
     let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
+    let no_item =
+        format!("an item of interface class `A` that an interface class may not contain; {only}");
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "the_items_an_interface_class_may_contain",
@@ -11018,6 +11026,54 @@ fn interface_classes_agree_with_verilator() {
             &[],
             &[],
         ),
+        (
+            "the_empty_item",
+            "interface class A; ; pure virtual function int get(); ; endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_event_property",
+            "interface class A; event ev; endclass\nmodule top; A a; endmodule\n",
+            &["Interface class cannot contain non-parameter members (IEEE 1800-2023 8.26): 'ev'"],
+            &[&format!("a property of interface class `A`; {only}")],
+        ),
+        (
+            "a_net",
+            "interface class A; wire w; endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected wire"],
+            &[&no_item],
+        ),
+        (
+            "a_process",
+            "interface class A; initial ; endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected initial"],
+            &[&no_item],
+        ),
+        (
+            "a_pure_function_that_is_not_virtual",
+            "interface class A; pure function int f(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected function, expecting constraint"],
+            &[&format!("`f` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_pure_task_that_is_not_virtual",
+            "interface class A; pure task t(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected task, expecting constraint"],
+            &[&format!("`t` is a method of interface class `A` that is not pure virtual; {only}")],
+        ),
+        (
+            "a_pure_virtual_constructor",
+            "interface class A; pure virtual function new(); endclass\nmodule top; A a; endmodule\n",
+            &["syntax error, unexpected new-then-paren"],
+            &[&format!("`new` is a constructor of interface class `A`; a constructor is not the prototype of a function or a task, and {method}")],
+        ),
+        (
+            "a_pure_virtual_static_method",
+            "interface class A; pure virtual static function int s(); endclass\nmodule top; A a; endmodule\n",
+            &["Static methods cannot be virtual"],
+            &[&format!("`s` is a method of interface class `A` written `pure virtual static`; {method}")],
+        ),
     ];
     check_with_verilator("interface-classes", programs);
 }
@@ -11031,8 +11087,13 @@ fn interface_class_disagreements_with_verilator_follow_the_standard() {
     // (§8.26), where Verilator reports a method of a later base. An
     // interface class may not extend a class or implement an interface
     // class (§8.26.2), and neither an interface class nor a class extends or
-    // implements a type parameter (§8.26.4), which Verilator reads.
+    // implements a type parameter (§8.26.4), which Verilator reads. A method
+    // of an interface class is `pure virtual method_prototype ;` with no
+    // qualifier of a class item (§8.26, Syntax 8-3), where Verilator reads
+    // `local`.
     let only = "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+    let method =
+        "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
     let parameter = "`T` is a type parameter; a class shall not implement a type parameter, nor shall an interface class extend one, even if it resolves to an interface class (§8.26.4)";
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
@@ -11095,6 +11156,12 @@ fn interface_class_disagreements_with_verilator_follow_the_standard() {
             "interface class A; endclass\ninterface class E #(type T = A) extends T; endclass\nmodule top; E e; endmodule\n",
             &[],
             &[parameter],
+        ),
+        (
+            "a_pure_virtual_method_with_a_visibility",
+            "interface class A; pure virtual local function int l(); endclass\nmodule top; A a; endmodule\n",
+            &[],
+            &[&format!("`l` is a method of interface class `A` written `pure virtual local`; {method}")],
         ),
     ];
     check_with_verilator("interface-class-disagreements", programs);

@@ -2239,15 +2239,20 @@ impl Builder {
     }
 
     /// What an interface class may contain (IEEE 1800 §8.26, Syntax 8-3):
-    /// type declarations, pure virtual methods and parameter declarations.
-    /// A property, a method that is not pure virtual, a constraint block, a
-    /// covergroup, a nested class and an import declaration are each
-    /// reported at the item.
+    /// type declarations, pure virtual methods, parameter declarations and
+    /// the empty item. A method is `pure virtual method_prototype ;`: both
+    /// keywords in that order, no other qualifier, and the prototype of a
+    /// function or a task, which a constructor is not. A property, an event
+    /// included, a method written another way, a constraint block, a
+    /// covergroup, a nested class, an import declaration and any other item
+    /// the parser read are each reported at the item.
     fn check_interface_class_item(&mut self, file: FileId, class: &str, item: &ast::ClassItem) {
         const ONLY: &str =
             "an interface class shall only contain pure virtual methods, type declarations and parameter declarations (§8.26)";
+        const METHOD: &str =
+            "a method of an interface class is `pure virtual method_prototype ;` (§8.26, Syntax 8-3)";
         let (range, message) = match item.kind() {
-            ast::ClassItemKind::Method(method) if !method.is_pure() => {
+            ast::ClassItemKind::Method(method) => {
                 let named = method
                     .body()
                     .and_then(|body| body.syntax().child_node(NAME));
@@ -2256,10 +2261,39 @@ impl Builder {
                     || item.syntax().text_range(),
                     SyntaxNode::text_range,
                 );
-                (
-                    range,
-                    format!("`{name}` is a method of interface class `{class}` that is not pure virtual; {ONLY}"),
-                )
+                // The qualifiers are the tokens written before the
+                // `function` or the `task`, in the order they are written.
+                let qualifiers: Vec<_> = method
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(|part| match part {
+                        SyntaxElement::Token(token) if !token.is_trivia() => Some(token),
+                        _ => None,
+                    })
+                    .collect();
+                let constructor = named
+                    .as_ref()
+                    .and_then(SyntaxNode::first_token)
+                    .is_some_and(|token| token.kind() == KW_new);
+                let message = if !(method.is_pure() && method.is_virtual()) {
+                    format!("`{name}` is a method of interface class `{class}` that is not pure virtual; {ONLY}")
+                } else if constructor {
+                    format!("`new` is a constructor of interface class `{class}`; a constructor is not the prototype of a function or a task, and {METHOD}")
+                } else if !qualifiers
+                    .iter()
+                    .map(|qualifier| qualifier.kind())
+                    .eq([KW_pure, KW_virtual])
+                {
+                    let written = qualifiers
+                        .iter()
+                        .map(|qualifier| qualifier.text())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("`{name}` is a method of interface class `{class}` written `{written}`; {METHOD}")
+                } else {
+                    return;
+                };
+                (range, message)
             }
             ast::ClassItemKind::Property(property) => (
                 named_range(property.syntax()),
@@ -2295,6 +2329,21 @@ impl Builder {
                     format!("an import declaration in interface class `{class}`; {ONLY}"),
                 )
             }
+            // An event is a data type (§6.17), so a declaration of one is a
+            // property, which the class item reader gives no kind of its
+            // own.
+            ast::ClassItemKind::Error(node) if node.kind() == EVENT_DECL => (
+                named_range(&node),
+                format!("a property of interface class `{class}`; {ONLY}"),
+            ),
+            // Anything else the parser read as an item: a net, a process, a
+            // continuous assignment, an export declaration. The empty item
+            // has no node and is legal, and an item the parser could not
+            // read is its to report.
+            ast::ClassItemKind::Error(node) if node != *item.syntax() && node.kind() != ERROR => (
+                item.syntax().text_range(),
+                format!("an item of interface class `{class}` that an interface class may not contain; {ONLY}"),
+            ),
             _ => return,
         };
         self.error(file, range, message);
