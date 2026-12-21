@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T01:00:31Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T02:28:33Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -50,17 +50,14 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m();
-- **#635**: A single increment or operator assignment in a `for` initialization is accepted, where both references refuse it
-- **#639**: Remove the typing evaluator's dead elaboration adapter hooks (ConstantOperands, StandaloneOperands)
-- **#640**: names: read a member of an upward-found value of an enclosing type-parameter module in each instance
+- **#650**: Stale remaining-scope item in #180: v.a.b after a held member is now reported, not accepted
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#642**: feat(syntax): read a method call through parentheses as a statement
-- **#643**: fix: resolve upward member reads in the declaring instance
-- **#644**: refactor(typing): remove the evaluator's dead elaboration hooks
+- **#649**: feat(elab): read a do...while loop into the design
+- **#651**: test(names): hold v.a.b in a typed body to each reference's verdict
 
 ## Approved (Awaiting Merge)
 
@@ -68,6 +65,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
+- **#642**: feat(syntax): read a method call through parentheses as a statement — closes #628
 
 ## Proposed
 
@@ -77,9 +75,7 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#628**: syntax: a member or a method call after parentheses at the head of a statement, (v).a = 1; and (c).m(); *(curated)*
-- **#635**: A single increment or operator assignment in a `for` initialization is accepted, where both references refuse it *(curated)*
-- **#639**: Remove the typing evaluator's dead elaboration adapter hooks (ConstantOperands, StandaloneOperands) *(curated)*
-- **#640**: names: read a member of an upward-found value of an enclosing type-parameter module in each instance *(curated)*
+- **#650**: Stale remaining-scope item in #180: v.a.b after a held member is now reported, not accepted *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -101,11 +97,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 0 |
-| PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 7 |
+| In Progress (`loom:building`) | 8 |
+| Held, no other bucket | 1 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->

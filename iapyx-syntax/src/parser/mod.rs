@@ -80,6 +80,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         depth: 0,
         nest: 0,
         assertion_context: None,
+        in_return_or_call_args: false,
         production: 0,
     };
     parser.source_text();
@@ -130,6 +131,8 @@ struct Parser<'s> {
     /// The assertion grammar in use, if any. Both grammars allow sequence
     /// repetition, but they differ in the operators an operand can contain.
     assertion_context: Option<AssertionContext>,
+    /// Whether the current expression is inside a return value or call argument.
+    in_return_or_call_args: bool,
     /// How many `randsequence` bodies are being read, where a statement
     /// may be a production of IEEE 1800 §18.17.
     production: usize,
@@ -4275,6 +4278,7 @@ impl<'s> Parser<'s> {
     /// The `( args )` of a call; an empty argument is allowed where the
     /// grammar permits one. Returns whether the list closed on its `)`.
     fn call_args(&mut self, system: bool) -> bool {
+        let enclosing = core::mem::replace(&mut self.in_return_or_call_args, true);
         let mark = self.start(ARG_LIST);
         self.expect(LPAREN);
         let empty = system || self.is_sv();
@@ -4304,6 +4308,7 @@ impl<'s> Parser<'s> {
         }
         let closed = self.expect(RPAREN);
         self.complete(mark);
+        self.in_return_or_call_args = enclosing;
         closed
     }
 
