@@ -445,40 +445,60 @@ the file still parses.
   errors where they stand.
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
-- A statement cannot open with `(`. The left-hand side of an assignment is
-  a `variable_lvalue` (A.8.5): an identifier with its selects, a braced
-  list, an assignment pattern or a streaming concatenation, never an
-  expression in parentheses. So `(a) = 1;` is no `blocking_assignment`
-  (A.6.2), and neither are `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an
-  `inc_or_dec_expression` (§11.4.1) that A.6.2 admits as a
-  `blocking_assignment` over a `variable_lvalue`. Verilator 5.054 refuses
-  each at its operator ("syntax error, unexpected `=`") and so does Icarus
-  Verilog 13.0 (`-g2012`), so this parser reports `a parenthesized
-  expression is not a left-hand side`, in Verilog-2005 as in IEEE 1800. A
-  member of, or a method called on, an expression in parentheses is not
-  read at the start of a statement either: `(v).a = 1;`, `(make()).x = 1;`
-  and `(c).m();` report `a member after a parenthesized expression at the
-  start of a statement is not read yet`. The `primary` row in the
+- A statement cannot open with `(` and assign. The left-hand side of an
+  assignment is a `variable_lvalue` (A.8.5): an identifier with its
+  selects, a braced list, an assignment pattern or a streaming
+  concatenation, never an expression in parentheses nor a member of one.
+  So `(a) = 1;` is no `blocking_assignment` (A.6.2), and neither are
+  `(a) <= 1;` and `(a) += 1;` nor `(a)++;`, an `inc_or_dec_expression`
+  (§11.4.1) that A.6.2 admits as a `blocking_assignment` over a
+  `variable_lvalue`, nor `(v).a = 1;` and `(make()).x = 1;`. This parser
+  reports `a parenthesized expression is not a left-hand side` for the
+  first and `a member of a parenthesized expression is not a left-hand
+  side` for the others, in Verilog-2005 as in IEEE 1800. The references
+  agree on the first: Verilator 5.054 refuses each of its forms at its
+  operator ("syntax error, unexpected `=`") and so does Icarus Verilog
+  13.0 (`-g2012`). They part on the others: Verilator 5.054 reads
+  `(v).a = 1;` and `(make()).x = 1;`, the latter up to the member the
+  struct does not have ("Member 'x' not found in structure"), and
+  `(make()).a = 1;` with a member it has without a diagnostic, while
+  Icarus Verilog 13.0 reports a syntax error at each. The standard
+  decides: a member after the parentheses makes the expression no
+  `variable_lvalue`, so these forms stay unread. The `primary` row in the
   coverage table records support for member access in expressions. Its
   `blocking_assignment` row lists the statement forms and the verdicts of
-  the references ([grammar-coverage.md](grammar-coverage.md)). Verilator 5.054 reads the three: `(make()).x = 1;` up to the
-  member the struct does not have ("Member 'x' not found in structure"),
-  and `(make()).a = 1;` with a member it has without a diagnostic. Icarus
-  Verilog 13.0 reports a syntax error at each. Of the three, only
-  `(c).m();` is derived by Annex A, a subroutine call statement of §13, a
-  `subroutine_call_statement` (A.6.9) whose `method_call` takes the
-  parenthesized expression as its `method_call_root` (A.8.2, A.8.4); the
-  other two assign to what is not a `variable_lvalue`, as `(a) = 1;` does.
-  Two transcriptions of Annex A were read for this, the grammar of slang at
+  the references ([grammar-coverage.md](grammar-coverage.md)).
+- A method called on a receiver in parentheses is a subroutine call
+  statement of §13, a `subroutine_call_statement` (A.6.9) whose
+  `method_call` takes the parenthesized expression for its
+  `method_call_root` (A.8.2, A.8.4). So `(c).m();` is read at the start
+  of a statement as a statement that starts with a name is: a
+  `TASK_ENABLE` whose call is the `MEMBER_EXPR` the parentheses are the
+  receiver of, the node `(c).m()` is in an expression. The argument list
+  of a method call is optional (A.8.2), so `(c).m;` is read the same way,
+  and `(v).a;` with it: syntax does not tell a method from a member that
+  is none, which is decided after parsing, as it is for `c.m;`. A member
+  chain that is neither called to its `;` nor assigned to keeps what a
+  statement that starts with a name reports: `(c).m() + 1;` reports the
+  missing `;`, as `c.m() + 1;` does. The references part on the form as
+  they do on a member after parentheses in an expression: Verilator 5.054
+  reads `(c).m();`, `(c).m;`, `((c)).m();`, `(make()).m();` and
+  `(c).randomize() with { ... };`, and parses `(v).a;` as the call of a
+  member that is no method, refusing it after parsing; Icarus Verilog
+  13.0 reports a syntax error at the `(` of each. Read as Verilog-2005,
+  which has no member access, `(c).m();` is reported as
+  `expected a statement, found `(``.
+- Two transcriptions of Annex A were read for this, the grammar of slang at
   `d958dd0` and the grammar of Verible at `18044dc`
   ([`sources.md`](sources.md)): the first gives
   `method_call_root ::= primary | implicit_class_handle` with the argument
   list optional in `method_call_body`, and derives no left-hand side in
-  parentheses; the second derives none of the forms, its left-hand side
-  being a name with extensions, a braced list, an assignment pattern or a
-  streaming concatenation. A statement that opens with `(` is reported
-  once at its opening parenthesis. Its error node includes the terminating
-  semicolon, even when an inline constraint contains semicolons of its own.
+  parentheses; the second derives none of the assignment forms, its
+  left-hand side being a name with extensions, a braced list, an
+  assignment pattern or a streaming concatenation. A statement that opens
+  with `(` and is not read is reported once at its opening parenthesis.
+  Its error node is flat and includes the terminating semicolon, even when
+  an inline constraint contains semicolons of its own.
   A missing terminator leaves an enclosing `else` for the conditional.
   A bare `(a);` reports `a parenthesized expression is not a statement`.
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or

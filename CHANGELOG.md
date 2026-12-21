@@ -11,6 +11,15 @@ The entry format and the release steps are in
 
 ### Added
 
+- A method called on a receiver in parentheses is read at the start of a
+  statement, `(c).m();` and, its argument list being optional, `(c).m;`, as
+  a subroutine call statement with the parentheses for the receiver
+  (IEEE 1800-2017 A.6.9, A.8.2, A.8.4). An assignment to a member of a
+  parenthesized expression, `(v).a = 1;`, stays unread, as Annex A derives
+  no left-hand side for it (A.8.5), and reports `a member of a
+  parenthesized expression is not a left-hand side`; Verilator 5.054 reads
+  the form and Icarus Verilog 13.0 refuses it.
+
 - Module and gate arrays accept packed string literals on their inputs. Each
   element receives the whole literal or its share of the bits according to
   the port width.
@@ -59,14 +68,13 @@ The entry format and the release steps are in
 
 ### Fixed
 
-- A statement that opens with `(`, such as `(v).a = 1;`, `(c).m();` or
-  `(a) = 1;`, is reported once, at its `(`, by a diagnostic that names the
-  form. One error node covers the whole statement, including semicolons in
-  an inline constraint. Surrounding statements and an enclosing `else`
+- A statement that opens with `(` and assigns, such as `(v).a = 1;`,
+  `(make()).x = 1;` or `(a) = 1;`, is reported once, at its `(`, by a
+  diagnostic that names the form. One error node covers the whole
+  statement. Surrounding statements and an enclosing `else`
   keep their places in the syntax tree. Annex A excludes a plain parenthesized
   assignment target (IEEE 1800-2017 A.6.2, A.8.5), and both references
-  reject it. Method calls on parenthesized receivers at statement head
-  (A.6.9, A.8.2) remain tracked in #628.
+  reject it.
 - A statement that starts with `$unit::`, such as `$unit::x = 1;`, is read as
   an assignment to a name of the compilation unit and no longer as a system
   task enable (IEEE 1800-2017 §3.12.1, A.1.9 `variable_lvalue`).

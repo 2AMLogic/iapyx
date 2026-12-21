@@ -1678,27 +1678,30 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
 
 #[test]
 fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
-    // A.8.5 gives no left-hand side in parentheses, and a member or a
-    // method after a parenthesized expression is not read at the start of
-    // a statement. Each form is one error node up to its `;`, reported
-    // once at its `(`, and the statement after it parses on its own.
-    let member =
-        "a member after a parenthesized expression at the start of a statement is not read yet";
+    // A.8.5 gives no left-hand side in parentheses, and no member of one:
+    // `(a) = 1;` and `(v).a = 1;` are no `blocking_assignment` (A.6.2).
+    // Each form is one flat error node up to its `;`, reported once at its
+    // `(`, and the statement after it parses on its own. A method called on
+    // the parentheses is a statement, which
+    // `a_method_called_on_a_parenthesized_receiver_is_a_statement` reads.
+    let member = "a member of a parenthesized expression is not a left-hand side";
     let lvalue = "a parenthesized expression is not a left-hand side";
     let bare = "a parenthesized expression is not a statement";
     let cases = [
         ("(v).a = 1;", member),
-        ("(c).m();", member),
-        ("(c).m(1);", member),
-        ("(c).randomize() with { x == 1; y == 2; };", member),
-        (
-            "(c).randomize() with { if (x) y == 1; else y == 2; };",
-            member,
-        ),
         ("(make()).x = 1;", member),
         ("((v)).a = 1;", member),
         ("(v.a).b = 1;", member),
         ("(make().x).y = 1;", member),
+        ("(v).a.b = 1;", member),
+        ("(v).a[0] = 1;", member),
+        ("(c).x = 1;", member),
+        ("(v).a <= 1;", member),
+        ("(v).a <= #1 1;", member),
+        ("(v).a += 1;", member),
+        ("(v).a++;", member),
+        ("(v).a--;", member),
+        ("(v).m() = 1;", member),
         ("(a) = 1;", lvalue),
         ("(a) <= #1 1;", lvalue),
         ("(a) += 1;", lvalue),
@@ -1710,6 +1713,10 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         ("(a);", bare),
         ("(a) (b);", "expected a statement, found `(`"),
         ("(a;", "expected a statement, found `(`"),
+        ("(v)[3:0] = 1;", "expected a statement, found `(`"),
+        ("(a : a : a).m();", "expected a statement, found `(`"),
+        ("((a) = 1).m();", "expected a statement, found `(`"),
+        ("(v ? v : v).a = 1;", "expected a statement, found `(`"),
     ];
     for (statement, message) in cases {
         let source = format!(
@@ -1734,6 +1741,9 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
         assert_eq!(statements[0].syntax().text(), "setup();");
         let error = statements[1].syntax().child_node(ERROR).unwrap();
         assert_eq!(error.text(), statement, "{statement}");
+        // The constructs read inside the statement leave no node of their
+        // own: the error node holds its tokens and nothing else.
+        assert!(error.children().next().is_none(), "{statement}");
         assert_eq!(statements[2].syntax().text(), "next();");
     }
     // Read as Verilog-2005 the statement is reported the same way.
@@ -1788,7 +1798,7 @@ fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
             KW_endfunction,
         ),
         (
-            "module m;\n  task t();\n    int a;\n    (a).m()\n  endtask\nendmodule\n",
+            "module m;\n  task t();\n    int a;\n    (v).a = 1\n  endtask\nendmodule\n",
             TASK_DECL,
             KW_endtask,
         ),
@@ -1827,6 +1837,7 @@ fn consecutive_parenthesized_statements_each_have_one_error_node() {
     let parsed = round_trip(concat!(
         "module m; initial begin\n",
         "  a = 0;\n",
+        "  (c).m();\n",
         "  (v).a = 1;\n",
         "  (a) = 1;\n",
         "  next();\n",
@@ -1835,20 +1846,157 @@ fn consecutive_parenthesized_statements_each_have_one_error_node() {
     assert_eq!(
         parsed.render("test.sv"),
         concat!(
-            "test.sv:3:3: error: a member after a parenthesized expression at the start of a statement is not read yet\n",
-            "test.sv:4:3: error: a parenthesized expression is not a left-hand side\n",
+            "test.sv:4:3: error: a member of a parenthesized expression is not a left-hand side\n",
+            "test.sv:5:3: error: a parenthesized expression is not a left-hand side\n",
         )
     );
     let statements = initial_statements(&parsed);
-    assert_eq!(statements.len(), 4);
+    assert_eq!(statements.len(), 5);
     for (stmt, (kind, text)) in statements.iter().zip([
         (BLOCKING_ASSIGN, "a = 0;"),
+        (TASK_ENABLE, "(c).m();"),
         (ERROR, "(v).a = 1;"),
         (ERROR, "(a) = 1;"),
         (TASK_ENABLE, "next();"),
     ]) {
         assert_eq!(stmt.syntax().child_node(kind).unwrap().text(), text);
     }
+    let call = statements[1].syntax().child_node(TASK_ENABLE).unwrap();
+    assert_eq!(call.child_node(MEMBER_EXPR).unwrap().text(), "(c).m()");
+}
+
+/// A method called on a receiver in parentheses is a subroutine call
+/// statement (IEEE 1800 A.6.9): the `method_call` of A.8.2 takes any
+/// `primary` for its root, and a parenthesized expression is one (A.8.4),
+/// so `(c).m();` at the start of a statement is read as a statement that
+/// starts with a name is, a task enable whose call is the member the
+/// parentheses are the receiver of. The argument list of a method call is
+/// optional (A.8.2), so `(c).m;` is read the same way: syntax does not
+/// tell a method from a member that is none, which is decided after
+/// parsing. The references part on the form as they do on a member after
+/// parentheses in an expression: Verilator 5.054 reads each of these forms
+/// and Icarus Verilog 13.0 reports a syntax error at the `(` of each.
+#[test]
+fn a_method_called_on_a_parenthesized_receiver_is_a_statement() {
+    let parsed = ok(concat!(
+        "class C; int x; function void m(); endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module top;\n",
+        "  C c;\n",
+        "  initial begin\n",
+        "    (c).m();\n",
+        "    ((c)).m();\n",
+        "    (make()).m();\n",
+        "    (c).m;\n",
+        "    (c).randomize() with { x == 1; };\n",
+        "    (c).randomize() with { if (x) x == 1; else x == 2; };\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    // Each statement is a task enable whose call is the member, the
+    // parentheses its receiver, as the member is in an expression.
+    let forms = [
+        ("(c).m();", "(c)", "m", true, false),
+        ("((c)).m();", "((c))", "m", true, false),
+        ("(make()).m();", "(make())", "m", true, false),
+        ("(c).m;", "(c)", "m", false, false),
+        (
+            "(c).randomize() with { x == 1; };",
+            "(c)",
+            "randomize",
+            true,
+            true,
+        ),
+        (
+            "(c).randomize() with { if (x) x == 1; else x == 2; };",
+            "(c)",
+            "randomize",
+            true,
+            true,
+        ),
+    ];
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), forms.len());
+    for (stmt, (text, receiver, name, args, with)) in statements.iter().zip(forms) {
+        let StmtKind::Task(task) = stmt.kind() else {
+            panic!("{text} is {:?}", stmt.kind());
+        };
+        assert_eq!(task.syntax().text(), text);
+        assert!(closes_with(task.syntax(), SEMI), "{text}");
+        let call = task.syntax().child_node(MEMBER_EXPR).unwrap();
+        assert_eq!(call.text(), text.trim_end_matches(';'));
+        let member = ast::MemberExpr::cast(call).unwrap();
+        let value = member.receiver().unwrap();
+        assert_eq!(value.text(), receiver, "{text}");
+        assert!(matches!(value, Expr::Node(ExprKind::Paren(_))), "{text}");
+        assert_eq!(member.name(), Some(name), "{text}");
+        assert_eq!(member.args().is_some(), args, "{text}");
+        assert_eq!(
+            member.syntax().child_node(WITH_CLAUSE).is_some(),
+            with,
+            "{text}"
+        );
+    }
+
+    // Wherever a statement stands: after a label, after an attribute
+    // instance, in either branch of an `if`, as the body of a `for`, in a
+    // `fork` block, in a task and in a function.
+    let parsed = ok(concat!(
+        "module top;\n",
+        "  C c;\n",
+        "  int p;\n",
+        "  task t; begin lbl: (c).m(); (* keep *) (c).m(); end endtask\n",
+        "  function int f; fork (c).m(); join_none return 1; endfunction\n",
+        "  initial if (p) (c).m(); else (c).m();\n",
+        "  initial for (int i = 0; i < 2; i++) (c).m();\n",
+        "endmodule\n",
+    ));
+    let calls: Vec<SyntaxNode> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TASK_ENABLE && node.child_node(MEMBER_EXPR).is_some())
+        .collect();
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert!(calls.iter().all(|call| call.text() == "(c).m();"));
+    let labeled: Vec<SyntaxNode> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == STMT)
+        .collect();
+    assert!(labeled.iter().any(|stmt| stmt.text() == "lbl: (c).m();"));
+
+    // The tree round-trips with comments and white space in the receiver,
+    // before the member and before the argument list.
+    ok(concat!(
+        "module top; C c; initial begin\n",
+        "  ( /* the handle */ c )\n",
+        "    .m /* the call */ ();\n",
+        "  (c) .m (* keep *) (1);\n",
+        "end endmodule\n",
+    ));
+
+    // Neither called to its `;` nor assigned to, the member keeps what a
+    // statement that starts with a name reports.
+    for call in ["(c).m()", "c.m()"] {
+        let source = format!("module m; initial begin\n  {call} + 1;\n  next();\nend endmodule\n");
+        let parsed = round_trip(&source);
+        let (line, column) = position(&source, "+");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: expected `;`, found `+`\n"),
+            "{call}"
+        );
+    }
+
+    // Read as Verilog-2005, which has no member access, the statement is
+    // not one.
+    let source = "module m;\n  initial begin\n    (c).m();\n    next();\n  end\nendmodule\n";
+    let parsed = Language::Verilog2005.parse(source);
+    let (line, column) = position(source, "(c).m();");
+    assert_eq!(
+        parsed.render("test.sv"),
+        format!("test.sv:{line}:{column}: error: expected a statement, found `(`\n")
+    );
 }
 
 #[test]

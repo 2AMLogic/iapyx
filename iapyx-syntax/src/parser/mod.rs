@@ -417,11 +417,17 @@ impl<'s> Parser<'s> {
     /// enclosing construct or its `else` for the caller.
     fn skip_nested_construct(&mut self) {
         let mark = self.start(ERROR);
+        self.skip_to_construct_end();
+        self.complete(mark);
+    }
+
+    /// Skips to the end of the construct, where `nested_construct_end`
+    /// stops, inside the node already open.
+    fn skip_to_construct_end(&mut self) {
         let end = self.nested_construct_end();
         while self.raw() < end {
             self.bump();
         }
-        self.complete(mark);
     }
 
     /// The raw token index where recovery stops. Semicolons and `else`
@@ -721,6 +727,13 @@ fn writes_call_result(events: &[Event]) -> bool {
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
     kind.compound_assignment_operator().is_some()
+}
+
+/// Whether a token assigns to what stands before it (§A.6.2): `=`, `<=`,
+/// a compound assignment operator, or the postfix `++` and `--` of an
+/// `inc_or_dec_expression` (§11.4.1).
+fn assigns(kind: SyntaxKind) -> bool {
+    kind == EQ || kind == LE || matches!(kind, PLUS2 | DASH2) || is_compound_assignment(kind)
 }
 
 /// The precedence of a binary operator: a larger number binds tighter
@@ -3153,21 +3166,19 @@ impl<'s> Parser<'s> {
     /// (A.8.5) is an identifier with its selects, a braced list, an
     /// assignment pattern or a streaming concatenation, so
     /// `(lvalue) = expression` is no `blocking_assignment` (A.6.2), and
-    /// neither reference reads one. A method called on an expression in
-    /// parentheses (A.6.9, A.8.2) is legal and is not read here yet. The
-    /// diagnostic names the form by what follows the parentheses, and the
-    /// statement to its `;` is one error node, so the statement after it
-    /// is parsed on its own.
+    /// neither reference reads one. A method called on the expression in
+    /// parentheses is a subroutine call statement (A.6.9), which
+    /// `paren_call_statement` reads. The diagnostic names the form by what
+    /// follows the parentheses, and the statement to its `;` is one error
+    /// node, so the statement after it is parsed on its own.
     fn paren_statement(&mut self) {
-        let message = match self.nth(self.after_balanced_parens(0)) {
-            DOT => "a member after a parenthesized expression at the start of a statement is not \
-                    read yet"
-                .to_string(),
-            kind if kind == EQ
-                || kind == LE
-                || matches!(kind, PLUS2 | DASH2)
-                || is_compound_assignment(kind) =>
-            {
+        let after = self.nth(self.after_balanced_parens(0));
+        if self.is_sv() && after == DOT {
+            self.paren_call_statement();
+            return;
+        }
+        let message = match after {
+            kind if assigns(kind) => {
                 "a parenthesized expression is not a left-hand side".to_string()
             }
             SEMI => "a parenthesized expression is not a statement".to_string(),
@@ -3175,6 +3186,52 @@ impl<'s> Parser<'s> {
         };
         self.error(message);
         self.skip_nested_construct();
+    }
+
+    /// A member after the parentheses at the start of a statement, which
+    /// Annex A derives only as a subroutine call statement (A.6.9): the
+    /// `method_call` of A.8.2 takes any `primary` for its root, the
+    /// expression in parentheses (A.8.4) among them, and its argument list
+    /// is optional, so `(c).m();` and `(c).m;` are read as a statement that
+    /// starts with a name is, a task enable whose call is the member the
+    /// parentheses are the receiver of. A member of a parenthesized
+    /// expression is no more a `variable_lvalue` (A.8.5) than the
+    /// expression in parentheses is, so an assignment to it, `(v).a = 1;`,
+    /// is one error node from its `(` to its `;`, as `(lvalue) = 1;` is.
+    fn paren_call_statement(&mut self) {
+        let mark = self.start(TASK_ENABLE);
+        let open = self.range();
+        let found = self.found();
+        let start = self.events.len();
+        self.primary();
+        let called = self.member_after_parentheses(start);
+        if called && !assigns(self.kind()) {
+            self.expect(SEMI);
+        } else {
+            self.retype(mark, ERROR);
+            self.flatten_from(start);
+            let message = if called {
+                "a member of a parenthesized expression is not a left-hand side".to_string()
+            } else {
+                format!("expected a statement, found {found}")
+            };
+            self.error_at(open, message);
+            self.skip_to_construct_end();
+        }
+        self.complete(mark);
+    }
+
+    /// Keeps only the tokens among the events from `start`, which are those
+    /// of the constructs read there: the node they are in holds its text
+    /// and no node of its own.
+    fn flatten_from(&mut self, start: usize) {
+        let mut tokens = Vec::new();
+        for event in self.events.drain(start..) {
+            if matches!(event, Event::Token(..)) {
+                tokens.push(event);
+            }
+        }
+        self.events.extend(tokens);
     }
 
     /// `begin [: name] { declaration } { statement } end [: name]`
@@ -3826,12 +3883,7 @@ impl<'s> Parser<'s> {
             let start = self.events.len();
             self.primary();
             if self.is_sv() {
-                // A member or a method call after a parenthesized
-                // expression, `(v).a` and `(c).m()` (§A.8.1): the value is
-                // the one the parentheses enclose.
-                if let Some(open) = self.parenthesized_member(start) {
-                    self.call_suffixes(open);
-                }
+                self.member_after_parentheses(start);
                 // The cast `type'(expression)` (§6.24), a member after it
                 // in the type it names, `s_t'(y).a`, and the postfix `++`
                 // and `--` of IEEE 1800 (§11.4.1), after any primary.
@@ -3957,6 +4009,19 @@ impl<'s> Parser<'s> {
             .iter()
             .find(|event| !matches!(event, Event::Token(..)))?;
         matches!(inside, Event::Start(EXPR)).then_some(open)
+    }
+
+    /// A member or a method call after the parenthesized expression a
+    /// primary read at `start` (§A.8.1), `(v).a` and `(c).m()`: the value
+    /// is the one the parentheses enclose. Returns whether a member
+    /// followed the parentheses; a statement that opens with them is a
+    /// subroutine call statement only when one did (A.6.9).
+    fn member_after_parentheses(&mut self, start: usize) -> bool {
+        let Some(open) = self.parenthesized_member(start) else {
+            return false;
+        };
+        self.call_suffixes(open);
+        true
     }
 
     /// A number: a decimal or real literal, or a based number with its
