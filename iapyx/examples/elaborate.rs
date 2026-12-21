@@ -2,8 +2,10 @@
 //! file, line and column, the section of the language an unread construct
 //! belongs to, and the macro expansions around it; `--tree` then prints
 //! the design: every instance, its objects, what each port bound to a
-//! select or to a concatenation binds, its processes and the tasks and
-//! functions it declares. The files are
+//! select or to a concatenation binds, its processes, the tasks and
+//! functions it declares, and each generate block and named block it
+//! holds, under its path, with the objects and the tasks and functions
+//! the block declares. The files are
 //! read as IEEE 1800; `--verilog` reads them as Verilog-2005.
 //!
 //! ```sh
@@ -15,7 +17,7 @@ use std::path::PathBuf;
 use std::process::exit;
 use std::sync::Arc;
 
-use iapyx::design::{DefKind, ObjKind, ProcessKind, SourceUnit, SubroutineKind};
+use iapyx::design::{DefKind, ObjKind, ProcessKind, ScopeId, SourceUnit, SubroutineKind};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
@@ -96,22 +98,7 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
             .position(found.loc)
             .map_or_else(String::new, |position| position.to_string())
     );
-    for object in design.objects_of(id) {
-        let object = design.object(*object);
-        let _ = writeln!(
-            out,
-            "  {} {} {} {}{}",
-            design
-                .position(object.loc)
-                .map_or_else(String::new, |position| position.to_string()),
-            object.name,
-            kind(object),
-            design.r#type(object.ty),
-            object
-                .port
-                .map_or_else(String::new, |direction| format!(" {direction}"))
-        );
-    }
+    objects(design, design.objects_of(id), "  ", out);
     for (index, _) in design.def(found.def).ports.iter().enumerate() {
         if let Some(select) = design.port_select(id, index) {
             let _ = writeln!(out, "  port {index} binds {}", design.expr_text(select));
@@ -157,63 +144,133 @@ fn instance(design: &iapyx::design::Design, id: iapyx::design::InstanceId, out: 
         );
     }
     if let Some(scope) = found.scope {
-        for subroutine in design.subroutines_of(scope) {
-            let subroutine = design.subroutine(subroutine);
-            let arguments = subroutine
-                .arguments
-                .iter()
-                .map(|argument| {
-                    format!(
-                        "{} {} {}",
-                        argument.direction,
-                        design.r#type(design.object(argument.object).ty),
-                        argument.name
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(
-                out,
-                "  {}{} {}({}) {}",
-                match subroutine.kind {
-                    SubroutineKind::Task => "task".to_owned(),
-                    SubroutineKind::Function { returns: None } => "void function".to_owned(),
-                    SubroutineKind::Function { .. } => "function".to_owned(),
-                },
-                if subroutine.automatic {
-                    " automatic"
-                } else {
-                    ""
-                },
-                subroutine.name,
-                arguments,
-                subroutine.body.map_or_else(
-                    || "is never called".to_owned(),
-                    |body| design.stmt_text(body)
-                )
-            );
-            // The return variable of a function and the locals of the body.
-            for object in design.scope(subroutine.own).objects.iter() {
-                if subroutine
-                    .arguments
-                    .iter()
-                    .any(|argument| argument.object == *object)
-                {
-                    continue;
-                }
-                let object = design.object(*object);
-                let _ = writeln!(
-                    out,
-                    "    {} {} {}",
-                    object.name,
-                    kind(object),
-                    design.r#type(object.ty)
-                );
-            }
-        }
+        subroutines(design, scope, "  ", out);
+        blocks(design, id, scope, out);
     }
     for child in design.children(id) {
         instance(design, *child, out);
+    }
+}
+
+/// The objects a scope declares.
+fn objects(
+    design: &iapyx::design::Design,
+    declared: &[iapyx::design::ObjectId],
+    indent: &str,
+    out: &mut String,
+) {
+    use std::fmt::Write;
+    for id in declared {
+        let object = design.object(*id);
+        let _ = writeln!(
+            out,
+            "{indent}{} {} {} {}{}",
+            design
+                .position(object.loc)
+                .map_or_else(String::new, |position| position.to_string()),
+            object.name,
+            kind(object),
+            design.r#type(object.ty),
+            object
+                .port
+                .map_or_else(String::new, |direction| format!(" {direction}"))
+        );
+    }
+}
+
+/// The tasks and functions a scope declares, each with the return variable
+/// of a function and the locals of its body.
+fn subroutines(design: &iapyx::design::Design, scope: ScopeId, indent: &str, out: &mut String) {
+    use std::fmt::Write;
+    for id in design.subroutines_of(scope) {
+        let subroutine = design.subroutine(id);
+        let arguments = subroutine
+            .arguments
+            .iter()
+            .map(|argument| {
+                format!(
+                    "{} {} {}",
+                    argument.direction,
+                    design.r#type(design.object(argument.object).ty),
+                    argument.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "{indent}{}{} {}({}) {}",
+            match subroutine.kind {
+                SubroutineKind::Task => "task".to_owned(),
+                SubroutineKind::Function { returns: None } => "void function".to_owned(),
+                SubroutineKind::Function { .. } => "function".to_owned(),
+            },
+            if subroutine.automatic {
+                " automatic"
+            } else {
+                ""
+            },
+            subroutine.name,
+            arguments,
+            subroutine.body.map_or_else(
+                || "is never called".to_owned(),
+                |body| design.stmt_text(body)
+            )
+        );
+        for object in design.scope(subroutine.own).objects.iter() {
+            if subroutine
+                .arguments
+                .iter()
+                .any(|argument| argument.object == *object)
+            {
+                continue;
+            }
+            let object = design.object(*object);
+            let _ = writeln!(
+                out,
+                "{indent}  {} {} {}",
+                object.name,
+                kind(object),
+                design.r#type(object.ty)
+            );
+        }
+    }
+}
+
+/// The scopes an instance holds besides its own: each generate block and
+/// each named block, under its path, with the objects and the tasks and
+/// functions it declares. A scope without a name is no segment of a path
+/// and is not listed, and the scope of a subroutine's arguments and locals
+/// is listed under the subroutine.
+fn blocks(
+    design: &iapyx::design::Design,
+    owner: iapyx::design::InstanceId,
+    own: ScopeId,
+    out: &mut String,
+) {
+    use std::fmt::Write;
+    for (index, scope) in design.scopes().iter().enumerate() {
+        let id = ScopeId::from(index as u32);
+        if scope.instance != owner
+            || id == own
+            || scope.name.is_empty()
+            || design
+                .subroutines()
+                .iter()
+                .any(|subroutine| subroutine.own == id)
+        {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "  scope {} ({})",
+            design.scope_path(id),
+            design
+                .position(scope.loc)
+                .map_or_else(String::new, |position| position.to_string())
+        );
+        objects(design, &scope.objects, "    ", out);
+        subroutines(design, id, "    ", out);
     }
 }
 

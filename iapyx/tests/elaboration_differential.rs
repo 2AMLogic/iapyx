@@ -11732,3 +11732,109 @@ fn a_function_called_as_a_statement_read_as_verilog_2005_follows_icarus() {
         );
     }
 }
+
+/// A task nothing calls, whose body reads a name nothing declares:
+/// `task automatic bad(input int a); undeclared_name = a; endtask`. The body
+/// is lowered where a call the design lowers reaches it, and none does, so
+/// elaboration holds the task without a body and reads the design whole,
+/// reporting nothing, read as IEEE 1800 and as Verilog-2005. Icarus Verilog
+/// 13.0 and Verilator 5.054 refuse the program at the assignment: an
+/// implicit net is declared for an identifier in the port expression of a
+/// module alone (IEEE 1364-2005 §4.5; IEEE 1800 §6.10), and the name is
+/// searched in the name spaces of the task and of the module around it,
+/// which declare it nowhere (IEEE 1364-2005 §12.7; IEEE 1800 §23.9). With a
+/// call, `initial bad(1);`, the body is lowered and the assignment is an
+/// error at the name here as well. The disagreement is recorded in
+/// `elaboration-coverage.md`.
+#[test]
+fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "uncalled-task");
+    let sv = concat!(
+        "module top;\n",
+        "  task automatic bad(input int a);\n",
+        "    undeclared_name = a;\n",
+        "  endtask\n",
+    );
+    let verilog = concat!(
+        "module top;\n",
+        "  task bad;\n",
+        "    input a;\n",
+        "    begin undeclared_name = a; end\n",
+        "  endtask\n",
+    );
+    // The task with the module around it, the language the program is read
+    // as, what Verilator reads it as, the generation Icarus Verilog reads it
+    // as, and the ending of the file.
+    let programs: [(&str, Language, &str, &str, &str); 2] = [
+        (sv, Language::SystemVerilog, "1800-2017", "-g2012", ".sv"),
+        (verilog, Language::Verilog2005, "1364-2005", "-g2005", ".v"),
+    ];
+    // The statement after the task; `called` tells whether it reaches it.
+    let statements = [(false, "$display(\"hi\")"), (true, "bad(1)")];
+    let changed = "reads a task whose body reads a name nothing declares otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    for (program, (task, language, reading, generation, ending)) in programs.into_iter().enumerate()
+    {
+        for (variant, (called, statement)) in statements.into_iter().enumerate() {
+            let index = program * statements.len() + variant;
+            let source = format!("{task}  initial {statement};\nendmodule\n");
+            let parsed = language.parse(&source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            let rendered = found.render();
+            assert!(
+                found.design.is_complete(),
+                "iapyx, read as {language:?}, {changed}: {rendered}"
+            );
+            // The body is in the design only where a call reaches it.
+            let lowered: Vec<bool> = found
+                .design
+                .subroutines()
+                .iter()
+                .map(|subroutine| subroutine.body.is_some())
+                .collect();
+            assert_eq!(lowered, [called], "iapyx, read as {language:?}, {changed}");
+            if called {
+                assert!(
+                    rendered.contains("error: nothing declares `undeclared_name`"),
+                    "iapyx, read as {language:?}, {changed}: {rendered}"
+                );
+            } else {
+                assert!(
+                    !found.has_errors(),
+                    "iapyx, read as {language:?}, {changed}: {rendered}"
+                );
+            }
+            let path = work.path().join(format!("case{index}{ending}"));
+            fs::write(&path, &source).expect("the source");
+            let model = work.path().join(format!("case{index}.vvp"));
+            for (simulator, _path, version) in &references {
+                let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
+                    (
+                        &[generation, "-s", "top"],
+                        "Could not find variable ``undeclared_name'' in ``top.bad''",
+                    )
+                } else {
+                    (
+                        &[
+                            "--lint-only",
+                            "--timing",
+                            "-Wno-fatal",
+                            "--top-module",
+                            "top",
+                            "--default-language",
+                            reading,
+                        ],
+                        "Can't find definition of variable: 'undeclared_name'",
+                    )
+                };
+                let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+                assert!(
+                    !accepted && printed.contains(refusal),
+                    "{simulator} {version}, case {index}, {changed}: {printed}"
+                );
+            }
+        }
+    }
+}
