@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
-    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
-    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp, VectorKind,
+    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Qualifier, Section,
+    Select, Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp, VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -6590,6 +6590,310 @@ fn a_do_loop_holds_its_statement_and_the_condition_tested_after_each_pass() {
     );
 }
 
+/// A `unique`, `unique0` or `priority` before an `if` or a `case` (IEEE
+/// 1800 §12.4.2, §12.5.3) is held on the statement as its qualifier, and the
+/// statement is lowered as it is without one: its condition, its branches
+/// and its arms are the same, and its position is the keyword's. The
+/// text of the statement keeps the qualifier as it is written.
+#[test]
+fn a_qualified_if_or_case_holds_its_qualifier() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x;\n",
+        "  int n;\n",
+        "  initial begin : run\n",
+        "    unique if (x == 1) n = 1; else if (x == 2) n = 2;\n",
+        "    unique0 if (x == 1) n = n + 1;\n",
+        "    priority if (x == 1) n = n + 1; else n = 3;\n",
+        "    unique case (x) 1: n = 4; default: n = 5; endcase\n",
+        "    unique0 casez (x) 2'b1?: n = 6; endcase\n",
+        "    priority casex (x) 2'b1x: n = 7; default: n = 8; endcase\n",
+        "    if (x) n = 9;\n",
+        "    case (x) 1: n = 10; endcase\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin : run \
+         unique if (x == 1) n = 1; else if (x == 2) n = 2; \
+         unique0 if (x == 1) n = n + 1; \
+         priority if (x == 1) n = n + 1; else n = 3; \
+         unique case (x) 1: n = 4; default: n = 5; endcase \
+         unique0 casez (x) 2'b1z: n = 6; endcase \
+         priority casex (x) 2'b1x: n = 7; default: n = 8; endcase \
+         if (x) n = 9; \
+         case (x) 1: n = 10; endcase \
+         end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [unique, unique0, priority, unique_case, unique0_case, priority_case, plain_if, plain_case, ..] =
+        &stmts[..]
+    else {
+        panic!("eight statements, found {stmts:?}");
+    };
+    let keyword = |id: StmtId, position: &str, text: &str| {
+        assert_eq!(
+            found
+                .design
+                .position(stmt(&found, id).loc)
+                .map(|position| position.to_string()),
+            Some(position.to_owned()),
+            "{}",
+            found.design.stmt_text(id)
+        );
+        let text_at = found
+            .design
+            .sources()
+            .text(stmt(&found, id).loc)
+            .expect("the statement in its source");
+        assert!(
+            text_at.starts_with(text),
+            "`{text}` stands where `{position}` is, found `{text_at}`"
+        );
+    };
+    let qualifier = |id: StmtId| match &stmt(&found, id).kind {
+        StmtKind::If { qualifier, .. } | StmtKind::Case { qualifier, .. } => *qualifier,
+        other => panic!("an `if` or a `case` statement, found {other:?}"),
+    };
+    for (id, written, expected, position) in [
+        (*unique, "unique", Some(Qualifier::Unique), "top.sv:5:5"),
+        (*unique0, "unique0", Some(Qualifier::Unique0), "top.sv:6:5"),
+        (
+            *priority,
+            "priority",
+            Some(Qualifier::Priority),
+            "top.sv:7:5",
+        ),
+        (
+            *unique_case,
+            "unique",
+            Some(Qualifier::Unique),
+            "top.sv:8:5",
+        ),
+        (
+            *unique0_case,
+            "unique0",
+            Some(Qualifier::Unique0),
+            "top.sv:9:5",
+        ),
+        (
+            *priority_case,
+            "priority",
+            Some(Qualifier::Priority),
+            "top.sv:10:5",
+        ),
+        (*plain_if, "if", None, "top.sv:11:5"),
+        (*plain_case, "case", None, "top.sv:12:5"),
+    ] {
+        assert_eq!(qualifier(id), expected, "`{written}`");
+        keyword(id, position, written);
+    }
+    for (id, keyword) in [
+        (Qualifier::Unique, "unique"),
+        (Qualifier::Unique0, "unique0"),
+        (Qualifier::Priority, "priority"),
+    ] {
+        assert_eq!(id.keyword(), keyword);
+    }
+
+    // The branches, the arms and the expressions are those of the
+    // statement without its qualifier.
+    let StmtKind::If {
+        then,
+        otherwise: Some(otherwise),
+        ..
+    } = &stmt(&found, *unique).kind
+    else {
+        unreachable!("checked above");
+    };
+    assert_eq!(found.design.stmt_text(*then), "n = 1;");
+    assert_eq!(found.design.stmt_text(*otherwise), "if (x == 2) n = 2;");
+    assert_eq!(stmt(&found, *unique).children(), [*then, *otherwise]);
+    assert_eq!(stmt(&found, *unique).exprs().len(), 1);
+    let StmtKind::Case {
+        kind,
+        arms,
+        default: Some(default),
+        ..
+    } = &stmt(&found, *priority_case).kind
+    else {
+        unreachable!("checked above");
+    };
+    assert_eq!(*kind, CaseKind::CaseX);
+    let [arm] = &arms[..] else {
+        panic!("one arm, found {arms:?}");
+    };
+    assert_eq!(found.design.stmt_text(arm.body.unwrap()), "n = 7;");
+    assert_eq!(found.design.stmt_text(*default), "n = 8;");
+    assert_eq!(
+        stmt(&found, *priority_case).children(),
+        [arm.body.unwrap(), *default]
+    );
+
+    // The qualifier is of IEEE 1800: read as Verilog-2005, `unique` and
+    // `priority` are identifiers, and the statement is a syntax error.
+    let verilog = "module top;\n  integer x, n;\n  initial begin\n    unique if (x == 1) n = 1; else n = 2;\n    priority case (x) 1: n = 3; endcase\n  end\nendmodule\n";
+    assert!(
+        !Language::Verilog2005.parse(verilog).is_ok(),
+        "read as Verilog-2005, `unique` and `priority` are identifiers"
+    );
+}
+
+#[test]
+fn an_if_qualifier_in_an_else_if_chain_is_rejected_at_the_keyword() {
+    for outer in ["", "unique "] {
+        for inner in ["unique", "unique0", "priority"] {
+            let text = format!(
+                "module top;\n  bit a, b;\n  int n;\n  initial {outer}if (a) n = 1; else\n    {inner} if (b) n = 2; else n = 3;\nendmodule\n"
+            );
+            let found = systemverilog(&text);
+            assert!(found.has_errors(), "{text}");
+            let [diagnostic] = &found.diagnostics[..] else {
+                panic!("{text}\n{}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Syntax);
+            let loc = diagnostic.loc.expect("a location on the misplaced keyword");
+            assert_eq!(found.design.sources().text(loc), Some(inner));
+            assert_eq!(
+                found.design.position(loc).unwrap().to_string(),
+                "top.sv:5:5"
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!("a `{inner}` qualifier is only allowed on the first `if` in an `if`–`else if` chain")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_qualifier_before_any_other_statement_is_rejected_at_the_next_token() {
+    for (qualifier, statement, unexpected) in [
+        ("priority", "while (a) n = 1;", "while"),
+        ("unique0", "repeat (a) n = 1;", "repeat"),
+        ("unique", "n = 1;", "n"),
+    ] {
+        let text = format!(
+            "module top;\n  bit a;\n  int n;\n  initial {qualifier}\n    {statement}\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        assert!(found.has_errors(), "{text}");
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{text}\n{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Syntax);
+        let loc = diagnostic.loc.expect("a location on the unexpected token");
+        assert_eq!(found.design.sources().text(loc), Some(unexpected));
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            "top.sv:5:5"
+        );
+        assert_eq!(
+            diagnostic.message,
+            format!(
+                "expected `if`, `case`, `casez` or `casex` after a qualifier, found `{unexpected}`"
+            )
+        );
+        let (_, body) = procedural(&found, "top", 0);
+        assert_eq!(found.design.stmt_text(body), statement);
+    }
+}
+
+#[test]
+fn an_else_branch_can_hold_a_block_with_a_qualified_if_or_a_qualified_case() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  bit a, b;\n",
+        "  int n;\n",
+        "  initial unique if (a) n = 1; else if (b) n = 2;\n",
+        "    else begin priority if (b) n = 3; else n = 4; end\n",
+        "  initial if (a) n = 1; else unique case (b) 1: n = 2; endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+#[test]
+fn a_labeled_if_in_an_else_branch_starts_a_chain_of_its_own() {
+    // A label makes the `if` the body of an implicit named block
+    // (IEEE 1800 §9.3.5), so its qualifier is the first of a new chain
+    // (§12.4.2). The same `if` without the label is still rejected.
+    for qualifier in ["unique", "unique0", "priority"] {
+        let labeled = format!(
+            "module top;\n  bit a, b;\n  int n;\n  initial unique if (a) n = 1; else sub: {qualifier} if (b) n = 2;\nendmodule\n"
+        );
+        let found = systemverilog(&labeled);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+
+        let direct = labeled.replace("sub: ", "");
+        let found = systemverilog(&direct);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{direct}\n{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Syntax);
+        let loc = diagnostic.loc.expect("a location on the misplaced keyword");
+        assert_eq!(found.design.sources().text(loc), Some(qualifier));
+    }
+}
+
+#[test]
+fn a_qualified_statement_is_at_its_keyword_after_a_label_or_attributes() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  bit a;\n",
+        "  int n;\n",
+        "  initial sub: unique if (a) n = 0;\n",
+        "  initial (* keep = 1 *) priority case (a) 1: n = 1; endcase\n",
+        "  initial (* keep = 1 *) unique0 if (a) n = 2;\n",
+        "  initial lab: priority case (a) 1: n = 3; endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let starts = |id: StmtId, position: &str, text: &str| {
+        let loc = stmt(&found, id).loc;
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            position,
+            "{}",
+            found.design.stmt_text(id)
+        );
+        let at = found.design.sources().text(loc).expect("source text");
+        assert!(at.starts_with(text), "expected `{text}`, found `{at}`");
+    };
+    // A labeled block keeps the position of its label; the statement it
+    // holds is at the qualifier.
+    for (index, label, position, inner) in [
+        (0, "sub", "top.sv:4:11", "top.sv:4:16"),
+        (3, "lab", "top.sv:7:11", "top.sv:7:16"),
+    ] {
+        let (_, body) = procedural(&found, "top", index);
+        starts(body, position, label);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("a labeled block");
+        };
+        let [qualified] = &stmts[..] else {
+            panic!("one statement, found {stmts:?}");
+        };
+        starts(
+            *qualified,
+            inner,
+            if index == 0 { "unique" } else { "priority" },
+        );
+    }
+    let (_, body) = procedural(&found, "top", 1);
+    starts(body, "top.sv:5:26", "priority");
+    let (_, body) = procedural(&found, "top", 2);
+    starts(body, "top.sv:6:26", "unique0");
+}
+
 #[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
@@ -6626,7 +6930,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    x = u1.x; fnc(x); tsk(x);\n",
         "    begin : blk localparam lp = 1; end\n",
         "  end\n",
-        "  initial unique if (x) ;\n",
         "  initial #1ns x = 1;\n",
         "endmodule\n",
         "module other; parameter p = 1; endmodule\n",
