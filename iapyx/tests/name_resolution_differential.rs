@@ -9349,7 +9349,7 @@ fn members_read_in_the_body_of_an_element_with_a_type_parameter_match_the_refere
             ),
             verilator: unsupported,
             iverilog: "",
-            ours: &["`a` is a variable and has no member `b` (v.a.b)"],
+            ours: &["top.sv:4:30: error: `a` is a variable and has no member `b` (v.a.b)"],
         },
     ];
     check_typed("members-in-bodies", &programs);
