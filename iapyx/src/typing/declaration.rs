@@ -1389,6 +1389,14 @@ impl MapScope {
                 } else {
                     evaluator.type_in(decl.syntax())
                 };
+                // The names of an enum written as the type of the parameters
+                // are the scope's before a value reads them (§6.19).
+                if let Some(ty) = written
+                    .as_ref()
+                    .filter(|_| declares_enum(decl.syntax()).is_some())
+                {
+                    self.bind_enum(ty);
+                }
                 for assign in decl.assignments() {
                     let mut evaluator = Evaluator::new(self, diags);
                     if let Some((name, binding)) =
@@ -1421,6 +1429,12 @@ impl MapScope {
             ast::Item::Function(function) => {
                 if let Some(name) = function.name() {
                     self.insert(name, Binding::Function(function.clone()));
+                }
+                // The names of an enum written as the return type are the
+                // scope's, where the function is declared (§6.19).
+                if declares_enum(function.syntax()).is_some() {
+                    let ty = Evaluator::new(self, diags).function_return_type(function);
+                    self.bind_enum(&ty);
                 }
             }
             ast::Item::Class(class) => {
@@ -1472,6 +1486,11 @@ impl MapScope {
         if ty == DataType::Error {
             return;
         }
+        // The names of an enum written as the type of the variables are the
+        // scope's before an initializer reads them (§6.19).
+        if declares_enum(node).is_some() {
+            self.bind_enum(&ty);
+        }
         for item in names {
             let mut evaluator = Evaluator::new(self, diags);
             let item_type = evaluator.with_dimensions(&ty, &item);
@@ -1488,6 +1507,13 @@ impl MapScope {
                 }
             }
         }
+    }
+
+    /// Binds the names of the enum that `ty` is, as a typedef binds them.
+    fn bind_enum(&mut self, ty: &DataType) {
+        bind_enum_names(ty, |name, binding| {
+            self.insert(name, binding);
+        });
     }
 }
 
@@ -1547,6 +1573,36 @@ impl Evaluator<'_> {
     }
 }
 
+/// The enum a declaration writes as its type, when its `data_type` is an
+/// enum declaration and not a type named by a path or a struct with an
+/// enum among its members: a typedef, a variable, a net, a parameter or a
+/// function's return type (IEEE 1800-2017 §6.19).
+pub(super) fn declares_enum(node: &SyntaxNode) -> Option<ast::EnumDecl> {
+    ast::DataType::cast(node.child_node(SyntaxKind::DATA_TYPE)?)
+        .and_then(|data_type| data_type.enum_decl())
+}
+
+/// Bind the names of the enum that `ty` is, through the arrays its type
+/// writes, as constants of the enum's type (IEEE 1800-2017 §6.19). A type
+/// that is no enum binds nothing.
+pub(super) fn bind_enum_names(ty: &DataType, mut insert: impl FnMut(&str, Binding)) {
+    let mut element = ty;
+    loop {
+        match element {
+            DataType::Array(array) => element = &array.element,
+            DataType::PackedArray(array) => element = &array.element,
+            DataType::Enum(enumeration) => {
+                for member in enumeration.names.iter() {
+                    let value = Value::Int(member.value.clone(), enumeration.sign());
+                    insert(&member.name, Binding::constant(element.clone(), value));
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
 /// Bind the alias and any enum literals introduced by this declaration (§6.19).
 pub(super) fn bind_typedef(
     decl: &ast::TypedefDecl,
@@ -1554,26 +1610,8 @@ pub(super) fn bind_typedef(
     ty: DataType,
     mut insert: impl FnMut(&str, Binding),
 ) {
-    if decl
-        .data_type()
-        .and_then(|data_type| data_type.enum_decl())
-        .is_some()
-    {
-        let mut element = &ty;
-        loop {
-            match element {
-                DataType::Array(array) => element = &array.element,
-                DataType::PackedArray(array) => element = &array.element,
-                DataType::Enum(enumeration) => {
-                    for member in enumeration.names.iter() {
-                        let value = Value::Int(member.value.clone(), enumeration.sign());
-                        insert(&member.name, Binding::constant(element.clone(), value));
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
+    if declares_enum(decl.syntax()).is_some() {
+        bind_enum_names(&ty, |name, binding| insert(name, binding));
     }
     insert(name, Binding::Type(ty));
 }

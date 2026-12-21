@@ -30,7 +30,7 @@ things from here:
 | Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct, the entries of an associative array); and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
-| Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
+| Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type, and the names of an enum written as the type of any of them. |
 | Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and `num`, `exists` and `delete` of an associative array. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
@@ -393,6 +393,17 @@ lowering. It resolves names from the nearest scope and provides each
 instance's parameter values and module time scale. The rest of the scope tree of a design, its
 packages and its named blocks, is name resolution's work and will
 implement the same trait.
+
+The names of an enum are constants of the enum's type in the scope where
+the enum is declared (IEEE 1800-2017 §6.19), as a typedef's are.
+`declares_enum` in [`declaration.rs`](../iapyx/src/typing/declaration.rs)
+finds an enum written as the type of a declaration, a typedef, a variable,
+a net, a parameter or a function's return type, and `bind_enum_names` binds
+its names there before the declaration's own initializer is read; each
+declaration is a type of its own, and the declared name has the type of its
+names. In a constant function a local, a `const` local and a local parameter
+bind them after the declaration and in the block that holds them. An enum
+among the members of a struct binds nothing.
 
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope where the function was declared. The

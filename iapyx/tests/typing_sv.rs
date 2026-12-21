@@ -16674,6 +16674,266 @@ fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
+/// An enum with the `int` base and the names `names`, each with its value.
+fn int_enum(names: &[(&str, u128)]) -> DataType {
+    DataType::Enum(EnumType {
+        base: Box::new(DataType::int()),
+        names: names
+            .iter()
+            .map(|(name, value)| EnumName {
+                name: (*name).to_owned(),
+                value: Vec4::from_u128(32, *value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    })
+}
+
+/// The names of an enum a declaration writes as its type are constants of
+/// the enum's type in the scope of the declaration, as a typedef's are
+/// (IEEE 1800-2017 §6.19): a variable, an array of them, a `const`
+/// variable, a net, a parameter and a function's return type. They are
+/// bound before the declaration's own initializer is read, the declared
+/// name has their type, and each declaration is a type of its own.
+#[test]
+fn enums_written_as_the_type_of_a_declaration_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv(
+        "enum { A, B = 5, C } e; \
+         enum logic [3:0] { D[2] = 6, F } fd[2]; \
+         enum { G, H } g = H, h = G; \
+         const enum { K0 = 4, K1 } k = K1; \
+         wire enum logic [1:0] { N0, N1 = 2'b01 } w = N0; \
+         parameter enum { U = 3, V } pu = U; \
+         localparam enum { X1 = 8, Y1 } lu = Y1; \
+         parameter W = 7; enum { R = W, S = R + 1 } r; \
+         enum { \\Q0 , Q1 } q; \
+         function automatic enum { RA = 7, RB } ret(); return RA; endfunction",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("F", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    let pair = |first: &str, second: &str| int_enum(&[(first, 0), (second, 1)]);
+    let ret_t = int_enum(&[("RA", 7), ("RB", 8)]);
+    assert_eq!(
+        scope.get("e"),
+        Some(&Binding::variable(abc.clone())),
+        "the variable has the enum's type"
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            abc.clone(),
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed)
+        )),
+        "a name is a constant of the enum's type"
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("fd"),
+        DataType::Array(ArrayType {
+            element: Box::new(four.clone()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })
+    );
+    assert_eq!(ty("D1"), four);
+    assert_eq!(ty("g"), pair("G", "H"));
+    assert_eq!(ty("k"), int_enum(&[("K0", 4), ("K1", 5)]));
+    assert_eq!(ty("w"), ty("N1"));
+    assert_eq!(ty("pu"), int_enum(&[("U", 3), ("V", 4)]));
+    assert_eq!(ty("lu"), int_enum(&[("X1", 8), ("Y1", 9)]));
+    assert_eq!(ty("r"), int_enum(&[("R", 7), ("S", 8)]));
+    // An escaped name keeps its spelling in the enum and is bound unqualified.
+    assert_eq!(ty("q"), int_enum(&[("\\Q0", 0), ("Q1", 1)]));
+    assert_eq!(typed_sv(&scope, "ret()"), ret_t);
+    for (expression, expected) in [
+        ("A", 0),
+        ("B", 5),
+        ("C", 6),
+        ("$bits(A)", 32),
+        ("C.prev()", 5),
+        ("A.next()", 5),
+        ("A.num()", 3),
+        ("D0", 6),
+        ("D1", 7),
+        ("F", 8),
+        ("$bits(D1)", 4),
+        ("D1.next()", 8),
+        ("$size(fd)", 2),
+        ("G", 0),
+        ("H", 1),
+        ("K0", 4),
+        ("K1", 5),
+        ("N0", 0),
+        ("N1", 1),
+        ("$bits(N1)", 2),
+        ("U", 3),
+        ("V", 4),
+        ("int'(pu)", 3),
+        ("$bits(pu)", 32),
+        ("X1", 8),
+        ("Y1", 9),
+        ("R", 7),
+        ("S", 8),
+        ("Q0", 0),
+        ("Q1", 1),
+        ("RA", 7),
+        ("RB", 8),
+        ("int'(ret())", 7),
+        ("RB.first()", 7),
+        ("$bits(ret())", 32),
+        ("B + C", 11),
+        ("S == 8", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "S.name()").as_str(), Some("S"));
+    // The names and the declared name have one type, and each enum
+    // declaration is a type of its own, whatever its names and values.
+    for (expression, expected) in [
+        ("type(e) == type(A)", 1),
+        ("type(e) == type(C)", 1),
+        ("type(fd[0]) == type(D1)", 1),
+        ("type(k) == type(K1)", 1),
+        ("type(w) == type(N1)", 1),
+        ("type(pu) == type(V)", 1),
+        ("type(ret()) == type(RB)", 1),
+        ("type(A) == type(RA)", 0),
+        ("type(g) == type(q)", 0),
+        ("type(A) == type(int)", 0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// In a constant function, an enum written as the type of a local, of a
+/// `const` local or of a local parameter declares its names after the
+/// declaration and in the block that holds it (IEEE 1800-2017 §6.19). A
+/// local's names hide a name of the scope the function was declared in and
+/// give it back at the end of the block; a callee's names are its own.
+#[test]
+fn a_local_enum_of_a_constant_function_declares_its_names_after_its_declaration() {
+    let scope = scope_of_sv(
+        "parameter X = 9; \
+         function automatic int top(); enum { X = 3, Y = 4 } l; l = Y; \
+           return X + int'(l) + Y.num(); endfunction \
+         function automatic int block(); int n = 0; \
+           begin enum { X = 5, Y } l; n = X + Y; end return n + X; endfunction \
+         function automatic int inner(int q); enum { X = 1 } l; return X + q; endfunction \
+         function automatic int outer(); enum { X = 6, Y } l; return inner(Y) + X; endfunction \
+         function automatic int konst(); const enum { K0 = 4, K1 } c = K1; return K0 + int'(c); endfunction \
+         function automatic int local_param(int q); localparam enum { U = 3, V } p = U; \
+           return U + V + int'(p) + q; endfunction \
+         function automatic int cached(int q); localparam enum { U = 3, V } p = U; int a[2]; \
+           foreach (a[i]) a[i] = i; return U + V + int'(p) + q + a[1]; endfunction \
+         function automatic enum { RA = 7, RB } ret(); return RB; endfunction \
+         localparam int A = top(), B = block(), C = inner(1), D = outer(), E = konst(); \
+         localparam int F = local_param(0), G = local_param(1), H = cached(0), I = cached(1); \
+         localparam J = ret();",
+    );
+    for (name, expected) in [
+        ("A", 3 + 4 + 2),
+        ("B", 11 + 9),
+        ("C", 1 + 1),
+        ("D", 8 + 6),
+        ("E", 4 + 5),
+        ("F", 3 + 4 + 3),
+        ("G", 3 + 4 + 3 + 1),
+        ("H", 3 + 4 + 3 + 1),
+        ("I", 3 + 4 + 3 + 1 + 1),
+        ("J", 8),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    // A name of a local enum is not the scope's.
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(9));
+    for unknown in ["Y", "K0", "U", "V"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, unknown, &mut diagnostics).is_none(),
+            "`{unknown}` is not a name of the scope"
+        );
+        assert_eq!(
+            diagnostics.messages()[0],
+            format!("`{unknown}` is not a name this scope knows")
+        );
+    }
+    assert_eq!(eval_sv(&scope, "RB").to_i128(), Some(8));
+}
+
+/// What breaks a rule in an enum a declaration writes as its type is an
+/// error where it is written, as a typedef's is: a name the enum declares
+/// twice, and an inferred value outside its base type, in a variable and in
+/// a function's return type. In a constant function a name of a local enum
+/// is read after its declaration and in its block alone, and is no target
+/// of an assignment.
+#[test]
+fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
+    for (declaration, construct, message) in [
+        (
+            "enum { A[2] = 1, A0 = 7 } e;",
+            "A0 = 7",
+            "enum name `A0` is declared twice",
+        ),
+        (
+            "enum logic [1:0] { A[3] = 3 } e;",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "parameter enum logic [1:0] { A[2] = 2, B } p = A0;",
+            "B",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "function automatic enum logic [1:0] { A[3] = 3 } h(); return A0; endfunction",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "enum { A, B } e = C;",
+            "C",
+            "`C` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); int a = X; enum { X, Y } l; return a; endfunction \
+             localparam P = f();",
+            "X",
+            "`X` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); int n; begin enum { X = 3 } l; n = X; end return n + X; endfunction \
+             localparam P = f();",
+            "X",
+            "`X` is not a name this scope knows",
+        ),
+        (
+            "function automatic int f(); enum { X = 3 } l; X = 4; return X; endfunction \
+             localparam P = f();",
+            "X",
+            "a constant function shall only assign its own variables, its arguments and its name, and `X` is none of them",
+        ),
+    ] {
+        one_error_at(declaration, construct, message);
+    }
+}
+
 #[test]
 fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     let scope = MapScope::new();

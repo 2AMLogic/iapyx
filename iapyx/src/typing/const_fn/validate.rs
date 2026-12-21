@@ -7,7 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
-use crate::typing::declaration::enum_member_names;
+use crate::typing::declaration::{declares_enum, enum_member_names};
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
@@ -335,7 +335,7 @@ fn walk(
 ) -> Result<DisableTargets, BodyError> {
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
-    let mut typedef_enum = None;
+    let mut declared_enum = None;
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -385,7 +385,10 @@ fn walk(
                     locals.push((name.to_owned(), Local::Block(node.text_range())));
                 }
             }
-            ENUM_DECL if typedef_enum.take() != Some(node.text_range()) => {
+            // The names of an enum a typedef or a data declaration writes as
+            // its type stay in the enclosing scope (§6.19). Any other enum,
+            // as one among the members of a struct, scopes its names to itself.
+            ENUM_DECL if declared_enum.take() != Some(node.text_range()) => {
                 pending.push(Visit::LeaveScope(locals.len()));
             }
             FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
@@ -523,6 +526,7 @@ fn walk(
                     Some(_) => Local::Variable,
                     None => Local::ConstantOrType,
                 };
+                declared_enum = declares_enum(&node).map(|declared| declared.syntax().text_range());
                 for child in node.children() {
                     if matches!(child.kind(), DECL_ITEM | PARAM_ASSIGN) {
                         if let Some(name) = child.child_text(NAME) {
@@ -535,10 +539,8 @@ fn walk(
             TYPEDEF_DECL => {
                 let decl = ast::TypedefDecl::from_syntax(node);
                 // Only a directly defined enum exports its members after the typedef.
-                typedef_enum = decl
-                    .data_type()
-                    .and_then(|ty| ty.enum_decl())
-                    .map(|decl| decl.syntax().text_range());
+                declared_enum =
+                    declares_enum(decl.syntax()).map(|declared| declared.syntax().text_range());
                 pending.extend(
                     decl.syntax()
                         .children()
