@@ -13,8 +13,8 @@ use super::expr::binary_op;
 use super::{Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
-    ExprKind, Join, Loc, ProcdAssignKind, Scope, ScopeId, Section, Sensitivity, Stmt, StmtId,
-    StmtKind, TimingControl,
+    ExprKind, Join, Loc, ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity, Stmt,
+    StmtId, StmtKind, TimingControl,
 };
 
 impl Elaborator<'_> {
@@ -41,6 +41,18 @@ impl Elaborator<'_> {
     }
 
     fn lower_statement_kind(&mut self, ctx: Ctx, written: &WrittenKind, loc: Loc) -> StmtId {
+        // A qualified `if` or `case` is at its qualifier keyword, not at the
+        // label or attributes before it (IEEE 1800 §12.4.2, §12.5.3); the
+        // labeled block keeps the position of the label.
+        let loc = match written {
+            WrittenKind::If(statement) if statement.qualifier().is_some() => {
+                self.loc(statement.syntax())
+            }
+            WrittenKind::Case(statement) if statement.qualifier().is_some() => {
+                self.loc(statement.syntax())
+            }
+            _ => loc,
+        };
         let kind = match written {
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
@@ -324,16 +336,12 @@ impl Elaborator<'_> {
     }
 
     /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
-    /// `priority` before it is of IEEE 1800 (§12.4.2) and is reported.
+    /// `priority` before it (IEEE 1800 §12.4.2) is held on the statement
+    /// as its qualifier, and the statement is lowered as it is without
+    /// one.
     fn if_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::IfStmt::from_syntax(node.clone());
-        if statement.qualifier().is_some() {
-            self.unsupported(
-                Section::SvStatements,
-                self.loc(node),
-                "a `unique`, `unique0` or `priority` qualifier",
-            );
-        }
+        let qualifier = qualifier(statement.qualifier());
         let cond = self.condition(ctx, node);
         let then = self.statement(ctx, node, 0);
         let otherwise = self
@@ -341,23 +349,27 @@ impl Elaborator<'_> {
             .get(1)
             .map(|branch| self.lower_stmt(ctx, branch));
         StmtKind::If {
-            qualifier: None,
+            qualifier,
             cond,
             then,
             otherwise,
         }
     }
 
-    /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5).
+    /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5). A
+    /// `unique`, `unique0` or `priority` before it (IEEE 1800 §12.5.3) is
+    /// held on the statement as its qualifier, and the statement is
+    /// lowered as it is without one.
     fn case_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::CaseStmt::from_syntax(node.clone());
+        let qualifier = qualifier(statement.qualifier());
         let loc = self.loc(node);
         let kind = match statement.keyword() {
             Some("casez") => CaseKind::CaseZ,
             Some("casex") => CaseKind::CaseX,
             _ => CaseKind::Case,
         };
-        if statement.is_inside() || statement.is_matches() || statement.qualifier().is_some() {
+        if statement.is_inside() || statement.is_matches() {
             self.unsupported(
                 Section::SvStatements,
                 loc,
@@ -403,7 +415,7 @@ impl Elaborator<'_> {
         }
         StmtKind::Case {
             kind,
-            qualifier: None,
+            qualifier,
             selector,
             arms: arms.into_boxed_slice(),
             default,
@@ -987,6 +999,17 @@ impl Elaborator<'_> {
             _ => return self.unread_stmt(loc),
         };
         self.builder.add_stmt(Stmt { kind, loc })
+    }
+}
+
+/// The `unique`, `unique0` or `priority` written before an `if` or a
+/// `case` (IEEE 1800 §12.4.2, §12.5.3), as the design holds it.
+fn qualifier(written: Option<&str>) -> Option<Qualifier> {
+    match written {
+        Some("unique") => Some(Qualifier::Unique),
+        Some("unique0") => Some(Qualifier::Unique0),
+        Some("priority") => Some(Qualifier::Priority),
+        _ => None,
     }
 }
 

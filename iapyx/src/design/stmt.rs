@@ -22,12 +22,24 @@ pub enum CaseKind {
 }
 
 /// The `unique`, `unique0` or `priority` before an `if` or a `case`
-/// (IEEE 1800 §12.4.2).
+/// (IEEE 1800 §12.4.2, §12.5.3): a claim of the run, which the kernel
+/// checks as the design runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Qualifier {
     Unique,
     Unique0,
     Priority,
+}
+
+impl Qualifier {
+    /// The keyword as it is written before the `if` or the `case`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Qualifier::Unique => "unique",
+            Qualifier::Unique0 => "unique0",
+            Qualifier::Priority => "priority",
+        }
+    }
 }
 
 /// The edge an event control waits for; `None` is any change (IEEE
