@@ -624,7 +624,8 @@ impl Evaluator<'_> {
     /// accepts two strings or a string and an integral value. String
     /// ordering accepts two strings or a string and a string literal
     /// (§6.16, Table 6-9), and gives a two-state bit in the lexicographic
-    /// order whose sign `compare` gives (§6.16.6).
+    /// order whose sign `compare` gives (§6.16.6). `==` and `!=` compare
+    /// two values of one unpacked type part by part.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -662,6 +663,10 @@ impl Evaluator<'_> {
                 _ => None,
             };
             return flag(value, string_order);
+        }
+        let equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE);
+        if equality && (first.is_aggregate() || second.is_aggregate()) {
+            return self.unpacked_equality(kind, lhs, rhs, first, second, want);
         }
         if !numeric(first) || !numeric(second) {
             return self.error(
@@ -763,6 +768,51 @@ impl Evaluator<'_> {
             _ => None,
         };
         flag(bit, left.operand_two_state() && right.operand_two_state())
+    }
+
+    /// `==` and `!=` over two values of one unpacked type (IEEE 1800-2017
+    /// §11.4.6): the operands shall be of equivalent types (§6.22.2), and
+    /// each pair of elements or members compares under `==`, so a pair that
+    /// differs makes the whole differ and otherwise a pair that is ambiguous
+    /// makes the whole ambiguous. The bit is `bit` when each operand is of a
+    /// two-state type in every part, and `logic` otherwise.
+    fn unpacked_equality(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxElement,
+        rhs: &SyntaxElement,
+        first: &DataType,
+        second: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        if !(first.is_aggregate() && second.is_aggregate() && first.equivalent_element(second)) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` compares operands of equivalent types, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        let two_state = first.wholly_two_state() && second.wholly_two_state();
+        if !want {
+            return flag(None, two_state);
+        }
+        let left = self.eval_element(lhs, SELF, want);
+        let right = self.eval_element(rhs, SELF, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let bit = match (&left.value, &right.value) {
+            (Some(left), Some(right)) => Some(match logical_equality(left, right) {
+                equal if kind == SyntaxKind::EQ2 => equal,
+                Bit::Zero => Bit::One,
+                Bit::One => Bit::Zero,
+                _ => Bit::X,
+            }),
+            _ => None,
+        };
+        flag(bit, two_state)
     }
 
     /// `&& || -> <->`: one bit, from the truth of self-determined operands.
@@ -1578,34 +1628,57 @@ pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
     }
 }
 
-/// Whether two values of one type are logically equal (IEEE 1800-2017
-/// §11.4.5): each pair of parts compares equal under `==`, so an `x` or a `z`
-/// bit in either is not equal. A real and a string compare their value and
-/// their bytes, the elements of an array and the members of a struct compare
-/// in order, and two associative arrays agree when each key of one names an
-/// entry of the other whose element agrees. Values of different kinds do not.
-fn arms_agree(left: &Value, right: &Value) -> bool {
+/// `==` over two values of one type (IEEE 1800-2017 §11.4.6): each pair of
+/// parts compares under `==`, and the results combine as `&&` combines them,
+/// so a pair that differs makes the whole `0` and otherwise a pair that is
+/// ambiguous makes the whole `x`; an `x` or a `z` bit in either is not equal
+/// to itself. A real and a string compare their value and their bytes, the
+/// elements of an array and the members of a struct compare in order, two
+/// variable-size arrays of different lengths differ, and two associative
+/// arrays agree when each key of one names an entry of the other whose
+/// element agrees. Values of different kinds do not compare.
+fn logical_equality(left: &Value, right: &Value) -> Bit {
+    fn combined(all: Bit, part: Bit) -> Bit {
+        match (all, part) {
+            (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
+            (Bit::One, Bit::One) => Bit::One,
+            _ => Bit::X,
+        }
+    }
     match (left, right) {
-        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned) == Bit::One,
-        (Value::Real(left), Value::Real(right)) => left == right,
-        (Value::Str(left), Value::Str(right)) => left == right,
+        (Value::Int(left, _), Value::Int(right, _)) => left.eq(right, Sign::Unsigned),
+        (Value::Real(left), Value::Real(right)) => Bit::from_bool(left == right),
+        (Value::Str(left), Value::Str(right)) => Bit::from_bool(left == right),
         (Value::Array(left), Value::Array(right)) | (Value::Struct(left), Value::Struct(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| arms_agree(left, right))
+            if left.len() != right.len() {
+                return Bit::Zero;
+            }
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| logical_equality(left, right))
+                .fold(Bit::One, combined)
         }
         (Value::Assoc(left), Value::Assoc(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(key, value)| {
-                    right.iter().any(|(seen, element)| {
-                        Value::key_names(key, seen) && arms_agree(value, element)
-                    })
+            if left.len() != right.len() {
+                return Bit::Zero;
+            }
+            left.iter()
+                .map(|(key, value)| {
+                    right
+                        .iter()
+                        .find(|(seen, _)| Value::key_names(key, seen))
+                        .map_or(Bit::Zero, |(_, element)| logical_equality(value, element))
                 })
+                .fold(Bit::One, combined)
         }
-        _ => false,
+        _ => Bit::Zero,
     }
+}
+
+/// Whether two values of one type are equal under `==` (IEEE 1800-2017
+/// §11.4.11): the comparison is `1`, so an ambiguous pair makes them differ.
+fn arms_agree(left: &Value, right: &Value) -> bool {
+    logical_equality(left, right) == Bit::One
 }
 
 /// String ordering permits a string on both sides, or a string and a string literal.

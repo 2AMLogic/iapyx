@@ -265,7 +265,7 @@ impl Section {
             }
             Section::LocalDeclarations => "Declarations in named blocks and loop headers",
             Section::SvStatements => {
-                "`do`, `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements"
+                "`foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements"
             }
             Section::TasksFunctions => "Tasks and functions",
             Section::Gates => "Gate and switch instantiation",

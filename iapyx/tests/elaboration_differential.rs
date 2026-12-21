@@ -114,6 +114,10 @@
 //! or an operator assignment alone: both references refuse each with a
 //! syntax error, read as IEEE 1800 and as 1364-2005, and each is an error
 //! at the operator here.
+//! A twenty-eighth checks selected `do` loops against hand-written `while`
+//! loops in both references. Elaboration keeps each `do` body once. Both
+//! references reject a body-local name in the condition and read `do` as
+//! an identifier in Verilog-2005.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4473,6 +4477,253 @@ fn an_operator_assignment_requires_systemverilog() {
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads `x += 1` as Verilog-2005 otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// Each fixture pairs a `do` loop with a hand-written comparison. Copying
+/// a body that declares a static local would create two distinct variables.
+fn do_loop_forms() -> [(&'static str, &'static str); 8] {
+    [
+        (
+            "do begin x = x + 1; c = c + 1; end while (x < 3);",
+            "begin x = x + 1; c = c + 1; while (x < 3) begin x = x + 1; c = c + 1; end end",
+        ),
+        (
+            "do x = x + 1; while (x < 3);",
+            "begin x = x + 1; while (x < 3) x = x + 1; end",
+        ),
+        (
+            "do x = x + 1; while (1'bx);",
+            "begin x = x + 1; while (1'bx) x = x + 1; end",
+        ),
+        (
+            "do begin : again c = c + 1; if (c != 2) disable again; x = x + 1; end while (c < 3);",
+            "begin begin : first_pass c = c + 1; if (c != 2) disable first_pass; x = x + 1; end \
+             while (c < 3) begin : later_pass c = c + 1; if (c != 2) disable later_pass; \
+             x = x + 1; end end",
+        ),
+        (
+            "do @(posedge clk); while (x < 0);",
+            "begin @(posedge clk); while (x < 0) @(posedge clk); end",
+        ),
+        (
+            "do #1 x = x + 1; while (x < 0);",
+            "begin #1 x = x + 1; while (x < 0) #1 x = x + 1; end",
+        ),
+        (
+            "do begin c = c + 1; do x = x + 1; while (x < c); \
+             $display(\"g pass c=%0d x=%0d m=%m\", c, x); end while (c < 3);",
+            "begin c = c + 1; begin x = x + 1; while (x < c) x = x + 1; end \
+             $display(\"g pass c=%0d x=%0d m=%m\", c, x); \
+             while (c < 3) begin c = c + 1; begin x = x + 1; while (x < c) x = x + 1; end \
+             $display(\"g pass c=%0d x=%0d m=%m\", c, x); end end",
+        ),
+        (
+            "fork do begin c = c + 1; #1; end while (c < 3); do x = x + 1; while (x < 2); join",
+            "fork begin begin c = c + 1; #1; end while (c < 3) begin c = c + 1; #1; end end \
+             begin x = x + 1; while (x < 2) x = x + 1; end join",
+        ),
+    ]
+}
+
+/// What the references print for `do_loop_program`, in either writing.
+const DO_LOOP_LINES: [&str; 11] = [
+    "a x=3 c=3",
+    "b x=6",
+    "c x=1",
+    "d x=1 c=3",
+    "e x=0 c=0 t=5",
+    "f x=1 t=6",
+    "g pass c=1 x=1 m=top",
+    "g pass c=2 x=2 m=top",
+    "g pass c=3 x=3 m=top",
+    "h x=3 c=3 t=6",
+    "i c=4 x=4 t=7",
+];
+
+/// Builds the native or comparison program from the same fixture pairs.
+fn do_loop_program(written_out: bool) -> String {
+    let forms = do_loop_forms();
+    let pick = |index: usize| {
+        if written_out {
+            forms[index].1
+        } else {
+            forms[index].0
+        }
+    };
+    format!(
+        concat!(
+            "module top;\n",
+            "  int x, c;\n",
+            "  logic clk = 0;\n",
+            "  initial begin\n",
+            "    x = 0; c = 0;\n",
+            "    {a}\n",
+            "    $display(\"a x=%0d c=%0d\", x, c);\n",
+            "    x = 5;\n",
+            "    {b}\n",
+            "    $display(\"b x=%0d\", x);\n",
+            "    x = 0;\n",
+            "    {c}\n",
+            "    $display(\"c x=%0d\", x);\n",
+            "    x = 0; c = 0;\n",
+            "    {d}\n",
+            "    $display(\"d x=%0d c=%0d\", x, c);\n",
+            "    x = 0; c = 0;\n",
+            "    {e}\n",
+            "    $display(\"e x=%0d c=%0d t=%0t\", x, c, $time);\n",
+            "    x = 0;\n",
+            "    {f}\n",
+            "    $display(\"f x=%0d t=%0t\", x, $time);\n",
+            "    x = 0; c = 0;\n",
+            "    {g}\n",
+            "    $display(\"h x=%0d c=%0d t=%0t\", x, c, $time);\n",
+            "    {h}\n",
+            "    $display(\"i c=%0d x=%0d t=%0t\", c, x, $time);\n",
+            "  end\n",
+            "  initial begin #5 clk = 1; end\n",
+            "endmodule\n",
+        ),
+        a = pick(0),
+        b = pick(1),
+        c = pick(2),
+        d = pick(3),
+        e = pick(4),
+        f = pick(5),
+        g = pick(6),
+        h = pick(7),
+    )
+}
+
+/// Both references produce the expected trace for each fixture pair. In
+/// the named block, all three passes increment `c`, but only the second
+/// reaches the increment of `x`. Elaboration retains the native loop.
+#[test]
+fn selected_do_loops_match_their_while_comparisons() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "do-loop");
+    let sources = [false, true].map(|written_out| {
+        let source = do_loop_program(written_out);
+        let path = work
+            .path()
+            .join(format!("case{}.sv", usize::from(written_out)));
+        fs::write(&path, &source).expect("the source");
+        path
+    });
+    let lowered = lowered_statements(&do_loop_program(false));
+    let [init, body, clock]: &[String] = lowered.as_slice() else {
+        panic!("three processes, found {lowered:?}")
+    };
+    assert_eq!(init, "clk = 0;");
+    assert_eq!(clock, "begin #5 clk = 1; end");
+    // Each loop is held as it is written, in the order of the program, with
+    // its statement and its condition as they stand.
+    assert!(
+        body.starts_with("begin x = 0; c = 0; do begin x = x + 1; c = c + 1; end while (x < 3); ")
+    );
+    assert!(body.ends_with("$display(\"i c=%0d x=%0d t=%0t\", c, x, $time()); end"));
+    let mut after = 0;
+    for (r#loop, _) in do_loop_forms() {
+        let at = body[after..]
+            .find(r#loop)
+            .unwrap_or_else(|| panic!("the design does not hold `{loop}` as written: {body}"));
+        after += at + r#loop.len();
+    }
+    for (simulator, _path, version) in &references {
+        let read = |index: usize| {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&sources[index], work.path(), index)
+            } else {
+                run_verilator(&sources[index], work.path(), index)
+            };
+            lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")))
+        };
+        let r#loop = read(0);
+        let written_out = read(1);
+        assert_eq!(r#loop, written_out, "{simulator} {version}");
+        assert_eq!(
+            r#loop, DO_LOOP_LINES,
+            "{simulator} {version} prints for a `do` loop otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
+}
+
+/// A `do` loop is of IEEE 1800 (§12.7.5) and not of Verilog-2005, whose
+/// `do` is an identifier: the parser reports a syntax error here, and
+/// both references refuse the loop read as 1364-2005. A name the statement
+/// declares is no name in the condition, which stands outside the
+/// statement: both references refuse it, and elaboration reports the name.
+#[test]
+fn a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "do-loop-verilog");
+    let verilog = "module top;\n  integer x;\n  initial do x = x + 1; while (x < 3);\nendmodule\n";
+    assert!(
+        !Language::Verilog2005.parse(verilog).is_ok(),
+        "read as Verilog-2005, `do` is an identifier"
+    );
+    let source = work.path().join("case0.v");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, verilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
+            _ => [
+                "--lint-only",
+                "--default-language",
+                "1364-2005",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ]
+            .as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            !accepted && printed.contains("syntax error"),
+            "{simulator} {version} reads a `do` loop as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+
+    let systemverilog = concat!(
+        "module top;\n",
+        "  int x;\n",
+        "  initial do begin int k = 1; x = k; end while (k);\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(systemverilog);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.sv")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let errors: Vec<&str> = elaborated
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(errors, ["nothing declares `k`"], "{}", elaborated.render());
+    let source = work.path().join("case1.sv");
+    fs::write(&source, systemverilog).expect("the source");
+    for (simulator, _path, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => ["-g2012", "-s", "top"].as_slice(),
+            _ => ["--lint-only", "-Wno-fatal", "--top-module", "top"].as_slice(),
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let refused = match *simulator {
+            "iverilog" => "Unable to bind wire/reg/memory `k' in `top'",
+            _ => "Can't find definition of variable: 'k'",
+        };
+        assert!(
+            !accepted && printed.contains(refused),
+            "{simulator} {version} reads a name of the statement of a `do` loop in its \
+             condition otherwise than docs/elaboration-coverage.md records: {printed}"
         );
     }
 }

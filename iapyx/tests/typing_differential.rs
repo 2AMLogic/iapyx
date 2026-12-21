@@ -1853,6 +1853,77 @@ fn type_reference_comparisons_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The declarations the comparison of two unpacked values stands on (IEEE
+/// 1800-2017 §11.4.6): two fixed-size arrays of one and of two dimensions,
+/// two structs and two arrays of a two-state element, each array pair equal
+/// or differing in one element. Icarus Verilog 13.0 reads no unpacked array
+/// as an operand of a parameter, so Verilator 5.054 alone is compared, and
+/// it reads `x` as 0, so no operand holds one; it stops on a comparison of
+/// two struct parameters that differ in a parameter initializer, so the two
+/// structs agree.
+const UNPACKED_EQUALITY: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct { int a; byte b; } ue_t; \
+        localparam int D[2] = '{5, 6}; localparam int E[2] = '{7, 8}; localparam int F[2] = '{5, 6}; \
+        localparam int H[-1:0] = '{5, 6}; \
+        localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int N[2][2] = '{'{1, 2}, '{3, 5}}; \
+        localparam ue_t S = '{1, 2}; localparam ue_t T = '{1, 2}; \
+        localparam bit B[2] = '{1, 0}; localparam bit B2[2] = '{1, 0}; localparam bit B3[2] = '{1, 1};",
+    functions: "",
+};
+
+#[test]
+fn equality_of_unpacked_values_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no unpacked array as an operand of `==`",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "D == F",
+        "D == E",
+        "D != F",
+        "D != E",
+        "D == H",
+        "H == E",
+        "M == M",
+        "M == N",
+        "M != N",
+        "S == T",
+        "B == B2",
+        "B == B3",
+        "(D == F) ? 5 : 6",
+        "(D == E) ? 5 : 6",
+        "(D == F) + 3",
+        "(M != N) * 7",
+        "$bits(D == F)",
+        "type(D == F) == type(bit)",
+        "type(S == T) == type(bit)",
+        "type(D == F) == type(logic)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "unpacked-equality");
+    let source = module(&UNPACKED_EQUALITY, &cases);
+    let output = run_verilator(&dir, "unpacked_equality", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &UNPACKED_EQUALITY,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of unpacked values, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The cases of the texts, numbered in order.
 fn cases_of(texts: &[&str]) -> Vec<Case> {
     texts

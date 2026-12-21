@@ -133,6 +133,13 @@ pub enum StmtKind {
         cond: ExprId,
         body: StmtId,
     },
+    /// `do statement while (condition);` (IEEE 1800 §12.7.5): the
+    /// statement runs once before the condition is first tested, and again
+    /// while it holds.
+    DoWhile {
+        cond: ExprId,
+        body: StmtId,
+    },
     Repeat {
         count: ExprId,
         body: StmtId,
@@ -226,6 +233,7 @@ impl Stmt {
                 children
             }
             StmtKind::While { body, .. }
+            | StmtKind::DoWhile { body, .. }
             | StmtKind::Repeat { body, .. }
             | StmtKind::Forever { body } => vec![*body],
             StmtKind::Delay { body, .. } | StmtKind::Event { body, .. } => {
@@ -256,7 +264,7 @@ impl Stmt {
                 exprs
             }
             StmtKind::For { cond, .. } => cond.iter().copied().collect(),
-            StmtKind::While { cond, .. } => vec![*cond],
+            StmtKind::While { cond, .. } | StmtKind::DoWhile { cond, .. } => vec![*cond],
             StmtKind::Repeat { count, .. } => vec![*count],
             StmtKind::Delay { delay, .. } => delay.values.to_vec(),
             StmtKind::Event { control, .. } => control.exprs().collect(),
