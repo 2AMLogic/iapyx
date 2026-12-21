@@ -738,8 +738,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   hides a name of the scopes around the loop, is no name after the loop,
   and is found through the `unnamedblk<n>` segment of the loop
   (`top.unnamedblk1.i`); a block of the statement is named through the
-  scope around the loop. A `foreach` is a loop a `break` and a `continue`
-  control. A header names no more loop variables than its array has
+  scope around the loop. A statement label before the loop is read as a
+  block around the loop, as one before a `for` is, where §12.7.3 has the
+  label name the block of the loop: a block of the statement is found
+  through the label either way, `top.lbl.b`, and the loop variable at
+  `top.lbl.unnamedblk1.i`, not at `top.lbl.i`. A `foreach` is a loop a
+  `break` and a `continue` control. A header names no more loop variables than its array has
   dimensions, counted by the position of the slot, and no loop variable
   with the name of the array: each is an error at the loop variable, with
   code `loop`, and its slot is held empty. A scalar, a `real` and an event
@@ -750,8 +754,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   forms are not read, and each is reported as not elaborated yet where it
   stands: a select of an array as the array, `foreach (m[1][j])`; an
   array through a hierarchy, `foreach (u.a[j])`; and a loop variable over
-  the characters of a string, whose number is known only as the design
-  runs. A loop over a dynamic array, a queue or an associative array is
+  the characters of a string, the one dimension §20.7 gives the string
+  data type, whose bounds are known only as the design runs. A loop over a dynamic array, a queue or an associative array is
   left unread with the declaration of its array, which is reported.
   Whether the kernel runs the loop as the standard says, and what each
   loop variable holds in a pass, is for the kernel to check as the design

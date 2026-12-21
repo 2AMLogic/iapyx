@@ -10870,7 +10870,9 @@ fn foreach_indices(slots: &[Option<Dim>]) -> Vec<Vec<i64>> {
 /// A `foreach` runs its statement once for each combination of the indices
 /// its loop variables take, in nested loops, the first variable the
 /// outermost, each dimension from its left bound to its right bound (IEEE
-/// 1800 §12.7.3). Icarus Verilog 13.0 and Verilator 5.054 print the same
+/// 1800 §12.7.3). The arrays `A` and `B` are declared with the dimensions
+/// of the example of that clause, whose text gives the indices `q`, `r`
+/// and `s` take. Icarus Verilog 13.0 and Verilator 5.054 print the same
 /// for unpacked and packed dimensions, an empty slot, a header with no loop
 /// variable, an integer atom, a net, a loop inside another whose variable
 /// hides the outer one, loops with delays, two loops with a variable of one
@@ -11012,6 +11014,8 @@ fn foreach_loops_run_as_the_references_run_them() {
 /// `$ivl_foreach<n>` and Verilator `unnamedblk<n>`; elaboration leaves it
 /// out of a path, and tells the second of two blocks of one name apart by
 /// the `unnamedblk<n>` segment of its loop, as for a block without a name.
+/// A statement label before the loop Icarus Verilog refuses with a syntax
+/// error; Verilator and elaboration read it as a block around the loop.
 #[test]
 fn a_foreach_is_a_loop_whose_scope_the_references_name_apart() {
     let references = references();
@@ -11097,6 +11101,42 @@ fn a_foreach_is_a_loop_whose_scope_the_references_name_apart() {
                  docs/elaboration-coverage.md records; make the record again"
             );
         }
+    }
+    // A statement label before the loop, which IEEE 1800 §12.7.3 has name
+    // the block of the loop: Icarus Verilog refuses the label, Verilator
+    // names the scope of the loop inside the block of the label, and
+    // elaboration leaves it out of the path, as for a label before a `for`.
+    let labelled = concat!(
+        "module top;\n",
+        "  int A [1];\n",
+        "  initial begin\n",
+        "    lbl: foreach (A[i]) begin : b $display(\"%m\"); end\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        ours(labelled, Language::SystemVerilog).unwrap(),
+        ["top.lbl.b"]
+    );
+    let source = work.path().join("case2.sv");
+    let model = work.path().join("case2.vvp");
+    fs::write(&source, labelled).expect("the source");
+    for (simulator, _path, version) in &references {
+        let (as_recorded, printed) = if *simulator == "iverilog" {
+            let (accepted, printed) =
+                reference_stderr(simulator, &["-g2012", "-s", "top"], &source, &model);
+            (!accepted && printed.contains("syntax error"), printed)
+        } else {
+            let ran = run_verilator(&source, work.path(), 2);
+            let printed =
+                lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")));
+            (printed == ["top.lbl.unnamedblk1.b"], printed.join("\n"))
+        };
+        assert!(
+            as_recorded,
+            "{simulator} {version} reads a label before a `foreach` otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
     }
 }
 

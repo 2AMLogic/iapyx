@@ -26405,6 +26405,26 @@ fn a_foreach_is_a_loop_and_opens_a_scope_without_a_name() {
         assert_eq!(found.design.object_path(variable), path);
     }
 
+    // A statement label before the loop is read as a block around the
+    // loop, as one before a `for` is: a block of the statement is found
+    // through the label, and the loop variable through the segment of the
+    // loop inside it, where IEEE 1800 §12.7.3 has the label name the block
+    // of the loop itself.
+    let labelled = systemverilog(concat!(
+        "module top;\n",
+        "  int A [1];\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    lbl: foreach (A[i]) begin : b n = i; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(labelled.diagnostics.is_empty(), "{}", labelled.render());
+    for path in ["top.lbl", "top.lbl.b", "top.lbl.unnamedblk1.i"] {
+        assert!(labelled.design.find(path).is_some(), "`{path}`");
+    }
+    assert!(labelled.design.find("top.lbl.i").is_none());
+
     let refused = systemverilog(concat!(
         "module top;\n",
         "  int A [2];\n",
