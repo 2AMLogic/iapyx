@@ -1924,6 +1924,77 @@ fn equality_of_unpacked_values_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The declarations the bit-vector queries of an unpacked value stand on
+/// (IEEE 1800-2017 §20.9, §6.24.3): fixed-size arrays of one and of two
+/// dimensions, of `int`, `bit`, `byte` and `logic` elements, a struct and an
+/// array of structs. Of the five queries Verilator 5.054 reads
+/// `$isunknown` alone of such an operand, and it reads `x` as 0, so the
+/// cases are that query over operands without an unknown bit. Icarus
+/// Verilog 13.0 refuses each query (`` `$isunknown`'s argument must be
+/// numeric. ``).
+const UNPACKED_QUERIES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct { byte a; bit [3:0] b; } uq_t; \
+        localparam int BVA[2] = '{0, 1}; localparam int BVF[2] = '{3, 7}; \
+        localparam bit BVG[3] = '{1, 0, 1}; localparam byte BVH[2] = '{-1, 0}; \
+        localparam logic BVL[2] = '{1'b1, 1'b0}; \
+        localparam int BVM[2][2] = '{'{1, 2}, '{3, 4}}; \
+        localparam uq_t BVS = '{a: 8'd5, b: 4'h3}; \
+        localparam uq_t BVT[2] = '{'{0, 4'h1}, '{8'd2, 4'hE}};",
+    functions: "",
+};
+
+/// Verilator 5.054 reads `$isunknown` of a fixed-size unpacked value and
+/// gives 0 where no bit is unknown, as this crate does. It refuses the other
+/// four queries of such an operand, and Icarus Verilog 13.0 refuses the five,
+/// so the counts are checked against the standard in `tests/typing_sv.rs`
+/// alone.
+#[test]
+fn isunknown_of_unpacked_values_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no bit-vector query of an unpacked value",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "$isunknown(BVA)",
+        "$isunknown(BVF)",
+        "$isunknown(BVG)",
+        "$isunknown(BVH)",
+        "$isunknown(BVL)",
+        "$isunknown(BVM)",
+        "$isunknown(BVS)",
+        "$isunknown(BVT)",
+        "$isunknown(BVM[1])",
+        "$isunknown(BVT[0])",
+        "($isunknown(BVA) ? 5 : 6)",
+        "($isunknown(BVS) + 3)",
+        "{$isunknown(BVM), 2'b01}",
+        "$bits($isunknown(BVT))",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "unpacked-queries");
+    let source = module(&UNPACKED_QUERIES, &cases);
+    let output = run_verilator(&dir, "unpacked_queries", &source);
+    let (mismatches, count) = compare(
+        "verilator",
+        &UNPACKED_QUERIES,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of `$isunknown` of an unpacked value, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// Names an enum name with a range declares (IEEE 1800-2017 §6.19, Annex
 /// A.2.2.1): `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends
 /// `n` to `m`, a descending range included; the written value is that of the

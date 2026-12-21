@@ -67,8 +67,8 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§5.6.3, §20.6.2, §20.9",
-        construct: "unpacked operand of a bit-vector query",
-        source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
+        construct: "dynamically sized operand of a bit-vector query",
+        source: "function automatic int f(); int q[$] = '{1, 2}; return $countones(q); endfunction localparam N = f();",
     },
     Probe {
         section: "§7.3",
