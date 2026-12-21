@@ -208,7 +208,11 @@ pub(crate) const COUNTBITS_ARGUMENTS: &str =
 /// What a control argument of `$countbits` shall be (IEEE 1800-2017 §20.9).
 const CONTROL_BIT: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
 
-/// The unsupported construct reported by typing and process elaboration.
+/// The construct the lowering of a process expression reports for a
+/// reference to a string or an array of strings under a bit-vector query: a
+/// legal bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9) that a process
+/// expression does not read, where a constant expression reads it. `name`
+/// is the query's name without the `$`.
 pub(crate) fn dynamic_bit_stream_operand(name: &str) -> String {
     format!("a dynamically sized bit-stream operand of `${name}`")
 }
@@ -372,40 +376,21 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BitStreamSize {
-    Fixed,
-    Dynamic,
-}
-
-/// Classify a bit-stream type without computing its width (IEEE 1800-2017
-/// §6.24.3, §20.9). An array or unpacked struct qualifies if all its parts
-/// qualify. Their sizes and the array's dimensions determine its size class.
-fn bit_stream_size(ty: &DataType) -> Option<BitStreamSize> {
-    use BitStreamSize::{Dynamic, Fixed};
-
+/// Whether a type is a bit-stream type (IEEE 1800-2017 §6.24.3, §20.9): an
+/// integral type; a value of the string type; or an array, of a fixed size,
+/// dynamic, a queue or associative, or an unpacked struct whose parts all
+/// are. Test the types of the parts without computing their widths: an
+/// aggregate can qualify even if its total width exceeds a representable
+/// bit count.
+fn is_bit_stream(ty: &DataType) -> bool {
     match ty {
-        DataType::Array(array) => {
-            let element = bit_stream_size(&array.element)?;
-            let fixed_length = array
-                .dims
-                .iter()
-                .all(|dim| matches!(dim, ArrayDimension::Fixed(_)));
-            Some(if fixed_length { element } else { Dynamic })
-        }
-        DataType::Struct(record) if !record.packed && !record.union => {
-            record.members.iter().try_fold(Fixed, |size, member| {
-                let member = bit_stream_size(&member.ty)?;
-                Some(if size == Dynamic || member == Dynamic {
-                    Dynamic
-                } else {
-                    Fixed
-                })
-            })
-        }
-        DataType::String => Some(Dynamic),
-        _ if ty.is_integral() => Some(Fixed),
-        _ => None,
+        DataType::Array(array) => is_bit_stream(&array.element),
+        DataType::Struct(record) if !record.packed && !record.union => record
+            .members
+            .iter()
+            .all(|member| is_bit_stream(&member.ty)),
+        DataType::String => true,
+        _ => ty.is_integral(),
     }
 }
 
@@ -516,9 +501,8 @@ impl BitQuery {
         Ok(())
     }
 
-    /// The query over the parts of a bit-stream: one integral value, or the
-    /// elements and members of a fixed-size unpacked aggregate in the order
-    /// of the stream (IEEE 1800-2017 §20.9, §6.24.3).
+    /// Evaluate the query over all parts of a bit-stream, in any order
+    /// (IEEE 1800-2017 §20.9, §6.24.3).
     pub(crate) fn evaluate_parts(self, parts: &[Vec4]) -> (Vec4, Sign) {
         self.of_bits(
             parts.iter().map(known_ones).sum(),
@@ -547,11 +531,10 @@ fn known_ones(bits: &Vec4) -> u64 {
         .sum()
 }
 
-/// The parts of the bit-stream of a fixed-size unpacked aggregate: the bits
-/// of each integral element or member, an array's from the left bound of its
-/// outermost range on and a struct's as declared, through the aggregates
-/// among them (IEEE 1800-2017 §6.24.3). `None` for a part that is no
-/// integral value.
+/// Collect the integral parts and string bytes of a bit-stream value for
+/// the bit queries (IEEE 1800-2017 §20.9, §6.24.3). Counts and predicates
+/// are independent of bit position, so associative array values can be
+/// visited in storage order. Returns `None` for a non-bit-stream part.
 fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
     fn collect(value: &Value, stream: &mut Vec<Vec4>) -> Option<()> {
         match value {
@@ -561,7 +544,12 @@ fn stream_parts(value: &Value) -> Option<Vec<Vec4>> {
                     collect(part, stream)?;
                 }
             }
-            Value::Real(_) | Value::Assoc(_) => return None,
+            Value::Assoc(entries) => {
+                for (_, part) in entries {
+                    collect(part, stream)?;
+                }
+            }
+            Value::Real(_) => return None,
         }
         Some(())
     }
@@ -1528,14 +1516,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// The bits of the value operand of a bit-vector query and of
-    /// `$countbits`, as the parts of a bit-stream (IEEE 1800-2017 §20.9): the
-    /// one vector of an integral value, or the elements of a fixed-size
-    /// unpacked array from the left bound of its outermost range on and the
-    /// members of an unpacked struct as declared, of bit-stream types
-    /// (§6.24.3). The inner `None` where no value is read. The outer `None`
-    /// after a diagnostic, and for an operand already reported, in the words
-    /// elaboration reports.
+    /// Check the value operand of a bit-vector query or `$countbits` and
+    /// collect its bit-stream parts (IEEE 1800-2017 §20.9, §6.24.3).
+    /// The inner `None` means no value was read. The outer `None` means
+    /// the operand has already been diagnosed.
     fn bit_stream_parts(
         &mut self,
         name: &str,
@@ -1560,18 +1544,14 @@ impl Evaluator<'_> {
                     .and_then(|value| integral_bits(value).map(|bits| vec![bits])),
             );
         }
-        let at = operand.syntax().text_range();
-        match bit_stream_size(&evaluated.ty) {
-            Some(BitStreamSize::Fixed) => Some(evaluated.value.as_ref().and_then(stream_parts)),
-            Some(BitStreamSize::Dynamic) => {
-                self.unsupported(at, dynamic_bit_stream_operand(name));
-                None
-            }
-            None => {
-                self.error(at, format!("`${name}` requires a bit-stream expression"));
-                None
-            }
+        if !is_bit_stream(&evaluated.ty) {
+            self.error(
+                operand.syntax().text_range(),
+                format!("`${name}` requires a bit-stream expression"),
+            );
+            return None;
         }
+        Some(evaluated.value.as_ref().and_then(stream_parts))
     }
 
     /// A bit-vector query takes a self-determined bit-stream argument.

@@ -26,8 +26,9 @@ const BENCHMARKS_TABLE: &str = "tools/bench/benchmarks.toml";
 const DENY: &str = "deny.toml";
 const LICENCE_LIST_END: &str = "; the list deny.toml enforces)";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
-const LINKED_DOCS: [&str; 7] = [
+const LINKED_DOCS: [&str; 8] = [
     README,
+    "ROADMAP.md",
     CONTRIBUTING,
     CHANGELOG,
     ARCHITECTURE,
