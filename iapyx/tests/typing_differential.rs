@@ -1924,6 +1924,76 @@ fn equality_of_unpacked_values_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// Names an enum name with a range declares (IEEE 1800-2017 §6.19, Annex
+/// A.2.2.1): `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends
+/// `n` to `m`, a descending range included; the written value is that of the
+/// first name of the sequence, and each next one is one more than the name
+/// before it. Both references read it; Icarus Verilog 13.0 reads no method
+/// of an enum value, so the cases are names alone.
+/// Names an enum name with a range declares (IEEE 1800-2017 §6.19, Annex
+/// A.2.2.1): `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends
+/// `n` to `m`, a descending range included; the written value is that of the
+/// first name of the sequence, and each next one is one more than the name
+/// before it. Both references read it. Icarus Verilog 13.0 reads no method
+/// of an enum value and does not parse a name qualified by its enum type,
+/// so the cases are unqualified names alone.
+const ENUM_RANGES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef enum logic [3:0] { P[3] = 1, Q, T[2:4] = 8 } er_t; \
+         typedef enum { U = 5, V[2], W } er_after_t; \
+         typedef enum { Y[4:2] = 8 } er_down_t; \
+         typedef enum logic [1:0] { Z[2'd2] = 1 } er_sized_t;",
+    functions: "",
+};
+
+#[test]
+fn enum_name_ranges_match_both_references() {
+    let needs_both = "the run compares the names a range of an enum declares with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "P0",
+        "P2",
+        "Q",
+        "T2",
+        "T4",
+        "$bits(P1)",
+        "V0",
+        "V1",
+        "W",
+        "Y4",
+        "Y3",
+        "Y2",
+        "Z0",
+        "Z1",
+        "$bits(Z1)",
+        "$bits(W)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "enum-ranges");
+    let source = module(&ENUM_RANGES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "enum_ranges", &source)),
+        ("verilator", run_verilator(&dir, "enum_ranges", &source)),
+    ] {
+        let (found, count) = compare(name, &ENUM_RANGES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the names a range of an enum declares, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// The cases of the texts, numbered in order.
 fn cases_of(texts: &[&str]) -> Vec<Case> {
     texts

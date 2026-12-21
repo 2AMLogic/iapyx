@@ -19,9 +19,9 @@ use crate::typing::evaluator::{
     checked_repeat, checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
 use crate::typing::expr::Index;
-use crate::typing::literal::MAX_WIDTH;
+use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::scope::{identifier_key, Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -73,6 +73,116 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
             | SyntaxKind::KW_automatic
             | SyntaxKind::KW_static
     )
+}
+
+/// The most names a range of an enum name declares (IEEE 1800-2017 §6.19).
+/// The standard sets no limit; a tool does, and a wider range is reported
+/// rather than declared.
+const MAX_ENUM_RANGE: i128 = 1 << 16;
+
+/// A range after a name of an enum (IEEE 1800-2017 §6.19, Annex A.2.2.1):
+/// `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends `n` to `m`,
+/// in the order written, a descending range as much as an ascending one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EnumRange {
+    first: i128,
+    count: i128,
+    descending: bool,
+}
+
+/// What is wrong with the range of an enum name, and where it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnumRangeError {
+    /// The range is neither `[n]` nor `[n:m]`.
+    Malformed(TextRange),
+    /// `[0]` names no name, as neither reference reads it.
+    NoName(TextRange),
+    /// More names than [`MAX_ENUM_RANGE`], with how many the range names.
+    TooMany(TextRange, i128),
+}
+
+impl EnumRange {
+    /// The range of the values of its bounds: one is a count, two are its
+    /// first and its last number.
+    fn of(bounds: &[i128], range: TextRange) -> Result<Self, EnumRangeError> {
+        let (first, last) = match bounds {
+            [count] => {
+                if *count < 1 {
+                    return Err(EnumRangeError::NoName(range));
+                }
+                (0, count - 1)
+            }
+            [first, last] => (*first, *last),
+            _ => return Err(EnumRangeError::Malformed(range)),
+        };
+        let (low, high) = if first <= last {
+            (first, last)
+        } else {
+            (last, first)
+        };
+        let count = high - low + 1;
+        if count > MAX_ENUM_RANGE {
+            return Err(EnumRangeError::TooMany(range, count));
+        }
+        Ok(Self {
+            first,
+            count,
+            descending: first > last,
+        })
+    }
+
+    /// The numbers the range appends to the name, in the order they are
+    /// written.
+    pub(crate) fn numbers(self) -> impl Iterator<Item = String> + use<> {
+        (0..self.count).map(move |offset| {
+            if self.descending {
+                (self.first - offset).to_string()
+            } else {
+                (self.first + offset).to_string()
+            }
+        })
+    }
+}
+
+impl EnumRangeError {
+    fn at(self) -> TextRange {
+        match self {
+            Self::Malformed(range) | Self::NoName(range) | Self::TooMany(range, _) => range,
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Malformed(_) => "the range of an enum name is `[n]` or `[n:m]`".to_owned(),
+            Self::NoName(_) => "the range of an enum name names no name".to_owned(),
+            Self::TooMany(_, count) => format!(
+                "the range of an enum name declares at most {MAX_ENUM_RANGE} names, and this one \
+                 {count}"
+            ),
+        }
+    }
+}
+
+/// The range of an enum name for a reader that has no evaluator: `None`
+/// when a bound is not an integral number of a known value, or the range is
+/// not read; the declaration reports each where it is written.
+pub(crate) fn enum_range(dimension: &SyntaxNode) -> Option<EnumRange> {
+    let bounds = ast::exprs(dimension)
+        .map(|bound| literal::integral_number(&unwrap_number(&bound)))
+        .collect::<Option<Vec<_>>>()?;
+    EnumRange::of(&bounds, dimension.text_range()).ok()
+}
+
+/// The `NUMBER` inside the `EXPR` wrappers the parser puts around a number.
+fn unwrap_number(node: &SyntaxNode) -> SyntaxNode {
+    let mut number = node.clone();
+    while number.kind() == SyntaxKind::EXPR {
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&number) else {
+            break;
+        };
+        number = inner;
+    }
+    number
 }
 
 /// The segments of a path a type is named by.
@@ -935,94 +1045,165 @@ impl Evaluator<'_> {
             members: MapScope::new(),
         };
         for name in enumeration.names() {
-            let Some(text) = name.name() else { continue };
+            let Some(identifier) = name.name() else {
+                continue;
+            };
             let range = name.syntax().text_range();
-            if name.range().is_some() {
-                return self.unsupported(range, "a range of an enum name").ty;
-            }
-            let bits = if let Some(value) = name.value() {
-                let evaluated =
-                    self.in_scope(&scope)
-                        .value_of_node(&value, Context::of_target(&base), true);
-                if evaluated.ty == DataType::Error {
-                    return DataType::Error;
-                }
-                let Some(Value::Int(bits, value_sign)) = evaluated.value else {
-                    return self
-                        .error(
-                            value.text_range(),
-                            "the value of an enum name shall be an integral constant",
-                        )
-                        .ty;
-                };
-                if base.is_two_state() && !bits.is_two_state() {
-                    return self
-                        .error(
-                            value.text_range(),
-                            "an enum with a two-state base cannot contain x or z",
-                        )
-                        .ty;
-                }
-                let encoding = bits.resized(width, value_sign);
-                if bits.width() > width {
-                    let source_negative =
-                        value_sign.is_signed() && bits.bit(bits.width() - 1) == Bit::One;
-                    let encoding_negative = sign.is_signed() && encoding.bit(width - 1) == Bit::One;
-                    if source_negative != encoding_negative
-                        || encoding.resized(bits.width(), sign) != bits
-                    {
+            let numbers = name.range().map_or_else(
+                || Ok(Vec::from([String::new()])),
+                |dimension| self.enum_name_numbers(&dimension),
+            );
+            let numbers = match numbers {
+                Ok(numbers) => numbers,
+                Err(()) => return DataType::Error,
+            };
+            for (position, number) in numbers.into_iter().enumerate() {
+                let text = format!("{identifier}{number}");
+                // A written value is that of the first name of a sequence.
+                let value = name.value().filter(|_| position == 0);
+                let bits = if let Some(value) = value {
+                    let evaluated = self.in_scope(&scope).value_of_node(
+                        &value,
+                        Context::of_target(&base),
+                        true,
+                    );
+                    if evaluated.ty == DataType::Error {
+                        return DataType::Error;
+                    }
+                    let Some(Value::Int(bits, value_sign)) = evaluated.value else {
                         return self
                             .error(
                                 value.text_range(),
-                                "the enum value is outside the range of its base type",
+                                "the value of an enum name shall be an integral constant",
+                            )
+                            .ty;
+                    };
+                    if base.is_two_state() && !bits.is_two_state() {
+                        return self
+                            .error(
+                                value.text_range(),
+                                "an enum with a two-state base cannot contain x or z",
                             )
                             .ty;
                     }
-                }
-                encoding
-            } else if let Some(previous) = names.last() {
-                if !previous.value.is_two_state() {
-                    return self
-                        .error(
-                            range,
-                            "cannot infer an enum value after a value with unknown bits",
-                        )
-                        .ty;
-                }
-                let high = if sign.is_signed() {
-                    Bit::Zero
+                    let encoding = bits.resized(width, value_sign);
+                    if bits.width() > width {
+                        let source_negative =
+                            value_sign.is_signed() && bits.bit(bits.width() - 1) == Bit::One;
+                        let encoding_negative =
+                            sign.is_signed() && encoding.bit(width - 1) == Bit::One;
+                        if source_negative != encoding_negative
+                            || encoding.resized(bits.width(), sign) != bits
+                        {
+                            return self
+                                .error(
+                                    value.text_range(),
+                                    "the enum value is outside the range of its base type",
+                                )
+                                .ty;
+                        }
+                    }
+                    encoding
+                } else if let Some(previous) = names.last() {
+                    if !previous.value.is_two_state() {
+                        return self
+                            .error(
+                                range,
+                                "cannot infer an enum value after a value with unknown bits",
+                            )
+                            .ty;
+                    }
+                    let high = if sign.is_signed() {
+                        Bit::Zero
+                    } else {
+                        Bit::One
+                    };
+                    if previous.value.bit(width - 1) == high
+                        && (0..width - 1).all(|i| previous.value.bit(i) == Bit::One)
+                    {
+                        return self
+                            .error(range, "the inferred enum value overflows its base type")
+                            .ty;
+                    }
+                    previous.value.add(&Vec4::from_u128(width, 1), width, sign)
                 } else {
-                    Bit::One
+                    Vec4::zero(width)
                 };
-                if previous.value.bit(width - 1) == high
-                    && (0..width - 1).all(|i| previous.value.bit(i) == Bit::One)
+                let key = identifier_key(&text);
+                if names
+                    .iter()
+                    .any(|previous| identifier_key(&previous.name) == key)
                 {
                     return self
-                        .error(range, "the inferred enum value overflows its base type")
+                        .error(range, format!("enum name `{text}` is declared twice"))
                         .ty;
                 }
-                previous.value.add(&Vec4::from_u128(width, 1), width, sign)
-            } else {
-                Vec4::zero(width)
-            };
-            if !encodings.insert(bits.clone()) {
-                return self
-                    .error(range, format!("enum name `{text}` has a duplicate value"))
-                    .ty;
+                if !encodings.insert(bits.clone()) {
+                    return self
+                        .error(range, format!("enum name `{text}` has a duplicate value"))
+                        .ty;
+                }
+                scope.members.insert(
+                    &text,
+                    Binding::constant(base.clone(), Value::Int(bits.clone(), sign)),
+                );
+                names.push(EnumName {
+                    name: text,
+                    value: bits,
+                });
             }
-            scope.members.insert(
-                text,
-                Binding::constant(base.clone(), Value::Int(bits.clone(), sign)),
-            );
-            names.push(EnumName {
-                name: text.to_owned(),
-                value: bits,
-            });
         }
         DataType::Enum(EnumType {
             base: Box::new(base),
             names: names.into(),
         })
+    }
+
+    /// The numbers a range after a name of an enum appends to the name
+    /// (IEEE 1800-2017 §6.19, Annex A.2.2.1): each bound is read as an
+    /// index reads a constant, as both references read it, and what breaks
+    /// a rule is reported at the bound or at the range.
+    fn enum_name_numbers(&mut self, dimension: &SyntaxNode) -> Result<Vec<String>, ()> {
+        let mut bounds = Vec::new();
+        for bound in ast::exprs(dimension) {
+            bounds.push(self.enum_name_number(&bound)?);
+        }
+        match EnumRange::of(&bounds, dimension.text_range()) {
+            Ok(sequence) => Ok(sequence.numbers().collect()),
+            Err(error) => {
+                self.diags.error(error.at(), error.message());
+                Err(())
+            }
+        }
+    }
+
+    /// An integral number written as a bound of the range of an enum name,
+    /// through the `EXPR` wrappers the parser puts around it.
+    fn enum_name_number(&mut self, node: &SyntaxNode) -> Result<i128, ()> {
+        let number = unwrap_number(node);
+        if !ast::Number::cast(number.clone())
+            .is_some_and(|number| !number.is_real() && !number.is_time_literal())
+        {
+            self.diags.error(
+                node.text_range(),
+                format!(
+                    "the range of an enum name shall be written with integral numbers, and this \
+                     is `{}`",
+                    node.text()
+                ),
+            );
+            return Err(());
+        }
+        match self.index(node) {
+            Index::Known { number } => Ok(number),
+            _ => {
+                self.diags.error(
+                    number.text_range(),
+                    "a number of the range of an enum name shall be known",
+                );
+                Err(())
+            }
+        }
     }
 
     /// A type with the unpacked dimensions a declared name adds, the first

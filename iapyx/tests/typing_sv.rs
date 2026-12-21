@@ -16425,6 +16425,207 @@ fn enums_diagnose_invalid_encodings() {
     }
 }
 
+/// A range after a name of an enum declares a sequence of names, each the
+/// identifier with its number appended (IEEE 1800-2017 §6.19, Annex
+/// A.2.2.1): `[n]` gives `0` to `n - 1`, `[n:m]` gives `n` to `m`, in the
+/// order written, a descending range as well as an ascending one. A written
+/// value is that of the first name of the sequence and each next one is one
+/// more than the name before it; the last name is the one the next
+/// declaration continues from. Every name is a constant of the enum's type.
+#[test]
+fn enum_names_with_a_range_declare_sequences_of_names() {
+    let scope = scope_of_sv(
+        "typedef enum logic [3:0] { A[3] = 1, B, C[2:4] = 8 } seq_t; \
+         typedef enum { Z = 5, D[2], E } after_t; \
+         typedef enum { F[4:2] = 8 } down_t; \
+         typedef enum logic [1:0] { G[2'd2] = 1 } sized_t; \
+         typedef enum { H[3:3] = 4, I } one_t;",
+    );
+    let seq = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: vec![
+            ("A0", 1),
+            ("A1", 2),
+            ("A2", 3),
+            ("B", 4),
+            ("C2", 8),
+            ("C3", 9),
+            ("C4", 10),
+        ]
+        .into_iter()
+        .map(|(name, value)| EnumName {
+            name: name.to_owned(),
+            value: Vec4::from_u128(4, value),
+        })
+        .collect::<Vec<_>>()
+        .into(),
+    });
+    assert_eq!(scope.get("seq_t"), Some(&Binding::Type(seq.clone())));
+    assert_eq!(typed_sv(&scope, "A1"), seq);
+    assert_eq!(typed_sv(&scope, "C4"), seq);
+    assert_eq!(
+        seq.to_string(),
+        "enum logic [3:0] { A0, A1, A2, B, C2, C3, C4 }"
+    );
+    for (expression, expected) in [
+        ("A0", 1),
+        ("A2", 3),
+        ("B", 4),
+        ("C2", 8),
+        ("C4", 10),
+        ("seq_t::A2", 3),
+        ("seq_t::C3", 9),
+        ("D0", 6),
+        ("D1", 7),
+        ("E", 8),
+        ("F4", 8),
+        ("F3", 9),
+        ("F2", 10),
+        ("G0", 1),
+        ("G1", 2),
+        ("H3", 4),
+        ("I", 5),
+        ("$bits(A1)", 4),
+        ("A2 + C3", 12),
+        ("C4.next()", 1),
+        ("C2.prev()", 4),
+        ("A0.first()", 1),
+        ("C4.last()", 10),
+        ("A2.num()", 7),
+        ("I.num()", 2),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "A2.name()").as_str(), Some("A2"));
+    assert_eq!(eval_sv(&scope, "C4.name()").as_str(), Some("C4"));
+    assert_eq!(
+        typed_sv(&scope, "F3 + F2"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(31, 0)])
+    );
+    // A local enum of a constant function declares its names the same way.
+    let scope = scope_of_sv(
+        "function automatic int f(); typedef enum { K[3] = 2 } k_t; k_t v = K2; \
+         return int'(v) + K1 + K0.num(); endfunction \
+         localparam int P = f();",
+    );
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(4 + 3 + 3));
+}
+
+/// What breaks a rule in a range of an enum name is an error at the bound
+/// or at the range, as both references refuse it: a bound that is no
+/// integral number (Annex A.2.2.1 asks for `integral_number`), one that is
+/// not known, a range that names no name, one that names more names than
+/// this tool reads; a name of the sequence whose inferred value overflows
+/// the base type or follows one with unknown bits, as for a name without a
+/// range; and a name the enum declares twice, by a range or by hand.
+#[test]
+fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
+    for (declaration, construct, message) in [
+        (
+            "parameter N = 2; typedef enum { A[N] = 1 } e;",
+            "N",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[1 + 2] = 1 } e;",
+            "1 + 2",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[-1] = 1 } e;",
+            "-1",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[1.5] = 1 } e;",
+            "1.5",
+            "the range of an enum name shall be written with integral numbers",
+        ),
+        (
+            "typedef enum { A[2'bx] = 1 } e;",
+            "2'bx",
+            "a number of the range of an enum name shall be known",
+        ),
+        (
+            "typedef enum { A[2:1'bx] = 1 } e;",
+            "1'bx",
+            "a number of the range of an enum name shall be known",
+        ),
+        (
+            "typedef enum { A[0] = 1 } e;",
+            "[0]",
+            "the range of an enum name names no name",
+        ),
+        (
+            "typedef enum { A[65537] = 1 } e;",
+            "[65537]",
+            "the range of an enum name declares at most 65536 names",
+        ),
+        (
+            "typedef enum { A[2:65538] = 1 } e;",
+            "[2:65538]",
+            "the range of an enum name declares at most 65536 names",
+        ),
+        (
+            "typedef enum logic [1:0] { A[3] = 3 } e;",
+            "A[3] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum logic [1:0] { A[2] = 2'b1x } e;",
+            "A[2] = 2'b1x",
+            "cannot infer an enum value after a value with unknown bits",
+        ),
+        (
+            "typedef enum logic [1:0] { A[3] = 1, B } e;",
+            "B",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum logic [1:0] { A[2] = 1, B[2] = 3 } e;",
+            "B[2] = 3",
+            "the inferred enum value overflows its base type",
+        ),
+        (
+            "typedef enum { A[2] = 1, A0 = 7 } e;",
+            "A0 = 7",
+            "enum name `A0` is declared twice",
+        ),
+    ] {
+        let source = format!("module m; {declaration} endmodule");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declaration}: {}", parse.render("enum.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(
+            diagnostics.all().len(),
+            1,
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+        let reported = diagnostics.all()[0].clone();
+        assert!(
+            reported.message.contains(message),
+            "{declaration}: {}",
+            reported.message
+        );
+        let range = reported.range;
+        assert_eq!(
+            &source[range.start.as_usize()..range.end.as_usize()],
+            construct,
+            "{declaration}: the range is not `{construct}`: {}",
+            reported.message
+        );
+    }
+}
+
 #[test]
 fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     let scope = MapScope::new();

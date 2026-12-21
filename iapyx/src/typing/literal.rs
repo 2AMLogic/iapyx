@@ -147,6 +147,43 @@ pub fn real(text: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
+/// The value of an integral number literal, as an index reads it in an
+/// expression, so `2'd5` is 1: for a reader that has no evaluator, where the
+/// grammar asks for an `integral_number`, as in the range of an enum name
+/// (IEEE 1800-2017 §6.19, Annex A.2.2.1). `None` when `node` is not an
+/// integral number, or its value is not known or too large.
+pub(crate) fn integral_number(node: &SyntaxNode) -> Option<i128> {
+    let number = ast::Number::cast(node.clone())?;
+    if number.is_real() || number.is_time_literal() {
+        return None;
+    }
+    let read = if number.is_based() {
+        let base = number.base()?;
+        let radix = match base
+            .to_ascii_lowercase()
+            .chars()
+            .find(|c| c.is_ascii_alphabetic() && *c != 's')
+        {
+            Some('b') => 2,
+            Some('o') => 8,
+            Some('d') => 10,
+            Some('h') => 16,
+            _ => return None,
+        };
+        let size = match number.size() {
+            Some(text) => Some(text.replace('_', "").parse::<u32>().ok()?),
+            None => None,
+        };
+        based(size, radix, false, number.digits().unwrap_or_default()).ok()?
+    } else {
+        decimal(node.first_token_text()?).ok()?
+    };
+    if !read.value.is_two_state() {
+        return None;
+    }
+    i128::try_from(read.value.to_u128()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use iapyx_value::{Sign, Vec4};
@@ -282,5 +319,39 @@ mod tests {
         assert!(LiteralError::TooWide(9).message().contains('9'));
         assert!(!LiteralError::BadDigit.message().is_empty());
         assert_eq!(MAX_WIDTH, 1_048_576);
+    }
+
+    /// A bound of the range of an enum name is read as a constant is, and
+    /// an integral number of a known value alone is one (IEEE 1800-2017
+    /// §6.19, Annex A.2.2.1).
+    #[test]
+    fn an_integral_number_is_read_as_a_constant_is() {
+        use iapyx_syntax::ast::AstNode;
+        use iapyx_syntax::Language;
+
+        use super::integral_number;
+
+        let read = |text: &str| {
+            let parse = Language::SystemVerilog
+                .parse(&format!("module m; localparam P = {text}; endmodule"));
+            let number = parse
+                .syntax()
+                .descendants()
+                .find_map(iapyx_syntax::ast::Number::cast)
+                .expect("a number");
+            integral_number(number.syntax())
+        };
+        assert_eq!(read("3"), Some(3));
+        assert_eq!(read("1_0"), Some(10));
+        assert_eq!(read("2'd2"), Some(2));
+        assert_eq!(read("'d3"), Some(3));
+        assert_eq!(read("8'sd3"), Some(3));
+        assert_eq!(read("4'h3"), Some(3));
+        // A sized literal is the constant its size keeps, as both
+        // references read it.
+        assert_eq!(read("2'd5"), Some(1));
+        for text in ["2'bx", "2'b1?", "1.5", "'0", "1ns"] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 }

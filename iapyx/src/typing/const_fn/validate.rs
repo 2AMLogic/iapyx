@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
+use crate::typing::declaration::enum_range;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
@@ -531,13 +532,26 @@ fn walk(
                 pending.extend(node.children().map(|child| Visit::Node(child, access)));
                 // Enum initializers see earlier literals. Only a typedef that
                 // defines the enum also declares those literals in this scope.
+                // A range after a name declares each name of its sequence
+                // (IEEE 1800-2017 §6.19).
                 if node.kind() == TYPEDEF_DECL {
                     let decl = ast::TypedefDecl::from_syntax(node.clone());
                     if let Some(enumeration) = decl.data_type().and_then(|ty| ty.enum_decl()) {
                         for literal in enumeration.names() {
-                            if let Some(name) = literal.name() {
-                                pending
-                                    .push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+                            let Some(name) = literal.name() else {
+                                continue;
+                            };
+                            let numbers: Vec<String> = match literal.range() {
+                                Some(dimension) => enum_range(&dimension)
+                                    .map(|sequence| sequence.numbers().collect())
+                                    .unwrap_or_default(),
+                                None => Vec::from([String::new()]),
+                            };
+                            for number in numbers {
+                                pending.push(Visit::Declare(
+                                    format!("{name}{number}"),
+                                    Local::ConstantOrType,
+                                ));
                             }
                         }
                     }
