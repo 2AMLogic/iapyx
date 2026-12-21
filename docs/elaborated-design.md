@@ -611,9 +611,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   its selector and its arms are the same, and its position is the
   keyword's. Only the first `if` in an `if`–`else if` chain may carry a
   qualifier. The parser reports a misplaced qualifier at its keyword.
-  An `if` nested inside an `else begin … end` block may carry its own
-  qualifier. The qualifier makes a claim of the run: with `unique` or
-  `priority`, a condition or an item shall match unless the statement has
+  An `if` nested inside an `else begin … end` block, or one with a label
+  (`else sub: priority if …`, whose implicit block starts a chain of its
+  own, §9.3.5), may carry its own qualifier. Its position stays at the
+  keyword when a label or attributes come first; the labeled block keeps
+  the position of its label. The qualifier makes a claim of the run: with
+  `unique` or `priority`, a condition or an item shall match unless the statement has
   an `else` or a `default`, and with `unique` and `unique0`, no two shall;
   a broken claim is reported in the Observed region of the time step, by
   the kernel, which does not run yet. Read as Verilog-2005, `unique` and

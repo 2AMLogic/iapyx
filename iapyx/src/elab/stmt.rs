@@ -41,6 +41,18 @@ impl Elaborator<'_> {
     }
 
     fn lower_statement_kind(&mut self, ctx: Ctx, written: &WrittenKind, loc: Loc) -> StmtId {
+        // A qualified `if` or `case` is at its qualifier keyword, not at the
+        // label or attributes before it (IEEE 1800 §12.4.2, §12.5.3); the
+        // labeled block keeps the position of the label.
+        let loc = match written {
+            WrittenKind::If(statement) if statement.qualifier().is_some() => {
+                self.loc(statement.syntax())
+            }
+            WrittenKind::Case(statement) if statement.qualifier().is_some() => {
+                self.loc(statement.syntax())
+            }
+            _ => loc,
+        };
         let kind = match written {
             WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
             WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),

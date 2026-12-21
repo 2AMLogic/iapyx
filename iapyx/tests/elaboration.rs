@@ -6788,6 +6788,80 @@ fn an_else_branch_can_hold_a_block_with_a_qualified_if_or_a_qualified_case() {
 }
 
 #[test]
+fn a_labeled_if_in_an_else_branch_starts_a_chain_of_its_own() {
+    // A label makes the `if` the body of an implicit named block
+    // (IEEE 1800 §9.3.5), so its qualifier is the first of a new chain
+    // (§12.4.2). The same `if` without the label is still rejected.
+    for qualifier in ["unique", "unique0", "priority"] {
+        let labeled = format!(
+            "module top;\n  bit a, b;\n  int n;\n  initial unique if (a) n = 1; else sub: {qualifier} if (b) n = 2;\nendmodule\n"
+        );
+        let found = systemverilog(&labeled);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+
+        let direct = labeled.replace("sub: ", "");
+        let found = systemverilog(&direct);
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("{direct}\n{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Syntax);
+        let loc = diagnostic.loc.expect("a location on the misplaced keyword");
+        assert_eq!(found.design.sources().text(loc), Some(qualifier));
+    }
+}
+
+#[test]
+fn a_qualified_statement_is_at_its_keyword_after_a_label_or_attributes() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  bit a;\n",
+        "  int n;\n",
+        "  initial sub: unique if (a) n = 0;\n",
+        "  initial (* keep = 1 *) priority case (a) 1: n = 1; endcase\n",
+        "  initial (* keep = 1 *) unique0 if (a) n = 2;\n",
+        "  initial lab: priority case (a) 1: n = 3; endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let starts = |id: StmtId, position: &str, text: &str| {
+        let loc = stmt(&found, id).loc;
+        assert_eq!(
+            found.design.position(loc).unwrap().to_string(),
+            position,
+            "{}",
+            found.design.stmt_text(id)
+        );
+        let at = found.design.sources().text(loc).expect("source text");
+        assert!(at.starts_with(text), "expected `{text}`, found `{at}`");
+    };
+    // A labeled block keeps the position of its label; the statement it
+    // holds is at the qualifier.
+    for (index, label, position, inner) in [
+        (0, "sub", "top.sv:4:11", "top.sv:4:16"),
+        (3, "lab", "top.sv:7:11", "top.sv:7:16"),
+    ] {
+        let (_, body) = procedural(&found, "top", index);
+        starts(body, position, label);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("a labeled block");
+        };
+        let [qualified] = &stmts[..] else {
+            panic!("one statement, found {stmts:?}");
+        };
+        starts(
+            *qualified,
+            inner,
+            if index == 0 { "unique" } else { "priority" },
+        );
+    }
+    let (_, body) = procedural(&found, "top", 1);
+    starts(body, "top.sv:5:26", "priority");
+    let (_, body) = procedural(&found, "top", 2);
+    starts(body, "top.sv:6:26", "unique0");
+}
+
+#[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
         "package pk; endpackage\n",

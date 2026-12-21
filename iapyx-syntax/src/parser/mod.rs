@@ -3064,7 +3064,10 @@ impl<'s> Parser<'s> {
         self.attributes();
         if self.enter_nest() {
             // A qualifier belongs at the start of the entire chain (§12.4.2).
+            // A label makes the `if` the body of an implicit named block
+            // (§9.3.5), so it starts a chain of its own.
             if form == StatementForm::IfElseBranch
+                && label.is_none()
                 && self.kind().is_uniqueness_qualifier()
                 && self.nth(1) == KW_if
             {
