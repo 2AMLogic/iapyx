@@ -759,7 +759,7 @@ fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
 
 /// Convert a known integer's magnitude to binary64 after taking its sign
 /// in two's complement. The caller handles unknown bits.
-pub(crate) fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
+fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
     if sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
         return -unsigned_real(&bits.neg(bits.width(), sign));
     }

@@ -70,12 +70,6 @@ impl Value {
         Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed)
     }
 
-    /// An `int` result: 32 signed bits whatever the number, as the array
-    /// query functions give (IEEE 1800-2017 §20.7).
-    pub fn int32(value: i128) -> Value {
-        Value::Int(Vec4::from_u128(32, value as u128), Sign::Signed)
-    }
-
     /// The bits of an integral value, when it is one.
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
@@ -86,12 +80,6 @@ impl Value {
             | Value::Array { .. }
             | Value::Error => None,
         }
-    }
-
-    /// Whether the value is a data type or an array, which no operator of a
-    /// constant expression takes as an operand.
-    pub fn is_aggregate(&self) -> bool {
-        matches!(self, Value::Type(_) | Value::Array { .. })
     }
 
     /// The value as a known integer that fits in 128 bits, sign extended for
@@ -119,20 +107,6 @@ impl Value {
             | Value::Type(_)
             | Value::Array { .. }
             | Value::Error => None,
-        }
-    }
-
-    /// The value as a real (IEEE 1364-2005 §4.8.2, §5.4.1).
-    pub fn to_f64(&self) -> Option<f64> {
-        match self {
-            Value::Int(bits, sign) => {
-                if !bits.is_two_state() {
-                    return None;
-                }
-                Some(crate::typing::value::real_of_bits(bits, *sign))
-            }
-            Value::Real(real) => Some(*real),
-            Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,
         }
     }
 
