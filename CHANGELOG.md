@@ -28,6 +28,11 @@ The entry format and the release steps are in
   With it the suite's `parsing` and `elaboration` tests run through the
   `iapyx` command; `tools/conformance/README.md` has both invocations.
 
+- Associative array assignment patterns can give missing keys a default
+  value. A scalar default fills the members of an unpacked struct or the
+  elements of a fixed-size array. Writes to a new key count the stored
+  result toward the constant width limit.
+
 - The bit-vector queries `$countones`, `$onehot`, `$onehot0`, `$isunknown`
   and `$countbits` read a fixed-size unpacked array or struct of bit-stream
   types as one bit-stream, the bits of its elements and members in order, in

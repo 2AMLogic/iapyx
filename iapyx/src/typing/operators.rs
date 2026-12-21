@@ -1636,7 +1636,8 @@ pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
 /// elements of an array and the members of a struct compare in order, two
 /// variable-size arrays of different lengths differ, and two associative
 /// arrays agree when each key of one names an entry of the other whose
-/// element agrees. Values of different kinds do not compare.
+/// element agrees; the value a `default` gave one is no entry and is not
+/// compared. Values of different kinds do not compare.
 fn logical_equality(left: &Value, right: &Value) -> Bit {
     fn combined(all: Bit, part: Bit) -> Bit {
         match (all, part) {
@@ -1658,7 +1659,7 @@ fn logical_equality(left: &Value, right: &Value) -> Bit {
                 .map(|(left, right)| logical_equality(left, right))
                 .fold(Bit::One, combined)
         }
-        (Value::Assoc(left), Value::Assoc(right)) => {
+        (Value::Assoc(left, _), Value::Assoc(right, _)) => {
             if left.len() != right.len() {
                 return Bit::Zero;
             }

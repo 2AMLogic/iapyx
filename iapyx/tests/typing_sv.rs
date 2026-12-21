@@ -11186,8 +11186,8 @@ fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
 
 /// The other forms of assignment pattern are not read yet: one that mixes
 /// values with no key and keyed entries, a keyed pattern for a dynamic
-/// array or a queue, a `default` entry or a data type as the key of a
-/// pattern for an associative array, a pattern for a value of a type that
+/// array or a queue, a data type as the key of a pattern for an
+/// associative array, a pattern for a value of a type that
 /// has no parts, as a `real`, an enum or a scalar of one bit, a pattern for
 /// a union, and a pattern with no type from its context. Each is reported
 /// as unsupported where it is written.
@@ -11223,11 +11223,6 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
             "3",
             "an assignment pattern that mixes values with no key and entries with a key",
-        ),
-        (
-            "localparam int A[string] = '{\"x\": 1, default: 0};",
-            "default: 0",
-            "a `default` entry of an assignment pattern for an associative array",
         ),
         (
             "localparam int A[string] = '{int: 1, \"x\": 2};",
@@ -24649,14 +24644,183 @@ fn assignment_patterns_for_an_associative_array_read_what_verilator_does_not() {
     }
 }
 
+/// A `default: value` entry of an assignment pattern for an associative
+/// array gives no key an entry (IEEE 1800-2017 §10.9, §7.8): its value,
+/// read in the element type, is what a read of a key without an entry takes
+/// from then on, in place of the default value of the element type, written
+/// alone, after the entries and before them. `num`, `exists`, `first` and
+/// `foreach` see the entries alone. `++`, a compound assignment and a write
+/// to a member, to bits and through a method of an element the key has none
+/// of start from it; `delete` leaves it; a copy of the array and an `input`
+/// argument take it; a pattern without one ends it. `==` compares the
+/// entries alone. Verilator 5.050 reads the same function bodies at run
+/// time, as
+/// `typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
+/// compares.
+#[test]
+fn a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads() {
+    let scope = scope_of_sv(common::ASSOCIATIVE_DEFAULTS);
+    for (call, expected) in common::ASSOCIATIVE_DEFAULT_RESULTS {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+}
+
+#[test]
+fn associative_defaults_fill_the_parts_of_aggregate_elements() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t;
+         localparam int A[int][2] = '{default: 7};
+         localparam pair_t S[int] = '{default: 7};
+         localparam int ROW = A[1][0] * 10 + A[1][1];
+         localparam int RECORD = S[1].x * 10 + S[1].y;",
+    );
+    for name in ["ROW", "RECORD"] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(77), "{name}");
+    }
+}
+
+#[test]
+fn associative_defaults_charge_the_completed_write_to_a_missing_key() {
+    let scope = scope_of_sv(
+        r#"localparam string BIG = {65536{"x"}};
+           typedef struct { string s; int n; } record_t;
+           function automatic int write_whole();
+             string a[int] = '{default: BIG};
+             a[0] = "y";
+             return a[0].len();
+           endfunction
+           function automatic int pop_default();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_front();
+             return removed.len() + a[0][0].len();
+           endfunction
+           function automatic int shorten_member();
+             record_t a[int] = '{default: '{BIG, 7}};
+             a[0].s = "y";
+             return a[0].n;
+           endfunction
+           function automatic int pop_small_element();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_back();
+             return removed.len();
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("write_whole()", 1),
+        ("pop_default()", 65537),
+        ("shorten_member()", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // Removing the one-byte string still leaves BIG in both the default
+    // and the new entry. Count the key and the retained default queue too.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "pop_small_element()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048616 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+/// What the `default` of an assignment pattern for an associative array
+/// reads that Verilator 5.050 does not read as this crate does (IEEE
+/// 1800-2017 §10.9, §7.8), checked against the standard alone: a local
+/// parameter of the type, alone, inside a struct and inside an array, whose
+/// keys without an entry read the value of its `default`; a read of such a
+/// key, which gives the key no entry, where Verilator gives it one; an
+/// entry that is an array of a fixed size; a key that is not known, which
+/// names no entry and reads the `default`; a `default` with an `x` and a
+/// `z`, read as it is written; and a bit-vector query and `inside`, which
+/// read the elements of the entries and not the `default`. The value counts
+/// against the width limit as an element without a key does: 8191 entries
+/// of a `longint` key and a `longint` element fit beside it, and one more
+/// is reported.
+#[test]
+fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
+    let scope = scope_of_sv(
+        r#"typedef struct { int a[string]; int z; } ld_rec_t;
+           localparam int A[string] = '{"x": 5, default: 7};
+           localparam int B = A["x"] * 10 + A["q"];
+           localparam ld_rec_t R = '{a: '{default: 3}, z: 7};
+           localparam int C = R.a["k"] * 10 + R.z;
+           localparam int D[2][string] = '{'{"x": 1, default: 2}, '{default: 4}};
+           localparam int E = D[0]["x"] * 100 + D[0]["y"] * 10 + D[1]["x"];
+           localparam logic [3:0] F[int] = '{default: 4'b1x0z};
+           localparam bit G = F[0] === 4'b1x0z;
+           localparam int H = $countones(A) * 10 + (7 inside {A});
+           function automatic int read_gives_no_entry();
+             int a[string] = '{"x": 1, default: 9};
+             int r = a["q"];
+             return r * 10 + a.num();
+           endfunction
+           function automatic int rows_of_a_fixed_size();
+             int a[int][2] = '{default: '{3, 4}};
+             a[7][0] = 1;
+             return a.num() * 1000 + a[7][0] * 100 + a[7][1] * 10 + a[8][0];
+           endfunction
+           function automatic int key_not_known();
+             int a[integer] = '{1: 1, default: 9};
+             integer k = 'x;
+             a[k] = 5;
+             return a[k] * 10 + a.num();
+           endfunction
+           function automatic int fits_the_limit();
+             longint a[longint] = '{default: 1};
+             for (longint i = 0; i < 8191; i++) a[i] = i;
+             return a.num();
+           endfunction"#,
+    );
+    for (constant, expected) in [("B", 57), ("C", 37), ("E", 124), ("H", 20)] {
+        assert_eq!(
+            scope.get(constant).and_then(Binding::value),
+            Some(&Value::int(expected, 32, Sign::Signed)),
+            "{constant}"
+        );
+    }
+    assert_eq!(
+        scope.get("G").and_then(Binding::value),
+        Some(&Value::bit(true))
+    );
+    for (call, expected) in [
+        ("read_gives_no_entry()", 91),
+        ("rows_of_a_fixed_size()", 1143),
+        ("key_not_known()", 91),
+        ("fits_the_limit()", 8191),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    let source = "module m; function automatic int f(); longint a[longint] = '{default: 1}; \
+                  for (longint i = 0; i < 8192; i++) a[i] = i; return a.num(); endfunction \
+                  localparam int R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        scope.get("R").and_then(Binding::value).is_none(),
+        "{source}"
+    );
+    assert!(
+        diagnostics
+            .errors()
+            .iter()
+            .any(|d| d.message.contains("the widest a value may be")),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
 /// An assignment pattern for an associative array reports where it is
 /// written what breaks a rule (IEEE 1800-2017 §10.9.2, §7.8): a pattern
 /// with a value that has no key, a key that is not known, a key two entries
 /// give a value, a key of another type than the index type, a key that is
-/// not integral for the wildcard `*`, and a value that cannot take the
-/// element type. A `default` entry and a data type as a key are not read
-/// yet, and a pattern that mixes values without a key and entries with one
-/// is unsupported, as it is for any array.
+/// not integral for the wildcard `*`, a value that cannot take the element
+/// type, the value of a `default` that cannot, and a second `default`. A
+/// data type as a key is not read yet, and a pattern that mixes values
+/// without a key and entries with one is unsupported, as it is for any
+/// array.
 #[test]
 fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written() {
     for (locals, body, construct, message, unsupported) in [
@@ -24715,17 +24879,25 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
         ),
         (
             "int a[string];",
-            "a = '{\"x\": 1, default: 2};",
+            "a = '{default: 1, \"x\": 1, default: 2};",
             "default: 2",
-            "a `default` entry of an assignment pattern for an associative array",
-            true,
+            "the assignment pattern has a `default` entry already",
+            false,
+        ),
+        (
+            "parameter string S = \"s\"; int a[string];",
+            "a = '{\"x\": 1, default: S};",
+            "S",
+            "`S` is a value of type `string`, and this element of the assignment pattern has \
+             type `int`",
+            false,
         ),
         (
             "int a[string];",
-            "a = '{default: 2};",
-            "default: 2",
-            "a `default` entry of an assignment pattern for an associative array",
-            true,
+            "a = '{default: '{1, 2}};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int` has 32 elements",
+            false,
         ),
         (
             "int a[string];",
@@ -24818,8 +24990,9 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
 
 /// An assignment pattern for an associative array is typed where no value is
 /// read: in an untaken call and in the initializer of a runtime variable,
-/// each key in the index type and each value in the element type, and a key
-/// or a value of another type is an error where it is written, as where the
+/// each key in the index type and each value in the element type, the value
+/// of a `default` among them, and a key or a value of another type and a
+/// second `default` are errors where they are written, as where the
 /// function runs.
 #[test]
 fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read() {
@@ -24829,7 +25002,9 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
     ] {
         let source = format!(
             "module m; function automatic int f(); int a[string]; int b[string] = '{{\"z\": 3}}; \
-             a = '{{\"x\": 1, \"y\": 2}}; return a.num() + b.num(); endfunction \
+             int c[string] = '{{default: 4}}; \
+             a = '{{\"x\": 1, \"y\": 2}}; c = '{{\"w\": 1, default: 5}}; \
+             return a.num() + b.num() + c[\"v\"]; endfunction \
              {item} endmodule"
         );
         let parse = Language::SystemVerilog.parse(&source);
@@ -24856,6 +25031,19 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
     for (declaration, construct, message) in [
         ("int a[string] = '{\"x\": 1, \"y\": 2};", "", ""),
         ("int a[string] = '{};", "", ""),
+        ("int a[string] = '{\"x\": 1, default: 2};", "", ""),
+        ("byte a[*] = '{default: 300};", "", ""),
+        (
+            "string a[string] = '{default: 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has \
+             type `string`",
+        ),
+        (
+            "int a[string] = '{default: 1, default: 2};",
+            "default: 2",
+            "the assignment pattern has a `default` entry already",
+        ),
         (
             "parameter string S = \"k\"; int a[int] = '{S: 1};",
             "S",

@@ -979,13 +979,13 @@ fn array_result(
             count(elements.len())
         }
         ArrayMethod::Num => {
-            let Value::Assoc(entries) = value? else {
+            let Value::Assoc(entries, _) = value? else {
                 return None;
             };
             count(entries.len())
         }
         ArrayMethod::Exists => {
-            let Value::Assoc(entries) = value? else {
+            let Value::Assoc(entries, _) = value? else {
                 return None;
             };
             // A key that is not known names no entry.

@@ -83,7 +83,7 @@ const PROBES: [Probe; 26] = [
     Probe {
         section: "§10.9",
         construct: "default",
-        source: "localparam int A[string] = '{\"x\": 1, default: 0};",
+        source: "localparam int A[2][string] = '{default: 0};",
     },
     Probe {
         section: "§10.9",

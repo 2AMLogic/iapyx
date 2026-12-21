@@ -259,7 +259,7 @@ pub fn dec(value: &Value) -> String {
         },
         Value::Real(number) => format!("{number}"),
         Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => value.to_string(),
+        Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => value.to_string(),
     }
 }
 
@@ -521,15 +521,15 @@ endfunction
 /// The functions that give an associative array its entries by an
 /// assignment pattern (IEEE 1800-2017 §10.9.2, §7.8), in a constant
 /// function: each entry `key: value` gives its key an entry, the key read in
-/// the index type as an index is and the value in the element type, and a
-/// `default` gives no entry. Verilator 5.050 reads the same bodies at run
-/// time. Each key is a literal, an enum member or a parameter: Verilator
-/// 5.050 parses no other expression before a key's colon. It gives an
-/// entry to the last of two entries of one key, refuses a type key, reads
-/// a `default` as the value a key no entry names reads, and does not
-/// compile an entry that is an array of a fixed size; none of those is
-/// written here, and `tests/typing_sv.rs` and `docs/typing-coverage.md`
-/// record what this crate does with each.
+/// the index type as an index is and the value in the element type.
+/// Verilator 5.050 reads the same bodies at run time. Each key is a
+/// literal, an enum member or a parameter: Verilator 5.050 parses no other
+/// expression before a key's colon. It gives an entry to the last of two
+/// entries of one key, refuses a type key and does not compile an entry
+/// that is an array of a fixed size; none of those is written here, and
+/// `tests/typing_sv.rs` and `docs/typing-coverage.md` record what this
+/// crate does with each. [`ASSOCIATIVE_DEFAULTS`] holds the patterns with a
+/// `default` entry.
 pub const ASSOCIATIVE_PATTERNS: &str = r#"typedef struct { int x; int y; } ap_rec_t;
 typedef struct { int a[string]; int z; } ap_holder_t;
 typedef enum int { AP_E0, AP_E1 } ap_e_t;
@@ -642,6 +642,205 @@ function automatic int ap_parameter_key();
   return a.num() * 100 + a[K] * 10 + a[47];
 endfunction
 "#;
+
+/// The functions that give an associative array a `default` by an
+/// assignment pattern (IEEE 1800-2017 §10.9, §7.8), in a constant function:
+/// the entry `default: value` gives no key an entry, and its value, read
+/// in the element type, is what a read of a key without an entry takes
+/// from then on. A write to a part of an element the key has none of
+/// starts from it, `delete` leaves it, a copy of the array takes it, and a
+/// pattern without one ends it. Verilator 5.050 reads the same bodies at
+/// run time. No function asks how many entries its array holds after it
+/// read a key without one, since a read gives the key an entry there, and
+/// none writes an entry that is an array of a fixed size, which Verilator
+/// 5.050 does not compile.
+pub const ASSOCIATIVE_DEFAULTS: &str = r#"typedef struct { int x; int y; } ad_rec_t;
+typedef struct { int a[string]; int z; } ad_holder_t;
+function automatic int ad_alone();
+  int a[string] = '{default: 9};
+  return a["x"];
+endfunction
+function automatic int ad_beside_entries();
+  int a[string];
+  a = '{"x": 1, default: 9};
+  return a["x"] * 100 + a["q"];
+endfunction
+function automatic int ad_written_first();
+  int a[string] = '{default: 9, "x": 1};
+  return a["x"] * 10 + a["y"];
+endfunction
+function automatic int ad_counted();
+  int a[string] = '{"x": 1, default: 9};
+  return a.exists("q") * 10 + a.num();
+endfunction
+function automatic int ad_iterated();
+  int a[string] = '{default: 9};
+  int n = 0;
+  foreach (a[k]) n++;
+  return n;
+endfunction
+function automatic int ad_first();
+  int a[string] = '{"x": 1, default: 9};
+  string s;
+  int r = a.first(s);
+  return r * 10 + a.num();
+endfunction
+function automatic int ad_incremented();
+  int a[string] = '{"x": 1, default: 9};
+  a["z"]++;
+  return a["z"] * 10 + a.num();
+endfunction
+function automatic int ad_compound();
+  int a[string] = '{"x": 1, default: 9};
+  a["z"] += 5;
+  return a["z"];
+endfunction
+function automatic int ad_member_written();
+  ad_rec_t a[int] = '{default: '{3, 4}};
+  a[7].x = 1;
+  return a[7].x * 10 + a[7].y;
+endfunction
+function automatic int ad_bits_written();
+  logic [7:0] a[int] = '{default: 8'hA5};
+  a[7][3:0] = 4'h1;
+  return a[7];
+endfunction
+function automatic int ad_queues();
+  int a[string][$] = '{default: '{1, 2, 3}};
+  a["k"].push_back(4);
+  return a["k"].size() * 10 + a["j"].size();
+endfunction
+function automatic int ad_pop_default_queue();
+  int a[string][$] = '{default: '{1, 2, 3}};
+  int first = a["k"].pop_front();
+  return first * 100 + a["k"].size() * 10 + a["k"][0];
+endfunction
+function automatic int ad_write_last();
+  int a[string][$] = '{default: '{1, 2, 3}};
+  a["k"][$] = 9;
+  return a["k"][0] * 100 + a["k"][2] * 10 + a["other"][2];
+endfunction
+function automatic int ad_deleted();
+  int a[string] = '{"x": 1, default: 9};
+  int n;
+  a.delete();
+  n = a.num();
+  return n * 100 + a["x"];
+endfunction
+function automatic int ad_key_deleted();
+  int a[string] = '{"x": 1, default: 9};
+  a.delete("x");
+  return a["x"];
+endfunction
+function automatic int ad_copied();
+  int a[string] = '{"x": 1, default: 9};
+  int b[string];
+  int n;
+  b = a;
+  b["y"] = 2;
+  n = b.num() * 10 + a.num();
+  return n * 100 + b["q"];
+endfunction
+function automatic int ad_read(input int a[string]); return a["none"]; endfunction
+function automatic int ad_argument();
+  int a[string] = '{default: 7};
+  return ad_read(a);
+endfunction
+function automatic int ad_pattern_argument();
+  return ad_read('{"k": 1, default: 6});
+endfunction
+function automatic int ad_replaced();
+  int a[string] = '{default: 9};
+  a = '{"x": 1};
+  return a["q"];
+endfunction
+function automatic int ad_emptied();
+  int a[string] = '{default: 9};
+  a = '{};
+  return a["q"];
+endfunction
+function automatic int ad_nested();
+  int a[2][string] = '{default: '{default: 3}};
+  return a[0]["k"] + a[1]["j"];
+endfunction
+function automatic int ad_member();
+  ad_holder_t h;
+  h.a = '{"x": 2, default: 5};
+  h.z = 1;
+  return h.a["x"] * 100 + h.a["w"] * 10 + h.z;
+endfunction
+function automatic int ad_converted();
+  byte a[int] = '{default: 300};
+  return a[0];
+endfunction
+function automatic int ad_wildcard();
+  int a[*] = '{default: 3, 1: 1};
+  return a[1] * 10 + a[5];
+endfunction
+function automatic int ad_strings();
+  string a[int] = '{default: "hi"};
+  return a[3].len();
+endfunction
+function automatic int ad_reals();
+  real a[string] = '{default: 1.5};
+  return int'(a["k"] * 10);
+endfunction
+function automatic int ad_structs();
+  ad_rec_t a[int] = '{default: '{3, 4}};
+  return a[1].x * 10 + a[2].y;
+endfunction
+function automatic int ad_compared();
+  int a[string] = '{"x": 1, default: 9};
+  int b[string] = '{"x": 1, default: 8};
+  int c[string] = '{"x": 1};
+  int d[string] = '{default: 9};
+  int e[string] = '{"x": 9, default: 9};
+  return (a == b) * 100 + (a == c) * 10 + (d == e);
+endfunction
+function automatic int ad_in_a_loop();
+  int a[int] = '{default: 2};
+  int n = 0;
+  for (int i = 0; i < 4; i++) begin
+    if (i == 2) a[i] = 7;
+    n = n * 10 + a[i];
+  end
+  return n;
+endfunction
+"#;
+
+/// A call of each function of [`ASSOCIATIVE_DEFAULTS`] and the value it
+/// gives, which Verilator 5.050 gives of the same body at run time.
+pub const ASSOCIATIVE_DEFAULT_RESULTS: [(&str, i128); 29] = [
+    ("ad_alone()", 9),
+    ("ad_beside_entries()", 109),
+    ("ad_written_first()", 19),
+    ("ad_counted()", 1),
+    ("ad_iterated()", 0),
+    ("ad_first()", 11),
+    ("ad_incremented()", 102),
+    ("ad_compound()", 14),
+    ("ad_member_written()", 14),
+    ("ad_bits_written()", 161),
+    ("ad_queues()", 43),
+    ("ad_pop_default_queue()", 122),
+    ("ad_write_last()", 193),
+    ("ad_deleted()", 9),
+    ("ad_key_deleted()", 9),
+    ("ad_copied()", 2109),
+    ("ad_argument()", 7),
+    ("ad_pattern_argument()", 6),
+    ("ad_replaced()", 0),
+    ("ad_emptied()", 0),
+    ("ad_nested()", 6),
+    ("ad_member()", 251),
+    ("ad_converted()", 44),
+    ("ad_wildcard()", 13),
+    ("ad_strings()", 2),
+    ("ad_reals()", 15),
+    ("ad_structs()", 34),
+    ("ad_compared()", 110),
+    ("ad_in_a_loop()", 2272),
+];
 
 /// The functions whose calls pass an assignment pattern as an argument
 /// (IEEE 1800-2017 §10.9, §13.5): the pattern takes the type of the formal

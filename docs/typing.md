@@ -159,7 +159,9 @@ none; a keyed pattern for one of the two is not read. For an associative
 array a keyed pattern gives each `key: value` entry's key an entry, in the
 order the entries are written, the key a constant read as an index is
 (§7.8) and the value in the element type, and the empty pattern no entry;
-a `default` entry and a data type as a key are not read. The declared element type applies to every entry, including
+a `default: value` entry gives no key an entry, and its value is what a
+read of a key without an entry takes; a data type as a key is not read.
+The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
 (§10.8). A key must be a known constant within the declared range. An
@@ -240,15 +242,13 @@ written. Reading a missing entry constructs its whole default element. If
 that element exceeds the constant width limit, the evaluator reports the
 limit at the select and stops evaluating the constant.
 
-On the left-hand side of an assignment a key is a `Part::Key` of
-the target: `Frame::store` gives the key an entry if it has none, with the
-default value of the element type, charging the key and the element as an
-appended element is charged, and then writes the element, a member of it or
-a select of its bits as it writes any part of a variable; a compound
-assignment and `++` read the element first through `Frame::selected_value`.
-An array an entry holds has its entry made first (`Frame::ensure_entry`)
-before a method that writes the array is applied to it. `num` and `exists`
-give an `int`. If evaluating the key of `exists` changes the array, the
+On the left-hand side of an assignment a key is a `Part::Key` of the
+target. For a whole-entry assignment, `Frame::store` inserts or replaces
+the assigned value directly. A partial write or an array method on a new
+entry starts from the array's default, or the element type's default when
+the array has none (§7.8.7). The width limit applies to the key and the
+completed entry. Compound assignments and `++` read the element first
+through `Frame::selected_value`. `num` and `exists` give an `int`. If evaluating the key of `exists` changes the array, the
 lookup reads its current entries using the receiver selectors already
 evaluated. A constant function calls `delete` as a
 statement or as `void'( ... )`, and `Frame::delete_entries` removes the
@@ -256,8 +256,12 @@ entry its key names or every entry and gives their bits back. An
 assignment pattern gives the array its entries: `Evaluator::assoc_pattern`
 in [`constructs.rs`](../iapyx/src/typing/constructs.rs) reads each `key:
 value` entry through `assoc_key`, as a constant key, and charges it as a
-write by key charges an entry; a `default` entry and a data type as a key
-are reported as unsupported where they are written.
+write by key charges an entry. The value of a `default: value` entry is
+kept beside the entries, in `Value::Assoc`: `Value::entry_or_default`
+gives a read of a key without an entry that value, `Frame::insert_default_entry`
+starts the entry of a write that reads the element first from it, a copy
+of the array takes it, and no method counts it. A data type as a key is
+reported as unsupported where it is written.
 
 The methods that find a key, `first`, `last`, `next` and `prev`, and a
 `foreach` over the array take the keys in the order of the index type (IEEE
@@ -468,9 +472,9 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a keyed pattern for a dynamic array or a queue, a
-`default` entry or a data type as the key of a pattern for an associative
-array), `first`,
+values without, a keyed pattern for a dynamic array or a queue, a data
+type as the key of a pattern for an associative array, a `default` that
+reaches into the elements of one), `first`,
 `last`, `next` and `prev` of an associative array with the wildcard index
 type, `new` as an operand of an expression or as an argument of a call, a
 slice of a queue on the left-hand side of an assignment with out-of-range
