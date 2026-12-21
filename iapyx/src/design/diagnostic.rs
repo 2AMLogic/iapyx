@@ -50,6 +50,9 @@ pub enum Code {
     /// A `break` or a `continue` outside a loop, or inside a fork-join
     /// block to control a loop outside the block.
     Jump,
+    /// A `foreach` header that names more loop variables than its array
+    /// has dimensions, or a loop variable with the name of its array.
+    Loop,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -78,6 +81,7 @@ impl Code {
             Code::Assignment => "assignment",
             Code::EventControl => "event_control",
             Code::Jump => "jump",
+            Code::Loop => "loop",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",

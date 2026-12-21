@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{AstNode, GenerateKind, Item, Stmt};
 use iapyx_syntax::SyntaxKind::{
-    BLOCK_ITEM, DECL_ITEM, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, VAR_DECL,
+    BLOCK_ITEM, DECL_ITEM, FOREACH_STMT, FOR_SPEC, FOR_STMT, NAME, PARAM_ASSIGN, VAR_DECL,
 };
 use iapyx_syntax::{SyntaxNode, TextRange};
 
@@ -46,12 +46,17 @@ pub(in crate::elab) fn block_names(container: &SyntaxNode) -> Vec<SyntaxNode> {
 
 /// The blocks and loop headers that open scopes, in source order. The
 /// statement carries a prefix label; the inner node identifies the scope.
+/// A `foreach` opens one for its loop variables, whether or not it names
+/// any (IEEE 1800 §12.7.3).
 pub(super) fn scoped_blocks(
     process: &SyntaxNode,
 ) -> impl Iterator<Item = (SyntaxNode, Option<SyntaxNode>)> + '_ {
     process.descendants().filter_map(|node| {
         if node.kind() == FOR_STMT {
             node.child_node(FOR_SPEC)?.child_node(VAR_DECL)?;
+            return Some((node, None));
+        }
+        if node.kind() == FOREACH_STMT {
             return Some((node, None));
         }
         let statement = Stmt::cast(node)?;
