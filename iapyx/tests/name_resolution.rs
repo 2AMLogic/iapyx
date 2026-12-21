@@ -14562,12 +14562,11 @@ fn a_constructor_declared_local_or_protected_is_called_only_where_its_class_read
             "{class}module top; C a, b; initial b = new a; endmodule\n"
         )));
     }
-    // A context the resolver does not read is not checked: the return type
-    // of a function, an argument of a call and a member through an instance.
+    // A factory can return the handle of an object it constructed in its class.
     clean(&resolve(concat!(
-        "class C; local function new(); endfunction endclass\n",
-        "function C gen(); return new; endfunction\n",
-        "module top; initial begin C c; c = gen(); end endmodule\n",
+        "class C; local function new(); endfunction\n",
+        "  static function C gen(); C c = new; return c; endfunction endclass\n",
+        "module top; initial begin C c; c = C::gen(); end endmodule\n",
     )));
 }
 
