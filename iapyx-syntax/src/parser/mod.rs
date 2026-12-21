@@ -175,6 +175,13 @@ enum PathStart {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementForm {
+    Statement,
+    StatementOrNull,
+    IfElseBranch,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExprContext {
     Normal,
     /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
@@ -3031,18 +3038,22 @@ impl<'s> Parser<'s> {
 impl<'s> Parser<'s> {
     /// A statement, or a lone `;` (§A.6.1).
     fn statement_or_null(&mut self) {
-        if self.at(SEMI) {
-            let mark = self.start(NULL_STMT);
-            self.bump();
-            self.complete(mark);
-        } else {
-            self.statement();
-        }
+        self.parse_statement(StatementForm::StatementOrNull);
     }
 
     /// One statement (§9), each construct in a node of its own inside; in
     /// IEEE 1800 with the label before it (§A.6.3).
     fn statement(&mut self) {
+        self.parse_statement(StatementForm::Statement);
+    }
+
+    fn parse_statement(&mut self, form: StatementForm) {
+        if form != StatementForm::Statement && self.at(SEMI) {
+            let mark = self.start(NULL_STMT);
+            self.bump();
+            self.complete(mark);
+            return;
+        }
         self.reset_suppress();
         let mark = self.start(STMT);
         let label = if self.is_sv() {
@@ -3052,6 +3063,16 @@ impl<'s> Parser<'s> {
         };
         self.attributes();
         if self.enter_nest() {
+            // A qualifier belongs at the start of the entire chain (§12.4.2).
+            if form == StatementForm::IfElseBranch
+                && self.kind().is_uniqueness_qualifier()
+                && self.nth(1) == KW_if
+            {
+                let keyword = self.text();
+                self.error(format!(
+                    "a `{keyword}` qualifier is only allowed on the first `if` in an `if`–`else if` chain"
+                ));
+            }
             self.stmt_content(label);
             self.leave_nest();
         }
@@ -3371,7 +3392,7 @@ impl<'s> Parser<'s> {
         if self.paren_predicate() {
             self.statement_or_null();
             if self.eat(KW_else) {
-                self.statement_or_null();
+                self.parse_statement(StatementForm::IfElseBranch);
             }
         }
         self.complete(mark);

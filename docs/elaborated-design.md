@@ -609,7 +609,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the statement as its qualifier (IEEE 1800 §12.4.2, §12.5.3), and the
   statement is lowered as it is without one: its condition, its branches,
   its selector and its arms are the same, and its position is the
-  keyword's. The qualifier makes a claim of the run: with `unique` or
+  keyword's. Only the first `if` in an `if`–`else if` chain may carry a
+  qualifier. The parser reports a misplaced qualifier at its keyword.
+  An `if` nested inside an `else begin … end` block may carry its own
+  qualifier. The qualifier makes a claim of the run: with `unique` or
   `priority`, a condition or an item shall match unless the statement has
   an `else` or a `default`, and with `unique` and `unique0`, no two shall;
   a broken claim is reported in the Observed region of the time step, by

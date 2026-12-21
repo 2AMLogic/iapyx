@@ -6746,6 +6746,48 @@ fn a_qualified_if_or_case_holds_its_qualifier() {
 }
 
 #[test]
+fn an_if_qualifier_in_an_else_if_chain_is_rejected_at_the_keyword() {
+    for outer in ["", "unique "] {
+        for inner in ["unique", "unique0", "priority"] {
+            let text = format!(
+                "module top;\n  bit a, b;\n  int n;\n  initial {outer}if (a) n = 1; else\n    {inner} if (b) n = 2; else n = 3;\nendmodule\n"
+            );
+            let found = systemverilog(&text);
+            assert!(found.has_errors(), "{text}");
+            let [diagnostic] = &found.diagnostics[..] else {
+                panic!("{text}\n{}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Syntax);
+            let loc = diagnostic.loc.expect("a location on the misplaced keyword");
+            assert_eq!(found.design.sources().text(loc), Some(inner));
+            assert_eq!(
+                found.design.position(loc).unwrap().to_string(),
+                "top.sv:5:5"
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!("a `{inner}` qualifier is only allowed on the first `if` in an `if`–`else if` chain")
+            );
+        }
+    }
+}
+
+#[test]
+fn an_else_branch_can_hold_a_block_with_a_qualified_if_or_a_qualified_case() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  bit a, b;\n",
+        "  int n;\n",
+        "  initial unique if (a) n = 1; else if (b) n = 2;\n",
+        "    else begin priority if (b) n = 3; else n = 4; end\n",
+        "  initial if (a) n = 1; else unique case (b) 1: n = 2; endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+#[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
         "package pk; endpackage\n",
