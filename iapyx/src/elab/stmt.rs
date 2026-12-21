@@ -11,7 +11,7 @@ use iapyx_value::Vec4;
 
 use super::expr::binary_op;
 use super::plan;
-use super::{Ctx, Elaborator};
+use super::{Ctx, Elaborator, JumpScope};
 use crate::design::{
     BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
     ExprKind, Join, Loc, ProcdAssignKind, Qualifier, Scope, ScopeId, Section, Sensitivity,
@@ -61,15 +61,15 @@ impl Elaborator<'_> {
             WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
             WrittenKind::While(statement) => StmtKind::While {
                 cond: self.condition(ctx, statement.syntax()),
-                body: self.body(ctx, statement.syntax()),
+                body: self.loop_body(ctx, statement.syntax()),
             },
             WrittenKind::DoWhile(statement) => self.do_while(ctx, statement.syntax()),
             WrittenKind::Repeat(statement) => StmtKind::Repeat {
                 count: self.condition(ctx, statement.syntax()),
-                body: self.body(ctx, statement.syntax()),
+                body: self.loop_body(ctx, statement.syntax()),
             },
             WrittenKind::Forever(statement) => StmtKind::Forever {
-                body: self.body(ctx, statement.syntax()),
+                body: self.loop_body(ctx, statement.syntax()),
             },
             WrittenKind::Delay(control, body) => StmtKind::Delay {
                 delay: self.delay(ctx, control.syntax()),
@@ -101,6 +101,8 @@ impl Elaborator<'_> {
             WrittenKind::IncDec(statement) => {
                 return self.increment(ctx, statement.syntax());
             }
+            WrittenKind::Break => self.jump(true, loc),
+            WrittenKind::Continue => self.jump(false, loc),
             WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
             WrittenKind::Null => StmtKind::Null,
             WrittenKind::Macro(_) => {
@@ -123,12 +125,53 @@ impl Elaborator<'_> {
     /// statement declares is no name in it.
     fn do_while(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::DoWhileStmt::from_syntax(node.clone());
-        let body = self.body(ctx, node);
+        let body = self.loop_body(ctx, node);
         let cond = match statement.condition() {
             Some(condition) => self.lower_expr(ctx, &condition),
             None => self.unread_expr(self.loc(node)),
         };
         StmtKind::DoWhile { cond, body }
+    }
+
+    /// The statement a loop holds, lowered inside the loop, so that a
+    /// `break` or a `continue` in it finds the loop (IEEE 1800 §12.8).
+    fn loop_body(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        self.jumps.push(JumpScope::Loop);
+        let body = self.body(ctx, node);
+        self.jumps.pop();
+        body
+    }
+
+    /// `break;` jumps out of the enclosing loop, and `continue;` jumps to
+    /// the end of its statement and runs the control of the loop (IEEE 1800
+    /// §12.8). Each can only be used in a loop, and neither can be used
+    /// inside a fork-join block to control a loop outside the block; each is
+    /// an error at the keyword where it stands so, and both references
+    /// refuse a statement outside a loop. The statement is held as it is
+    /// written.
+    fn jump(&mut self, r#break: bool, loc: Loc) -> StmtKind {
+        let keyword = if r#break { "break" } else { "continue" };
+        match self.jumps.last() {
+            Some(JumpScope::Loop) => {}
+            Some(JumpScope::Fork) if self.jumps.contains(&JumpScope::Loop) => self.error(
+                Code::Jump,
+                loc,
+                format!(
+                    "`{keyword}` cannot be used inside a fork-join block to control a loop \
+                     outside the block (IEEE 1800 §12.8)"
+                ),
+            ),
+            _ => self.error(
+                Code::Jump,
+                loc,
+                format!("`{keyword}` can only be used in a loop (IEEE 1800 §12.8)"),
+            ),
+        }
+        if r#break {
+            StmtKind::Break
+        } else {
+            StmtKind::Continue
+        }
     }
 
     /// A statement elaboration could not read; the caller reports it.
@@ -235,11 +278,20 @@ impl Elaborator<'_> {
         for item in &items {
             self.block_item(ctx, item);
         }
+        let parallel = matches!(body, WrittenKind::Par(_));
         let stmts = if matches!(body, WrittenKind::Seq(_) | WrittenKind::Par(_)) {
-            self.branches(node)
+            if parallel {
+                self.jumps.push(JumpScope::Fork);
+            }
+            let stmts = self
+                .branches(node)
                 .into_iter()
                 .map(|statement| self.lower_stmt(ctx, &statement))
-                .collect()
+                .collect();
+            if parallel {
+                self.jumps.pop();
+            }
+            stmts
         } else {
             vec![self.lower_statement_kind(ctx, body, loc)]
         };
@@ -532,7 +584,7 @@ impl Elaborator<'_> {
                 }
             }
         }
-        let body = self.body(ctx, node);
+        let body = self.loop_body(ctx, node);
         StmtKind::For {
             init: self.header_clause(inits, declared),
             cond,
@@ -1066,8 +1118,6 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
         WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
-        WrittenKind::Break => (Section::SvStatements, "a `break` statement"),
-        WrittenKind::Continue => (Section::SvStatements, "a `continue` statement"),
         WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
         WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),

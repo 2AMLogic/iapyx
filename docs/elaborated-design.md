@@ -55,7 +55,10 @@ first tested; an `if` or a `case` statement carries the `unique`,
 `unique0` or `priority` written before it as its qualifier (§12.4.2,
 §12.5.3); `disable fork` and `wait fork`, `StmtKind::DisableFork` and
 `StmtKind::WaitFork` (IEEE 1800 clause 9); a `->>` with the delay or
-event control written before its event (§15.5.1); or an unread statement.
+event control written before its event (§15.5.1); the `break` and
+`continue` of IEEE 1800 (§12.8), `StmtKind::Break` and
+`StmtKind::Continue`, statements of their own in the loop they control; or
+an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -682,6 +685,36 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   and `wait fork` alike, Verilator 5.054 reads `->>` and its process goes on
   at once, Icarus Verilog 13.0 refuses every `->>`, and neither reads the
   `repeat` control of one.
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records it.
+- **`break` and `continue`.** `break;` jumps out of the enclosing loop,
+  and `continue;` jumps to the end of the statement of the enclosing loop
+  and runs the control of the loop, the step of a `for`, when it has one
+  (IEEE 1800 §12.8). Each is held on the statement as it is written,
+  `StmtKind::Break` and `StmtKind::Continue`, with nothing else on it,
+  wherever it stands in the loop that encloses it: in a branch of an `if`,
+  in a block of the body, in a named block, as an item of a `case`, in a
+  `for`, a `while`, a `do` loop, a `repeat` and a `forever`, and in a loop
+  inside a branch of a `fork` block. The continue
+  and break statements can only be used in a loop, and neither can be used
+  inside a fork-join block to control a loop outside the block: each is an
+  error at the keyword where it stands so, with code `jump`, and the
+  statement is held. The loop a jump controls is the innermost one that
+  encloses it with no fork-join block between. Whether the kernel jumps as
+  the standard says is for the kernel to check as the design runs, which it
+  does not yet. Both are of IEEE 1800: read as Verilog-2005, `break` and
+  `continue` are identifiers and `break;` a call of a task nothing
+  declares, reported as a call of a task is. With the pinned references,
+  both print the same for loops with each as for the loops written without
+  them, and both refuse the statements outside a loop and read as
+  1364-2005. Verilator 5.054 reads each wherever it stands in its loop, as
+  the standard does; Icarus Verilog 13.0 prints the statement after the
+  loop twice for a `break` in a block of the body of the loop, and stops
+  with a fault of the tool for a `break` or a `continue` that is an item of
+  a `case`. Neither reference refuses a `break` inside a fork-join block
+  written to end the loop outside it, which the standard forbids:
+  Verilator 5.054 breaks the loop and Icarus Verilog 13.0 ends the branch
+  alone.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records it.
 - **Generate constructs.** The initialization and the step of a loop

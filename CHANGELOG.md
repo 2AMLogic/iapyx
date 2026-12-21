@@ -19,6 +19,14 @@ The entry format and the release steps are in
   reads `$isunknown` alone of such an operand and Icarus Verilog 13.0 reads
   none of the five.
 
+- The bit-vector queries `$countones`, `$onehot`, `$onehot0`, `$isunknown`
+  and `$countbits` read a dynamically sized bit-stream the same way: a value
+  of the string type, a dynamic array, a queue, an associative array and an
+  aggregate that holds one, in a constant expression and in a constant
+  function (IEEE 1800-2017 §20.9, §6.24.3), where they were reported as not
+  supported yet. No reference reads a count of one, and Verilator 5.054
+  reads `$isunknown` alone.
+
 - A `do` loop of SystemVerilog, `do statement while (condition);`, is
   elaborated as it is written: the design holds the statement and the
   condition tested after each pass, so the statement runs at least once
@@ -44,6 +52,14 @@ The entry format and the release steps are in
   was reported as not elaborated yet: the trigger holds its event and its
   control, and each of the two statements is held on its own. Read as
   Verilog-2005, each is a syntax error.
+
+- The `break` and `continue` statements (IEEE 1800-2017 §12.8) are
+  elaborated as statements of their own, where each was reported as not
+  elaborated yet: `break;` jumps out of the enclosing loop, and
+  `continue;` to the end of its statement and on to the control of the
+  loop. Each can only be used in a loop, and neither inside a fork-join
+  block to control a loop outside the block; elsewhere each is an error
+  at its keyword. Read as Verilog-2005, each is a call of a task.
 
 - A method called on a receiver in parentheses is read at the start of a
   statement, `(c).m();` and, its argument list being optional, `(c).m;`, as

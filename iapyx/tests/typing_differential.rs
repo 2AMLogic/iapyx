@@ -1995,6 +1995,71 @@ fn isunknown_of_unpacked_values_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// `$isunknown` of a dynamically sized bit-stream in a constant function
+/// (IEEE 1800-2017 §20.9, §6.24.3): a string, a queue, a dynamic array, an
+/// associative array and an aggregate that holds one. Verilator 5.054 reads
+/// the same function bodies at run time, `$isunknown` alone of the five
+/// queries and in its two-state world, so the cases are operands without an
+/// unknown bit; where a constant is needed it rejects a call that names a
+/// queue or a dynamic array as non-constant. Icarus Verilog 13.0 refuses
+/// `$isunknown` of each kind, `` `$isunknown`'s argument must be numeric. ``,
+/// and parses no associative array. All self-determined results in this
+/// fixture have the return type `int`.
+#[test]
+fn isunknown_of_dynamically_sized_values_match_verilator_at_runtime() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads no `$isunknown` of a dynamically sized bit-stream",
+    ) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "typedef struct { string s; int q[$]; } dq_t;",
+        functions: r#"function automatic int dq_string(input string s); return $isunknown(s); endfunction
+                       function automatic int dq_queue(); int q[$] = '{1, 2}; return $isunknown(q); endfunction
+                       function automatic int dq_dynamic(); int d[] = '{3, 5}; return $isunknown(d); endfunction
+                       function automatic int dq_assoc(); int a[string]; a["k"] = 1; a["j"] = 2; return $isunknown(a); endfunction
+                       function automatic int dq_struct(); dq_t S; S.s = "A"; S.q = '{1, 2}; return $isunknown(S); endfunction
+                       function automatic int dq_strings(); string s[2] = '{"a", "A"}; return $isunknown(s); endfunction
+                       function automatic int dq_empty(); int q[$]; string e = ""; return $isunknown(q) * 10 + $isunknown(e); endfunction
+                       function automatic int dq_mixed(); logic l[2] = '{1'b1, 1'b0}; int d[] = '{1, 2}; return $isunknown(l) * 10 + $isunknown(d); endfunction"#,
+    };
+    let cases = cases_of(&[
+        "dq_string(\"A\")",
+        "dq_string(\"\")",
+        "dq_queue()",
+        "dq_dynamic()",
+        "dq_assoc()",
+        "dq_struct()",
+        "dq_strings()",
+        "dq_empty()",
+        "dq_mixed()",
+        "1 ? dq_queue() : 9",
+        "dq_queue() + dq_dynamic()",
+    ]);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "dynamic-queries");
+    let output = run_verilator(&dir, "dynamic_queries", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} comparisons of `$isunknown` of a dynamically sized bit-stream, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 /// Names an enum name with a range declares (IEEE 1800-2017 §6.19, Annex
 /// A.2.2.1): `[n]` appends `0` to `n - 1` to the name and `[n:m]` appends
 /// `n` to `m`, a descending range included; the written value is that of the

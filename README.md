@@ -58,6 +58,8 @@ version and reproducing command, under the protocol in
 
 ## Roadmap
 
+[`ROADMAP.md`](ROADMAP.md) tracks which milestones have landed and what comes next.
+
 1. **Conformance and differential infrastructure.** Pinned reference
    simulators, the public conformance suites, a design corpus and a result
    comparator. Everything else is paced by this.
