@@ -833,6 +833,20 @@ impl DataType {
         }
     }
 
+    /// Whether every part of the type holds only `0` and `1`:
+    /// [`Self::is_two_state`] for a type that is not an unpacked aggregate,
+    /// and for one, whether each of its elements or members does.
+    pub(crate) fn wholly_two_state(&self) -> bool {
+        match self {
+            Self::Array(array) => array.element.wholly_two_state(),
+            Self::Struct(record) => record
+                .members
+                .iter()
+                .all(|member| member.ty.wholly_two_state()),
+            _ => self.is_two_state(),
+        }
+    }
+
     /// The type with another signedness, when it is integral.
     pub fn with_sign(&self, sign: Sign) -> DataType {
         match self {
