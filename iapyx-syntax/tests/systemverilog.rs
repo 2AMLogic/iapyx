@@ -5349,6 +5349,289 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
     assert!(parsed.syntax().descendant(TIMING_CONDITION).is_none());
 }
 
+/// `edge [ descriptor { , descriptor } ]` before the event of a timing
+/// check argument is the `edge_control_specifier` of IEEE 1364-2005
+/// A.7.5.3 and IEEE 1800 A.7.5.3: a list of the ten edge descriptors,
+/// `01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, `z1`, `1z` and `z0`, of which
+/// the lexer reads a digit followed by a letter as a number and a name.
+/// Icarus Verilog 13.0 and Verilator 5.054 read the list alike, in `-g2012`
+/// and in `-g2005`, with a `&&&` condition after the event. Malformed
+/// descriptor lists and `edge` in a limit argument (A.7.5.2) produce one
+/// diagnostic and preserve the following timing check. IEEE 1800 A.7.5.3
+/// also allows bare `edge` before an event. IEEE 1364-2005 requires the list.
+/// The `x` and `z` of A.7.5.3's `z_or_x` are accepted in either case.
+#[test]
+fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
+    // The reported form, a comma-separated list with every descriptor, and
+    // the ordinary edges and the `&&&` conditions beside them.
+    let source = concat!(
+        "module m(input a, b, en);\n",
+        "  specify\n",
+        "    $setup(edge[01] a, posedge b, 1);\n",
+        "    $hold(posedge b, edge [01, 10] a, 2);\n",
+        "    $period(edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a, 3);\n",
+        "    $width(edge[10, 01] a &&& en, 4);\n",
+        "    $setup(edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a, posedge b, 5);\n",
+        "    $setup(d, negedge b, 1);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    for language in [Language::SystemVerilog, Language::Verilog2005] {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("test.v"));
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "the tree does not round-trip"
+        );
+        let lists: Vec<String> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == EDGE_CONTROL_SPECIFIER)
+            .filter_map(ast::EdgeControlSpecifier::cast)
+            .map(|specifier| {
+                specifier
+                    .descriptors()
+                    .map(|descriptor| descriptor.text().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                "01",
+                "01 10",
+                "01 10 0x x1 1x x0 0z z1 1z z0",
+                "10 01",
+                "0X X1 1Z Z0 1X X0 0Z Z1",
+            ],
+            "{language:?}"
+        );
+        // The list is part of the event argument it qualifies, and each
+        // argument keeps its bounds.
+        let arguments: Vec<Vec<String>> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CHECK)
+            .map(|check| {
+                check
+                    .descendant(ARG_LIST)
+                    .expect("an argument list")
+                    .child_nodes(ARG)
+                    .map(|arg| arg.text().to_owned())
+                    .collect()
+            })
+            .collect();
+        let expected: [&[&str]; 6] = [
+            &["edge[01] a", "posedge b", "1"],
+            &["posedge b", "edge [01, 10] a", "2"],
+            &["edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a", "3"],
+            &["edge[10, 01] a &&& en", "4"],
+            &["edge[0X, X1, 1Z, Z0, 1X, X0, 0Z, Z1] a", "posedge b", "5"],
+            &["d", "negedge b", "1"],
+        ];
+        assert_eq!(arguments, expected, "{language:?}");
+        assert_eq!(
+            node(&parsed, TIMING_CONDITION).text(),
+            "&&& en",
+            "{language:?}"
+        );
+    }
+
+    // Each malformed list or edge control in a limit argument has one
+    // diagnostic. The tree retains the descriptors, any skipped tokens,
+    // and the following timing check.
+    const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
+                              `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
+    /// A refused form: the check as written, the token the diagnostic
+    /// names, the diagnostic, the descriptors read before it, and what the
+    /// recovery skips.
+    struct Refused {
+        check: &'static str,
+        at: &'static str,
+        message: String,
+        descriptors: &'static [&'static str],
+        skipped: &'static [&'static str],
+    }
+    let refused = [
+        Refused {
+            check: "$setup(edge[2] a, posedge b, 1);",
+            at: "2",
+            message: format!("{DESCRIPTOR}`2`"),
+            descriptors: &[],
+            skipped: &["2"],
+        },
+        Refused {
+            check: "$setup(edge[0 x] a, posedge b, 1);",
+            at: "0 x",
+            message: format!("{DESCRIPTOR}`0 x`"),
+            descriptors: &[],
+            skipped: &["0 x"],
+        },
+        Refused {
+            check: "$setup(edge[2 /* not\n one */ a] b, posedge c, 1);",
+            at: "2 /*",
+            message: format!("{DESCRIPTOR}`2 /* not one */ a`"),
+            descriptors: &[],
+            skipped: &["2 /* not\n one */ a"],
+        },
+        Refused {
+            check: "$setup(edge[] a, posedge b, 1);",
+            at: "]",
+            message: format!("{DESCRIPTOR}`]`"),
+            descriptors: &[],
+            skipped: &[],
+        },
+        Refused {
+            check: "$setup(edge[01,] a, posedge b, 1);",
+            at: "]",
+            message: format!("{DESCRIPTOR}`]`"),
+            descriptors: &["01"],
+            skipped: &[],
+        },
+        Refused {
+            check: "$setup(edge[01 10, z0] a, posedge b, 1);",
+            at: "10",
+            message: "expected `,` or `]` after an edge descriptor, found `10`".to_owned(),
+            descriptors: &["01", "z0"],
+            skipped: &["10"],
+        },
+        Refused {
+            check: "$setup(edge[01, 10 01] a, posedge b, 1);",
+            at: "01] a",
+            message: "expected `,` or `]` after an edge descriptor, found `01`".to_owned(),
+            descriptors: &["01", "10"],
+            skipped: &["01"],
+        },
+        Refused {
+            check: "$width(posedge a, edge[01] b);",
+            at: "edge[01]",
+            message: "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                .to_owned(),
+            descriptors: &[],
+            skipped: &["edge[01] b);"],
+        },
+        Refused {
+            check: "$width(posedge a, edge);",
+            at: "edge);",
+            message: "`edge` qualifies an event argument of a timing check alone".to_owned(),
+            descriptors: &[],
+            skipped: &["edge);"],
+        },
+    ];
+    for Refused {
+        check,
+        at,
+        message,
+        descriptors,
+        skipped,
+    } in refused
+    {
+        let source = format!(
+            "module m(input a, b);\n  specify\n    {check}\n    $hold(posedge b, a, 2);\n  endspecify\nendmodule\n"
+        );
+        let (line, column) = position(&source, at);
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let parsed = language.parse(&source);
+            assert_eq!(
+                parsed.syntax().text(),
+                source,
+                "the tree does not round-trip: {check}"
+            );
+            assert_eq!(
+                parsed.render("test.v"),
+                format!("test.v:{line}:{column}: error: {message}\n"),
+                "{check} read as {language:?}"
+            );
+            let checks: Vec<String> = parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == TIMING_CHECK)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(
+                checks.len(),
+                2,
+                "{check}: the timing check after it is read"
+            );
+            assert_eq!(
+                checks[0], check,
+                "{check}: the malformed timing check is kept"
+            );
+            assert_eq!(checks[1], "$hold(posedge b, a, 2);", "{check}");
+            let read: Vec<String> = parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == EDGE_DESCRIPTOR)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(read, descriptors, "{check}");
+            let errors: Vec<String> = parsed
+                .syntax()
+                .descendant(TIMING_CHECK)
+                .expect("the refused timing check")
+                .descendants()
+                .filter(|node| node.kind() == ERROR)
+                .map(|node| node.text().to_owned())
+                .collect();
+            assert_eq!(errors, skipped, "{check}");
+        }
+    }
+
+    // A bare `edge` before an event argument: IEEE 1800 A.7.5.3 lists it
+    // beside the `edge [ ... ]` list, so SystemVerilog reads it, with the
+    // event and the argument after it kept; IEEE 1364-2005 gives the event
+    // control the list alone, and refuses it once, skipping the rest of the
+    // check.
+    let source = concat!(
+        "module m(input a, b);\n",
+        "  specify\n",
+        "    $setup(edge a, posedge b, 1);\n",
+        "    $hold(posedge b, a, 2);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+    assert_eq!(parsed.syntax().text(), source);
+    let arguments: Vec<String> = parsed
+        .syntax()
+        .descendant(TIMING_CHECK)
+        .expect("a timing check")
+        .descendant(ARG_LIST)
+        .expect("an argument list")
+        .child_nodes(ARG)
+        .map(|arg| arg.text().to_owned())
+        .collect();
+    assert_eq!(arguments, ["edge a", "posedge b", "1"]);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CHECK)
+            .count(),
+        2
+    );
+    let (line, column) = position(source, "edge a");
+    let parsed = Language::Verilog2005.parse(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert_eq!(
+        parsed.render("test.v"),
+        format!(
+            "test.v:{line}:{column}: error: `edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`\n"
+        )
+    );
+    let checks: Vec<String> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TIMING_CHECK)
+        .map(|node| node.text().to_owned())
+        .collect();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1], "$hold(posedge b, a, 2);");
+}
+
 #[test]
 fn a_null_action_ends_wait_order_before_the_else_of_the_enclosing_if() {
     let parsed = ok(concat!(

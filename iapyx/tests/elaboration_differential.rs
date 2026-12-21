@@ -140,7 +140,17 @@
 //! pinned, Icarus Verilog 13.0 refuses each `->>`, neither reads the
 //! `repeat` form, and the blocking `->` with the same controls is pinned
 //! as both references run it.
-//! A thirty-third holds `break` and `continue` (IEEE 1800 §12.8): both
+//! A thirty-third pins the `edge [ descriptor {, descriptor} ]` list before
+//! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
+//! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
+//! 1364-2005, Icarus Verilog silently and Verilator with a `SPECIFYIGN`
+//! warning; of the forms the grammar does not derive, Verilator alone reads
+//! an empty list, a trailing comma and a list before a limit argument,
+//! Icarus Verilog refuses each with the parser; a bare `edge` is read as
+//! IEEE 1800 and refused as 1364-2005, Icarus Verilog refusing it in both
+//! and Verilator reading it in both, as it reads upper case (derivable),
+//! and both refuse a descriptor split by white space or none at all.
+//! A thirty-fourth holds `break` and `continue` (IEEE 1800 §12.8): both
 //! references print the same for loops with each as for the loops written
 //! without them, and Verilator 5.054 reads each wherever it stands in its
 //! loop, where Icarus Verilog 13.0 prints the statement after the loop
@@ -3606,6 +3616,327 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                         "the program to be read"
                     }
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// `edge [ descriptor {, descriptor} ]` before the event of a timing check
+/// argument is the `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and
+/// IEEE 1800 A.7.5.3, a form of `timing_check_event_control`
+/// (A.7.5.1). Icarus Verilog 13.0 and Verilator 5.054 read the list alike,
+/// read as IEEE 1800 and as 1364-2005: the reported single descriptor, a
+/// comma-separated list with every descriptor, the `x` and `z` transitions
+/// included, with a comment in the argument and a `&&&` condition after
+/// the event; Icarus Verilog is silent and Verilator warns `SPECIFYIGN`.
+/// Elaboration reports each timing check as not elaborated yet, as it does
+/// every timing check. The forms A.7.5.2 and A.7.5.3 do not derive are
+/// syntax errors of the parser, reported once at the construct, and Icarus
+/// Verilog refuses each with a syntax error. Verilator 5.054 reads an empty
+/// list, a list with a missing or trailing comma, and `edge` before a limit
+/// argument with or without a list. It rejects invalid or split descriptors
+/// in its lexer. A.7.5.3's `z_or_x` allows descriptors in upper case.
+/// Both iapyx and Verilator accept them, and Icarus Verilog rejects them.
+/// IEEE 1800 A.7.5.3 allows a bare `edge` before an event, so iapyx accepts
+/// it in SystemVerilog and rejects it in Verilog-2005. Icarus Verilog
+/// rejects it in both modes, and Verilator accepts it in both.
+#[test]
+fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it() {
+    const SECTION: &str =
+        " (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31) is not elaborated yet";
+    const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
+                              `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
+    /// What a reference does with a program: whether it refuses it, and
+    /// what it prints, a warning included when it reads it.
+    struct Reading {
+        refuses: bool,
+        prints: &'static str,
+    }
+    /// What iapyx does with a program: elaboration reads it and reports
+    /// each of its timing checks as not elaborated yet; or the parser
+    /// refuses it with one diagnostic at its `@`.
+    enum Ours {
+        Unread(usize),
+        Refuses(String),
+        /// Read as IEEE 1800 with that many unread timing checks, refused
+        /// as IEEE 1364-2005 with the diagnostic.
+        UnreadInSystemVerilog(usize, String),
+    }
+    const READS: Reading = Reading {
+        refuses: false,
+        prints: "",
+    };
+    const LINTS: Reading = Reading {
+        refuses: false,
+        prints: "Ignoring unsupported: specify block construct",
+    };
+    const SYNTAX: Reading = Reading {
+        refuses: true,
+        prints: "syntax error",
+    };
+    const LEXER: Reading = Reading {
+        refuses: true,
+        prints: "Missing verilog.l rule",
+    };
+    let cases: &[(&str, Ours, Reading, Reading)] = &[
+        (
+            concat!(
+                "module top(input a, b, en);\n",
+                "  specify\n",
+                "    $setup(edge[01] a, posedge b, 1);\n",
+                "    $hold(posedge b, edge [01, 10] a, 2);\n",
+                "    $period(edge[01, 10, 0x, x1, 1x, x0, 0z, z1, 1z, z0] a /* clock */, 3);\n",
+                "    $width(edge[10, 01] a &&& en, 4);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Unread(4),
+            READS,
+            LINTS,
+        ),
+        // `z_or_x` of A.7.5.3 is `x | X | z | Z`: an upper-case descriptor is
+        // derivable; Icarus Verilog refuses it and Verilator reads it.
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[0X, X1, 1Z, Z0] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Unread(2),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[@] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(format!("{DESCRIPTOR}`]`")),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[01 @10] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses("expected `,` or `]` after an edge descriptor, found `10`".to_owned()),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[01,@] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(format!("{DESCRIPTOR}`]`")),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(@edge a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            // A.7.5.3 of IEEE 1800 lists a bare `edge` beside the list;
+            // IEEE 1364-2005 gives the event control the list alone.
+            Ours::UnreadInSystemVerilog(
+                2,
+                "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"
+                    .to_owned(),
+            ),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $width(posedge a, @edge[01] b);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(
+                "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                    .to_owned(),
+            ),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $width(posedge a, @edge);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses("`edge` qualifies an event argument of a timing check alone".to_owned()),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $period(posedge a, @edge[01] b);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(
+                "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                    .to_owned(),
+            ),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[@2] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(format!("{DESCRIPTOR}`2`")),
+            SYNTAX,
+            LEXER,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $setup(edge[@0 x] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses(format!("{DESCRIPTOR}`0 x`")),
+            SYNTAX,
+            LEXER,
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "edge-control-specifier");
+    let mut failures = Vec::new();
+    for (index, (marked, mine, icarus, verilator)) in cases.iter().enumerate() {
+        // The program without its `@`, and the `line:column` where it stood.
+        let at = marked.find('@').map(|at| {
+            let before = &marked[..at];
+            (
+                before.matches('\n').count() + 1,
+                at - before.rfind('\n').map_or(0, |newline| newline + 1) + 1,
+            )
+        });
+        let program = marked.replace('@', "");
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let result = ours(&program, language);
+            let split;
+            let mine = match mine {
+                Ours::UnreadInSystemVerilog(count, rule) => {
+                    split = if language == Language::Verilog2005 {
+                        Ours::Refuses(rule.clone())
+                    } else {
+                        Ours::Unread(*count)
+                    };
+                    &split
+                }
+                other => other,
+            };
+            match mine {
+                Ours::Unread(count) => match result {
+                    Err(error) => {
+                        let reported = error.lines().count();
+                        let complete = reported == *count
+                            && error.matches("is not elaborated yet").count() == *count
+                            && error
+                                .matches(&format!("a system timing check{SECTION}"))
+                                .count()
+                                == *count;
+                        if !complete {
+                            failures.push(format!(
+                                "edge control case {index} read as {language:?}: iapyx reports \
+                                 otherwise than {count} unread timing checks: {error}"
+                            ));
+                        }
+                    }
+                    Ok(lines) => failures.push(format!(
+                        "edge control case {index} read as {language:?}: iapyx read the program \
+                         whole: {lines:?}"
+                    )),
+                },
+                Ours::UnreadInSystemVerilog(..) => unreachable!("split above"),
+                Ours::Refuses(rule) => match (&result, at) {
+                    (Err(error), Some((line, column)))
+                        if error.lines().count() == 1
+                            && error
+                                .contains(&format!("top.sv:{line}:{column}: error: {rule}\n")) => {}
+                    (Err(error), _) => failures.push(format!(
+                        "edge control case {index} read as {language:?}: iapyx reports otherwise \
+                         than `{rule}`: {error}"
+                    )),
+                    (Ok(lines), _) => failures.push(format!(
+                        "edge control case {index} read as {language:?}: iapyx accepted the \
+                         program: {lines:?}"
+                    )),
+                },
+            }
+        }
+        for language in [Language::SystemVerilog, Language::Verilog2005] {
+            let source = work.path().join(format!(
+                "case{index}.{}",
+                if language == Language::Verilog2005 {
+                    "v"
+                } else {
+                    "sv"
+                }
+            ));
+            fs::write(&source, &program).expect("the source");
+            for (simulator, _path, version) in &references {
+                let expected = if *simulator == "iverilog" {
+                    icarus
+                } else {
+                    verilator
+                };
+                let model = work.path().join(format!("case{index}.vvp"));
+                let flags = generate_syntax_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if accepted == expected.refuses || !printed.contains(expected.prints) {
+                    failures.push(format!(
+                        "edge control case {index} read as {language:?}: {simulator} {version} \
+                         reads the program otherwise than docs/elaboration-coverage.md records, \
+                         which expects `{}`; make the record again: {printed}",
+                        if expected.refuses {
+                            expected.prints
+                        } else {
+                            "the program to be read"
+                        }
+                    ));
+                }
             }
         }
     }

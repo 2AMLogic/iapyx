@@ -313,6 +313,13 @@ pub(crate) struct Builder {
     /// a value whose type is a type parameter is read in the specialization
     /// of the parameterized class (IEEE 1800 §8.25).
     pub(super) named_types: BTreeMap<SymbolId, TypeRef>,
+    /// Each declaration whose written type is a virtual interface (IEEE
+    /// 1800 §25.9), with the interface it names and the modport its type
+    /// selects, which is part of its type (§25.5).
+    pub(super) virtual_interfaces: BTreeMap<SymbolId, resolve::VirtualInterface>,
+    /// The member scopes declared by a union, where a virtual interface
+    /// is not a member (§25.9).
+    pub(super) union_members: BTreeSet<ScopeId>,
     /// The member scope of each aggregate type written in place where a
     /// type parameter is given its type (IEEE 1800 §8.25), by where it is
     /// written, so that a type read again declares its members once.
@@ -500,6 +507,8 @@ impl Builder {
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
             named_types: BTreeMap::new(),
+            virtual_interfaces: BTreeMap::new(),
+            union_members: BTreeSet::new(),
             inline_aggregates: HashMap::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
@@ -1230,7 +1239,9 @@ impl Builder {
             return Some(self.member_scope(scope, file, owner, structure.members()));
         }
         if let Some(union) = data_type.union_decl() {
-            return Some(self.member_scope(scope, file, owner, union.members()));
+            let members = self.member_scope(scope, file, owner, union.members());
+            self.union_members.insert(members);
+            return Some(members);
         }
         if let Some(enumeration) = data_type.enum_decl() {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);

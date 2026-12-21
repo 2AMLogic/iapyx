@@ -13,10 +13,10 @@ use iapyx_value::{Bit, Sign};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Section, Select,
-    TimeUnit, Type, UnaryOp, VectorKind,
+    TimeUnit, UnaryOp, VectorKind,
 };
 use crate::typing::literal::{self, digits, MAX_WIDTH};
-use crate::typing::system::{string_operand, BitQuery};
+use crate::typing::system::{dynamic_bit_stream_operand, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -461,11 +461,9 @@ impl Elaborator<'_> {
         self.written(ctx, written)
     }
 
-    /// The value operand of a bit-vector query shall be of a fixed-size
-    /// bit-stream type, which `string` is not (IEEE 1800-2017 §20.9). A
-    /// process expression is not typed beyond that: a name of the string
-    /// type standing as the operand is reported as the constant evaluators
-    /// report it, at the operand, instead of elaborating silently.
+    /// A string or array of strings is a dynamically sized bit-stream
+    /// (IEEE 1800-2017 §6.24.3, §20.9). Report a reference to such an
+    /// operand in a process expression as unsupported, as typing does.
     fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
         if BitQuery::from_name(name).is_none() && name != "countbits" {
             return;
@@ -477,11 +475,10 @@ impl Elaborator<'_> {
         let ExprKind::Ref(object) = expr.kind else {
             return;
         };
-        let string =
-            *self.design().r#type(self.design().object(object).ty) == Type::of(Element::String);
-        if string {
+        let ty = self.design().r#type(self.design().object(object).ty);
+        if ty.element == Element::String {
             let loc = expr.loc;
-            self.error(Code::Parameter, loc, string_operand(name));
+            self.unsupported(Section::Typing, loc, &dynamic_bit_stream_operand(name));
         }
     }
 

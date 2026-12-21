@@ -11,6 +11,14 @@ The entry format and the release steps are in
 
 ### Added
 
+- The bit-vector queries `$countones`, `$onehot`, `$onehot0`, `$isunknown`
+  and `$countbits` read a fixed-size unpacked array or struct of bit-stream
+  types as one bit-stream, the bits of its elements and members in order, in
+  a constant expression and in a constant function (IEEE 1800-2017 §20.9,
+  §6.24.3), where they were reported as not supported yet. Verilator 5.054
+  reads `$isunknown` alone of such an operand and Icarus Verilog 13.0 reads
+  none of the five.
+
 - A `do` loop of SystemVerilog, `do statement while (condition);`, is
   elaborated as it is written: the design holds the statement and the
   condition tested after each pass, so the statement runs at least once
@@ -120,3 +128,14 @@ The entry format and the release steps are in
 - `$unit::` is read before a type, as the base of an `extends` clause and in
   the class scope of a method declared outside its class, and the class the
   declaration names is resolved (IEEE 1800-2017 §3.12.1, §8.24).
+- An `edge [01, 10]` list before the event of a timing check argument, the
+  `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and IEEE 1800 A.7.5.3,
+  is parsed with its ten edge descriptors, where it was refused with a
+  cascade of parse errors. A bare `edge` before an event is read as IEEE 1800
+  (A.7.5.3) and reported once as IEEE 1364-2005. Empty lists, missing or
+  trailing commas, invalid or split descriptors, and edge controls in limit
+  arguments each produce one diagnostic and preserve the following timing
+  check (A.7.5.1, A.7.5.2, A.7.5.3). iapyx also accepts upper-case `X` and
+  `Z` as specified by A.7.5.3's `z_or_x` production. Icarus Verilog 13.0
+  rejects those upper-case spellings, and Verilator 5.054 accepts them with
+  its warning that it ignores specify constructs.
