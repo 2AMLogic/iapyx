@@ -910,30 +910,34 @@ def check_asserts(output):
     return checked, failures
 
 
-def phase_state(phase, patterns, rejected_is_unsupported):
+def phase_state(phase, patterns, rejected_is_unsupported, unsupported_exit=None):
     if phase["timed_out"]:
         return "timeout"
     if phase["returncode"] < 0:
         return "crashed"
     if phase["returncode"] == 0:
         return "ok"
-    if rejected_is_unsupported or any(p.search(phase["output"]) for p in patterns):
+    if rejected_is_unsupported or phase["returncode"] == unsupported_exit:
+        return "unsupported"
+    if any(p.search(phase["output"]) for p in patterns):
         return "unsupported"
     return "rejected"
 
 
-def classify(expected, build, run, patterns=UNSUPPORTED):
+def classify(expected, build, run, patterns=UNSUPPORTED, unsupported_exit=None):
     """(outcome, observed) from the two phases and what the test expects.
 
     A test that should pass passes only when the simulator accepts it and
     the simulation ends cleanly. A test that should fail passes when the
-    simulator rejects it; a crash or a timeout is never a pass.
+    simulator rejects it; a crash or a timeout is never a pass. A failing
+    step that exits with `unsupported_exit` is unsupported whatever it
+    printed; no status is read that way when it is None.
     """
     state = "accepted"
     for phase, is_build in ((build, True), (run, False)):
         if phase is None:
             continue
-        state = phase_state(phase, patterns, is_build)
+        state = phase_state(phase, patterns, is_build, unsupported_exit)
         if state != "ok":
             break
     else:
@@ -995,7 +999,9 @@ def execute(test, simulator, work, options, patterns):
         build = run_phase(build_command, work, options["build_timeout"])
     if build_command is None or succeeded(build):
         run = run_phase(simulator.run_command(test, work), work, test["timeout"])
-    outcome, observed = classify(test["expected"], build, run, patterns)
+    outcome, observed = classify(
+        test["expected"], build, run, patterns, options["unsupported_exit"]
+    )
     checked, failures = check_asserts(run["output"]) if run else (0, [])
     decided = None
     if build is not None and not succeeded(build):
@@ -1203,6 +1209,7 @@ def cmd_run(args):
         "jobs": int(args.jobs),
         "build_timeout": args.build_timeout,
         "keep": args.keep,
+        "unsupported_exit": args.unsupported_exit,
     }
     try:
         tests = run_tests(picked, simulator, root, options, patterns)
@@ -1229,6 +1236,7 @@ def cmd_run(args):
             "timeout": args.timeout,
             "build_timeout": args.build_timeout,
             "unsupported": list(args.unsupported_regex),
+            "unsupported_exit": args.unsupported_exit,
         },
         "date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
         "host": {"platform": platform.platform(), "machine": platform.machine()},
@@ -1272,6 +1280,15 @@ def whole(value):
     number = int(value)
     if number <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+    return number
+
+
+def failing_status(value):
+    """An exit status a step that failed can have: a process that exits with
+    0 succeeded, and one a signal ended is recorded with a negative status."""
+    number = int(value)
+    if not 1 <= number <= 255:
+        raise argparse.ArgumentTypeError(f"must be an exit status from 1 to 255, got {value}")
     return number
 
 
@@ -1346,6 +1363,12 @@ def parse_args(argv):
         default=[],
         metavar="REGEX",
         help="output of a failing step matching this also counts as unsupported (repeatable)",
+    )
+    run.add_argument(
+        "--unsupported-exit",
+        type=failing_status,
+        metavar="STATUS",
+        help="a step that exits with this status counts as unsupported, whatever it printed",
     )
     run.add_argument(
         "--jobs",

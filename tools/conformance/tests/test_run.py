@@ -336,6 +336,46 @@ class RunTest(SuiteTestCase):
         self.assertEqual(sorry["outcome"], "unsupported")
         self.assertIn(r"bad source", doc["options"]["unsupported"])
 
+    def test_a_named_exit_status_marks_a_failing_step_unsupported(self):
+        """`//@fatal` exits 1 while simulating and prints nothing a pattern
+        matches."""
+        path = "chapter-7/7.4--fatal.sv"
+        doc = self.outcomes("--simulator", "iverilog", "--unsupported-exit", "1")
+        fatal = self.by_path(doc)[path]
+        self.assertEqual(
+            (fatal["outcome"], fatal["observed"], fatal["phase"], fatal["returncode"]),
+            ("unsupported", "unsupported", "run", 1),
+        )
+        self.assertEqual(doc["options"]["unsupported_exit"], 1)
+        self.assertEqual(
+            {
+                test["path"]: (test["outcome"], test["observed"])
+                for test in doc["tests"]
+                if test["path"] != path
+            },
+            {key: value for key, value in EXPECTED.items() if key != path},
+        )
+
+    def test_another_exit_status_than_the_named_one_is_still_a_rejection(self):
+        doc = self.outcomes("--simulator", "iverilog", "--unsupported-exit", "3")
+        fatal = self.by_path(doc)["chapter-7/7.4--fatal.sv"]
+        self.assertEqual((fatal["outcome"], fatal["observed"]), ("fail", "rejected"))
+        self.assertEqual(doc["options"]["unsupported_exit"], 3)
+
+    def test_no_exit_status_is_named_unless_the_option_is_given(self):
+        doc = self.outcomes("--simulator", "iverilog")
+        self.assertIsNone(doc["options"]["unsupported_exit"])
+
+    def test_an_exit_status_that_no_failing_step_can_have_is_a_usage_error(self):
+        for status in ("0", "-1", "256", "three"):
+            with self.subTest(status=status):
+                result = self.conformance(
+                    "run", "--simulator", "iverilog", "--unsupported-exit", status
+                )
+                self.assertEqual(result.returncode, USAGE, result.stderr)
+                self.assertIn("--unsupported-exit", result.stderr)
+                self.assertEqual(self.calls(), [])
+
     def test_build_timeout_ends_a_build_that_hangs(self):
         suite = write_suite(
             self.tmp / "suite",
