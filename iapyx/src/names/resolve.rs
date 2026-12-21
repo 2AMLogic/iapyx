@@ -212,6 +212,32 @@ fn enclosed(mut node: SyntaxNode) -> SyntaxNode {
     node
 }
 
+/// The operand of the constant cast `cast`, `const' ( expression )` (IEEE
+/// 1800 §6.24.2), past its parentheses; `None` for any other cast.
+fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
+    let before = cast
+        .children_with_tokens()
+        .take_while(|element| element.kind() != APOSTROPHE)
+        .find(|element| !element.is_trivia())?;
+    matches!(before, SyntaxElement::Token(token) if token.kind() == KW_const)
+        .then(|| cast.child_node(PAREN_EXPR))
+        .flatten()
+        .map(enclosed)
+}
+
+/// `node` with the constant casts around it removed, `const'(const'(x))` as
+/// `x` (IEEE 1800 §6.24.2): each gives its operand its own type, so a
+/// consecutive one changes only the spelling.
+fn through_constant_casts(mut node: SyntaxNode) -> SyntaxNode {
+    while node.kind() == CAST_EXPR {
+        match constant_cast_operand(&node) {
+            Some(operand) => node = operand,
+            None => break,
+        }
+    }
+    node
+}
+
 /// The return type the header of a function writes before its name (IEEE
 /// 1800 A.2.7), for a diagnostic.
 struct ReturnType {
@@ -6782,16 +6808,22 @@ impl Builder {
                 .into_iter()
                 .filter_map(SyntaxElement::into_node)
                 .collect();
-            // Parentheses around an already resolved chain change only its spelling.
-            // Keep its steps together so deferred lookups also see the outer suffix.
+            // Parentheses around an already resolved chain change only its spelling,
+            // as does the constant cast of it (§6.24.2). Keep its steps together so
+            // deferred lookups also see the outer suffix.
             let mut parenthesized = None;
             let inner = inner.map(|node| {
-                if node.kind() == PAREN_EXPR {
-                    let value = enclosed(node.clone());
-                    if matches!(value.kind(), MEMBER_EXPR | SELECT_EXPR) {
-                        parenthesized = Some(compact(&node));
-                        return value;
-                    }
+                let value = match node.kind() {
+                    PAREN_EXPR => enclosed(node.clone()),
+                    CAST_EXPR => match constant_cast_operand(&node) {
+                        Some(operand) => through_constant_casts(operand),
+                        None => return node,
+                    },
+                    _ => return node,
+                };
+                if matches!(value.kind(), MEMBER_EXPR | SELECT_EXPR) {
+                    parenthesized = Some(compact(&node));
+                    return value;
                 }
                 node
             });
@@ -7018,9 +7050,11 @@ impl Builder {
     /// the type written before the apostrophe, so the member is read in it
     /// as the member of a value of that type is. A named type gives its
     /// members. A built-in type and a size have none a name reads, which is
-    /// reported at the member. The constant cast and a signing alone give
-    /// the operand its own type, which is not computed, and a member after
-    /// either is not read.
+    /// reported at the member. The constant cast gives the operand its own
+    /// type (§6.24.2), so a member after it is read as one after the
+    /// operand in parentheses is. A signing alone and `type ( ... )` give
+    /// the operand its own type too, which is not computed, and a member
+    /// after either is not read.
     fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
         let written = compact(cast);
         let before: Vec<SyntaxElement> = cast
@@ -7028,6 +7062,9 @@ impl Builder {
             .take_while(|element| element.kind() != APOSTROPHE)
             .filter(|element| !element.is_trivia())
             .collect();
+        if let Some(operand) = constant_cast_operand(cast) {
+            return self.constant_cast_receiver(scope, file, cast, &operand, &written);
+        }
         let named = match before.as_slice() {
             [SyntaxElement::Node(path)] if path.kind() == PATH_EXPR => Some(path.clone()),
             _ => None,
@@ -7102,8 +7139,8 @@ impl Builder {
                     written: "a vector type".to_owned(),
                     ty: None,
                 }),
-                // `const'`, a signing alone or `type ( ... )`: the type of
-                // the operand, which is not computed.
+                // A signing alone or `type ( ... )`: the type of the
+                // operand, which is not computed.
                 _ => None,
             }
         };
@@ -7126,6 +7163,40 @@ impl Builder {
             None,
             ReceiverSelects::default(),
         )
+    }
+
+    /// A member after the constant cast, `const'(v).a` (IEEE 1800 §6.24.2):
+    /// the cast gives the operand its own type, so the member is read as it
+    /// is after the operand itself in parentheses (A.8.1): after a name, in
+    /// the value it denotes; after a call, in what it returns; after a cast,
+    /// in the type it names. The type of any other operand is not computed,
+    /// and a member after it is not read.
+    fn constant_cast_receiver(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        cast: &SyntaxNode,
+        operand: &SyntaxNode,
+        written: &str,
+    ) -> Receiver {
+        let read = |this: &mut Self| {
+            this.walk(scope, file, cast);
+            (
+                written.to_owned(),
+                Vec::new(),
+                None,
+                ReceiverSelects::default(),
+            )
+        };
+        match operand.kind() {
+            CALL => self.call_receiver(scope, file, operand, written),
+            PATH_EXPR => self.named_receiver(scope, file, operand, written, cast),
+            CAST_EXPR => {
+                let (_, receivers, deferred, selects) = self.cast_receiver(scope, file, operand);
+                (written.to_owned(), receivers, deferred, selects)
+            }
+            _ => read(self),
+        }
     }
 
     fn walk_array_predicate(
