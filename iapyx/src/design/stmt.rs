@@ -346,7 +346,6 @@ impl Stmt {
             | StmtKind::WaitFork
             | StmtKind::Break
             | StmtKind::Continue
-            | StmtKind::Return(_)
             | StmtKind::Unsupported => Vec::new(),
             StmtKind::If { cond, .. } => vec![*cond],
             StmtKind::Case { selector, arms, .. } => {
@@ -394,6 +393,7 @@ impl Stmt {
                 exprs
             }
             StmtKind::Call { call } => vec![*call],
+            StmtKind::Return(value) => value.iter().copied().collect(),
         }
     }
 }
