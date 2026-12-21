@@ -3762,12 +3762,24 @@ fn known_expressions_match_both_references() {
         mismatches.len()
     );
     let doc = "docs/typing-coverage.md";
-    let document = read(doc).replace('\n', " ");
+    let document = read(doc);
+    let (_, records) = document
+        .split_once("\n## How the table is kept true\n")
+        .expect("the typing coverage reproduction section");
+    // Read both totals from the bullet that records this test. Other tests
+    // report their own comparison counts throughout the document.
+    let record = records
+        .split("\n- ")
+        .find(|entry| entry.contains("`known_expressions_match_both_references`"))
+        .expect("the known-expression comparison record")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let recorded = |what: &str| -> usize {
-        let at = document
+        let at = record
             .find(what)
             .unwrap_or_else(|| panic!("{doc} does not say `{what}`"));
-        document[..at]
+        record[..at]
             .trim_end()
             .chars()
             .rev()
