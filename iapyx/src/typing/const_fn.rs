@@ -2511,12 +2511,10 @@ impl Frame {
     /// an arm and each range `[low:high]` of one is a member of a set the
     /// selector is compared with as `inside` compares it, by the wildcard
     /// equality or by its two bounds, and the first arm it is inside runs;
-    /// an arm whose comparison is unknown is not one it is inside. A
-    /// selector of an unpacked type is compared with the arms by `==`, as
-    /// `inside` compares one. The arms are typed before the selector is
-    /// read, and those after the arm that runs are not read. With no arm
-    /// that matches, the `default` runs, else the statement after the
-    /// `case`.
+    /// an arm whose comparison is unknown is not one it is inside. The arms
+    /// are typed before the selector is read, and those after the arm that
+    /// runs are not read. With no arm that matches, the `default` runs, else
+    /// the statement after the `case`.
     fn case_inside(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -2525,15 +2523,12 @@ impl Frame {
         selector_type: &DataType,
         range: TextRange,
     ) -> Ran {
-        if !selector_type.is_integral()
-            && *selector_type != DataType::String
-            && !selector_type.is_aggregate()
-        {
+        if !selector_type.is_integral() && *selector_type != DataType::String {
             return fail(
                 evaluator,
                 selector.text_range(),
                 format!(
-                    "the selector of `case ... inside` shall be integral, a string or of an unpacked type, and this is a {selector_type}"
+                    "the selector of `case ... inside` shall be integral or a string, and this is a {selector_type}"
                 ),
             );
         }
@@ -2565,7 +2560,7 @@ impl Frame {
                 )
                 .ok()
         });
-        let Some((results, _)) = results else {
+        let Some(results) = results else {
             return Err(());
         };
         for (result, item) in results.into_iter().zip(arms) {

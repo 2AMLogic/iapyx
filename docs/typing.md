@@ -80,11 +80,7 @@ range includes both bounds. Comparisons with a string use the character
 equality and ordering rules above, with the selector evaluated at its own
 width and signedness. A mixed set shares the selector's self-determined
 reads across both contexts, including the result of a constant function
-call. An invalid bound is diagnosed where it appears. A value of an
-unpacked type is compared with each member of an equivalent type through
-`logical_equality`, as `==` compares two values of one unpacked type
-(§11.4.6), and takes no range; a `case ... inside` of a constant function
-reads a selector of an unpacked type the same way (§12.5.2).
+call. An invalid bound is diagnosed where it appears.
 The operand and the members are read as elements, nodes or string-literal
 tokens, since the parser wraps a literal operand in no node. `$bits` of a
 value of the string type reads the value, 8 for each of its characters

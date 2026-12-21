@@ -16164,8 +16164,7 @@ fn inside_evaluates_its_selector_once_beside_a_string() {
 /// operand (§11.4.13), which Table 6-9 lets a string do with a string or a
 /// string literal alone, so a bare integral bound is an error at the
 /// bound. An operand that is not integral is an error at the operand
-/// before any string is read, and an array beside a string is compared by
-/// `==`, which takes no string, so the string is the error.
+/// before any string is read.
 #[test]
 fn inside_beside_a_string_reports_what_cannot_compare() {
     let beside = "shall be a string or an integral value";
@@ -16194,7 +16193,7 @@ fn inside_beside_a_string_reports_what_cannot_compare() {
         one_error_at(source, operand, beside);
     }
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = S inside {\"c\", A};",
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; localparam R = S inside {\"c\", A};",
         "A",
         beside,
     );
@@ -16235,413 +16234,14 @@ fn inside_beside_a_string_reports_what_cannot_compare() {
     );
     one_error_at(
         "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; localparam R = A inside {S};",
-        "S",
-        "`==` compares operands of equivalent types, not `int $ [0:1]` and `string`",
+        "A",
+        integral,
     );
     one_error_at(
         "localparam real R0 = 1.5; localparam R = R0 inside {[\"aa\":\"ac\"]};",
         "R0",
         integral,
     );
-}
-
-/// `inside` over a value of an unpacked type compares the operand with each
-/// member by `==` as that operator compares two values of one unpacked type
-/// (IEEE 1800-2017 §11.4.13, §11.4.6): each member shall be of a type
-/// equivalent to the operand's, each pair of elements or members compares
-/// under `==`, so a pair that is ambiguous makes the comparison unknown,
-/// and the results combine as `inside` combines them. A range and a member
-/// of another type are errors at the member, as `<=` and `==` report those
-/// operands, and a member of an unpacked type beside an operand of another
-/// type is an error at the member too. The bit is `bit` when each part of
-/// the operand and of every member is of a two-state type. Neither reference reads the form:
-/// Verilator 5.054 refuses a value of an unpacked type as the operand and
-/// as a member of `inside`, and Icarus Verilog 13.0 reads no `inside`; the
-/// values are checked against the standard here alone.
-#[test]
-fn inside_of_an_unpacked_value_compares_each_member_as_equality_does() {
-    let scope = scope_of_sv(
-        "typedef enum { ea, eb } e_t; \
-         typedef struct { int a; byte b; } s_t; typedef struct { int a; byte b; } s2_t; \
-         typedef struct { logic [3:0] l; real r; string s; bit k; int m[2]; e_t e; } mix_t; \
-         localparam int D[2] = '{5, 6}; localparam int E[2] = '{7, 8}; localparam int F[2] = '{5, 6}; \
-         localparam int G[3] = '{5, 6, 7}; localparam int H[-1:0] = '{5, 6}; \
-         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; \
-         localparam s_t S = '{1, 2}, T = '{1, 2}, U = '{1, 3}; localparam s2_t S2 = '{1, 2}; \
-         localparam mix_t P = '{4'h5, 1.5, \"ab\", 1, '{7, 8}, eb}; \
-         localparam mix_t Q = '{4'h5, 1.5, \"ab\", 1, '{7, 9}, eb}; \
-         localparam logic L[2] = '{1'bx, 1'b0}, L2[2] = '{1'bx, 1'b0}, L3[2] = '{1'bx, 1'b1}; \
-         localparam logic L4[2] = '{1'b1, 1'b0}; \
-         typedef struct { logic [1:0] w; } w_t; localparam w_t W = '{2'b01}, W2 = '{2'b0x}; \
-         localparam bit B[2] = '{1, 0}, B2[2] = '{1, 0}; \
-         localparam int DD[] = '{5, 6}, EE[] = '{5, 6}, E3[] = '{5, 6, 7}; \
-         localparam int QQ[$] = '{5, 6}, Q2[$] = '{5, 6}; \
-         localparam int AA[string] = '{\"a\": 1, \"b\": 2}; localparam int AB[string] = '{\"b\": 2, \"a\": 1}; \
-         localparam int AC[string] = '{\"a\": 1, \"c\": 2}; \
-         localparam bit ONE = D inside {E, F}, ZERO = D inside {E}; localparam logic AMBIGUOUS = L inside {L2}; \
-         int RT[2]; int RT2[2];",
-    );
-    let one = || Value::int(1, 1, Sign::Unsigned);
-    let zero = || Value::int(0, 1, Sign::Unsigned);
-    let unknown = || Value::unknown(1, Sign::Unsigned);
-    // Each pair of elements or members compares, in a fixed-size array of
-    // one or two dimensions, a struct, a dynamic array, a queue and an
-    // associative array, whatever the order of its entries, and the
-    // results combine as `inside` combines them.
-    for expression in [
-        "D inside {F}",
-        "D inside {E, F}",
-        "D inside {F, E}",
-        "D inside {F, F}",
-        "F inside {D}",
-        "D inside {H}",
-        "H inside {D}",
-        "M inside {M}",
-        "S inside {T}",
-        "S inside {U, T}",
-        "P inside {P}",
-        "B inside {B2}",
-        "DD inside {EE}",
-        "DD inside {E3, EE}",
-        "QQ inside {Q2}",
-        "AA inside {AB}",
-        "AA inside {AC, AB}",
-        "W inside {W}",
-        "W inside {W2, W}",
-    ] {
-        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
-    }
-    for expression in [
-        "D inside {E}",
-        "E inside {D, F}",
-        "S inside {U}",
-        "P inside {Q}",
-        "DD inside {E3}",
-        "L inside {L3}",
-        "AA inside {AC}",
-    ] {
-        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
-    }
-    // A pair that is ambiguous leaves the comparison unknown, unless
-    // another member the operand is inside decides the result; a pair that
-    // differs decides it first.
-    for expression in [
-        "L inside {L2}",
-        "L inside {L2, L3}",
-        "L inside {L3, L2}",
-        "L inside {L4}",
-        "W inside {W2}",
-    ] {
-        assert_eq!(eval_sv(&scope, expression), unknown(), "{expression}");
-    }
-    // Read from a parameter of the type of the result.
-    assert_eq!(eval_sv(&scope, "ONE"), one());
-    assert_eq!(eval_sv(&scope, "ZERO"), zero());
-    assert_eq!(eval_sv(&scope, "AMBIGUOUS"), unknown());
-    assert_eq!(eval_sv(&scope, "(D inside {F}) ? 3 : 4").to_i128(), Some(3));
-    assert_eq!(eval_sv(&scope, "(D inside {E}) ? 3 : 4").to_i128(), Some(4));
-    assert!(eval_sv(&scope, "(L inside {L2}) ? 3 : 4").is_unknown());
-    assert_eq!(eval_sv(&scope, "$bits(D inside {F})").to_i128(), Some(1));
-    assert_eq!(
-        eval_sv(&scope, "{D inside {E}, D inside {F}}").to_i128(),
-        Some(1)
-    );
-    // The bit is `bit` when every part of the operand and of each member
-    // is of a two-state type, and `logic` otherwise.
-    for expression in [
-        "D inside {F}",
-        "S inside {U}",
-        "DD inside {EE}",
-        "QQ inside {Q2}",
-        "B inside {B2}",
-        "RT inside {D}",
-    ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::bit(),
-            "{expression}"
-        );
-    }
-    for expression in [
-        "L inside {L2}",
-        "P inside {Q}",
-        "W inside {W}",
-        "L inside {L4}",
-    ] {
-        assert_eq!(
-            typed_sv(&scope, expression),
-            DataType::logic(),
-            "{expression}"
-        );
-    }
-    assert_eq!(
-        typed_sv(&scope, "{D inside {F, E}, L inside {L2}}"),
-        DataType::vector_of(2, Sign::Unsigned, false)
-    );
-    // An operand that is no constant gives no value, with the type of the
-    // result.
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        eval_sv_diags(&scope, "RT inside {D, RT2}", &mut diagnostics),
-        None
-    );
-    // A member of another type than the operand's is an error at the
-    // member, as `==` reports the operands, and the first that breaks a
-    // rule is reported alone.
-    for (expression, member, left, right) in [
-        ("D inside {G}", "G", "int $ [0:1]", "int $ [0:2]"),
-        ("G inside {D}", "D", "int $ [0:2]", "int $ [0:1]"),
-        ("D inside {5}", "5", "int $ [0:1]", "logic signed [31:0]"),
-        ("D inside {\"ab\"}", "\"ab\"", "int $ [0:1]", "logic [15:0]"),
-        (
-            "S inside {S2}",
-            "S2",
-            "struct { int a, byte b }",
-            "struct { int a, byte b }",
-        ),
-        ("DD inside {D}", "D", "int $ []", "int $ [0:1]"),
-        ("DD inside {QQ}", "QQ", "int $ []", "int $ [$]"),
-        ("L inside {B}", "B", "logic $ [0:1]", "bit $ [0:1]"),
-        ("D inside {F, 5}", "5", "int $ [0:1]", "logic signed [31:0]"),
-        ("D inside {G, 5}", "G", "int $ [0:1]", "int $ [0:2]"),
-    ] {
-        let expected =
-            format!("`==` compares operands of equivalent types, not `{left}` and `{right}`");
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
-        let [error] = diagnostics.errors() else {
-            panic!("{expression}: {:?}", diagnostics.all())
-        };
-        assert_eq!(error.message, expected, "{expression}");
-        assert_eq!(
-            reported_text(expression, error.range),
-            member,
-            "{expression}"
-        );
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            eval_sv_diags(&scope, expression, &mut diagnostics),
-            None,
-            "{expression}"
-        );
-        assert_eq!(diagnostics.messages(), [expected], "{expression}");
-    }
-    // A range compares its bounds with the operand by `>=` and `<=`,
-    // which take no value of an unpacked type.
-    for (expression, bound, left, right) in [
-        ("D inside {[E:F]}", "E", "int $ [0:1]", "int $ [0:1]"),
-        ("D inside {[F:1]}", "F", "int $ [0:1]", "int $ [0:1]"),
-        (
-            "D inside {[\"aa\":\"ac\"]}",
-            "\"aa\"",
-            "int $ [0:1]",
-            "logic [15:0]",
-        ),
-    ] {
-        let expected = format!("`<=` needs integral or real operands, not `{left}` and `{right}`");
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
-        let [error] = diagnostics.errors() else {
-            panic!("{expression}: {:?}", diagnostics.all())
-        };
-        assert_eq!(error.message, expected, "{expression}");
-        assert_eq!(
-            reported_text(expression, error.range),
-            bound,
-            "{expression}"
-        );
-    }
-    // A member of an unpacked type beside an operand of another type is an
-    // error at the member.
-    for expression in ["5 inside {D}", "\"ab\" inside {D}"] {
-        let expected = "an operand of `inside` shall be integral, and this is a int $ [0:1]";
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
-        let [error] = diagnostics.errors() else {
-            panic!("{expression}: {:?}", diagnostics.all())
-        };
-        assert_eq!(error.message, expected, "{expression}");
-        assert_eq!(reported_text(expression, error.range), "D", "{expression}");
-    }
-}
-
-/// The same in a constant function: `inside` over a local, an argument, a
-/// member of a struct and an element of an array, in a branch and in a
-/// loop, for a fixed-size array, a struct, a dynamic array, a queue and an
-/// associative array, with a comparison that is unknown. The selector is
-/// read once, the form is typed where no value is read, in a call whose
-/// branch the constant does not take and in the initializer of a variable
-/// that is not a constant, and a member of another type in an arm the
-/// constant does not take is not reported.
-#[test]
-fn inside_of_an_unpacked_value_is_read_in_a_constant_function() {
-    let scope = scope_of_sv(
-        "typedef struct { int a; byte b; } s_t; \
-         function automatic int fixed(); int d[2] = '{5, 6}; int e[2] = '{5, 6}; int f[2] = '{7, 8}; \
-         int r = 0; if (d inside {e}) r += 1; if (d inside {f}) r += 10; if (d inside {e, f}) r += 100; \
-         if (d inside {f, e}) r += 1000; r += (d inside {e, f}); return r; endfunction \
-         function automatic int record(); s_t s = '{1, 2}; s_t t = '{1, 2}; s_t u = '{1, 3}; bit same; \
-         same = s inside {u, t}; return same * 10 + (s inside {u}); endfunction \
-         function automatic int held(); s_t holder = '{7, 8}; s_t row[2] = '{'{7, 8}, '{1, 2}}; \
-         return (holder inside {row[0]}) + 4 * (row inside {row}); endfunction \
-         function automatic int dynamic(input bit agree); int d[] = '{1, 2}; int e[]; int f[]; int r = 0; \
-         if (agree) e = '{1, 2}; else e = '{1}; f = e; if (d inside {e}) r += 1; if (d inside {f}) r += 10; \
-         return r * 10 + f.size(); endfunction \
-         function automatic int queued(input bit agree); int q[$]; int r[$]; int s = 0; \
-         q.push_back(1); q.push_back(1); if (agree) begin r.push_back(1); r.push_back(1); end \
-         else r.push_back(1); if (q inside {r}) s += 1; if (q inside {r, r}) s += 10; return s; endfunction \
-         function automatic int mapped(input bit agree); int a[string]; int b[string]; int r = 0; \
-         a[\"k\"] = 1; if (agree) b[\"k\"] = 1; else b[\"k\"] = 2; if (a inside {b}) r += 1; \
-         if (a inside {b, b}) r += 10; return r; endfunction \
-         function automatic int ambiguous(); logic d[2] = '{1'bx, 1'b0}; logic e[2]; logic g[2] = '{1'b1, 1'b1}; \
-         int r = 0; e = d; if (d inside {e}) r += 1; if (d inside {g}) r += 10; \
-         if ((d inside {e}) === 1'bx) r += 100; return r + ((d inside {g}) === 1'bx); endfunction \
-         function automatic int in_loop(); int s = 0; int d[2] = '{1, 2}; \
-         for (int i = 0; i < 2; i++) begin int e[2]; if (i) e = '{1, 2}; else e = '{3, 4}; \
-         s += (d inside {e}) + ((d inside {e, d}) ? 10 : 0); end return s; endfunction \
-         function automatic int argument(input int a[2], input int b[2]); return a inside {b}; endfunction \
-         function automatic int once(); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; bit same; \
-         idx.push_back(0); idx.push_back(1); a[1] = '{5, 6}; \
-         same = a[idx.pop_front()] inside {a[idx.pop_front()]}; return idx.size() * 100 + same * 10; endfunction \
-         function automatic int untaken(input bit take); int d[2] = '{5, 6}; int e[2] = '{5, 6}; int r = 0; \
-         if (take) r = d inside {e}; return r; endfunction \
-         localparam int D[2] = '{5, 6}, E[2] = '{7, 8}; \
-         localparam int FIXED = fixed(), RECORD = record(), HELD = held(), AMBIGUOUS = ambiguous(); \
-         localparam int LOOP = in_loop(), ONCE = once(), UNTAKEN = untaken(0); \
-         localparam int ARGUMENT = argument(D, D), ARGUMENT_DIFFERS = argument(D, E); \
-         localparam int DYNAMIC = dynamic(1), DYNAMIC_DIFFERS = dynamic(0); \
-         localparam int QUEUED = queued(1), QUEUE_DIFFERS = queued(0); \
-         localparam int MAPPED = mapped(1), MAPPED_DIFFERS = mapped(0); \
-         int rt_d[2]; int rt_e[2]; bit rt_b = rt_d inside {rt_e};",
-    );
-    for (name, value) in [
-        ("FIXED", 1102),
-        ("RECORD", 10),
-        ("HELD", 5),
-        ("AMBIGUOUS", 100),
-        ("LOOP", 21),
-        ("ONCE", 10),
-        ("UNTAKEN", 0),
-        ("ARGUMENT", 1),
-        ("ARGUMENT_DIFFERS", 0),
-        ("DYNAMIC", 112),
-        ("DYNAMIC_DIFFERS", 1),
-        ("QUEUED", 11),
-        ("QUEUE_DIFFERS", 0),
-        ("MAPPED", 11),
-        ("MAPPED_DIFFERS", 0),
-    ] {
-        assert_eq!(eval_sv(&scope, name).to_i128(), Some(value), "{name}");
-    }
-    for (call, ty) in [
-        ("fixed()", DataType::int()),
-        ("argument(D, E)", DataType::int()),
-        ("untaken(0)", DataType::int()),
-        ("untaken(1)", DataType::int()),
-        ("rt_b", DataType::bit()),
-    ] {
-        assert_eq!(typed_sv(&scope, call), ty, "{call}");
-    }
-    // A member of another type in an arm the constant does not take is not
-    // read and not reported, as an argument of a call is not; the
-    // initializer of a variable that is not a constant reports it.
-    let scope = scope_of_sv(
-        "function automatic int untaken(input bit take); int d[2] = '{5, 6}; int r = 0; \
-         if (take) r = d inside {5}; return r; endfunction localparam int UNTAKEN = untaken(0);",
-    );
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        eval_sv_diags(&scope, "UNTAKEN", &mut diagnostics)
-            .unwrap()
-            .to_i128(),
-        Some(0)
-    );
-    assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
-    one_error_at(
-        "int d[2]; bit b = d inside {5};",
-        "5",
-        "`==` compares operands of equivalent types, not `int $ [0:1]` and `logic signed [31:0]`",
-    );
-}
-
-/// A `case ... inside` whose selector is of an unpacked type compares it
-/// with each arm as `inside` compares a value of an unpacked type (IEEE
-/// 1800-2017 §12.5.2, §11.4.13): the first arm it is inside runs, an arm
-/// whose comparison is unknown is not one it is inside, the arms are typed
-/// before the selector is read and those after the arm that runs are not
-/// read. A range and a member of another type are errors at the member.
-/// Neither reference reads the form; Verilator 5.054 refuses the selector,
-/// and Icarus Verilog 13.0 parses no `case ... inside` over an array.
-#[test]
-fn a_case_inside_of_an_unpacked_value_compares_each_arm_as_equality_does() {
-    let scope = scope_of_sv(
-        "typedef struct { int a; byte b; } s_t; \
-         function automatic int ci_fixed(input int x[2]); int e[2] = '{7, 8}; int f[2] = '{5, 6}; \
-         case (x) inside e: return 1; f: return 2; default: return 0; endcase endfunction \
-         function automatic int ci_first(input int x[2]); int e[2] = '{7, 8}; int f[2] = '{5, 6}; \
-         case (x) inside e, f: return 1; f: return 2; endcase return 3; endfunction \
-         function automatic int ci_unread(input int x[2]); int idx[$]; int a[2][2] = '{'{5, 6}, '{7, 8}}; int r; \
-         idx.push_back(0); idx.push_back(1); case (x) inside a[idx.pop_front()]: r = 1; \
-         a[idx.pop_front()]: r = 2; default: r = 0; endcase return r * 10 + idx.size(); endfunction \
-         function automatic int ci_local(); s_t s = '{1, 2}; int r = 0; \
-         case (s) inside s: r = 1; default: r = 2; endcase return r; endfunction \
-         function automatic int ci_dynamic(input int x[]); int e[] = '{7, 8}; int r = 0; \
-         case (x) inside e: r = 1; default: r = 2; endcase return r; endfunction \
-         function automatic int ci_ambiguous(); logic d[2] = '{1'bx, 1'b0}; logic e[2]; int r = 0; e = d; \
-         case (d) inside e: r = 1; default: r = 2; endcase return r; endfunction \
-         localparam int D[2] = '{5, 6}, E[2] = '{7, 8}, N[2] = '{9, 9}; localparam int DD[] = '{5, 6}; \
-         localparam int CI_FIXED = ci_fixed(D), CI_FIXED_E = ci_fixed(E), CI_FIXED_NONE = ci_fixed(N); \
-         localparam int CI_FIRST = ci_first(D), CI_FIRST_E = ci_first(E), CI_FIRST_NONE = ci_first(N); \
-         localparam int CI_UNREAD = ci_unread(D), CI_UNREAD_LATER = ci_unread(E), CI_UNREAD_NONE = ci_unread(N); \
-         localparam int CI_LOCAL = ci_local(), CI_DYNAMIC = ci_dynamic(DD), CI_AMBIGUOUS = ci_ambiguous();",
-    );
-    for (call, expected) in [
-        ("ci_fixed(D)", 2),
-        ("ci_fixed(E)", 1),
-        ("ci_fixed(N)", 0),
-        ("ci_first(D)", 1),
-        ("ci_first(E)", 1),
-        ("ci_first(N)", 3),
-        ("ci_unread(D)", 11),
-        ("ci_unread(E)", 20),
-        ("ci_unread(N)", 0),
-        ("ci_local()", 1),
-        ("ci_dynamic(DD)", 2),
-        ("ci_ambiguous()", 2),
-    ] {
-        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
-        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
-    }
-    let literal = "logic signed [31:0]";
-    for (arms, at, operator, ty) in [
-        ("[lo:hi]: return 1; default: return 0;", "lo", "`<=`", "int"),
-        ("A, 5: return 1; default: return 0;", "5", "`==`", literal),
-        ("5, A: return 1; default: return 0;", "5", "`==`", literal),
-        ("A: return 1; 5: return 2;", "5", "`==`", literal),
-        ("[1:2]: return 1; default: return 0;", "1", "`<=`", literal),
-    ] {
-        one_error_at(
-            &format!(
-                "localparam int lo = 1, hi = 2; localparam int A[2] = '{{1, 2}}; \
-                 function automatic int f(); case (A) inside {arms} endcase endfunction localparam P = f();"
-            ),
-            at,
-            &format!("{operator} {} `int $ [0:1]` and `{ty}`",
-                if operator == "`<=`" { "needs integral or real operands, not" } else { "compares operands of equivalent types, not" }),
-        );
-    }
 }
 
 #[test]
@@ -17977,12 +17577,17 @@ fn a_case_inside_compares_each_arm_as_inside_does() {
 /// require (IEEE 1800-2017 §12.5.2, §11.4.13, §6.16).
 #[test]
 fn a_case_inside_reports_what_cannot_compare() {
-    let selector =
-        "the selector of `case ... inside` shall be integral, a string or of an unpacked type";
+    let selector = "the selector of `case ... inside` shall be integral or a string";
     one_error_at(
         "function automatic int f(input real x); case (x) inside [1:2]: return 1; default: return 0; endcase endfunction \
          localparam P = f(1.5);",
         "x",
+        selector,
+    );
+    one_error_at(
+        "localparam int A[2] = '{1, 2}; function automatic int f(); case (A) inside [1:2]: return 1; default: return 0; endcase endfunction \
+         localparam P = f();",
+        "A",
         selector,
     );
     one_error_at(
@@ -17992,7 +17597,7 @@ fn a_case_inside_reports_what_cannot_compare() {
         "an operand of `inside` shall be integral",
     );
     one_error_at(
-        "localparam string S = \"ab\"; localparam int A[2] = '{1, 2}; \
+        "localparam string S = \"ab\"; localparam real A[2] = '{1.0, 2.0}; \
          function automatic int f(input string s); case (s) inside \"a\": return 1; A: return 2; default: return 0; endcase endfunction \
          localparam P = f(\"a\");",
         "A",
@@ -24548,4 +24153,67 @@ fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
             );
         }
     }
+}
+
+/// `inside` takes a singular operand (IEEE 1800-2017 §11.4.13, §6.4): an
+/// unpacked array or struct is an error at the operand. A member that is an
+/// unpacked array is traversed down to its singular elements, and the
+/// operand is inside it when it is inside one of them.
+#[test]
+fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() {
+    let scope = scope_of_sv(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; \
+         localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int Q[$] = '{8, 9}; \
+         localparam string SS[2] = '{\"ab\", \"cd\"}; localparam string S = \"cd\";",
+    );
+    let one = || Value::int(1, 1, Sign::Unsigned);
+    let zero = || Value::int(0, 1, Sign::Unsigned);
+    for expression in [
+        "5 inside {D}",
+        "6 inside {D}",
+        "4 inside {M}",
+        "1 inside {7, M}",
+        "9 inside {Q}",
+        "S inside {SS}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
+    }
+    for expression in [
+        "7 inside {D}",
+        "5 inside {M}",
+        "7 inside {Q}",
+        "\"zz\" inside {SS}",
+    ] {
+        assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
+    }
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; localparam R = D inside {F};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+    one_error_at(
+        "localparam int D[2] = '{5, 6}; localparam R = 5 inside {[D:7]};",
+        "D",
+        "an operand of `inside` shall be integral",
+    );
+}
+
+/// `case ... inside` follows the same rule (§12.5.4): an aggregate selector
+/// is an error at the selector, and an array item is traversed.
+#[test]
+fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
+    let scope = scope_of_sv(
+        "function automatic int pick(input int x); int a[2] = '{5, 6}; \
+         case (x) inside a: return 1; default: return 0; endcase endfunction \
+         localparam int HIT = pick(6), MISS = pick(7);",
+    );
+    assert_eq!(eval_sv(&scope, "HIT").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "MISS").to_i128(), Some(0));
+    one_error_at(
+        "localparam int A[2] = '{1, 2}; \
+         function automatic int f(); case (A) inside 1: return 1; default: return 0; endcase endfunction \
+         localparam P = f();",
+        "A",
+        "the selector of `case ... inside` shall be integral or a string",
+    );
 }

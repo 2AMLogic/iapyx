@@ -1637,7 +1637,7 @@ pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
 /// variable-size arrays of different lengths differ, and two associative
 /// arrays agree when each key of one names an entry of the other whose
 /// element agrees. Values of different kinds do not compare.
-pub(super) fn logical_equality(left: &Value, right: &Value) -> Bit {
+fn logical_equality(left: &Value, right: &Value) -> Bit {
     fn combined(all: Bit, part: Bit) -> Bit {
         match (all, part) {
             (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,

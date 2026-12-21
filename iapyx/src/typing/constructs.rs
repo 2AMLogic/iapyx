@@ -13,9 +13,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::operators::{
-    can_order_strings, compare_strings, logical_equality, operands_of, string_of,
-};
+use crate::typing::operators::{can_order_strings, compare_strings, operands_of, string_of};
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
@@ -271,9 +269,7 @@ impl Evaluator<'_> {
     /// Set membership (IEEE 1800-2017 §11.4.13): the operand against every
     /// member of the list, and against the two bounds of each range.
     /// Integral comparisons share the width and signedness of the whole
-    /// set. Beside a string the comparison uses characters (§6.16), and a
-    /// value of an unpacked type is compared with each member of an
-    /// equivalent type as `==` compares the two (§11.4.6).
+    /// set. Beside a string the comparison uses characters (§6.16).
     pub(crate) fn inside(&mut self, inside: &ast::InsideExpr, want: bool) -> Evaluated {
         let node = inside.syntax();
         let mut elements = operands_of(node).into_iter();
@@ -282,9 +278,7 @@ impl Evaluator<'_> {
         };
         let members: Vec<SyntaxElement> = elements.collect();
         match self.inside_members(&operand, &members, node.text_range(), want, false) {
-            Ok((results, two_state)) => {
-                flag(Some(results.into_iter().fold(Bit::Zero, bit_or)), two_state)
-            }
+            Ok(results) => flag(Some(results.into_iter().fold(Bit::Zero, bit_or)), false),
             Err(reported) => reported,
         }
     }
@@ -297,10 +291,7 @@ impl Evaluator<'_> {
     /// before the operand is read, once. With `until_match`, the members
     /// after the first the operand is inside are not read and have no
     /// result, as the arms of a `case ... inside` after the one that runs
-    /// are not (§12.5.2). A value of an unpacked type is compared with each
-    /// member of an equivalent type as `==` compares the two (§11.4.6), and
-    /// takes no range. The `bool` is whether each comparison gives a
-    /// two-state bit. `Err` is what was reported, at `report_at` for
+    /// are not (§12.5.2). `Err` is what was reported, at `report_at` for
     /// the comparison itself.
     pub(crate) fn inside_members(
         &mut self,
@@ -309,13 +300,11 @@ impl Evaluator<'_> {
         report_at: TextRange,
         want: bool,
         until_match: bool,
-    ) -> Result<(Vec<Bit>, bool), Evaluated> {
-        let Some(operand_type) = self.inside_type(operand, false, true) else {
+    ) -> Result<Vec<Bit>, Evaluated> {
+        let Some((operand_type, _)) = self.inside_type(operand, false, false) else {
             return Err(Self::poison());
         };
         let string_operand = operand_type == DataType::String;
-        let unpacked = operand_type.is_aggregate();
-        let mut two_state = unpacked && operand_type.wholly_two_state();
         let mut saw_string = string_operand;
         let mut width = operand_type.bit_width().unwrap_or(0);
         let mut sign = operand_type.sign().unwrap_or(Sign::Signed);
@@ -323,32 +312,7 @@ impl Evaluator<'_> {
         // Classify each comparison before evaluating the selector so even a
         // later integral bound can set the width of its arithmetic.
         let mut prepare = |member: SyntaxElement, bound: bool| {
-            if unpacked {
-                // `==` takes operands of equivalent types alone, and the
-                // bounds of a range are compared by `>=` and `<=`, which
-                // take no value of an unpacked type (§11.4.6).
-                let ty = self.inside_type(&member, false, true)?;
-                let equivalent =
-                    !bound && ty.is_aggregate() && operand_type.equivalent_element(&ty);
-                if !equivalent {
-                    self.error(
-                        member.text_range(),
-                        if bound {
-                            format!(
-                                "`<=` needs integral or real operands, not `{operand_type}` and `{ty}`"
-                            )
-                        } else {
-                            format!(
-                                "`==` compares operands of equivalent types, not `{operand_type}` and `{ty}`"
-                            )
-                        },
-                    );
-                    return None;
-                }
-                two_state &= ty.wholly_two_state();
-                return Some((member, false));
-            }
-            let ty = self.inside_type(&member, saw_string, false)?;
+            let (ty, array) = self.inside_type(&member, saw_string, !bound)?;
             let string_member = ty == DataType::String;
             saw_string |= string_member;
             let as_string = string_operand || string_member;
@@ -365,7 +329,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            Some((member, as_string))
+            Some((member, as_string, array))
         };
         let mut items = Vec::new();
         for member in members {
@@ -396,38 +360,7 @@ impl Evaluator<'_> {
             }
         }
         if !want {
-            return Ok((Vec::new(), two_state));
-        }
-        if unpacked {
-            // The operand is read once, and each member after it is compared
-            // with it as `==` compares two values of one unpacked type.
-            let selector = self.eval_element(operand, SELF, true);
-            if selector.ty == DataType::Error {
-                return Err(Self::poison());
-            }
-            let Some(selector) = selector.value else {
-                return Err(Self::poison());
-            };
-            let mut results = Vec::new();
-            for ((member, _), _) in items {
-                let other = self.eval_element(&member, SELF, true);
-                if other.ty == DataType::Error {
-                    return Err(Self::poison());
-                }
-                let Some(other) = other.value else {
-                    return Err(Self::poison());
-                };
-                let matched = match logical_equality(&selector, &other) {
-                    Bit::One => Bit::One,
-                    Bit::Zero => Bit::Zero,
-                    _ => Bit::X,
-                };
-                results.push(matched);
-                if until_match && matched == Bit::One {
-                    break;
-                }
-            }
-            return Ok((results, two_state));
+            return Ok(Vec::new());
         }
         if let Err(message) = checked_width(width, "the comparison") {
             return Err(self.error(report_at, message));
@@ -475,24 +408,35 @@ impl Evaluator<'_> {
         } else {
             None
         };
-        let mut compare = |(member, as_string): &(SyntaxElement, bool), kind| {
-            let ctx = if *as_string { SELF } else { at };
+        let mut compare = |(member, as_string, array): &(SyntaxElement, bool, bool), kind| {
+            let ctx = if *as_string || *array { SELF } else { at };
             let value = self.eval_element(member, ctx, true).value?;
-            if *as_string {
-                return Some(compare_strings(
-                    kind,
-                    selector_string.as_ref()?,
-                    &string_of(&value)?,
-                ));
+            // An unpacked array is traversed down to its singular elements,
+            // and the operand is inside it when it is inside one of them
+            // (§11.4.13).
+            let mut leaves = Vec::new();
+            if *array {
+                flatten_elements(&value, &mut leaves);
+            } else {
+                leaves.push(&value);
             }
-            let selector = selector_bits.as_ref()?;
-            let bits = integral_bits(&value)?.resized(width, sign);
-            Some(match kind {
-                SyntaxKind::GE => selector.ge(&bits, sign),
-                SyntaxKind::LE => selector.le(&bits, sign),
-                SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
-                _ => unreachable!("an inside comparison"),
-            })
+            let mut result = Bit::Zero;
+            for leaf in leaves {
+                let bit = if *as_string {
+                    compare_strings(kind, selector_string.as_ref()?, &string_of(leaf)?)
+                } else {
+                    let selector = selector_bits.as_ref()?;
+                    let bits = integral_bits(leaf)?.resized(width, sign);
+                    match kind {
+                        SyntaxKind::GE => selector.ge(&bits, sign),
+                        SyntaxKind::LE => selector.le(&bits, sign),
+                        SyntaxKind::EQ2 => wildcard_eq(selector, &bits),
+                        _ => unreachable!("an inside comparison"),
+                    }
+                };
+                result = bit_or(result, bit);
+            }
+            Some(result)
         };
         let mut results = Vec::new();
         for (low, high) in items {
@@ -519,21 +463,33 @@ impl Evaluator<'_> {
                 break;
             }
         }
-        Ok((results, false))
+        Ok(results)
     }
 
     /// The type of the operand or of a member of `inside`, and the error
-    /// where it is of another type: a value of an unpacked type is one
-    /// only while `unpacked` is set, for the operand and beside one.
+    /// where it is of another type. With `array_ok`, a member may be an
+    /// unpacked array whose singular elements are integral or strings; the
+    /// type is then that of its element and the `bool` is set.
     fn inside_type(
         &mut self,
         element: &SyntaxElement,
         beside_string: bool,
-        unpacked: bool,
-    ) -> Option<DataType> {
+        array_ok: bool,
+    ) -> Option<(DataType, bool)> {
         let ty = self.element_type(element);
-        if ty.is_integral() || ty == DataType::String || (unpacked && ty.is_aggregate()) {
-            return Some(ty);
+        if ty.is_integral() || ty == DataType::String {
+            return Some((ty, false));
+        }
+        if array_ok {
+            let mut leaf = ty.clone();
+            let mut array = false;
+            while let DataType::Array(inner) = &leaf {
+                array = true;
+                leaf = inner.element_type();
+            }
+            if array && (leaf.is_integral() || leaf == DataType::String) {
+                return Some((leaf, true));
+            }
         }
         if ty != DataType::Error {
             let required = if beside_string {
@@ -2513,4 +2469,16 @@ fn missing_message(missing: &[usize], range: Range, target: &DataType) -> String
         ),
     };
     format!("the assignment pattern gives no value to {what} {names} of `{target}` and has no `default`")
+}
+
+/// The singular elements of an unpacked array value, in order.
+fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
+    match value {
+        Value::Array(elements) => {
+            for element in elements {
+                flatten_elements(element, into);
+            }
+        }
+        other => into.push(other),
+    }
 }
