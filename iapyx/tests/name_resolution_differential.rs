@@ -1097,6 +1097,34 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// The enclosing instance gives x a struct type (§6.20.3, §23.8). Neither
+/// reference binds the upward name, even when every reader has the field.
+#[test]
+fn an_upward_value_with_a_struct_type_follows_the_standard() {
+    let program = concat!(
+        "typedef struct packed {int a;} s_t;\n",
+        "module mid #(type T = int); T x; leaf l(); endmodule\n",
+        "module leaf; int y = x.a; endmodule\n",
+        "module top; mid #(s_t) good(); endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let work = Scratch::new("iapyx-names", "upward-type-parameter");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        if name == "iverilog" {
+            let error = iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(
+                error.contains("Unable to bind wire/reg/memory `x.a' in `top.good.l'"),
+                "{version}: {error}"
+            );
+        } else {
+            let error = verilator(&source).unwrap_err();
+            assert!(error.contains("scope/variable: 'x'"), "{version}: {error}");
+        }
+    }
+}
+
 /// A net or a variable is declared before it is used, wherever the use is
 /// (§6.5). Icarus Verilog follows the clause and refuses each program.
 /// Verilator 5.054 reads a name as visible in its whole scope and accepts
