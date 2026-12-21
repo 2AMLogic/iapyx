@@ -132,6 +132,14 @@
 //! two forms the standard does not give, an `iff` after an unparenthesized
 //! `@` and the `edge [01]` of a timing check. Read as 1364-2005, Icarus
 //! Verilog 13.0 refuses `edge` and Verilator 5.054 reads it.
+//! A thirty-first holds `disable fork` and `wait fork` (IEEE 1800 clause
+//! 9): both references run two programs alike and elaboration holds each
+//! statement; read as 1364-2005, Icarus Verilog refuses each and Verilator
+//! reads it. A thirty-second holds the nonblocking event trigger `->>`:
+//! Verilator 5.054 reads the forms without `repeat` and what it prints is
+//! pinned, Icarus Verilog 13.0 refuses each `->>`, neither reads the
+//! `repeat` form, and the blocking `->` with the same controls is pinned
+//! as both references run it.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -9281,4 +9289,431 @@ fn instance_array_driven_net_selects_follow_icarus() {
             }
         }
     }
+}
+
+/// `disable fork` ends every descendant process of the process that runs
+/// it, and no other process; `wait fork` blocks the process that runs it
+/// until every descendant process has ended (IEEE 1800 clause 9). Icarus
+/// Verilog 13.0 and Verilator 5.054 run two programs alike: a `disable
+/// fork` in a nested branch ends the two branches below it and leaves its
+/// sibling running, and a `wait fork` returns once nothing is left, at
+/// once after a `disable fork`. Elaboration holds each statement as it is
+/// written. Read as 1364-2005, Icarus Verilog refuses each with
+/// `requires SystemVerilog` and Verilator reads each; each is a syntax
+/// error here, as the standard gives neither to Verilog-2005.
+#[test]
+fn disable_fork_and_wait_fork_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "disable-and-wait-fork");
+    // A program, the statements elaboration holds in it, and what both
+    // references print, sorted.
+    let programs: [(&str, &[&str], &[&str]); 2] = [
+        (
+            concat!(
+                "module top;\n",
+                "  int a = 0, b = 0, c = 0;\n",
+                "  initial begin\n",
+                "    fork\n",
+                "      begin #5 a = a + 1; $display(\"t=%0t a=%0d first\", $time, a); end\n",
+                "      begin #7 a = a + 10; $display(\"t=%0t a=%0d second\", $time, a); end\n",
+                "    join_none\n",
+                "    #3 disable fork;\n",
+                "    $display(\"t=%0t a=%0d disabled\", $time, a);\n",
+                "  end\n",
+                "  initial begin\n",
+                "    fork\n",
+                "      begin #5 b = b + 1; $display(\"t=%0t b=%0d third\", $time, b); end\n",
+                "      begin #7 b = b + 10; $display(\"t=%0t b=%0d fourth\", $time, b); end\n",
+                "    join_none\n",
+                "    wait fork;\n",
+                "    $display(\"t=%0t b=%0d waited\", $time, b);\n",
+                "  end\n",
+                "  initial begin\n",
+                "    fork\n",
+                "      begin\n",
+                "        fork\n",
+                "          begin #6 c = c + 100; $display(\"t=%0t c=%0d nested\", $time, c); end\n",
+                "          begin #9 c = c + 1000; $display(\"t=%0t c=%0d nested late\", $time, c); end\n",
+                "        join_none\n",
+                "        #2 disable fork;\n",
+                "        $display(\"t=%0t c=%0d nested disabled\", $time, c);\n",
+                "      end\n",
+                "      begin #8 c = c + 1; $display(\"t=%0t c=%0d sibling\", $time, c); end\n",
+                "    join_none\n",
+                "    wait fork;\n",
+                "    $display(\"t=%0t c=%0d outer waited\", $time, c);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "#3 disable fork;",
+                "wait fork;",
+                "#2 disable fork;",
+            ],
+            &[
+                "t=2 c=0 nested disabled",
+                "t=3 a=0 disabled",
+                "t=5 b=1 third",
+                "t=7 b=11 fourth",
+                "t=7 b=11 waited",
+                "t=8 c=1 outer waited",
+                "t=8 c=1 sibling",
+            ],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  int n = 0;\n",
+                "  initial begin\n",
+                "    fork\n",
+                "      begin #5 n = n + 1; $display(\"t=%0t n=%0d first\", $time, n); end\n",
+                "      begin #7 n = n + 10; $display(\"t=%0t n=%0d second\", $time, n); end\n",
+                "    join_none\n",
+                "    wait fork;\n",
+                "    $display(\"t=%0t n=%0d waited\", $time, n);\n",
+                "    fork\n",
+                "      begin #5 n = n + 100; $display(\"t=%0t n=%0d third\", $time, n); end\n",
+                "    join_none\n",
+                "    #3 disable fork;\n",
+                "    $display(\"t=%0t n=%0d disabled\", $time, n);\n",
+                "    wait fork;\n",
+                "    $display(\"t=%0t n=%0d waited after disable\", $time, n);\n",
+                "    $finish(0);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &["wait fork;", "#3 disable fork;"],
+            &[
+                "t=10 n=11 disabled",
+                "t=10 n=11 waited after disable",
+                "t=5 n=1 first",
+                "t=7 n=11 second",
+                "t=7 n=11 waited",
+            ],
+        ),
+    ];
+    for (index, (program, held, expected)) in programs.iter().enumerate() {
+        let lowered = lowered_statements(program);
+        let text = lowered.join("\n");
+        for statement in held.iter() {
+            assert!(
+                text.contains(statement),
+                "elaboration does not hold `{statement}` as it is written: {text}"
+            );
+        }
+        assert!(
+            lowered.iter().all(|body| !body.contains("<unsupported>")),
+            "{text}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                *expected,
+                "{simulator} {version} runs `disable fork` and `wait fork` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+
+    // Read as 1364-2005: Icarus Verilog refuses each statement and
+    // Verilator reads it; each is a syntax error here.
+    let mut failures = Vec::new();
+    for (index, statement) in ["disable fork;", "wait fork;"].iter().enumerate() {
+        let program = format!(
+            "module top;\n  integer n;\n  initial begin\n    fork begin #5 n = n + 1; end join\n    {statement}\n  end\nendmodule\n"
+        );
+        let parsed = Language::Verilog2005.parse(&program);
+        if parsed.is_ok() {
+            failures.push(format!(
+                "`{statement}` read as Verilog-2005: iapyx reads it"
+            ));
+        }
+        let source = work.path().join(format!("verilog{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let model = work.path().join(format!("verilog{index}.vvp"));
+            let (accepted, printed) =
+                reference_stderr(simulator, &["-g2005", "-s", "top"], &source, &model);
+            if *simulator == "iverilog" {
+                if accepted || !printed.contains("requires SystemVerilog.") {
+                    failures.push(format!(
+                        "`{statement}` read as Verilog-2005: Icarus Verilog {version} reads it \
+                         otherwise than docs/elaboration-coverage.md records, which expects \
+                         `requires SystemVerilog.`; make the record again: {printed}"
+                    ));
+                }
+                continue;
+            }
+            let lint = Command::new("verilator")
+                .args([
+                    "--lint-only",
+                    "--language",
+                    "1364-2005",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ])
+                .arg(&source)
+                .output()
+                .expect("run the reference");
+            if !lint.status.success() {
+                failures.push(format!(
+                    "`{statement}` read as Verilog-2005: Verilator {version} refuses it, where \
+                     docs/elaboration-coverage.md records that it reads it: {}",
+                    String::from_utf8_lossy(&lint.stderr)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The nonblocking event trigger `->>` (IEEE 1800 §15.5.1): the event is
+/// triggered without blocking the process that runs it, after the delay or
+/// event control written before the event when it has one. Verilator
+/// 5.054 reads `->> ev;`, `->> #2 ev;` and `->> @(posedge clk) ready;`,
+/// and the process goes on at once; the processes waiting on the events
+/// resume in the time step of each trigger, where the control does not
+/// delay the trigger as it delays a blocking `->`. Icarus Verilog 13.0
+/// refuses each `->>`. Neither reads `->> repeat (2) @(posedge clk)
+/// ready;`: Verilator reports `Unsupported: repeat event control` and
+/// Icarus Verilog `->> with repeat event control is not currently
+/// supported`, and elaboration holds it. Read as 1364-2005, Verilator
+/// refuses each with a syntax error and Icarus Verilog stops with a fault
+/// of the tool. Elaboration holds each trigger as it is written; whether
+/// the kernel reads the control as the standard does is for the kernel.
+#[test]
+fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "nonblocking-trigger");
+    let program = concat!(
+        "module top;\n",
+        "  event ev, ready;\n",
+        "  logic clk = 0;\n",
+        "  int n = 0, m = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  initial begin\n",
+        "    #1;\n",
+        "    ->> ev;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after ->>\", $time, n);\n",
+        "    ->> #2 ev;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after ->> #2\", $time, n);\n",
+        "    ->> @(posedge clk) ready;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after ->> @(posedge clk)\", $time, n);\n",
+        "    #20 $display(\"t=%0t n=%0d m=%0d end\", $time, n, m);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "  initial begin\n",
+        "    @(ev) m = m + 1;\n",
+        "    $display(\"t=%0t m=%0d ev seen\", $time, m);\n",
+        "  end\n",
+        "  initial begin\n",
+        "    @(ready) m = m + 10;\n",
+        "    $display(\"t=%0t m=%0d ready seen\", $time, m);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let lowered = lowered_statements(program);
+    assert!(
+        lowered.iter().any(|body| body.contains(concat!(
+            "->> ev; n = n + 1; ",
+            "$display(\"t=%0t n=%0d after ->>\", $time(), n); ",
+            "->> #2 ev; n = n + 1; ",
+            "$display(\"t=%0t n=%0d after ->> #2\", $time(), n); ",
+            "->> @(posedge clk) ready; n = n + 1; "
+        ))),
+        "elaboration does not hold the triggers as they are written: {lowered:?}"
+    );
+    let source = work.path().join("nonblocking.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error =
+                run_iverilog(&source, work.path(), 0).expect_err("Icarus Verilog reads `->>`");
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("->> is not currently supported.")
+                    && error.contains("->> with event control is not currently supported."),
+                "Icarus Verilog {version} reads `->>` otherwise than docs/elaboration-coverage.md \
+                 records: {error}"
+            );
+            continue;
+        }
+        let printed = run_verilator(&source, work.path(), 0)
+            .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            [
+                "t=1 m=1 ev seen",
+                "t=1 m=11 ready seen",
+                "t=1 n=1 after ->>",
+                "t=1 n=2 after ->> #2",
+                "t=1 n=3 after ->> @(posedge clk)",
+                "t=21 n=3 m=11 end",
+            ],
+            "Verilator {version} reads `->>` otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {printed}"
+        );
+    }
+
+    // The `repeat` control of `->>`, which neither reference reads.
+    let repeated = concat!(
+        "module top;\n",
+        "  event ready;\n",
+        "  logic clk = 0;\n",
+        "  int n = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  initial begin\n",
+        "    #1;\n",
+        "    ->> repeat (2) @(posedge clk) ready;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after ->> repeat\", $time, n);\n",
+        "    #20 $finish(0);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert!(
+        lowered_statements(repeated)
+            .iter()
+            .any(|body| body.contains("->> repeat (2) @(posedge clk) ready; n = n + 1;")),
+        "elaboration does not hold the repeated trigger as it is written"
+    );
+    let source = work.path().join("repeated.sv");
+    fs::write(&source, repeated).expect("the source");
+    for (simulator, _path, version) in &references {
+        let model = work.path().join("repeated.vvp");
+        let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+        let expected = if *simulator == "iverilog" {
+            "->> with repeat event control is not currently supported."
+        } else {
+            "Unsupported: repeat event control"
+        };
+        assert!(
+            !accepted && printed.contains(expected),
+            "{simulator} {version} reads `->> repeat (2) @(posedge clk) ready;` otherwise than \
+             docs/elaboration-coverage.md records, which expects `{expected}`; make the record \
+             again: {printed}"
+        );
+    }
+
+    // The blocking trigger with the same controls, which both references
+    // run alike: the process waits for each control before it triggers.
+    let blocking = concat!(
+        "module top;\n",
+        "  event ev, ready;\n",
+        "  logic clk = 0;\n",
+        "  int n = 0, m = 0;\n",
+        "  always #5 clk = ~clk;\n",
+        "  initial begin\n",
+        "    #1;\n",
+        "    -> ev;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after ->\", $time, n);\n",
+        "    #1 -> ev;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after #1 ->\", $time, n);\n",
+        "    @(posedge clk) -> ready;\n",
+        "    n = n + 1;\n",
+        "    $display(\"t=%0t n=%0d after @(posedge clk) ->\", $time, n);\n",
+        "    #20 $display(\"t=%0t n=%0d m=%0d end\", $time, n, m);\n",
+        "    $finish(0);\n",
+        "  end\n",
+        "  initial begin\n",
+        "    @(ev) m = m + 1;\n",
+        "    $display(\"t=%0t m=%0d ev seen\", $time, m);\n",
+        "  end\n",
+        "  initial begin\n",
+        "    @(ready) m = m + 10;\n",
+        "    $display(\"t=%0t m=%0d ready seen\", $time, m);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert!(
+        lowered_statements(blocking)
+            .iter()
+            .any(|body| body.contains(concat!(
+                "-> ev; n = n + 1; ",
+                "$display(\"t=%0t n=%0d after ->\", $time(), n); ",
+                "#1 -> ev; n = n + 1; ",
+                "$display(\"t=%0t n=%0d after #1 ->\", $time(), n); ",
+                "@(posedge clk) -> ready; n = n + 1; "
+            ))),
+        "elaboration does not hold the blocking triggers as they are written"
+    );
+    let source = work.path().join("blocking.sv");
+    fs::write(&source, blocking).expect("the source");
+    for (simulator, _path, version) in &references {
+        let printed = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 1)
+        } else {
+            run_verilator(&source, work.path(), 1)
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            [
+                "t=1 m=1 ev seen",
+                "t=1 n=1 after ->",
+                "t=2 n=2 after #1 ->",
+                "t=25 n=3 m=11 end",
+                "t=5 m=11 ready seen",
+                "t=5 n=3 after @(posedge clk) ->",
+            ],
+            "{simulator} {version} runs `->` otherwise than docs/elaboration-coverage.md \
+             records; make the record again: {printed}"
+        );
+    }
+
+    // Read as 1364-2005: Verilator refuses each form with a syntax error,
+    // and Icarus Verilog stops with a fault of the tool on each; each is a
+    // syntax error here.
+    let mut failures = Vec::new();
+    for (index, statement) in ["->> ev;", "->> #2 ev;", "->> @(posedge en) ev;"]
+        .iter()
+        .enumerate()
+    {
+        let program = format!(
+            "module top;\n  event ev;\n  reg en;\n  initial begin\n    #1 {statement}\n    $display(\"after\");\n  end\n  initial #10 $finish;\nendmodule\n"
+        );
+        let parsed = Language::Verilog2005.parse(&program);
+        if parsed.is_ok() {
+            failures.push(format!(
+                "`{statement}` read as Verilog-2005: iapyx reads it"
+            ));
+        }
+        let source = work.path().join(format!("verilog{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let model = work.path().join(format!("verilog{index}.vvp"));
+            let flags = generate_syntax_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            // Icarus Verilog 13.0 stops with a fault of the tool on `->>`
+            // read as 1364-2005, with its `sorry` for a control or with
+            // nothing; only its refusal is compared.
+            let expected = (*simulator != "iverilog").then_some("syntax error, unexpected '>'");
+            if accepted || expected.is_some_and(|expected| !printed.contains(expected)) {
+                failures.push(format!(
+                    "`{statement}` read as Verilog-2005: {simulator} {version} reads it \
+                     otherwise than docs/elaboration-coverage.md records, which expects \
+                     `{}`; make the record again: {printed}",
+                    expected.unwrap_or("a refusal")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

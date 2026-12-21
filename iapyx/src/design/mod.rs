@@ -1427,8 +1427,21 @@ impl Design {
                 Self::write_identifier(out, name);
                 out.push(';');
             }
-            StmtKind::Trigger { event } => {
-                out.push_str("-> ");
+            StmtKind::DisableFork => out.push_str("disable fork;"),
+            StmtKind::WaitFork => out.push_str("wait fork;"),
+            StmtKind::Trigger {
+                event,
+                nonblocking,
+                control,
+            } => {
+                out.push_str(if *nonblocking { "->> " } else { "-> " });
+                if let Some(control) = control {
+                    match control {
+                        TimingControl::Delay(delay) => self.write_delay(out, delay),
+                        TimingControl::Event(event) => self.write_event(out, event),
+                    }
+                    out.push(' ');
+                }
                 out.push_str(&self.expr_text(*event));
                 out.push(';');
             }
