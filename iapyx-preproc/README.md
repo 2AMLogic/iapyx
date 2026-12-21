@@ -121,16 +121,18 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics, and reads the file system where the kind of
-file an `` `include `` finds is the question. `tests/differential.rs`
-preprocesses twenty-three programs this crate, `iverilog -E` and
-`verilator -E` all accept, and compares the token sequences; the last, an
-`` `include "/dev/null" ``, is run on a Unix host alone. Five more, each
-with a block comment that never closes, on a directive line or in skipped
-conditional text, both references refuse to compile, and this crate reports
-each one. Run on 2026-12-21 against Icarus Verilog 13.0 (stable) and
-Verilator 5.054: every program matches both references except where
-recorded below.
+the map and the diagnostics. Its filesystem tests also check which files an
+`` `include `` can read. `tests/differential.rs` compares token sequences
+for twenty-five programs accepted by this crate, `iverilog -E` and
+`verilator -E`. The last program includes `/dev/null` and runs only on
+Unix. Five more programs have a block comment that never closes on a
+directive line or in skipped conditional text. Both references refuse to
+compile them, and this crate reports each one. The original twenty-two
+programs were run on 2026-12-15 against Icarus Verilog 13.0 (stable) and
+Verilator 5.054 and match both references except where recorded below.
+The three programs added on 2026-12-21 cover a design-element keyword
+in a comment, one in a string literal, and the null-device include.
+The `pinned-oracles` CI job runs every program against the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same

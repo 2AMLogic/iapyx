@@ -227,6 +227,20 @@ const PROGRAMS: &[&str] = &[
         "b */ 2\n",
         "module m; wire w = `M; endmodule\n",
     ),
+    concat!(
+        "`resetall\n",
+        "module m;\n",
+        "// one interface per port\n",
+        "endmodule\n",
+        "`resetall\n",
+    ),
+    concat!(
+        "`resetall\n",
+        "module m;\n",
+        "initial $display(\"the interface is up\");\n",
+        "endmodule\n",
+        "`resetall\n",
+    ),
     // An include of a path that is not a regular file: `/dev/null`, a
     // character device, is the empty file to both references.
     #[cfg(unix)]

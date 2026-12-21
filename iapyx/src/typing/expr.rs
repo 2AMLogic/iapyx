@@ -84,7 +84,7 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
         Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
-        Value::Real(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
+        Value::Real(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
     }
 }
 
@@ -230,7 +230,9 @@ impl Selected {
             }
             // A select that names no element of an array reads the element
             // type's default (§7.5.1, §7.8, §7.10.1, §11.5.1). This also
-            // applies to the last element of an empty queue.
+            // applies to the last element of an empty queue. A key without
+            // an entry reads the value the `default` of an assignment
+            // pattern gave its associative array, where one did (§10.9).
             Self::Element(_) | Self::Last | Self::Key(_) => {
                 let element = ty.array().expect("an array").element_type();
                 let entry = match (self, &value) {
@@ -238,8 +240,8 @@ impl Selected {
                         position.and_then(|position| elements.get(position))
                     }
                     (Self::Last, Some(Value::Array(elements))) => elements.last(),
-                    (Self::Key(key), Some(Value::Assoc(entries))) => {
-                        key.as_ref().and_then(|key| Value::entry(entries, key))
+                    (Self::Key(key), Some(Value::Assoc(entries, default))) => {
+                        Value::entry_or_default(entries, default, key.as_ref())
                     }
                     _ => return Evaluated::new(element, None),
                 };
@@ -1381,7 +1383,7 @@ impl Evaluator<'_> {
                 ctx,
             ),
             Value::Real(_) | Value::Str(_) => value,
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => value,
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => value,
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)

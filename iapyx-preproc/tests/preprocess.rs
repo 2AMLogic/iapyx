@@ -737,6 +737,43 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
 }
 
 #[test]
+fn a_design_element_keyword_in_a_comment_or_a_string_opens_and_closes_nothing() {
+    let memory = Memory::default();
+    // Each ends with a `resetall after its last design element.
+    for accepted in [
+        "`resetall\nmodule m;\n// one interface per port\nendmodule\n`resetall\n",
+        "`resetall\nmodule m;\ninitial $display(\"the interface is up\");\nendmodule\n`resetall\n",
+        "module m;\n/* the ports of a\n   package */\nendmodule\n`resetall\n",
+        // A comment on a directive's line, and a string a directive takes.
+        "`resetall // before the first module\nmodule m;\nendmodule\n`resetall\n",
+        "`default_nettype none /* in every module */\nmodule m;\nendmodule\n`resetall\n",
+        "`pragma note \"module\"\nmodule m;\nendmodule\n`resetall\n",
+        // A string literal a macro expands to, and a macro string.
+        "`define UP \"the interface is up\"\nmodule m;\ninitial $display(`UP);\nendmodule\n`resetall\n",
+        "`define STR(x) `\"module x`\"\nmodule m;\ninitial $display(`STR(a));\nendmodule\n`resetall\n",
+        // A comment is no word between `extern` and the keyword it stands before.
+        "extern /* declared elsewhere */ module e(input a);\nmodule m;\nendmodule\n`resetall\n",
+    ] {
+        let out = memory.one(accepted);
+        assert!(!out.has_errors(), "{accepted}: {:?}", out.diagnostics);
+    }
+    // Inside a design element the directive is an error whatever a comment or
+    // a string before it names: neither opens a second element nor closes the
+    // one it stands in.
+    for inside in [
+        "module m;\n// one interface per port\n`resetall\nendmodule\n",
+        "module m;\n// up to endmodule\n`resetall\nendmodule\n",
+        "module m;\ninitial $display(\"endmodule\");\n`resetall\nendmodule\n",
+    ] {
+        assert_eq!(
+            memory.errors(inside),
+            ["top.v:3:1: error: `resetall` is not allowed inside a design element"],
+            "{inside}"
+        );
+    }
+}
+
+#[test]
 fn a_block_comment_that_runs_past_the_line_ends_a_directive_at_its_first_line_break() {
     let memory = Memory::default();
     let out = memory.one("`timescale 1ns/1ps /* a\nb */ module m; endmodule\n");

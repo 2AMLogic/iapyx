@@ -32,8 +32,12 @@ pub enum Value {
     /// The entries of a constant of an associative array type, each a key
     /// in the index type and the element it names (IEEE 1800-2017 §7.8), in
     /// the order a write first gave each key an element; none until one
-    /// does.
-    Assoc(Vec<(Value, Value)>),
+    /// does. Beside them, the value a `default` entry of an assignment
+    /// pattern gave the array, when the pattern that gave the array its
+    /// value wrote one (§10.9): what a read of a key without an entry
+    /// takes in place of the default value of the element type. It is no
+    /// entry, so no key names it and no method counts it.
+    Assoc(Vec<(Value, Value)>, Option<Box<Value>>),
 }
 
 impl Value {
@@ -109,7 +113,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => None,
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -123,7 +127,7 @@ impl Value {
             Value::Real(real) => Some(*real),
             Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
             Value::Int(bits, sign) => Some(real_of_bits(&collapse_unknown(bits), *sign)),
-            Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
+            Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
 
@@ -135,7 +139,7 @@ impl Value {
             | Value::Real(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => None,
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -156,9 +160,10 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(|part| part.unaccounted_bits(true)).sum()
             }
-            Value::Assoc(entries) => entries
+            Value::Assoc(entries, default) => entries
                 .iter()
                 .map(|(key, value)| key.unaccounted_bits(true) + value.unaccounted_bits(true))
+                .chain(default.iter().map(|value| value.unaccounted_bits(true)))
                 .sum(),
             Value::Int(_, _) | Value::Real(_) => 0,
         }
@@ -181,12 +186,18 @@ impl Value {
                     .sum()
             }
             // An entry stores its key at its own width and its element as an
-            // element of any array does.
-            (Value::Assoc(entries), DataType::Array(array)) => {
+            // element of any array does, and so does the value of a
+            // `default`, which has no key.
+            (Value::Assoc(entries, default), DataType::Array(array)) => {
                 let element = array.element_type();
                 entries
                     .iter()
                     .map(|(key, value)| Self::entry_bits(key, value, &element))
+                    .chain(
+                        default
+                            .iter()
+                            .map(|value| value.unaccounted_bits_of(&element, false)),
+                    )
                     .sum()
             }
             (
@@ -216,9 +227,10 @@ impl Value {
             Value::Array(parts) | Value::Struct(parts) => {
                 parts.iter().map(Value::stored_bits).sum()
             }
-            Value::Assoc(entries) => entries
+            Value::Assoc(entries, default) => entries
                 .iter()
                 .map(|(key, value)| key.stored_bits() + value.stored_bits())
+                .chain(default.iter().map(|value| value.stored_bits()))
                 .sum(),
         }
     }
@@ -233,7 +245,7 @@ impl Value {
             Value::Str(_) => false,
             Value::Array(parts) | Value::Struct(parts) => parts.iter().any(Value::is_unknown),
             // A key that is not known names no entry, so it is not one.
-            Value::Assoc(entries) => entries.iter().any(|(_, value)| value.is_unknown()),
+            Value::Assoc(entries, _) => entries.iter().any(|(_, value)| value.is_unknown()),
         }
     }
 
@@ -266,6 +278,20 @@ impl Value {
             .map(|(_, value)| value)
     }
 
+    /// What a read of the key of an associative array takes: the element
+    /// the key names among `entries`, or else the value the `default` of
+    /// an assignment pattern gave the array for a key without an entry.
+    /// `None` where the array has neither, and the read takes the default
+    /// value of the element type; a key that is not known names no entry.
+    pub(crate) fn entry_or_default<'a>(
+        entries: &'a [(Value, Value)],
+        default: &'a Option<Box<Value>>,
+        key: Option<&Value>,
+    ) -> Option<&'a Value> {
+        key.and_then(|key| Self::entry(entries, key))
+            .or(default.as_deref())
+    }
+
     /// The position of the entry `key` names among `entries`, when a write
     /// gave the key one.
     pub(crate) fn entry_position(entries: &[(Value, Value)], key: &Value) -> Option<usize> {
@@ -287,7 +313,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => None,
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -320,7 +346,7 @@ impl Value {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => Some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => None,
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
 
@@ -333,7 +359,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => None,
+            | Value::Assoc(..) => None,
         }
     }
 
@@ -348,7 +374,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => self.clone(),
+            | Value::Assoc(..) => self.clone(),
         }
     }
 
@@ -401,7 +427,7 @@ impl Value {
                             .collect(),
                     )
                 }
-                Value::Assoc(entries) if self.fits(target) => {
+                Value::Assoc(entries, default) if self.fits(target) => {
                     let index = match array.dims.first() {
                         Some(ArrayDimension::Associative(index)) => Some((**index).clone()),
                         _ => None,
@@ -417,6 +443,9 @@ impl Value {
                                 (key, value.convert_to(&element))
                             })
                             .collect(),
+                        default
+                            .as_ref()
+                            .map(|value| Box::new(value.convert_to(&element))),
                     )
                 }
                 _ => self.clone(),
@@ -427,7 +456,7 @@ impl Value {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
                     Value::Real(real) => *real as f32,
-                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => {
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
                         f32::NAN
                     }
                 };
@@ -440,7 +469,7 @@ impl Value {
                 | Value::Real(_)
                 | Value::Array(_)
                 | Value::Struct(_)
-                | Value::Assoc(_) => self.clone(),
+                | Value::Assoc(..) => self.clone(),
             },
             DataType::Chandle
             | DataType::Event
@@ -455,7 +484,7 @@ impl Value {
             Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
             Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
             Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
-            Value::Array(_) | Value::Struct(_) | Value::Assoc(_) => self.clone(),
+            Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => self.clone(),
         }
     }
 
@@ -483,7 +512,7 @@ impl Value {
     /// array, the members of an unpacked struct or the entries of an
     /// associative array.
     pub fn is_aggregate(&self) -> bool {
-        matches!(self, Value::Array(_) | Value::Struct(_) | Value::Assoc(_))
+        matches!(self, Value::Array(_) | Value::Struct(_) | Value::Assoc(..))
     }
 
     /// Whether the value can take the type `target`, as an assignment gives
@@ -525,8 +554,9 @@ impl Value {
             },
             // An associative array takes entries whose keys have its index
             // type, any integral key for the wildcard `*` (IEEE 1800-2017
-            // §7.8), and whose elements fit its element type.
-            Value::Assoc(entries) => match target {
+            // §7.8), and whose elements fit its element type, as the value
+            // of its `default` does.
+            Value::Assoc(entries, default) => match target {
                 DataType::Array(array) => {
                     let keys_fit = match array.dims.first() {
                         Some(ArrayDimension::Any) => {
@@ -537,10 +567,10 @@ impl Value {
                         }
                         _ => false,
                     };
+                    let element = array.element_type();
                     keys_fit
-                        && entries
-                            .iter()
-                            .all(|(_, value)| value.fits(&array.element_type()))
+                        && entries.iter().all(|(_, value)| value.fits(&element))
+                        && default.iter().all(|value| value.fits(&element))
                 }
                 _ => false,
             },
@@ -606,7 +636,7 @@ impl Value {
                     Ok(Value::Array(Vec::new()))
                 }
                 Some(ArrayDimension::Any | ArrayDimension::Associative(_)) => {
-                    Ok(Value::Assoc(Vec::new()))
+                    Ok(Value::Assoc(Vec::new(), None))
                 }
                 _ => Err(no_default()),
             },
@@ -629,7 +659,7 @@ impl Value {
             | Value::Str(_)
             | Value::Array(_)
             | Value::Struct(_)
-            | Value::Assoc(_) => false,
+            | Value::Assoc(..) => false,
         }
     }
 }
@@ -840,10 +870,11 @@ impl core::fmt::Display for Value {
                 let values: Vec<String> = elements.iter().map(Value::to_string).collect();
                 write!(f, "'{{{}}}", values.join(", "))
             }
-            Value::Assoc(entries) => {
+            Value::Assoc(entries, default) => {
                 let entries: Vec<String> = entries
                     .iter()
                     .map(|(key, value)| format!("{key}: {value}"))
+                    .chain(default.iter().map(|value| format!("default: {value}")))
                     .collect();
                 write!(f, "'{{{}}}", entries.join(", "))
             }
@@ -1259,13 +1290,13 @@ mod tests {
         );
         assert_eq!(
             Value::initial(&dynamic(vec![ArrayDimension::Any])),
-            Some(Value::Assoc(Vec::new()))
+            Some(Value::Assoc(Vec::new(), None))
         );
         assert_eq!(
             Value::initial(&dynamic(vec![ArrayDimension::Associative(Box::new(
                 DataType::String
             ))])),
-            Some(Value::Assoc(Vec::new()))
+            Some(Value::Assoc(Vec::new(), None))
         );
         // The entries of an associative array fit its index type and its
         // element type. Integral keys compare by their unsigned bits.
@@ -1273,13 +1304,13 @@ mod tests {
         let any = dynamic(vec![ArrayDimension::Any]);
         let key = |number: i128| Value::int(number, 32, Sign::Signed);
         let list = vec![(key(3), key(30)), (key(-1), key(40))];
-        let entries = Value::Assoc(list.clone());
+        let entries = Value::Assoc(list.clone(), None);
         assert!(entries.fits(&assoc));
         assert!(entries.fits(&any));
         assert!(!entries.fits(&dynamic(vec![ArrayDimension::Dynamic])));
         assert!(!Value::Array(vec![key(30), key(40)]).fits(&assoc));
-        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))]).fits(&assoc));
-        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))]).fits(&any));
+        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&assoc));
+        assert!(!Value::Assoc(vec![(Value::string("k"), key(1))], None).fits(&any));
         assert_eq!(entries.convert_to(&assoc), entries);
         assert_eq!(entries.unaccounted_bits(false), 128);
         assert_eq!(entries.stored_bits(), 128);
