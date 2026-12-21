@@ -513,9 +513,11 @@ impl IndexProblem {
 }
 
 enum RangeEnds {
-    /// Lowest and highest index. An endpoint outside `i128` is `None` and
-    /// cannot be a legal index of a dimension with known bounds.
-    Bounds([Option<i128>; 2]),
+    /// The endpoints the plan gives a value, lowest first. An endpoint outside
+    /// `i128` is `None` and cannot be a legal index of a dimension with known
+    /// bounds. An endpoint that needs an unevaluated operand is absent, not
+    /// `None`: nothing proves it out of range.
+    Bounds(Vec<Option<i128>>),
     InvalidWidth(super::TextRange, i128),
 }
 
@@ -11130,7 +11132,7 @@ impl Builder {
                         else {
                             continue;
                         };
-                        [Some(value), Some(value)]
+                        vec![Some(value), Some(value)]
                     };
                     let Some(index) = indices
                         .into_iter()
@@ -11180,23 +11182,34 @@ impl Builder {
         select: &SyntaxNode,
     ) -> Option<RangeEnds> {
         let mut bounds = ast::exprs(select);
-        let first = bounds.next()?;
+        let first_expr = bounds.next()?;
         let second_expr = bounds.next()?;
-        let second = self.select_index(plan, reference, scope, &second_expr)?;
         let form = select
             .children_with_tokens()
             .find_map(|child| match child.kind() {
                 COLON | PLUS_COLON | DASH_COLON => Some(child.kind()),
                 _ => None,
             })?;
-        if form != COLON && second <= 0 {
+        let first = self.select_index(plan, reference, scope, &first_expr);
+        let second = self.select_index(plan, reference, scope, &second_expr);
+        if let Some(second) = second.filter(|&second| form != COLON && second <= 0) {
             return Some(RangeEnds::InvalidWidth(second_expr.text_range(), second));
         }
-        let first = self.select_index(plan, reference, scope, &first)?;
-        Some(RangeEnds::Bounds(match form {
-            COLON => [Some(first.min(second)), Some(first.max(second))],
-            PLUS_COLON => [Some(first), first.checked_add(second - 1)],
-            _ => [first.checked_sub(second - 1), Some(first)],
+        // An operand the plan gives no value leaves the endpoints that need
+        // it unknown; each endpoint that does not is still checked.
+        Some(RangeEnds::Bounds(match (form, first, second) {
+            (COLON, Some(first), Some(second)) => {
+                vec![Some(first.min(second)), Some(first.max(second))]
+            }
+            (COLON, Some(end), None) | (COLON, None, Some(end)) => vec![Some(end)],
+            (PLUS_COLON, Some(first), Some(second)) => {
+                vec![Some(first), first.checked_add(second - 1)]
+            }
+            (DASH_COLON, Some(first), Some(second)) => {
+                vec![first.checked_sub(second - 1), Some(first)]
+            }
+            (PLUS_COLON | DASH_COLON, Some(first), None) => vec![Some(first)],
+            _ => return None,
         }))
     }
 

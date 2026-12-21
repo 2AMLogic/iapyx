@@ -6084,6 +6084,40 @@ fn an_indexed_range_on_an_interface_actual_requires_a_positive_width() {
 }
 
 #[test]
+fn a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint() {
+    // `cfg::LO` is 2 and `cfg::ONE` is 1, but the plan gives neither a value
+    // here; the literal alone proves the first four connections invalid.
+    let connect = |dimension: &str, port: &str, select: &str| {
+        format!(
+            "package cfg; parameter int LO = 2; parameter int ONE = 1; endpackage\n\
+             interface bus; endinterface\n\
+             module leaf(bus p{port}); endmodule\n\
+             module top;\n\
+             bus a{dimension}();\n\
+             leaf u(.p(a{select}));\n\
+             endmodule"
+        )
+    };
+    for (dimension, port, select) in [
+        ("[3:0]", "[4]", "[5:cfg::LO]"),
+        ("[0:3]", "[4]", "[cfg::LO:5]"),
+        ("[0:3]", "[1]", "[5+:cfg::ONE]"),
+        ("[0:3]", "[1]", "[5-:cfg::ONE]"),
+    ] {
+        one_error_at(
+            &connect(dimension, port, select),
+            6,
+            select,
+            &[format!(
+                "the range select `{select}` of instance array `a` is out of range"
+            )],
+        );
+    }
+    // The known endpoint is legal, so nothing proves the connection invalid.
+    clean(&resolve(&connect("[3:0]", "[2]", "[3:cfg::LO]")));
+}
+
+#[test]
 fn a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration() {
     // `@` marks the range select the report is at.
     let program = |lines: &[&str]| {
