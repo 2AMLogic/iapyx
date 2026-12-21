@@ -3606,8 +3606,9 @@ fn parameterized_classes_agree_with_verilator() {
 /// method of the generic class reads for a specialization giving the
 /// parameter an aggregate included. It passes a member read through a type
 /// parameter of a module that an instantiation gives a typedef of a struct,
-/// where the resolver reads the class as it is written: that program holds
-/// to its own verdict.
+/// and reports it in a second instance whose parameter keeps a built-in
+/// default by that instance alone, as the resolver reads the member in each
+/// instance (§6.20.3); the wording of its refusal is Verilator's own.
 #[test]
 fn aggregates_given_to_type_parameters_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -3820,7 +3821,28 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n\
              module top; typedef struct packed {int a;} S; leaf #(S) u(); endmodule\n",
             &[],
-            &["`x` is a variable and has no member `a` (c.x.a)"],
+            &[],
+        ),
+        // Read in each instance of the module (§6.20.3): the instance whose
+        // parameter keeps the default lacks the member, and it alone.
+        (
+            "a_member_read_through_a_type_parameter_in_the_instance_lacking_it_alone",
+            "module leaf #(type T = int); C #(T) c; initial $display(c.x.a); endmodule\n\
+             module top; typedef struct packed {int a;} S; leaf #(S) u(); leaf v(); endmodule\n",
+            &["In instance 'top.v'"],
+            &["`x` is a variable and has no member `a` (c.x.a in the instance `top.v`)"],
+        ),
+        (
+            "a_class_field_read_through_this_in_each_enclosing_module_instance",
+            "module leaf #(type T = int); class Local; T v;\n\
+               function int f(); return this.v.x + (this.v).x; endfunction endclass\n\
+               Local c; initial begin c = new; $display(c.f()); end endmodule\n\
+             module top; typedef struct packed {int x;} S; leaf #(S) good(); leaf bad(); endmodule\n",
+            &["In instance 'top.bad'"],
+            &[
+                "(this.v.x in the instance `top.bad`)",
+                "((this.v).x) in the instance `top.bad`",
+            ],
         ),
     ];
     let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
