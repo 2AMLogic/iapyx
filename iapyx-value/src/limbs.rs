@@ -5,6 +5,9 @@
 //! plane as an ordinary unsigned integer of `n` limbs and only the sign rules
 //! of the operator differ. Every result is taken modulo `2^(64 n)`, which is
 //! exactly the truncation a Verilog expression of that width performs.
+//! Division and the power operator read the sign of an operand, so
+//! [`divmod_signed`] and [`pow`] also take the width the limbs hold and give
+//! their results modulo `2^width`.
 //!
 //! The loops are written one limb at a time over plain slices so the compiler
 //! can lower them to whatever vector instructions the target has; there are no
@@ -12,6 +15,8 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+
+use crate::width::Sign;
 
 /// `out = a + b` modulo `2^(64 n)`. All slices have the same length `n`.
 pub fn add(a: &[u64], b: &[u64], out: &mut [u64]) {
@@ -102,9 +107,14 @@ pub fn is_zero(a: &[u64]) -> bool {
     a.iter().all(|&x| x == 0)
 }
 
+/// `true` when bit `i` is set.
+fn bit(a: &[u64], i: u32) -> bool {
+    a[i as usize / 64] >> (i % 64) & 1 == 1
+}
+
 /// `true` when bit `width - 1` is set: the sign bit of a `width`-bit value.
 pub fn is_negative(a: &[u64], width: u32) -> bool {
-    width > 0 && a[(width - 1) as usize / 64] >> ((width - 1) % 64) & 1 == 1
+    width > 0 && bit(a, width - 1)
 }
 
 /// Unsigned division with remainder. Both slices have the same length `n`.
@@ -127,6 +137,78 @@ pub fn divmod(num: &[u64], den: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
         ));
     }
     divmod_wide(num, den)
+}
+
+/// Division with remainder of two `width`-bit values read with `sign`, by
+/// Verilog's rules: the quotient truncates toward zero and the remainder
+/// carries the sign of the dividend. `None` on division by zero.
+pub fn divmod_signed(a: &[u64], b: &[u64], width: u32, sign: Sign) -> Option<(Vec<u64>, Vec<u64>)> {
+    let neg_a = sign == Sign::Signed && is_negative(a, width);
+    let neg_b = sign == Sign::Signed && is_negative(b, width);
+    let va = if neg_a {
+        negated_at(a, width)
+    } else {
+        a.to_vec()
+    };
+    let vb = if neg_b {
+        negated_at(b, width)
+    } else {
+        b.to_vec()
+    };
+    let (q, r) = divmod(&va, &vb)?;
+    let out_q = if neg_a != neg_b {
+        negated_at(&q, width)
+    } else {
+        q
+    };
+    let out_r = if neg_a { negated_at(&r, width) } else { r };
+    Some((out_q, out_r))
+}
+
+/// The power operator: `base ** exp` modulo `2^width`. The base is a
+/// `width`-bit value read with `sign`; the exponent keeps its own
+/// `exp_width` and is read with its own `exp_sign`. A negative exponent
+/// means `1 / base**|exp|`, which no value expresses for a zero base: `None`.
+pub fn pow(
+    base: &[u64],
+    width: u32,
+    sign: Sign,
+    exp: &[u64],
+    exp_width: u32,
+    exp_sign: Sign,
+) -> Option<Vec<u64>> {
+    let mut one = vec![0u64; base.len()];
+    if let Some(low) = one.first_mut() {
+        *low = 1;
+    }
+    if exp_sign == Sign::Signed && is_negative(exp, exp_width) {
+        if is_zero(base) {
+            return None;
+        }
+        // Only a signed base can hold `-1`; an unsigned all-ones base is `2^w - 1`
+        // (IEEE 1364-2005 §5.1.6, Table 5-6: "any other").
+        let minus_one = sign == Sign::Signed && base == negated_at(&one, width);
+        if base == one || minus_one {
+            let odd = bit(exp, 0);
+            return Some(if odd { base.to_vec() } else { one });
+        }
+        return Some(vec![0u64; base.len()]);
+    }
+    // Square and multiply from the top bit of the exponent down. The exponent
+    // is self-determined, so every one of its bits takes part, not only those
+    // below the base width.
+    let mut result = one;
+    let mut next = vec![0u64; base.len()];
+    for i in (0..exp_width).rev() {
+        mul(&result, &result, &mut next);
+        core::mem::swap(&mut result, &mut next);
+        if bit(exp, i) {
+            mul(&result, base, &mut next);
+            core::mem::swap(&mut result, &mut next);
+        }
+    }
+    mask_to_width(&mut result, width);
+    Some(result)
 }
 
 fn to_digits(limbs: &[u64]) -> Vec<u32> {
@@ -232,7 +314,8 @@ fn divmod_wide(num: &[u64], den: &[u64]) -> Option<(Vec<u64>, Vec<u64>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add, cmp, divmod, is_negative, mul, neg, sub};
+    use super::{add, cmp, divmod, divmod_signed, is_negative, mul, neg, pow, sub};
+    use crate::width::Sign;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -280,5 +363,42 @@ mod tests {
             assert_eq!(cmp(&r, &d), core::cmp::Ordering::Less);
         }
         assert!(divmod(&[5, 0, 0], &[0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn signed_division() {
+        let at8 = |n: i64| vec![n as u64 & 0xff];
+        // The quotient truncates toward zero; the remainder takes the dividend's sign.
+        for (a, b, q, r) in [
+            (-7, 2, -3, -1),
+            (7, -2, -3, 1),
+            (-7, -2, 3, -1),
+            (7, 2, 3, 1),
+        ] {
+            let got = divmod_signed(&at8(a), &at8(b), 8, Sign::Signed);
+            assert_eq!(got, Some((at8(q), at8(r))), "{a} / {b}");
+        }
+        // Read as unsigned, the bits of -7 are 249.
+        let got = divmod_signed(&at8(-7), &at8(2), 8, Sign::Unsigned);
+        assert_eq!(got, Some((vec![124], vec![1])));
+        assert!(divmod_signed(&at8(-7), &at8(0), 8, Sign::Signed).is_none());
+    }
+
+    #[test]
+    fn power() {
+        let (u, s) = (Sign::Unsigned, Sign::Signed);
+        assert_eq!(pow(&[3], 8, u, &[5], 4, u), Some(vec![243]));
+        // Modulo `2^width`, not `2^64`: 243 at seven bits.
+        assert_eq!(pow(&[3], 7, u, &[5], 4, u), Some(vec![115]));
+        assert_eq!(pow(&[2, 0], 128, u, &[65], 7, u), Some(vec![0, 2]));
+        // The exponent `4'b1111` is 15 read as unsigned and -1 read as signed.
+        assert_eq!(pow(&[3], 8, u, &[0b1111], 4, u), Some(vec![107]));
+        assert_eq!(pow(&[3], 8, u, &[0b1111], 4, s), Some(vec![0]));
+        assert_eq!(pow(&[1], 8, u, &[0b1111], 4, s), Some(vec![1]));
+        assert_eq!(pow(&[0], 8, u, &[0b1111], 4, s), None);
+        // Only a signed base holds -1: itself to an odd power, 1 to an even one.
+        assert_eq!(pow(&[0xff], 8, s, &[0b1111], 4, s), Some(vec![0xff]));
+        assert_eq!(pow(&[0xff], 8, s, &[0b1110], 4, s), Some(vec![1]));
+        assert_eq!(pow(&[0xff], 8, u, &[0b1111], 4, s), Some(vec![0]));
     }
 }
