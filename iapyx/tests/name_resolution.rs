@@ -20833,18 +20833,248 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
 #[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
-    // call, and of a cast that gives the operand its own type, is unknown.
+    // call, of a cast that gives the operand its own type by a signing, and
+    // of a constant cast of an operand that is neither a name nor a call,
+    // is unknown.
     let program = concat!(
         "typedef struct packed {int a; int b;} s_t;\n",
         "module top;\n",
         "  s_t v;\n",
-        "  initial $display((v + v).a, (signed'(v)).a, (const'(v)).a);\n",
+        "  initial $display((v + v).a, (signed'(v)).a, (const'(v + v)).a);\n",
         "endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
-    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v)).a"] {
+    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v + v)).a"] {
         assert_eq!(after_call(program, &design, chain), None, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand() {
+    // The constant cast gives the operand its own type (IEEE 1800 §6.24.2),
+    // so a member after it is read as one after the operand in parentheses
+    // is (A.8.1): in the value a variable denotes, through nested
+    // parentheses, an indexed element of an array, a parameter, a name read
+    // through an instance, the result of a call (§13.4.1) and the type
+    // another cast names. A variable of the module that has the name of the
+    // member does not supply it.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class D; int x; endclass\n",
+        "class C; D d; function D f(); f = new; endfunction endclass\n",
+        "function C make(); make = new; endfunction\n",
+        "module leaf; s_t v; endmodule\n",
+        "module top;\n",
+        "  s_t v;\n",
+        "  s_t arr[4];\n",
+        "  localparam s_t P = s_t'(3);\n",
+        "  int y;\n",
+        "  C c;\n",
+        "  int a, x;\n",
+        "  leaf u1();\n",
+        "  initial $display(const'(v).a, const'((v)).b, const'(arr[0]).a, const'(P).b, const'(u1.v).a);\n",
+        "  initial $display(const'(c).f().x, const'(c).d, const'(make()).d.x, (const'(s_t'(y))).a);\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let s_t = members_of(&design, "s_t");
+    for (chain, member) in [
+        ("const'(v).a", s_t["a"]),
+        ("const'((v)).b", s_t["b"]),
+        ("const'(arr[0]).a", s_t["a"]),
+        ("const'(P).b", s_t["b"]),
+        ("const'(u1.v).a", s_t["a"]),
+        ("const'(c).f", symbol_of(&design, "C", "f")),
+        ("const'(c).f().x", symbol_of(&design, "D", "x")),
+        ("const'(c).d", symbol_of(&design, "C", "d")),
+        ("const'(make()).d", symbol_of(&design, "C", "d")),
+        ("const'(make()).d.x", symbol_of(&design, "D", "x")),
+        ("(const'(s_t'(y))).a", s_t["a"]),
+    ] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Member(member)),
+            "{chain}"
+        );
+    }
+    // The names in the cast are read where they are written, once each, as
+    // the same names in parentheses are.
+    for (name, symbol) in [("v", "v"), ("arr[0]", "arr"), ("c", "c")] {
+        let Target::Symbol(found) = target(&design, name) else {
+            panic!("{name} names its declaration");
+        };
+        assert_eq!(found, symbol_of(&design, "top", symbol), "{name}");
+    }
+    // The operand is read once: the cast adds no reference of its own.
+    let program = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "module top; s_t arr[2]; initial $display(const'(arr[0]).a, const'(arr[1]).b); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text().starts_with("arr["))
+            .count(),
+        2,
+        "each operand `arr` is read once"
+    );
+    // The built-in methods of an enum resolve on the cast of a value of it.
+    let program = concat!(
+        "typedef enum { RED, GREEN } color_t;\n",
+        "module top; color_t e; initial $display(const'(e).next(), const'(e).num()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    for chain in ["const'(e).next", "const'(e).num"] {
+        assert_eq!(
+            after_call(program, &design, chain),
+            Some(Target::Builtin),
+            "{chain}"
+        );
+    }
+    // A chain in the constant cast is read as the chain in parentheses is:
+    // a member of a member of the result of a call, and of a select of it.
+    let program = concat!(
+        "typedef struct packed {int x;} S; typedef S rows_t[2];\n",
+        "class C; S p; endclass\n",
+        "function C make(); make = new; endfunction function rows_t rows(); endfunction\n",
+        "module top; initial $display(const'(make().p).x, const'(rows()[0]).x,\n",
+        "  const'(const'(make().p)).x, const'(const'(rows()[0])).x, const'((const'(make().p))).x); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let field = Some(Target::Member(members_of(&design, "S")["x"]));
+    for chain in [
+        "const'(make().p).x",
+        "const'(rows()[0]).x",
+        "const'(const'(make().p)).x",
+        "const'(const'(rows()[0])).x",
+        "const'((const'(make().p))).x",
+    ] {
+        assert_eq!(after_call(program, &design, chain), field, "{chain}");
+    }
+}
+
+#[test]
+fn a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name() {
+    // What the constant cast encloses names the value in the diagnostic, as
+    // it does in parentheses, and a cast it encloses names the type.
+    let head = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef s_t alias_t;\n",
+        "class C; int x; endclass\n",
+        "function C make(); make = new; endfunction\n",
+    );
+    for (body, member, expected) in [
+        (
+            "s_t v; initial $display(const'(v).nope);",
+            "nope)",
+            "`v` is a variable and has no member `nope` (const'(v).nope)",
+        ),
+        (
+            "int y; initial $display(const'((y)).a);",
+            "a)",
+            "`y` is a variable and has no member `a` (const'((y)).a)",
+        ),
+        (
+            "C c; initial $display(const'(c).nope);",
+            "nope)",
+            "`c` is a variable and has no member `nope` (const'(c).nope)",
+        ),
+        (
+            "s_t arr[4]; initial $display(const'(arr).a);",
+            "a)",
+            "`arr` is a variable and has no member `a` (const'(arr).a)",
+        ),
+        (
+            "initial $display(const'(make()).y);",
+            "y)",
+            "`make()` returns `C`, which has no member `y` (const'(make()).y)",
+        ),
+        (
+            "initial $display(const'(make().x).bad);",
+            "bad)",
+            "`x` is a variable and has no member `bad` (const'(make().x).bad)",
+        ),
+        (
+            "int y; initial $display(const'(s_t'(y)).nope);",
+            "nope)",
+            "`s_t'(y)` casts to `s_t`, which has no member `nope` (const'(s_t'(y)).nope)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            5,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A second constant cast keeps the type of the chain it encloses, so a
+    // member the type lacks is reported there too.
+    for (body, member, expected) in [
+        (
+            "initial $display(const'(const'(make().p)).missing);",
+            "missing)",
+            "`p` is a variable and has no member `missing` (const'(const'(make().p)).missing)",
+        ),
+        (
+            "initial $display((rows()[0]).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` ((rows()[0]).missing)",
+        ),
+        (
+            "initial $display(const'(const'(rows()[0])).missing);",
+            "missing)",
+            "`rows()` returns `rows_t`, which has no member `missing` (const'(const'(rows()[0])).missing)",
+        ),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef struct packed {{int a;}} S; typedef S rows_t[2];\nclass C; S p; endclass\nfunction C make(); make = new; endfunction function rows_t rows(); endfunction\nmodule top; {body} endmodule\n"
+            ),
+            4,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // A range select of the bits of the operand leaves a vector, which has
+    // no member (§11.5.1); the diagnostic names the cast as it is written.
+    member_reported(
+        &format!("{head}module top; s_t v; initial $display(const'(v[7:4]).a); endmodule\n"),
+        5,
+        "const'(v[7:4]).a",
+        "a",
+        range_select("const'(v[7:4])", "`s_t`", "a", "const'(v[7:4]).a"),
+    );
+    // An enum name is not a member of a value of the enum type, through the
+    // cast as in parentheses: it is reported at the name.
+    for cast in ["const'(e)", "(e)"] {
+        one_error_at(
+            &format!(
+                "typedef enum {{ E0, E1 }} color_t;\nmodule top; color_t e; initial $display({cast}.E0); endmodule\n"
+            ),
+            2,
+            "E0)",
+            &[format!(
+                "`e` is a value of the enum type `color_t` and has no member `E0`: use `E0` from its declaring scope ({cast}.E0)"
+            )],
+        );
+    }
+    // A name that denotes no value names no members: the name of a type
+    // after the cast is reported as it is in parentheses.
+    let reported =
+        "`a` is not read after `alias_t`, which names a type and no object: a member is read through a value of the type";
+    for (cast, text) in [
+        ("(alias_t)", "(alias_t).a"),
+        ("const'(alias_t)", "const'(alias_t).a"),
+    ] {
+        let program = format!("{head}module top; initial $display({cast}.a); endmodule\n");
+        one_error_at(&program, 5, "a)", &[format!("{reported} ({text})")]);
     }
 }
 

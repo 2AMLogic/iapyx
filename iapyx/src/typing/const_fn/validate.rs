@@ -7,6 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
 use crate::typing::data_type::DataType;
+use crate::typing::declaration::enum_member_names;
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
 use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
@@ -334,6 +335,7 @@ fn walk(
 ) -> Result<DisableTargets, BodyError> {
     let at_site = matches!(site, WalkSite::Expression(_));
     let mut disable_targets = DisableTargets::new();
+    let mut typedef_enum = None;
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -383,7 +385,10 @@ fn walk(
                     locals.push((name.to_owned(), Local::Block(node.text_range())));
                 }
             }
-            FOR_STMT | FOREACH_STMT | ENUM_DECL => pending.push(Visit::LeaveScope(locals.len())),
+            ENUM_DECL if typedef_enum.take() != Some(node.text_range()) => {
+                pending.push(Visit::LeaveScope(locals.len()));
+            }
+            FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
             DISABLE_STMT => {
                 let statement = ast::DisableStmt::from_syntax(node);
                 let range = statement.syntax().text_range();
@@ -527,27 +532,35 @@ fn walk(
                     pending.push(Visit::Node(child, access));
                 }
             }
-            _ => {
-                pending.extend(node.children().map(|child| Visit::Node(child, access)));
-                // Enum initializers see earlier literals. Only a typedef that
-                // defines the enum also declares those literals in this scope.
-                if node.kind() == TYPEDEF_DECL {
-                    let decl = ast::TypedefDecl::from_syntax(node.clone());
-                    if let Some(enumeration) = decl.data_type().and_then(|ty| ty.enum_decl()) {
-                        for literal in enumeration.names() {
-                            if let Some(name) = literal.name() {
-                                pending
-                                    .push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
-                            }
-                        }
-                    }
+            TYPEDEF_DECL => {
+                let decl = ast::TypedefDecl::from_syntax(node);
+                // Only a directly defined enum exports its members after the typedef.
+                typedef_enum = decl
+                    .data_type()
+                    .and_then(|ty| ty.enum_decl())
+                    .map(|decl| decl.syntax().text_range());
+                pending.extend(
+                    decl.syntax()
+                        .children()
+                        .map(|child| Visit::Node(child, access)),
+                );
+                if let Some(name) = decl.name() {
+                    pending.push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
                 }
-                if matches!(node.kind(), TYPEDEF_DECL | ENUM_NAME) {
-                    if let Some(name) = node.child_text(NAME) {
-                        pending.push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+            }
+            ENUM_NAME => {
+                let member = ast::EnumName::from_syntax(node);
+                if let Some(value) = member.value() {
+                    pending.push(Visit::Node(value, access));
+                }
+                if let Some(name) = member.name() {
+                    // The initializer sees only the preceding members.
+                    for name in enum_member_names(name, member.range())? {
+                        pending.push(Visit::Declare(name, Local::ConstantOrType));
                     }
                 }
             }
+            _ => pending.extend(node.children().map(|child| Visit::Node(child, access))),
         }
         pending[start..].reverse();
     }
