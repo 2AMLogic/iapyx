@@ -166,7 +166,9 @@
 //! inside another, loops with delays and in the branches of a `fork`, and
 //! the arrays of two instances, and the lines follow from the dimensions
 //! elaboration holds for each loop variable. Both refuse a loop variable
-//! past the dimensions of the array and one named twice. Both read a loop
+//! past the dimensions of the array and one named twice, and neither reads
+//! a loop over a scalar, a `real` or an event that names no loop variable,
+//! an error here at the name. Both read a loop
 //! variable that is written and one with the name of the array, where each
 //! is an error here, as the standard gives. A select of an array and an
 //! array through a hierarchy as the array, which Verilator reads and
@@ -11156,7 +11158,16 @@ type ForeachHeader<'a> = (
 /// references refuse a loop variable past the dimensions of the array, on
 /// an array and on a scalar, and a loop variable named twice, as
 /// elaboration does. A `real` has no dimension: Verilator 5.054 refuses the
-/// loop and Icarus Verilog 13.0 reads it. Both read a statement that writes
+/// loop and Icarus Verilog 13.0 reads it. The identifier designates an
+/// array whatever the header names, and what has no dimension is an error
+/// at its name here: with no loop variable, both refuse a scalar and an
+/// event, and over a `real` Verilator refuses the loop and Icarus Verilog
+/// stops with a fault of the tool. An array of `real` is read by all
+/// three. The characters of a string are one dimension, counted once: a
+/// loop variable past them, also past an empty slot that skips them, is
+/// past the dimensions of the array here and to Verilator, and Icarus
+/// Verilog refuses each header of more than one slot over a string as not
+/// supported. Both read a statement that writes
 /// its loop variable and a loop variable with the name of the array, where
 /// the standard makes a loop variable read-only and the second an error,
 /// and each is an error here. A select of an array and an array through a
@@ -11177,13 +11188,20 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
     let past_an_array = format!(
         "top.sv:4:25: `j` is the loop variable of dimension 2 and `L` has 1 dimension: {rule}"
     );
-    let past_a_scalar =
-        format!("top.sv:4:22: `i` is the loop variable of dimension 1 and `s` has none: {rule}");
-    let past_a_real =
-        format!("top.sv:4:22: `i` is the loop variable of dimension 1 and `r` has none: {rule}");
+    let array = "the array of a `foreach` is an identifier that designates an array \
+                 (IEEE 1800 §12.7.3)";
+    let a_scalar = format!("top.sv:4:20: `s` has no dimension: {array}");
+    let a_real = format!("top.sv:4:20: `r` has no dimension: {array}");
+    let an_event = format!("top.sv:4:20: `e` has no dimension: {array}");
+    let past_the_characters = format!(
+        "top.sv:4:31: `k` is the loop variable of dimension 3 and `names` has 2 dimensions: {rule}"
+    );
+    let past_skipped_characters = format!(
+        "top.sv:4:26: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"
+    );
     let select = format!("top.sv:4:20: a `foreach` over a select of an array {statements}");
     let string = format!("top.sv:4:24: a `foreach` over the characters of a string {statements}");
-    let headers: [ForeachHeader<'_>; 9] = [
+    let headers: [ForeachHeader<'_>; 15] = [
         (
             "a loop variable past the dimensions of an array",
             "module top;\n  logic L [2];\n  int n;\n  initial foreach (L[i, j]) n = n + 1;\nendmodule\n",
@@ -11194,16 +11212,60 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
         (
             "a loop variable of a scalar",
             "module top;\n  logic s;\n  int n;\n  initial foreach (s[i]) n = n + 1;\nendmodule\n",
-            &[past_a_scalar.as_str()],
+            &[a_scalar.as_str()],
             Err("Number of foreach loop variables(1) must not exceed number of array dimensions (0)."),
             Err("Illegal 'foreach' loop on BASICDTYPE 'logic' data type"),
         ),
         (
             "a loop variable of a real",
             "module top;\n  real r;\n  int n;\n  initial foreach (r[i]) n = n + 1;\nendmodule\n",
-            &[past_a_real.as_str()],
+            &[a_real.as_str()],
             Ok(()),
             Err("Illegal 'foreach' loop on BASICDTYPE 'real' data type"),
+        ),
+        (
+            "a scalar with no loop variable",
+            "module top;\n  logic s;\n  int n;\n  initial foreach (s[]) n = n + 1;\nendmodule\n",
+            &[a_scalar.as_str()],
+            Err("Number of foreach loop variables(1) must not exceed number of array dimensions (0)."),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'logic' data type"),
+        ),
+        (
+            // Icarus Verilog 13.0 stops with a fault of the tool and prints
+            // nothing of its own; only its refusal is compared.
+            "a real with no loop variable",
+            "module top;\n  real r;\n  int n;\n  initial foreach (r[]) n = n + 1;\nendmodule\n",
+            &[a_real.as_str()],
+            Err(""),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'real' data type"),
+        ),
+        (
+            "an event with no loop variable",
+            "module top;\n  event e;\n  int n;\n  initial foreach (e[]) n = n + 1;\nendmodule\n",
+            &[an_event.as_str()],
+            Err("Unable to find foreach array e"),
+            Err("Illegal 'foreach' loop on BASICDTYPE 'event' data type"),
+        ),
+        (
+            "a loop variable of an array of real",
+            "module top;\n  real r [2];\n  int n;\n  initial foreach (r[i]) n = n + 1;\nendmodule\n",
+            &[],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a loop variable past the characters of a string",
+            "module top;\n  string names [2];\n  int n;\n  initial foreach (names[i, , k]) n = n + 1;\nendmodule\n",
+            &[past_the_characters.as_str()],
+            Err("Multi-index foreach loops not supported."),
+            Err("foreach loop variables exceed number of indices of array"),
+        ),
+        (
+            "a loop variable past the skipped characters of a string",
+            "module top;\n  string str;\n  int n;\n  initial foreach (str[, j]) n = n + 1;\nendmodule\n",
+            &[past_skipped_characters.as_str()],
+            Err("Multi-index foreach loops not supported."),
+            Err("foreach loop variables exceed number of indices of array"),
         ),
         (
             "a loop variable named twice",

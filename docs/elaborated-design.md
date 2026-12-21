@@ -746,8 +746,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `break` and a `continue` control. A header names no more loop variables than its array has
   dimensions, counted by the position of the slot, and no loop variable
   with the name of the array: each is an error at the loop variable, with
-  code `loop`, and its slot is held empty. A scalar, a `real` and an event
-  have no dimension. A loop variable named twice is a
+  code `loop`, and its slot is held empty. The identifier of the header
+  designates an array, whatever the header names: a scalar, a `real` and
+  an event have no dimension, and a loop over one is one error at its
+  name, with code `loop`, with a loop variable, `foreach (r[i])`, and with
+  none, `foreach (r[])`; no loop variable of it is reported after that.
+  The characters of a string are one dimension, counted once, after the
+  dimensions its declaration gives: `string names [2]` has two, so the
+  `k` of `foreach (names[i, , k])` is past them, an error at `k` as on
+  any array, also where a slot left empty skips the characters. A loop
+  variable named twice is a
   name declared twice in one scope, and a loop variable is read-only: an
   assignment, an increment or a `force` that writes one is an error at
   the target. The statement is held with each of these errors. Three
@@ -770,7 +778,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   dimensions of the array and one named twice. Neither refuses a loop
   variable that is written or one with the name of the array, each an
   error here; Verilator 5.054 refuses a loop over a `real` and Icarus
-  Verilog 13.0 reads it; Verilator reads a select and an array through a
+  Verilog 13.0 reads it where the header names a loop variable and stops
+  with a fault of the tool where it names none; both refuse a loop over a
+  scalar or an event that names no loop variable, and a loop variable
+  past the characters of a string; Verilator reads a select and an array through a
   hierarchy as the array, where Icarus Verilog refuses each with a syntax
   error; and Verilator iterates the characters of a string, where Icarus
   Verilog runs the statement once.

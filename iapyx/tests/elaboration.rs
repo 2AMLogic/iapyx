@@ -26196,6 +26196,11 @@ fn a_foreach_reads_its_dimensions_in_each_instance() {
 /// `force` alike. Each is an error where it stands, with the code `loop`
 /// for the header and `assignment` for a write, and a loop
 /// variable named twice is a name declared twice in the scope of the loop.
+/// The identifier of the header designates an array: a scalar, a `real`
+/// and an event have no dimension, and each is one error at its name, with
+/// the code `loop`, whether the header names a loop variable, leaves its
+/// slots empty or names one past an empty slot. An array of `real` and a
+/// header with no loop variable over an array are read.
 /// The statement is held, so no construct is left unread.
 #[test]
 fn a_foreach_header_error_is_reported_where_it_stands() {
@@ -26204,7 +26209,7 @@ fn a_foreach_header_error_is_reported_where_it_stands() {
         "  int A [2];\n",
         "  logic L [2];\n",
         "  logic s;\n",
-        "  real r;\n",
+        "  real r, R [2];\n",
         "  event e;\n",
         "  int n;\n",
         "  initial begin\n",
@@ -26221,24 +26226,35 @@ fn a_foreach_header_error_is_reported_where_it_stands() {
         "    foreach (L[i, ]) n = n + 1;\n",
         "    foreach (r[]) n = n + 1;\n",
         "    foreach (A[i]) force i = 1;\n",
+        "    foreach (e[]) n = n + 2;\n",
+        "    foreach (s[]) n = n + 3;\n",
+        "    foreach (r[, j]) n = n + j;\n",
+        "    foreach (R[i]) n = n + 4;\n",
+        "    foreach (A[]) n = n + 5;\n",
         "  end\n",
         "endmodule\n",
     ));
     let rule = "a `foreach` names no more loop variables than its array has dimensions \
                 (IEEE 1800 §12.7.3)";
+    let array = "the array of a `foreach` is an identifier that designates an array \
+                 (IEEE 1800 §12.7.3)";
     assert_eq!(
         problems(&found, Severity::Error),
         [
             format!("top.sv:9:19: `j` is the loop variable of dimension 2 and `L` has 1 dimension: {rule}"),
-            format!("top.sv:10:16: `i` is the loop variable of dimension 1 and `s` has none: {rule}"),
-            format!("top.sv:11:16: `i` is the loop variable of dimension 1 and `r` has none: {rule}"),
-            format!("top.sv:12:16: `i` is the loop variable of dimension 1 and `e` has none: {rule}"),
+            format!("top.sv:10:14: `s` has no dimension: {array}"),
+            format!("top.sv:11:14: `r` has no dimension: {array}"),
+            format!("top.sv:12:14: `e` has no dimension: {array}"),
             "top.sv:13:16: `A` is a loop variable with the name of the array of its `foreach` (IEEE 1800 §12.7.3)".to_owned(),
             "top.sv:14:19: `i` is declared twice in one scope".to_owned(),
             "top.sv:15:20: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
             "top.sv:16:20: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
             format!("top.sv:18:21: `k` is the loop variable of dimension 3 and `L` has 1 dimension: {rule}"),
+            format!("top.sv:20:14: `r` has no dimension: {array}"),
             "top.sv:21:26: `i` is a loop variable of a `foreach` and cannot be written".to_owned(),
+            format!("top.sv:22:14: `e` has no dimension: {array}"),
+            format!("top.sv:23:14: `s` has no dimension: {array}"),
+            format!("top.sv:24:14: `r` has no dimension: {array}"),
         ],
         "{}",
         found.render()
@@ -26261,7 +26277,11 @@ fn a_foreach_header_error_is_reported_where_it_stands() {
             Code::Assignment,
             Code::Assignment,
             Code::Loop,
+            Code::Loop,
             Code::Assignment,
+            Code::Loop,
+            Code::Loop,
+            Code::Loop,
         ]
     );
     assert!(found.has_errors());
@@ -26278,6 +26298,16 @@ fn a_foreach_header_error_is_reported_where_it_stands() {
     assert!(text.contains("foreach (L[i]) n = n + 1;"), "{text}");
     assert!(
         text.starts_with("begin foreach (L[i, ]) n = n + 1;"),
+        "{text}"
+    );
+    // A loop over what is no array is held with its error, its statement
+    // read: the loop variable past the empty slot is a name of the loop.
+    // The two loops the standard gives are held as they are written.
+    assert!(
+        text.ends_with(concat!(
+            "foreach (e[]) n = n + 2; foreach (s[]) n = n + 3; foreach (r[, ]) n = n + j; ",
+            "foreach (R[i]) n = n + 4; foreach (A[]) n = n + 5; end"
+        )),
         "{text}"
     );
 }
@@ -26339,6 +26369,83 @@ fn a_foreach_elaboration_does_not_read_is_reported_where_it_stands() {
         concat!(
             "begin <unsupported>; <unsupported>; <unsupported>; <unsupported>; <unsupported>; ",
             "<unsupported>; <unsupported>; foreach (names[x]) n = n + x; <unsupported>; end"
+        )
+    );
+}
+
+/// The characters of a string are one dimension of it, after the
+/// dimensions its declaration gives (IEEE 1800 §20.7), and are counted
+/// once. A loop variable at that dimension asks for a loop over the
+/// characters, which is not elaborated yet, and is reported there. One past
+/// it is past the dimensions of the array: an error with the code `loop`
+/// (§12.7.3), whose count has the characters in it, also where an empty
+/// slot skips the characters. A header that names no loop variable at the
+/// characters is held, with its errors.
+#[test]
+fn a_foreach_counts_the_characters_of_a_string_as_one_dimension() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  string str;\n",
+        "  string names [2];\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    foreach (str[, j]) n = n + 1;\n",
+        "    foreach (names[i, , k]) n = n + i;\n",
+        "    foreach (str[i]) n = n + i;\n",
+        "    foreach (names[i, j]) n = n + j;\n",
+        "    foreach (str[i, j]) n = n + j;\n",
+        "    foreach (str[]) n = n + 2;\n",
+        "    foreach (names[i, ]) n = n + i;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let rule = "a `foreach` names no more loop variables than its array has dimensions \
+                (IEEE 1800 §12.7.3)";
+    let characters = "a `foreach` over the characters of a string (IEEE 1800 §9.4.2, clause 12, \
+                      clause 14, clause 15, clause 16, clause 18) is not elaborated yet";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:6:20: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"),
+            format!("top.sv:7:25: `k` is the loop variable of dimension 3 and `names` has 2 dimensions: {rule}"),
+            format!("top.sv:8:18: {characters}"),
+            format!("top.sv:9:23: {characters}"),
+            format!("top.sv:10:18: {characters}"),
+            format!("top.sv:10:21: `j` is the loop variable of dimension 2 and `str` has 1 dimension: {rule}"),
+        ],
+        "{}",
+        found.render()
+    );
+    let codes: Vec<Code> = found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .map(|diagnostic| diagnostic.code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            Code::Loop,
+            Code::Loop,
+            Code::Unsupported,
+            Code::Unsupported,
+            Code::Unsupported,
+            Code::Loop,
+        ]
+    );
+    // The three loops over the characters are left unread, and the design
+    // is not complete. The others are held: the slot of a loop variable
+    // that is an error is held empty, as the slot that skips the
+    // characters is, and a comma after the last loop variable opens no
+    // slot.
+    assert!(!found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        concat!(
+            "begin foreach (str[, ]) n = n + 1; foreach (names[i, , ]) n = n + i; ",
+            "<unsupported>; <unsupported>; <unsupported>; ",
+            "foreach (str[]) n = n + 2; foreach (names[i]) n = n + i; end"
         )
     );
 }
