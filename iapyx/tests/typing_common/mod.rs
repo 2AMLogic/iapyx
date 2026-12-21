@@ -710,6 +710,16 @@ function automatic int ad_queues();
   a["k"].push_back(4);
   return a["k"].size() * 10 + a["j"].size();
 endfunction
+function automatic int ad_pop_default_queue();
+  int a[string][$] = '{default: '{1, 2, 3}};
+  int first = a["k"].pop_front();
+  return first * 100 + a["k"].size() * 10 + a["k"][0];
+endfunction
+function automatic int ad_write_last();
+  int a[string][$] = '{default: '{1, 2, 3}};
+  a["k"][$] = 9;
+  return a["k"][0] * 100 + a["k"][2] * 10 + a["other"][2];
+endfunction
 function automatic int ad_deleted();
   int a[string] = '{"x": 1, default: 9};
   int n;
@@ -800,7 +810,7 @@ endfunction
 
 /// A call of each function of [`ASSOCIATIVE_DEFAULTS`] and the value it
 /// gives, which Verilator 5.050 gives of the same body at run time.
-pub const ASSOCIATIVE_DEFAULT_RESULTS: [(&str, i128); 27] = [
+pub const ASSOCIATIVE_DEFAULT_RESULTS: [(&str, i128); 29] = [
     ("ad_alone()", 9),
     ("ad_beside_entries()", 109),
     ("ad_written_first()", 19),
@@ -812,6 +822,8 @@ pub const ASSOCIATIVE_DEFAULT_RESULTS: [(&str, i128); 27] = [
     ("ad_member_written()", 14),
     ("ad_bits_written()", 161),
     ("ad_queues()", 43),
+    ("ad_pop_default_queue()", 122),
+    ("ad_write_last()", 193),
     ("ad_deleted()", 9),
     ("ad_key_deleted()", 9),
     ("ad_copied()", 2109),

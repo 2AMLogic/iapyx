@@ -24665,6 +24665,63 @@ fn a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads(
     }
 }
 
+#[test]
+fn associative_defaults_fill_the_parts_of_aggregate_elements() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; int y; } pair_t;
+         localparam int A[int][2] = '{default: 7};
+         localparam pair_t S[int] = '{default: 7};
+         localparam int ROW = A[1][0] * 10 + A[1][1];
+         localparam int RECORD = S[1].x * 10 + S[1].y;",
+    );
+    for name in ["ROW", "RECORD"] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(77), "{name}");
+    }
+}
+
+#[test]
+fn associative_defaults_charge_the_completed_write_to_a_missing_key() {
+    let scope = scope_of_sv(
+        r#"localparam string BIG = {65536{"x"}};
+           typedef struct { string s; int n; } record_t;
+           function automatic int write_whole();
+             string a[int] = '{default: BIG};
+             a[0] = "y";
+             return a[0].len();
+           endfunction
+           function automatic int pop_default();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_front();
+             return removed.len() + a[0][0].len();
+           endfunction
+           function automatic int shorten_member();
+             record_t a[int] = '{default: '{BIG, 7}};
+             a[0].s = "y";
+             return a[0].n;
+           endfunction
+           function automatic int pop_small_element();
+             string a[int][$] = '{default: '{BIG, "y"}};
+             string removed = a[0].pop_back();
+             return removed.len();
+           endfunction"#,
+    );
+    for (call, expected) in [
+        ("write_whole()", 1),
+        ("pop_default()", 65537),
+        ("shorten_member()", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
+    // Removing the one-byte string still leaves BIG in both the default
+    // and the new entry. Count the key and the retained default queue too.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "pop_small_element()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048616 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
 /// What the `default` of an assignment pattern for an associative array
 /// reads that Verilator 5.050 does not read as this crate does (IEEE
 /// 1800-2017 §10.9, §7.8), checked against the standard alone: a local
