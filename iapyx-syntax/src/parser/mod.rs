@@ -2681,8 +2681,10 @@ impl<'s> Parser<'s> {
             } else if self.at(KW_edge) {
                 let message = if index < event_count {
                     "`edge` in a timing check takes its edge descriptors in brackets, as `edge [01, 10]`"
-                } else {
+                } else if self.nth(1) == LBRACKET {
                     "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
+                } else {
+                    "`edge` qualifies an event argument of a timing check alone"
                 };
                 self.error(message);
                 self.skip_nested_construct();
@@ -2717,9 +2719,18 @@ impl<'s> Parser<'s> {
         let mark = self.start(EDGE_CONTROL_SPECIFIER);
         self.expect(KW_edge);
         self.expect(LBRACKET);
-        self.edge_descriptor();
-        while self.eat(COMMA) {
+        loop {
             self.edge_descriptor();
+            if !self.at_any(&[COMMA, RBRACKET]) {
+                self.error(format!(
+                    "expected `,` or `]` after an edge descriptor, found {}",
+                    self.found()
+                ));
+                self.recover_until_comma_or_close();
+            }
+            if !self.eat(COMMA) {
+                break;
+            }
         }
         self.expect(RBRACKET);
         self.complete(mark);

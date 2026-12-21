@@ -3614,7 +3614,7 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
 
 /// `edge [ descriptor {, descriptor} ]` before the event of a timing check
 /// argument is the `edge_control_specifier` of IEEE 1364-2005 A.7.5.3 and
-/// IEEE 1800 A.7.5.3, one of the three forms of `timing_check_event_control`
+/// IEEE 1800 A.7.5.3, a form of `timing_check_event_control`
 /// (A.7.5.1). Icarus Verilog 13.0 and Verilator 5.054 read the list alike,
 /// read as IEEE 1800 and as 1364-2005: the reported single descriptor, a
 /// comma-separated list with every descriptor, the `x` and `z` transitions
@@ -3623,17 +3623,14 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
 /// Elaboration reports each timing check as not elaborated yet, as it does
 /// every timing check. The forms A.7.5.2 and A.7.5.3 do not derive are
 /// syntax errors of the parser, reported once at the construct, and Icarus
-/// Verilog refuses each with a syntax error: a list with no descriptor or a
-/// trailing comma, a list before a limit argument, and a
-/// descriptor split by white space or none at all. Verilator 5.054 reads
-/// the first four, the disagreement `docs/elaboration-coverage.md`
-/// records, and refuses the last two in its lexer. A descriptor in upper
-/// case is derivable (`z_or_x` of A.7.5.3, `x | X | z | Z`) and is read:
-/// Icarus Verilog refuses it, Verilator reads it, a second recorded
-/// disagreement. A bare `edge` before an event is `edge` of A.7.5.3 in IEEE
-/// 1800, which iapyx reads, and is refused as IEEE 1364-2005, whose event
-/// control is the list alone; Icarus Verilog refuses it in both and
-/// Verilator reads it in both, a third recorded disagreement.
+/// Verilog refuses each with a syntax error. Verilator 5.054 reads an empty
+/// list, a list with a missing or trailing comma, and `edge` before a limit
+/// argument with or without a list. It rejects invalid or split descriptors
+/// in its lexer. A.7.5.3's `z_or_x` allows descriptors in upper case.
+/// Both iapyx and Verilator accept them, and Icarus Verilog rejects them.
+/// IEEE 1800 A.7.5.3 allows a bare `edge` before an event, so iapyx accepts
+/// it in SystemVerilog and rejects it in Verilog-2005. Icarus Verilog
+/// rejects it in both modes, and Verilator accepts it in both.
 #[test]
 fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it() {
     const SECTION: &str =
@@ -3720,6 +3717,19 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
             concat!(
                 "module top(input a, b);\n",
                 "  specify\n",
+                "    $setup(edge[01 @10] a, posedge b, 1);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses("expected `,` or `]` after an edge descriptor, found `10`".to_owned()),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
                 "    $setup(edge[01,@] a, posedge b, 1);\n",
                 "    $hold(posedge b, a, 2);\n",
                 "  endspecify\n",
@@ -3761,6 +3771,19 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
                 "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
                     .to_owned(),
             ),
+            SYNTAX,
+            LINTS,
+        ),
+        (
+            concat!(
+                "module top(input a, b);\n",
+                "  specify\n",
+                "    $width(posedge a, @edge);\n",
+                "    $hold(posedge b, a, 2);\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Ours::Refuses("`edge` qualifies an event argument of a timing check alone".to_owned()),
             SYNTAX,
             LINTS,
         ),

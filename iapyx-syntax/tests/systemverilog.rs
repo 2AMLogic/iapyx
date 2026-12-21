@@ -5355,16 +5355,11 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
 /// `01`, `10`, `0x`, `x1`, `1x`, `x0`, `0z`, `z1`, `1z` and `z0`, of which
 /// the lexer reads a digit followed by a letter as a number and a name.
 /// Icarus Verilog 13.0 and Verilator 5.054 read the list alike, in `-g2012`
-/// and in `-g2005`, with a `&&&` condition after the event. A list that
-/// takes no descriptor, a descriptor split by white space and a list
-/// before a limit argument (A.7.5.2) are reported once, at the construct,
-/// and the timing check after each is read: Icarus Verilog refuses each,
-/// and Verilator each but the descriptor split by white space. A bare
-/// `edge` before an event is read as IEEE 1800 (A.7.5.3 lists it beside
-/// the list) and reported once as IEEE 1364-2005, which gives the list
-/// alone; Icarus Verilog refuses it in both and Verilator reads it. The `x` and `z` are the `z_or_x` of A.7.5.3, `x | X | z | Z`, so
-/// `0X`, `X1`, `1Z` and `Z0` are read as the lower-case spellings are,
-/// where Icarus Verilog refuses them and Verilator reads them.
+/// and in `-g2005`, with a `&&&` condition after the event. Malformed
+/// descriptor lists and `edge` in a limit argument (A.7.5.2) produce one
+/// diagnostic and preserve the following timing check. IEEE 1800 A.7.5.3
+/// also allows bare `edge` before an event. IEEE 1364-2005 requires the list.
+/// The `x` and `z` of A.7.5.3's `z_or_x` are accepted in either case.
 #[test]
 fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
     // The reported form, a comma-separated list with every descriptor, and
@@ -5444,10 +5439,9 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
         );
     }
 
-    // What stands in the place of a descriptor and is none, the `edge` that
-    // stands without its list, and the list before a limit argument: one
-    // diagnostic where it stands, what is skipped is an error node, the
-    // descriptors read before it stay, and the timing check after it is read.
+    // Each malformed list or edge control in a limit argument has one
+    // diagnostic. The tree retains the descriptors, any skipped tokens,
+    // and the following timing check.
     const DESCRIPTOR: &str = "expected an edge descriptor (`01`, `10`, `0x`, `x1`, `1x`, `x0`, \
                               `0z`, `z1`, `1z` or `z0`, with `x` and `z` in either case), found ";
     /// A refused form: the check as written, the token the diagnostic
@@ -5497,12 +5491,33 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
             skipped: &[],
         },
         Refused {
+            check: "$setup(edge[01 10, z0] a, posedge b, 1);",
+            at: "10",
+            message: "expected `,` or `]` after an edge descriptor, found `10`".to_owned(),
+            descriptors: &["01", "z0"],
+            skipped: &["10"],
+        },
+        Refused {
+            check: "$setup(edge[01, 10 01] a, posedge b, 1);",
+            at: "01] a",
+            message: "expected `,` or `]` after an edge descriptor, found `01`".to_owned(),
+            descriptors: &["01", "10"],
+            skipped: &["01"],
+        },
+        Refused {
             check: "$width(posedge a, edge[01] b);",
             at: "edge[01]",
             message: "an `edge [ ... ]` list qualifies an event argument of a timing check alone"
                 .to_owned(),
             descriptors: &[],
             skipped: &["edge[01] b);"],
+        },
+        Refused {
+            check: "$width(posedge a, edge);",
+            at: "edge);",
+            message: "`edge` qualifies an event argument of a timing check alone".to_owned(),
+            descriptors: &[],
+            skipped: &["edge);"],
         },
     ];
     for Refused {
@@ -5539,6 +5554,10 @@ fn an_edge_control_specifier_qualifies_the_event_of_a_timing_check_argument() {
                 checks.len(),
                 2,
                 "{check}: the timing check after it is read"
+            );
+            assert_eq!(
+                checks[0], check,
+                "{check}: the malformed timing check is kept"
             );
             assert_eq!(checks[1], "$hold(posedge b, a, 2);", "{check}");
             let read: Vec<String> = parsed
