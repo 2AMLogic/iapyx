@@ -463,7 +463,9 @@ impl Elaborator<'_> {
 
     /// A string or array of strings is a dynamically sized bit-stream
     /// (IEEE 1800-2017 §6.24.3, §20.9). Report a reference to such an
-    /// operand in a process expression as unsupported, as typing does.
+    /// operand in a process expression as unsupported: the lowering reads no
+    /// bit-stream of a string, where a constant expression reads it through
+    /// the typing layer's evaluator.
     fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
         if BitQuery::from_name(name).is_none() && name != "countbits" {
             return;
