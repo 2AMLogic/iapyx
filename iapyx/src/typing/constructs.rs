@@ -2479,6 +2479,11 @@ fn flatten_elements<'a>(value: &'a Value, into: &mut Vec<&'a Value>) {
                 flatten_elements(element, into);
             }
         }
+        Value::Assoc(entries) => {
+            for (_, element) in entries {
+                flatten_elements(element, into);
+            }
+        }
         other => into.push(other),
     }
 }

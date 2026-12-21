@@ -24164,7 +24164,9 @@ fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() 
     let scope = scope_of_sv(
         "localparam int D[2] = '{5, 6}; localparam int F[2] = '{5, 6}; \
          localparam int M[2][2] = '{'{1, 2}, '{3, 4}}; localparam int Q[$] = '{8, 9}; \
-         localparam string SS[2] = '{\"ab\", \"cd\"}; localparam string S = \"cd\";",
+         localparam string SS[2] = '{\"ab\", \"cd\"}; localparam string S = \"cd\"; \
+         localparam int A[int] = '{10: 5, 20: 6}; localparam int EMPTY[int] = '{}; \
+         localparam int N[2][string] = '{'{\"a\": 11}, '{\"b\": 12}};",
     );
     let one = || Value::int(1, 1, Sign::Unsigned);
     let zero = || Value::int(0, 1, Sign::Unsigned);
@@ -24175,6 +24177,8 @@ fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() 
         "1 inside {7, M}",
         "9 inside {Q}",
         "S inside {SS}",
+        "6 inside {A}",
+        "12 inside {N}",
     ] {
         assert_eq!(eval_sv(&scope, expression), one(), "{expression}");
     }
@@ -24183,6 +24187,9 @@ fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() 
         "5 inside {M}",
         "7 inside {Q}",
         "\"zz\" inside {SS}",
+        "20 inside {A}",
+        "13 inside {N}",
+        "0 inside {EMPTY}",
     ] {
         assert_eq!(eval_sv(&scope, expression), zero(), "{expression}");
     }
@@ -24204,11 +24211,17 @@ fn inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand() 
 fn a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector() {
     let scope = scope_of_sv(
         "function automatic int pick(input int x); int a[2] = '{5, 6}; \
-         case (x) inside a: return 1; default: return 0; endcase endfunction \
+         int keyed[int] = '{10: 15, 20: 16}; \
+         int rows[string][2] = '{\"row\": '{25, 26}}; \
+         case (x) inside a: return 1; keyed: return 2; rows: return 3; \
+           default: return 0; endcase endfunction \
          localparam int HIT = pick(6), MISS = pick(7);",
     );
     assert_eq!(eval_sv(&scope, "HIT").to_i128(), Some(1));
     assert_eq!(eval_sv(&scope, "MISS").to_i128(), Some(0));
+    for (call, expected) in [("pick(16)", 2), ("pick(20)", 0), ("pick(26)", 3)] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+    }
     one_error_at(
         "localparam int A[2] = '{1, 2}; \
          function automatic int f(); case (A) inside 1: return 1; default: return 0; endcase endfunction \
