@@ -229,22 +229,18 @@ fn constant_cast_operand(cast: &SyntaxNode) -> Option<SyntaxNode> {
 /// but parentheses and constant casts is written around it (IEEE 1800
 /// §6.24.2): `(const'(v.a)).x` starts from `v.a`, as `const'(v.a).x`,
 /// `const'(const'(v.a)).x` and `(v.a).x` do, since each gives its operand
-/// its own type. `None` when a chain is not what is enclosed, or when a
-/// cast naming a type is.
+/// its own type. A bare member or select stays in the ordinary chain traversal.
 fn enclosed_chain(mut node: SyntaxNode) -> Option<SyntaxNode> {
     loop {
-        let inner = match node.kind() {
-            PAREN_EXPR | EXPR => enclosed(node.clone()),
+        node = match node.kind() {
+            PAREN_EXPR | EXPR => node.children().next()?,
             CAST_EXPR => constant_cast_operand(&node)?,
-            _ => break,
+            _ => return None,
         };
-        // Parentheses that enclose nothing enclose no chain.
-        if inner == node {
-            break;
+        if matches!(node.kind(), MEMBER_EXPR | SELECT_EXPR) {
+            return Some(node);
         }
-        node = inner;
     }
-    matches!(node.kind(), MEMBER_EXPR | SELECT_EXPR).then_some(node)
 }
 
 /// The return type the header of a function writes before its name (IEEE
@@ -14768,6 +14764,21 @@ impl Callees {
             instances.extend(site);
         } else {
             self.found.push((id, site.into_iter().collect()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_chain_links_need_no_receiver_spelling() {
+        let source = "module m; initial $display(make()[0].x); endmodule";
+        let tree = iapyx_syntax::parse_systemverilog(source).syntax();
+        for kind in [MEMBER_EXPR, SELECT_EXPR] {
+            let link = tree.descendant(kind).unwrap();
+            assert!(enclosed_chain(link).is_none(), "{kind:?}");
         }
     }
 }
