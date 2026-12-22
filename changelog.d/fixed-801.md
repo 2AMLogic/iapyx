@@ -7,6 +7,8 @@
   query in the value of a parameter, in an operand a conditional leaves or
   a logical operator skips, and for the operand of a type reference. A
   call of the function for a value is still that error at the call, and a
-  function a query names is still checked. Icarus Verilog 13.0 and
-  Verilator 5.054 both elaborate the query;
-  `docs/elaboration-coverage.md` records it beside the call.
+  function a query names is still checked. When its body or a default
+  argument calls another function, that function can read parameters of
+  its own generate block (IEEE 1800-2017 §23.9). Icarus Verilog 13.0 and
+  Verilator 5.054 both elaborate the query, as recorded in
+  `docs/elaboration-coverage.md`.
