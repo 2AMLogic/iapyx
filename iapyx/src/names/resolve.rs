@@ -1170,9 +1170,9 @@ fn compact_lexical_sites(sites: &mut Vec<Site>, target: Option<Target>) {
 enum Base {
     /// The base class, and the name it is written with.
     Class(SymbolId, ElementId),
-    /// A typedef of a class type (§6.18): the class its own type names and
-    /// what that type gives the type parameters of the class.
-    Typedef(ElementId, ClassBindings),
+    /// The typedef named in the clause (§6.18), the class it denotes and
+    /// the arguments its declaration gives the class.
+    Typedef(SymbolId, ElementId, ClassBindings),
 }
 
 struct Tables<'a> {
@@ -1238,7 +1238,9 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
         return used.follows(*file, node);
     }
-    if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
+    // A type is declared from its first forward typedef on (§6.18, §8.27).
+    let (declared_file, declared_node) = declaration.declared_from();
+    if declaration.scope != scope || used.follows(declared_file, declared_node) {
         return true;
     }
     let global = |element: ElementId| {
@@ -2186,6 +2188,7 @@ impl Builder {
         self.resolve_configs();
         self.check_wildcard_conflicts();
         self.check_specialized_receivers();
+        self.check_forward_typedefs();
     }
 
     /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
@@ -2892,12 +2895,12 @@ impl Builder {
             .strip_prefix("an ")
             .or_else(|| kind.strip_prefix("a "))
             .unwrap_or(kind);
-        let range = declaration.node.text_range();
-        let where_ = self.position(declaration.file, range);
-        let where_ = if declaration.file == file {
+        let (declared_file, declared_node) = declaration.declared_from();
+        let where_ = self.position(declared_file, declared_node.text_range());
+        let where_ = if declared_file == file {
             where_
         } else {
-            format!("{}:{where_}", self.files[declaration.file].name)
+            format!("{}:{where_}", self.files[declared_file].name)
         };
         format!(
             "`{}` is used before its declaration: the {kind} is declared at {where_}",
@@ -4210,6 +4213,7 @@ impl Builder {
                 target: None,
                 gate: false,
             },
+            forward: None,
             members: None,
             array: parsed.array().is_some(),
         });
@@ -6632,12 +6636,42 @@ impl Builder {
             );
             return None;
         };
+        let symbol = match &named {
+            Base::Class(symbol, _) | Base::Typedef(symbol, ..) => *symbol,
+        };
         let (target, arguments) =
             self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
         // An interface class extends interface classes only; a class or a
         // virtual class does not extend an interface class, and implements
         // interface classes only (§8.26.2).
         let target_interface = self.elements[target].interface_class;
+        // An interface class shall be declared before it is implemented or
+        // extended; a class shall not implement a forward typedef for an
+        // interface class, nor shall an interface class extend one
+        // (§8.26.4).
+        if target_interface && (clause == Clause::Implements || interface) {
+            let declared = &self.elements[target];
+            let verb = match clause {
+                Clause::Implements => "implements",
+                Clause::Extends => "extends",
+            };
+            let derived = &self.elements[element].name;
+            let used = Use::at(file, path.syntax());
+            let written = &self.symbols[symbol];
+            if written.forward.is_some() && !used.follows(written.file, &written.node) {
+                let message = format!(
+                    "`{}` is a forward typedef of an interface class, which `{derived}` {verb}; a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)",
+                    last.text
+                );
+                self.error(file, range, message);
+            } else if !used.follows(declared.file, &declared.node) {
+                let message = format!(
+                    "`{}` is declared after `{derived}`, which {verb} it; an interface class shall be declared before it is implemented or extended (§8.26.4)",
+                    last.text
+                );
+                self.error(file, range, message);
+            }
+        }
         let (what, rule) = match (clause, interface, target_interface) {
             (Clause::Extends, true, false) => (
                 "is a class, not an interface class",
@@ -6695,7 +6729,7 @@ impl Builder {
             SymbolKind::Typedef { .. } => {
                 let reference = self.typedef_reference(symbol)?;
                 let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
-                Some(Base::Typedef(base, arguments))
+                Some(Base::Typedef(symbol, base, arguments))
             }
             _ => None,
         }
@@ -6795,7 +6829,7 @@ impl Builder {
             ),
             // The specialization a typedef names is the one its own
             // declaration writes; the clause adds none to it.
-            Base::Typedef(base, arguments) => (base, Some(arguments)),
+            Base::Typedef(_, base, arguments) => (base, Some(arguments)),
         };
         self.typed.truncate(typed);
         self.references.truncate(references);

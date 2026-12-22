@@ -37,6 +37,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §3.12.1, §23.9 | done |
 | §6.5, §13.7, §23.8.1, §23.3.2 | done |
 | §3.12.1 | done |
+| §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
 | §23.8 | done |
@@ -169,6 +170,44 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`
 - `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`
 - `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it`
+
+### §6.18, §8.27
+
+**Rules**
+
+- A forward typedef, `typedef name;`, `typedef enum name;`, `typedef struct name;`, `typedef union name;`, `typedef class name;` and `typedef interface class name;`, declares its name as an incomplete type.
+- A forward declaration is legal in the same scope before or after the definition of the type, and several are legal for one name.
+- The definition of the type, a typedef or a class, completes the forward declaration in that scope, and the name is declared from its first forward declaration on, so a reference between a forward class declaration and the class resolves, and a class with a parameter port list is named through one with a parameter assignment (§8.27).
+- The name stays one symbol, which is the definition once one completes it: the dimensions and the index type of an array type and the names the definition writes are read from the definition, in its own file when a later file of the compilation unit defines the type (§3.12.1).
+- An escaped identifier is the identifier it escapes in a forward declaration and in a definition alike (§5.6.1).
+- A forward declaration nothing completes in its scope is reported at the declaration, as one completed only in an enclosing scope is.
+- A definition that does not conform to the basic data type a forward declaration names is reported at the later of the two, naming the earlier where it is written, with its file when that is another.
+- The definition is read for what it defines: a built-in type is none of the basic data types, a typedef of a named type defines what that type is, through each typedef in turn, and a definition with a dimension defines an array;
+- a type parameter and the type of an expression are not known to name resolution and are not reported.
+- Each declaration is held to the definition once it is written and, until then, to the first forward declaration that names a basic data type;
+- a forward declaration by name alone conforms to any.
+- A name a variable declares is no type, so a forward typedef of it is a second declaration.
+- See the forward typedef probes below.
+
+**Read by**
+
+- `declare_typedef`
+- `declare`
+- `completes_forward_typedef`
+- `declared_before`
+- `defined_as`
+- `check_forward_typedefs`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_forward_typedef_is_completed_by_the_definition_of_its_type`
+- `tests/name_resolution.rs::a_completed_forward_typedef_is_the_definition_of_its_type`
+- `tests/name_resolution.rs::a_forward_typedef_is_completed_by_a_definition_in_a_later_file`
+- `tests/name_resolution.rs::a_forward_typedef_of_an_escaped_identifier_is_the_identifier`
+- `tests/name_resolution.rs::a_forward_typedef_no_definition_completes_is_reported_at_its_declaration`
+- `tests/name_resolution.rs::a_forward_typedef_and_a_definition_of_another_basic_data_type_are_reported`
+- `tests/name_resolution.rs::a_definition_conforms_to_the_basic_data_type_a_forward_typedef_names`
+- `tests/name_resolution.rs::a_forward_typedef_mismatch_names_the_declaration_that_says_the_other_type`
 
 ### §23.7, §6.20.5
 
@@ -1090,6 +1129,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A nested class supplies its own object (§8.23).
 - A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
 - The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`.
+- An interface class shall be declared before it is implemented or extended, and neither a class nor an interface class takes a forward typedef of one: the name in the clause is reported, wherever the clause is written (§8.26.4).
 - A class extends a class other than itself, and one that does not derive from it (§8.13): a class whose `extends` clause names itself is reported at the name in the clause, and a set of classes that extend one another around a cycle is reported once, at the name in the clause of the class of the set that is declared first, naming a shortest cycle through that class and then each other class of the set as being in the same cycle;
 - a class that extends into the set without being in it is not reported.
 - A set is reported once however many simple cycles it closes, a number that grows factorially with its classes, so the reports of a design are bounded by its classes and never by its cycles.
@@ -1352,6 +1392,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_type_named_through_a_type_parameter_given_through_one_is_read_in_each_instantiation`
 - `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
+- `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
 
 ### §17.2, §17.3
 
@@ -1681,7 +1722,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-28 rows: 13 done, 14 partial, 1 not started.
+29 rows: 14 done, 14 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -3138,17 +3179,68 @@ interface class nor one of a class names.
 | `interface class E extends D;` for a class `D`, and `interface class F implements A;` | An interface class may extend interface classes only, at the base, and may not implement one, at the clause. | Accept |
 | `class D #(type T = A) implements T;` and `interface class E #(type T = A) extends T;` | A type parameter is neither implemented nor extended by an interface class, reported at the name (§8.26.4). | Accept |
 | `pure virtual local function int l();` in `A` | A method of an interface class takes no qualifier beside `pure virtual`, reported at its name (Syntax 8-3). | Accept |
+| `class B implements A; ... endclass` and `interface class C extends A; endclass` written before `interface class A;` in a package | An interface class shall be declared before it is implemented or extended, reported at the name in the clause (§8.26.4). | Accept |
+| `typedef interface class D;`, then `class B implements D;` or `interface class E extends D;`, then `interface class D;` | A class shall not implement a forward typedef for an interface class, nor shall an interface class extend one, reported at the name in the clause (§8.26.4). | Accept |
+| `typedef interface class D;` after `interface class D;`, then `class B implements D;` | The interface class is declared before the class that implements it, whatever follows its declaration (§8.26.4). | Accept |
+| `typedef interface class Alias;` followed by `implements Alias` and `extends Alias`, with `typedef I Alias;` after both clauses | Even when interface class `I` is already defined, both uses of the incomplete alias are reported at `Alias` (§8.26.4). | Internal error at the completing typedef, `REFDTYPE 'I' not linked to type` |
+| The same clauses with `typedef I Alias;` before both | Both clauses may use the completed alias (§8.26.4). | Accept |
 
 `interface_classes_agree_with_verilator` holds Verilator 5.054 and the
 resolver to the verdicts of the first sixteen rows, and
 `interface_class_disagreements_with_verilator_follow_the_standard` holds
-each to its own verdict on the last seven. Verilator reports methods
-inherited through later bases at one or more levels and accepts the other
-constructs that §8.26 forbids. It refuses `pure` without `virtual`, a pure
+each to its own verdict on the next seven, and
+`interface_classes_declared_after_their_use_follow_the_standard` on the last
+five and on the forward declarations of a class. Verilator reports methods
+inherited through later bases at one or more levels and encounters an internal
+error for the incomplete alias. It refuses `pure` without `virtual`, a pure
 virtual constructor, a net and a process as syntax errors, where the
 resolver, whose parser reads them, reports the rule of §8.26. An export
 declaration, the qualifiers `extern` and `protected` and the order `virtual
 pure` have rule tests only.
+
+## Forward typedef probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`) and Icarus Verilog 13.0
+(`-g2012 -s top`). A forward declaration is legal in the same scope before
+or after the definition of its type, and several are legal for one name; the
+definition completes it where it is written, and gives the type its
+dimensions; a forward declaration nothing completes is an error, and so is a
+definition that does not conform to the basic data type the forward
+declaration names (§6.18, §8.27).
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 | Icarus 13.0 |
+|---|---|---|---|
+| `typedef E; typedef enum E; typedef enum { ONE, TWO } E;` | Several forward declarations and the definition of one enum, each legal (§6.18). | Accept | Accept |
+| `typedef F; typedef E_t F[2];` after `typedef enum { A, B } E_t;` | A forward declaration is completed by a typedef of an array (§6.18). | Accept | Accept |
+| `typedef S;` with no definition of `S` | The actual data type definition shall be resolved within the same local scope; the forward declaration is reported (§6.18). | Accept | Accept |
+| `typedef S;` with `S s;` and no definition of `S` | The same, reported at the forward declaration; the references refuse the use. | Refuse, `Can't find typedef/interface: 'S'` | Refuse, `Undefined type \`S\`` |
+| `typedef struct S; class S; ... endclass` | A definition of another basic data type than the forward declaration names is reported at the later of the two (§6.18). | Accept | Refuse, `It was forward declared as \`struct\`` |
+| `typedef class S; typedef struct packed { int a; } S;` | The same. | Accept | Refuse, `It was forward declared as \`class\`` |
+| `module top; typedef class C; ... endmodule` with `class C;` at the compilation unit | The definition is resolved in the scope of the forward declaration, not in one that encloses it (§6.18, §8.27). | Accept | Refuse, `Undefined type \`C\`` |
+| `typedef S; typedef struct { int a; } S[2];` and `s[0].a` for `S s;` | The definition gives the type its dimensions: an element of the array is the struct (§6.18). | Accept | `sorry: Unpacked structs not supported` |
+| `typedef S; typedef struct packed { int a; } [1:0] S;` and `s[0].a` | The same, for a packed dimension. | Accept | Accept |
+| `typedef S; typedef int \S ;` and `typedef class \C ; class C; ... endclass` | An escaped identifier is the identifier it escapes, in the forward declaration and in the definition (§5.6.1). | Accept | Accept |
+| `typedef int S; typedef \\S ; typedef int \\S ;`, with variables of both types | The second backslash belongs to the identifier. The forward declaration and definition refer to the same escaped name (§5.6.1). | Accept | Accept |
+| `typedef struct S; typedef int S;`, the same two in the other order, and `typedef class S; typedef int S;` | A built-in type is none of the basic data types, so the definition does not conform, reported at the later of the two (§6.18). | Accept | Refuse, `It was forward declared as \`struct\`` and `\`class\`` |
+| `typedef enum E; typedef T E;` for `typedef int T;`, and with 40 successive aliases of `int` | Each alias denotes its terminal type. The resolver reports the mismatch at the definition of `E` (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` |
+| `typedef struct S; typedef T S;` for `typedef struct packed { int a; } T;`, and `typedef class S; typedef C S;` for a class `C` | The same: the named type is the basic data type the forward declaration names, so the definition conforms. | Accept | Accept |
+| `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
+| `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
+| `typedef S; typedef struct S; typedef enum { A } S;`, and the last two in the other order | The later of the two declarations that disagree is reported, naming the earlier where it is written: the second line. | Accept | Refuse, `It was forward declared as \`struct\``, naming line 1 |
+
+`forward_typedefs_match_the_references` runs each through name resolution,
+Verilator and Icarus Verilog and holds each to its verdict; the programs
+with a class declared after its forward declaration have Verilator alone,
+in `interface_classes_declared_after_their_use_follow_the_standard`. Icarus
+Verilog 13.0 reads no unpacked struct, so its refusal of the array of
+structs says nothing of the forward declaration, and it names the first
+declaration of the name in each refusal, where the resolver names the
+declaration that says the other basic data type. A definition in a later
+file of the compilation unit and the index type of an associative array
+type have rule tests only. Before this was read, the resolver reported
+every definition after a forward declaration as a second declaration of
+the name, which no reference does.
 
 ## Abstract class probes against the pinned simulators
 
@@ -3460,4 +3552,9 @@ and Verilator 5.054 faults on it, `Internal Error`, so it has no probe.
   `names_after_a_typedef_of_a_type_parameter_follow_the_standard_where_verilator_differs`
   on the rest, and against both for those calls,
   `names_after_a_typedef_of_a_type_parameter_of_the_unit_match_the_references`;
-  the other rules rest on the standard and on the probes.
+  the forward typedef probes are checked against both,
+  `forward_typedefs_match_the_references`, and the forward declarations of
+  a class and the programs of an interface class implemented or extended
+  before its declaration against Verilator alone,
+  `interface_classes_declared_after_their_use_follow_the_standard`; the
+  other rules rest on the standard and on the probes.
