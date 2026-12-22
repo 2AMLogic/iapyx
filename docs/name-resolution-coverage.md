@@ -1462,6 +1462,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the order of declarations does not apply;
 - a wildcard import of the target is visible without the directive making it locally visible;
 - and the declarations of `$unit` are not seen, which is said at the name.
+- A package is none of them: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names a package before `::` and reads a value, a type or a port connection through it (§26.3).
 - The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree.
 - A target that is an interface, a scope or an instance, is bound an interface or a checker only.
 - A directive shall not bind an instantiation underneath the scope of another bind instantiation: a target scope that is an element instantiated inside one a directive binds, and a target instance that is one a directive binds or is underneath one, are reported.
@@ -1492,12 +1493,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `check_nested_binds`
 - `resolve_bind`
 - `check_connections`
+- `scope_link`
 
 **Tests**
 
 - `tests/name_resolution.rs::a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it`
 - `tests/name_resolution.rs::the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target`
 - `tests/name_resolution.rs::a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind`
+- `tests/name_resolution.rs::a_name_read_through_a_package_is_seen_by_a_bind`
 - `tests/name_resolution.rs::a_bind_reads_the_parameters_and_the_imports_of_its_target`
 - `tests/name_resolution.rs::a_hierarchical_name_of_a_bind_is_read_from_the_target`
 - `tests/name_resolution.rs::a_bind_target_scope_is_a_module_or_an_interface`
@@ -2856,6 +2859,7 @@ Verilator agrees with the resolver on these probes:
 | `bind cpu sub s(a.m)` where `a` is an `int` in `cpu` and a struct in the module the directive is written in | The declaration of the scope of the directive is not seen. | Reject, `Member call on object 'VARREF 'a'' which is a 'BASICDTYPE 'int''` |
 | `bind cpu sub s(top.z)` read in `top.c`, where `top` declares `z`, and where it does not | A hierarchical actual is read from the target, in each instance of it (§23.6, §23.8). | Accept; reject, `Can't find definition of 'z' in dotted variable/method: 'top.z'` |
 | `bind cpu sub #(.W(P)) s(V)` reading a parameter of `cpu` and a name its wildcard import exports | The parameters and the wildcard imports of the target are read there. | Accept |
+| `bind m child #(.W(p::N)) u()`, `#(.U(p::t_t))` and `u(.i(p::sig))` for a parameter, a type and a variable of a package `p` | A package is not a declaration of `$unit`: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names the package and reads the name after `::` in it (§26.3). | Accept |
 | A checker and an interface bound into every instance of their target | A checker is bound as it is instantiated (§17.3); an interface is bound an interface (Syntax 23-9). | Accept |
 | `bind cpu sub s1(a), s2(a)`, and the directive written before its target and before the instantiated element, or in a module | The order of declarations does not apply to the target name; the directive can be in a module. | Accept |
 | `bind cpu sub s(.y(a))`, `s(a, a)`, `s(a, .y(a))` and `sub #(.Z(1))` | The connections are checked as those of any instantiation (§23.3.2, §23.10). | Reject, `Pin not found: 'y'`, `'__pinNumber2'`, `Mixing positional and .*/named instantiation connection` and `Parameter not found: 'Z'` |
@@ -2869,7 +2873,7 @@ standard:
 
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
-| `bind cpu sub s(q)` where `$unit` declares `q` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
+| `bind cpu sub s(q)` where `$unit` declares the variable `q`, and `bind cpu sub #(.U(t_t)) s()` where it declares the typedef `t_t` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
 | `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
 | `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
 | `bind bus sub s(a)` binding a module into an interface `bus` | The instantiation shall be an interface or a checker instantiation (Syntax 23-9). | Accept |
