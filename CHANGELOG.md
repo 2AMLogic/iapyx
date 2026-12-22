@@ -252,6 +252,24 @@ The entry format and the release steps are in
   pull-request gates before it packages the crates, and a check that the tag,
   the crates and this changelog agree on a version.
 
+### Changed
+
+- A parameter declared `shortreal` keeps that element through elaboration
+  (IEEE 1800-2017 §6.3.3, §6.20.2), where the keyword was read as `real`:
+  the design lists it as `shortreal`, `type(p) == type(shortreal)` is true
+  of it, and its value is rounded to single precision as a `shortreal`
+  variable's is: once, from the value it is given, as the cast
+  `shortreal'(...)` rounds it, so an integral value or a string is not
+  rounded to a `real` on the way. The same holds for an element of an
+  array of them, for a parameter whose type is a type parameter given
+  `shortreal`, and for an instance override. A `realtime` parameter is
+  listed as `realtime` and still matches `type(real)` and `type(realtime)`
+  (§6.22.1), and a `real` parameter is not a `shortreal`. The public
+  `iapyx::elab::ParamType::Real` now carries the element it names:
+  `ParamType::Real(Element)`. No reference separates the two types:
+  Verilator 5.054 promotes `shortreal` to `real` and Icarus Verilog 13.0
+  refuses an unpacked array parameter, so this is read from the standard.
+
 ### Removed
 
 - `iapyx::elab::eval`, the elaborator's own constant-expression evaluator with
@@ -278,6 +296,18 @@ The entry format and the release steps are in
   a process as iapyx reads them and Icarus Verilog 13.0 stops in `vvp`;
   both refuse the constant call, and `docs/elaboration-coverage.md`
   records each.
+- A type query of a function a generate block declares, `logic
+  [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
+  the query reads the type the function returns and calls nothing (IEEE
+  1800-2017 §20.6.2, §11.2.1), where it was refused with `a constant
+  function may not be declared inside a generate block`, the rule §13.4.3
+  gives a function a constant expression calls. The same holds for the
+  query in the value of a parameter, in an operand a conditional leaves or
+  a logical operator skips, and for the operand of a type reference. A
+  call of the function for a value is still that error at the call, and a
+  function a query names is still checked. Icarus Verilog 13.0 and
+  Verilator 5.054 both elaborate the query;
+  `docs/elaboration-coverage.md` records it beside the call.
 - A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
   `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
   `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and

@@ -13,8 +13,9 @@
 mod common;
 
 use common::{
-    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    scope_of_sv_params, scope_of_sv_ports, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
+    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, header_reporting_of, hex,
+    module_reporting_in, module_reporting_sv, scope_of, scope_of_sv, scope_of_sv_params,
+    scope_of_sv_ports, scope_reporting_of, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
     ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
@@ -557,13 +558,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\nint i;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{declarations}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
@@ -599,13 +594,7 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{function}: {:?}", diagnostics.messages());
@@ -648,13 +637,7 @@ fn type_reference_errors_point_to_the_invalid_operand_or_declaration() {
         ("int x; type(x) y;", "type(x)", "requires `var`"),
     ] {
         let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -762,11 +745,7 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
         let source = format!("module m; {declarations} endmodule");
         let parse = language.parse(&source);
         assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         (scope, diagnostics, parse)
     };
     let struct_t = "typedef struct packed { logic [1048575:0] a; logic b; } T;";
@@ -3839,14 +3818,8 @@ fn implicit_array_parameters_give_positional_patterns_a_type() {
     assert_eq!(eval_sv(&scope, "B[3]").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "B[2]").to_i128(), Some(0));
 
-    let parse =
-        Language::SystemVerilog.parse("module m; localparam A[2] = '{1'b0, missing}; endmodule");
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) =
+        module_reporting_sv("module m; localparam A[2] = '{1'b0, missing}; endmodule");
     assert_eq!(diagnostics.errors().len(), 1, "{:?}", diagnostics.all());
     assert!(scope.get("A").is_none());
 }
@@ -4524,13 +4497,7 @@ fn array_initializers_check_types_without_storing_runtime_arrays() {
         "int source[2]; int target[string] = source;",
         "int source[2][3]; int target[][2] = source;",
     ] {
-        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
         assert_eq!(diagnostics.errors().len(), 1, "{declarations}");
         assert!(diagnostics.errors()[0]
             .message
@@ -4638,13 +4605,7 @@ fn assignment_pattern_elements_keep_the_declared_enum_type() {
         ),
     ] {
         let source = format!("module m; {enumeration} {declaration} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for node in common::module_items(&parse) {
-            scope.add_item(&node, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -5443,11 +5404,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5499,11 +5456,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -5565,11 +5518,7 @@ fn a_constant_function_iterates_with_foreach() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5605,11 +5554,7 @@ fn a_constant_function_iterates_with_foreach() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -5687,11 +5632,7 @@ fn declarations_check_assignment_compatibility_before_conversion() {
         let parse = Language::SystemVerilog
             .parse(&format!("module m; {declarations} {declaration} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declaration}: {:?}", diagnostics.all());
         };
@@ -5837,11 +5778,7 @@ fn writes_to_struct_members_report_their_target() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -5872,13 +5809,7 @@ fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
                 "module m; function automatic int f(); {open} {decl} {statement} \
                  return a[0]; {close} endfunction localparam int P = f(); endmodule"
             );
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = module_reporting_sv(&source);
             assert!(
                 scope.get("P").and_then(Binding::value).is_none(),
                 "{source}"
@@ -6137,11 +6068,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
              {target} = {value}; return a[0]; endfunction localparam int P = f(); endmodule"
         ));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none());
         let [error] = diagnostics.errors() else {
             panic!("{target}: {:?}", diagnostics.all());
@@ -6165,11 +6092,7 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
          b.m[0] = 5; return b.m[0]; endfunction localparam int P = f(); endmodule",
     );
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("P").and_then(Binding::value).is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -6419,13 +6342,7 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
         assert!(
@@ -6449,14 +6366,9 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
     }
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\nfunction automatic int f(); int L[2] = '{1}; return L[0]; endfunction\nlocalparam P = f();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none());
     assert!(
         diagnostics.errors().iter().any(|error| error
@@ -6693,13 +6605,7 @@ fn keyed_assignment_pattern_charges_for_expanded_strings() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6858,13 +6764,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -6906,13 +6806,7 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7189,13 +7083,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
         let source = format!(
             "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7308,13 +7196,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7341,12 +7223,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
     }
     // A member named twice is an error at the second of the two keys.
     let source = "module m;\ntypedef struct { int a; byte b; } s_t;\nlocalparam s_t S = '{a: 1, b: 2, a: 3};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let errors = diagnostics.errors();
     assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
     assert_eq!(
@@ -7380,13 +7257,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -7790,11 +7661,7 @@ fn a_forward_typedef_in_a_constant_function_is_reported_at_the_declaration() {
                   typedef struct { int a; } slot_t; return 1; endfunction localparam R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert!(
         diagnostics.errors().is_empty(),
@@ -7946,13 +7813,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -7991,13 +7852,7 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
         let source = format!(
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -8318,13 +8173,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -8362,13 +8211,7 @@ fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{function}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -8611,13 +8454,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
         ),
     ] {
         let source = format!("module m;\n{types}{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -8648,13 +8485,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
          function automatic int f(); pair_t a[2]; a = '{{T[2]: 1}}; return a[0][1]; endfunction\n\
          localparam P = f();\nendmodule\n"
     );
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("P").is_none());
     assert!(
         diagnostics.unsupported_constructs().is_empty(),
@@ -8677,13 +8508,7 @@ fn type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_writt
     // A data type as the key of a pattern for an associative array.
     let source =
         "module m;\n typedef int T; localparam int A[string] = '{T[1:0]: 1, \"x\": 2};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{:?}",
@@ -9006,13 +8831,7 @@ fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order()
              localparam int R = f();
              endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(errors.len(), 1, "{fields}: {:?}", diagnostics.messages());
         let error = &errors[0];
@@ -9181,13 +9000,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         ),
     ] {
         let source = format!("module m;\n{types}{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9235,13 +9048,7 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
         let source = format!(
             "module m;\n{types}{outer}function automatic int f(); {body} endfunction\nlocalparam P = f();\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("P").is_none(), "{body}");
         assert_eq!(
             diagnostics.errors().len(),
@@ -9338,13 +9145,7 @@ fn keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule() {
             "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n\
              localparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9420,13 +9221,7 @@ fn keyed_assignment_patterns_charge_an_entry_before_the_next_is_read() {
              typedef struct {{ {strings} }} a_t;\nlocalparam a_t Row = '{{default: S}};\n\
              {declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9481,13 +9276,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
         let source = format!(
             "module m;\nlocalparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let errors = diagnostics.errors();
         assert_eq!(
             errors.len(),
@@ -9516,13 +9305,7 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
                         localparam int Z[2] = '{1, 2};\n\
                         localparam s_t S = '{a: 1, b: 2, c: 3, default: Z};\n\
                         s_t V = '{a: 1, b: 2, c: 3, default: Z};\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(declarations);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(declarations);
     assert!(
         diagnostics.messages().is_empty(),
         "{:?}",
@@ -9615,13 +9398,7 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert_eq!(
             diagnostics.messages().len(),
             1,
@@ -10036,13 +9813,7 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     ];
     for (declarations, construct, kind, message) in rows {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let reported = match kind {
             "error" => {
                 assert!(
@@ -10100,17 +9871,12 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     );
     // In the body of a constant function the same rules hold, and the call
     // that runs it gives no value.
-    let parse = Language::SystemVerilog.parse(
+    let (scope, diagnostics) = module_reporting_sv(
         "module m;\ntypedef struct { int a; int b[2]; } q_t;\n\
          function automatic int f(); int L[2][2] = '{'{1, 2, 3}, '{3, 4}}; return L[0][0]; endfunction\n\
          function automatic int g(); q_t L = '{1, '{2, 3, 4}}; return L.a; endfunction\n\
          localparam P = f(); localparam R = g();\nendmodule\n",
     );
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
     assert!(scope.get("P").is_none() && scope.get("R").is_none());
     assert!(
         diagnostics.unsupported_constructs().is_empty(),
@@ -10203,14 +9969,7 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
 /// The declarations of a module body, and the diagnostics reading them
 /// reports: one error, at `construct`, whose message contains `message`.
 fn one_error_at(declarations: &str, construct: &str, message: &str) {
-    let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics, source) = scope_reporting(declarations);
     assert_eq!(
         diagnostics.errors().len(),
         1,
@@ -10806,13 +10565,7 @@ fn positional_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -10887,13 +10640,7 @@ fn keyed_assignment_patterns_of_packed_struct_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11001,13 +10748,7 @@ fn positional_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11085,13 +10826,7 @@ fn keyed_assignment_patterns_of_vector_constants() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{declarations}: {:?}",
@@ -11253,13 +10988,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.errors().is_empty(),
             "{declarations}: {:?}",
@@ -11416,13 +11145,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -12506,13 +12229,7 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
              return $countones(L) + $isunknown(L); endfunction \
              int N[2] = '{{1, 2}}; {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -12528,13 +12245,7 @@ fn bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read() {
         );
     }
     let source = "module m;\nstruct { real r; } A[2]; int R = $countones(A);\nendmodule\n";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert_eq!(
         diagnostics.messages(),
         ["`$countones` requires a bit-stream expression"]
@@ -12841,13 +12552,7 @@ fn bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_r
              localparam string S = \"A\"; localparam int Q[$] = '{{1, 2}}; localparam int D[] = '{{3, 5}}; \
              localparam int A[int] = '{{1: 1, 2: 2}}; {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -14081,11 +13786,7 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -14106,11 +13807,7 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
                   function void nothing(); endfunction localparam int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let [unsupported] = diagnostics.unsupported_constructs() else {
         panic!("{:?}", diagnostics.all());
@@ -14191,13 +13888,7 @@ fn function_call_statements_require_systemverilog() {
         function integer f(input integer x); begin g(x); f = x; end endfunction
         localparam integer R = f(7); endmodule";
     for language in [Language::Verilog2005, Language::SystemVerilog] {
-        let parse = language.parse(source);
-        assert!(parse.is_ok(), "{}", parse.render("m.v"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_in(language, source);
         let result = scope.get("R").and_then(Binding::value);
         if language.is_systemverilog() {
             assert!(diagnostics.is_empty(), "{diagnostics:?}");
@@ -14219,13 +13910,7 @@ fn function_call_statements_require_systemverilog() {
 }
 
 fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [error] = diagnostics.errors() else {
         panic!("{source}: {diagnostics:?}");
     };
@@ -14447,11 +14132,7 @@ fn call_statements_of_a_constant_function_report_what_breaks_a_rule() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -14517,13 +14198,7 @@ fn call_statements_are_typed_where_no_value_is_read() {
              function automatic int f(input int c); {locals} {arms} return x + 7; endfunction \
              localparam int U = f({taken}); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("U").and_then(Binding::value).is_none(),
             "{source}"
@@ -14694,13 +14369,7 @@ fn an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule() {
     let source =
         "module m; function automatic int give(input int a = '{1}); return a; endfunction \
                   localparam int R = give(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -14733,13 +14402,7 @@ fn an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read() {
                   endfunction \
                   int k; int V = fixed('{1, k}); int Y = member('{k, 2}); \
                   localparam int U = f(0); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
     assert_eq!(
         scope
@@ -14870,11 +14533,7 @@ fn a_void_cast_has_the_type_and_no_value() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("P").and_then(Binding::value).is_none(), "{text}");
         let [error] = diagnostics.errors() else {
             panic!("{text}: {:?}", diagnostics.all());
@@ -16737,13 +16396,7 @@ fn enums_diagnose_invalid_encodings() {
         ("logic [1:0] { A=1.0 }", "integral constant"),
     ] {
         let source = format!("module m; typedef enum {declaration} e; endmodule");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("enum.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .messages()
@@ -16975,13 +16628,7 @@ fn enum_name_ranges_report_what_breaks_a_rule_where_it_is_written() {
         ),
     ] {
         let source = format!("module m; {declaration} endmodule");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("enum.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert_eq!(
             diagnostics.all().len(),
             1,
@@ -17044,12 +16691,7 @@ fn header_reporting_in(
     let source = format!("module m{header};\n{declarations}\nendmodule\n");
     let parse = language.parse(&source);
     assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = header_reporting_of(&parse);
     (scope, diagnostics, source)
 }
 
@@ -19083,16 +18725,11 @@ fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
-/// Builds the scope of a module body with what it reports.
+/// Builds the scope of a module body with what it reports, and the source
+/// the reported ranges index.
 fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
     let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     (scope, diagnostics, source)
 }
 
@@ -20001,14 +19638,7 @@ fn bits_and_array_queries_take_a_type_keyword() {
 
 /// The errors that declaring `declarations` in a module reports.
 fn declaration_errors(declarations: &str) -> Vec<String> {
-    let source = format!("module m; {declarations} endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for node in common::module_items(&parse) {
-        scope.add_item(&node, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
     diagnostics.messages().to_vec()
 }
 
@@ -20059,11 +19689,7 @@ fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
     ] {
         let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let [error] = diagnostics.errors() else {
             panic!("{declarations}: {:?}", diagnostics.all());
         };
@@ -20782,13 +20408,7 @@ fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
 }
 
 fn one_unsupported_at(source: &str, construct: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{source}: {:?}",
@@ -21019,19 +20639,14 @@ fn dynamic_arrays_and_queues_have_values() {
     assert_eq!(typed_sv(&scope, "v[i].foo()"), DataType::Error);
 
     // A keyed pattern is reported where it is written.
-    for (declarations, construct, message) in [(
-        "localparam int A[] = '{0: 1, default: 0};",
-        "'{0: 1, default: 0}",
-        "a keyed assignment pattern for a dynamic array or a queue",
-    )] {
+    {
+        let (declarations, construct, message) = (
+            "localparam int A[] = '{0: 1, default: 0};",
+            "'{0: 1, default: 0}",
+            "a keyed assignment pattern for a dynamic array or a queue",
+        );
         let source = format!("module m;\n{declarations}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         let reported = diagnostics.all();
         assert_eq!(
             reported.len(),
@@ -21056,12 +20671,7 @@ fn dynamic_arrays_and_queues_have_values() {
     // `size` is no method of a fixed-size array: an error at its name.
     let source = "module m; function automatic int f(); int a[2]; return a.size(); endfunction \
                    localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(scope.get("R").is_none());
     let [error] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
@@ -21197,13 +20807,7 @@ fn a_statement_method_that_does_not_write_a_queue_is_not_reported_as_writing() {
             "module m; function automatic int f(); int q[$]; {statement} return 1; endfunction \
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics
                 .unsupported_constructs()
@@ -21227,13 +20831,7 @@ fn a_queue_append_counts_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q[i] = w; return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{source}");
         assert!(
             diagnostics
@@ -21478,7 +21076,7 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         ),
     ] {
         for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
-            let (source, diagnostics) = reported(&format!(
+            let (_, diagnostics, source) = scope_reporting(&format!(
                 "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
                  return 0; endfunction localparam int R = {call};"
             ));
@@ -21775,13 +21373,7 @@ fn an_empty_foreach_checks_its_header() {
         "module m; function automatic int f(); {body} endfunction \
          localparam int R = f(); endmodule"
     );
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(
         diagnostics.errors().len() == 1,
         "{body}: {:?}",
@@ -21800,24 +21392,15 @@ fn an_empty_foreach_checks_its_header() {
 /// allocate past it is not allocated.
 #[test]
 fn variable_size_aggregates_count_against_the_width_limit() {
-    for (declarations, name) in [
-        (
-            "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
-             function automatic int g(); int e[2000000][]; return e.size(); endfunction \
-             localparam int R = f(); localparam int S = g();",
-            "S",
-        ),
-    ] {
-        let source = format!("module m; {declarations} endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
-    }
+    let (declarations, name) = (
+        "function automatic int f(); int d[] = '{1, 2}; int e[2][]; return e[0].size() + d.size(); endfunction \
+         function automatic int g(); int e[2000000][]; return e.size(); endfunction \
+         localparam int R = f(); localparam int S = g();",
+        "S",
+    );
+    let source = format!("module m; {declarations} endmodule");
+    let (scope, _) = module_reporting_sv(&source);
+    assert!(scope.get(name).and_then(Binding::value).is_none(), "{name}");
 }
 
 /// A read of the next queue slot for a compound assignment or increment
@@ -21881,13 +21464,7 @@ fn replacement_of_a_nested_queue_updates_the_width_budget() {
            s.q[0] = w; s.q = '{16{w}}; s.q[16] = w;
            return s.q.size(); endfunction";
     let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert!(
         diagnostics
@@ -21918,13 +21495,7 @@ fn keyed_patterns_charge_variable_size_children() {
              {declaration} return 1; endfunction
              localparam int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{declaration}"
@@ -21946,13 +21517,7 @@ fn default_values_charge_fixed_parts_of_variable_size_aggregates() {
          function automatic int f(); s_t a[17]; return a[0].w[0]; endfunction
          function automatic int g(); s_t a[16]; return a[0].w[0]; endfunction
          localparam int R = f(); localparam int S = g(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, _) = module_reporting_sv(source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     assert_eq!(
         scope
@@ -21986,11 +21551,7 @@ fn array_method_diagnostics_depend_on_the_receiver_and_name() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let diagnostic = if unsupported {
             assert!(
                 diagnostics.errors().is_empty(),
@@ -22030,13 +21591,7 @@ fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
          function automatic int f(); rec_t q[$]; rec_t r; r.x = 1; q.push_back(r);
          if (q.pop_front()) return 1; return 0; endfunction
          localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [diagnostic] = diagnostics.errors() else {
         panic!("{:?}", diagnostics.all());
     };
@@ -22175,13 +21730,7 @@ fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
 #[test]
 fn type_query_operand_and_unevaluable_argument_of_array_methods() {
     fn value(source: &str) -> (Option<i128>, usize) {
-        let parse = Language::SystemVerilog.parse(source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(source);
         let r = scope
             .get("R")
             .and_then(Binding::value)
@@ -22278,11 +21827,7 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -22303,13 +21848,7 @@ fn methods_that_write_an_array_do_not_write_a_const_variable() {
     // A method that only reads a const queue stays valid.
     let source = "module m; function automatic int f(); const int q[$] = '{1}; return q.size(); \
                   endfunction localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
     assert!(scope.get("R").and_then(Binding::value).is_some());
 }
@@ -22428,11 +21967,7 @@ fn methods_that_write_an_array_report_what_is_not_read() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", diagnostics.all());
@@ -22479,11 +22014,7 @@ fn a_pop_outside_a_constant_function_is_reported_as_unsupported() {
     let source = "module m; localparam int Q[$] = '{1}; localparam int R = Q.pop_front(); \
                   localparam int S = Q.size(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = scope_reporting_of(&parse);
     assert!(scope.get("R").is_none());
     assert_eq!(
         scope
@@ -22602,13 +22133,7 @@ fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
             "module m; function automatic int f(); int q[$] = '{{3, 7}}; \
              return q.pop_back() + 1; endfunction {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -22641,11 +22166,7 @@ fn a_pop_as_an_operand_is_typed_where_no_value_is_read() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -22680,13 +22201,7 @@ fn methods_that_write_an_array_count_against_the_width_limit() {
          for (int i = 0; i < 3000; i++) q.push_back(w); return q.size(); endfunction",
     ] {
         let source = format!("module m; {declarations} localparam int R = f(); endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             scope.get("R").and_then(Binding::value).is_none(),
             "{source}"
@@ -22927,22 +22442,9 @@ fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
     }
 }
 
-/// The diagnostics a module body reports, with its source.
-fn reported(body: &str) -> (String, Diagnostics) {
-    let source = format!("module m;\n{body}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
-    (source, diagnostics)
-}
-
 /// The one diagnostic of `body`: its message and the text it is about.
 fn one_diagnostic(body: &str) -> (String, String) {
-    let (source, diagnostics) = reported(body);
+    let (_, diagnostics, source) = scope_reporting(body);
     let every = diagnostics.all();
     let [one] = every.as_slice() else {
         panic!("{body}: {:?}", diagnostics.messages())
@@ -23076,7 +22578,7 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
     );
     assert_eq!(found, unsupported);
     assert_eq!(at, "new[3]");
-    let (source, diagnostics) = reported(
+    let (_, diagnostics, source) = scope_reporting(
         "function automatic int g(input int d[]); return d.size(); endfunction \
          function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
     );
@@ -23378,7 +22880,8 @@ fn a_dollar_names_no_element_of_another_array() {
         )
     );
     // The `$` reported is the one in the select, after the `[`.
-    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (_, diagnostics, source) =
+        scope_reporting("localparam int D[] = '{3, 7}; localparam int R = D[$];");
     let (start, end) = diagnostics.all()[0].range.as_usize();
     assert_eq!(&source[start - 1..end], "[$");
 }
@@ -23748,7 +23251,7 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     assert_eq!(at, "5");
     // The bounds are read in order, so the first that breaks a rule is the
     // one reported.
-    let (source, diagnostics) = reported(&function("b = q[1'bx:2'bx];"));
+    let (_, diagnostics, source) = scope_reporting(&function("b = q[1'bx:2'bx];"));
     let every = diagnostics.all();
     let [first] = every.as_slice() else {
         panic!("{:?}", diagnostics.messages())
@@ -24017,13 +23520,7 @@ fn a_written_slice_of_a_queue_updates_the_width_budget() {
            full = '{{16{{w}}}}; q = '{{none, none}}; q[0:0] = '{{full}}; q[1:1] = '{{full}};
            return q.size(); endfunction localparam int R = f(); endmodule"
     );
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     assert!(scope.get("R").and_then(Binding::value).is_none());
     let unsupported = diagnostics
         .unsupported_constructs()
@@ -25301,11 +24798,7 @@ fn associative_array_iterators_check_runtime_initializer_targets() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             if valid {
                 assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
             } else {
@@ -25344,11 +24837,7 @@ fn associative_array_iterators_report_a_packed_select_as_their_argument() {
     let check = |source: &str| {
         let parse = Language::SystemVerilog.parse(source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         let value = scope.get("R").and_then(Binding::value).cloned();
         (parse, diagnostics, value)
     };
@@ -25484,11 +24973,7 @@ fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializ
         let source = format!("module m; int a[*]; int k; int r = a.{method}(k); endmodule");
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (_, diagnostics) = scope_reporting_of(&parse);
         let [reported] = diagnostics.errors() else {
             panic!("{source}: {diagnostics:?}");
         };
@@ -25647,13 +25132,7 @@ fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
                 "module m; function automatic int f(); {locals} {body} return 1; endfunction \
                  {item} endmodule"
             );
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = module_reporting_sv(&source);
             // The rule is an error, and nothing is a gap of this crate.
             assert!(
                 diagnostics.unsupported_constructs().is_empty(),
@@ -25780,13 +25259,7 @@ fn size_counts_the_entries_of_an_associative_array() {
             "module m; function automatic int f(); int a[string]; int w[*]; \
              a[\"k\"] = 1; a[\"l\"] = 2; return a.size() * 10 + w.size; endfunction {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
         assert_eq!(
             scope
@@ -25824,11 +25297,7 @@ fn size_counts_the_entries_of_an_associative_array() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             let every = diagnostics.all();
             let [reported] = every.as_slice() else {
                 panic!("{source}: {every:?}");
@@ -26027,13 +25496,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
              a.first(s); r = a.next(s); if (a.last(s)) r++; foreach (a[i]) r += a[i]; \
              return r; endfunction {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -26091,11 +25554,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (scope, diagnostics) = scope_reporting_of(&parse);
             assert!(
                 scope.get("R").and_then(Binding::value).is_none(),
                 "{source}"
@@ -26120,11 +25579,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
     let source = "module m; function automatic int f(); int a[string]; int n = 0; \
                   foreach (a[i]) n = n + i; return 1; endfunction int R = f(); endmodule";
     let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (_, diagnostics) = scope_reporting_of(&parse);
     let [reported] = diagnostics.all()[..] else {
         panic!("{:?}", diagnostics.all());
     };
@@ -26154,11 +25609,7 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
              int R = f(); endmodule"
         );
         let parse = Language::SystemVerilog.parse(&source);
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (_, diagnostics) = scope_reporting_of(&parse);
         let [reported] = diagnostics.all()[..] else {
             panic!("{source}: {:?}", diagnostics.all())
         };
@@ -26286,6 +25737,12 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         ),
         (
             "q.num();",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
+            "void'(q.num());",
             "num",
             "`num` is not a method of a value of type `int $ [$]`",
             false,
@@ -26432,11 +25889,7 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
@@ -26475,13 +25928,7 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
              a[\"y\"] += a[\"x\"]; a.delete(\"y\"); return a.num() + a.exists(\"x\"); endfunction \
              {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -26558,11 +26005,7 @@ fn associative_array_writes_are_typed_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             let [error] = diagnostics.errors() else {
                 panic!("{source}: {:?}", diagnostics.all())
             };
@@ -26586,13 +26029,7 @@ fn a_runtime_initializer_can_call_a_function_with_hierarchical_reads() {
     let source = "module m; int state = 3; \
                   function automatic int f(); return m.state; endfunction \
                   int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for element in common::module_items(&parse) {
-        scope.add_item(&element, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
     assert_eq!(scope.get("R").and_then(Binding::ty), Some(&DataType::int()));
 }
@@ -26611,13 +26048,7 @@ fn a_runtime_initializer_rejects_writes_to_a_const_associative_array() {
             "module m; function automatic int f(); const int a[int]; {statement} \
              return 0; endfunction int R = f(); endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let [error] = diagnostics.errors() else {
             panic!("{source}: {:?}", diagnostics.all());
         };
@@ -26647,11 +26078,7 @@ fn a_returned_associative_array_value_is_typed_where_no_value_is_read() {
             );
             let parse = Language::SystemVerilog.parse(&source);
             assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for element in common::module_items(&parse) {
-                scope.add_item(&element, &mut diagnostics);
-            }
+            let (_, diagnostics) = scope_reporting_of(&parse);
             let [error] = diagnostics.errors() else {
                 panic!("{source}: {:?}", diagnostics.all())
             };
@@ -26687,13 +26114,7 @@ fn variable_initializers_check_reachable_function_bodies_once() {
     "#;
     for (initializer, errors) in [("type(leaf()) == type(int)", 0), ("recur(n)", 1)] {
         let source = format!("module m; {declarations} int v = {initializer}; endmodule");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{diagnostics:?}"
@@ -26717,12 +26138,7 @@ fn associative_arrays_count_their_entries_against_the_width_limit() {
     let source = "module m; function automatic int f(); longint a[longint]; \
                   for (longint i = 0; i < 8193; i++) a[i] = i; return a.num(); endfunction \
                   localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(
         scope.get("R").and_then(Binding::value).is_none(),
         "{source}"
@@ -26779,13 +26195,7 @@ fn associative_array_missing_row_reports_its_width_at_the_select() {
                      endmodule",
                     body.replace("KEY", key)
                 );
-                let parse = Language::SystemVerilog.parse(&source);
-                assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-                let mut scope = MapScope::new();
-                let mut diagnostics = Diagnostics::new();
-                for item in common::module_items(&parse) {
-                    scope.add_item(&item, &mut diagnostics);
-                }
+                let (scope, diagnostics) = module_reporting_sv(&source);
                 let result = scope.get("R").and_then(Binding::value);
                 if length == 32768 {
                     assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
@@ -27248,12 +26658,7 @@ fn a_default_of_an_associative_array_reads_what_verilator_does_not() {
     let source = "module m; function automatic int f(); longint a[longint] = '{default: 1}; \
                   for (longint i = 0; i < 8192; i++) a[i] = i; return a.num(); endfunction \
                   localparam int R = f(); endmodule";
-    let parse = Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     assert!(
         scope.get("R").and_then(Binding::value).is_none(),
         "{source}"
@@ -27416,11 +26821,7 @@ fn assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_
         );
         let parse = Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (scope, diagnostics) = scope_reporting_of(&parse);
         assert!(scope.get("R").and_then(Binding::value).is_none(), "{body}");
         let reported = diagnostics.all();
         assert_eq!(reported.len(), 1, "{body}: {:?}", reported);
@@ -27463,13 +26864,7 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
              return a.num() + b.num() + c[\"v\"]; endfunction \
              {item} endmodule"
         );
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for element in common::module_items(&parse) {
-            scope.add_item(&element, &mut diagnostics);
-        }
+        let (scope, diagnostics) = module_reporting_sv(&source);
         assert!(
             diagnostics.all().is_empty(),
             "{source}: {:?}",
@@ -27525,13 +26920,7 @@ fn assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = module_reporting_sv(&source);
         let reported = diagnostics.all();
         if message.is_empty() {
             assert!(reported.is_empty(), "{declaration}: {:?}", reported);
@@ -27568,13 +26957,7 @@ fn assignment_patterns_report_duplicate_assoc_keys_where_no_value_is_read() {
                  localparam int R = 1 ? 0 : f(); endmodule"
             ),
         ] {
-            let parse = Language::SystemVerilog.parse(&source);
-            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-            let mut scope = MapScope::new();
-            let mut diagnostics = Diagnostics::new();
-            for item in common::module_items(&parse) {
-                scope.add_item(&item, &mut diagnostics);
-            }
+            let (_, diagnostics) = module_reporting_sv(&source);
             let [reported] = diagnostics.all()[..] else {
                 panic!("{source}: {:?}", diagnostics.all());
             };

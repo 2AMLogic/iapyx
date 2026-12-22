@@ -194,6 +194,13 @@
 //! syntax error, Verilator with `Mixing positional and .*/named
 //! instantiation connection`, and elaboration reports the first connection
 //! written in the other form than the first, and refuses the design.
+//! A thirty-eighth holds a type query of a function a generate block
+//! declares (IEEE 1800 §20.6.2, §13.4.3): both references run a range
+//! written `[$bits(f())-1:0]`, in the block and in a task of the block, and
+//! elaboration gives the variable the bits the function returns. A call of
+//! the function for a value is pinned beside them: Icarus Verilog 13.0
+//! reads it, Verilator 5.054 refuses it, and it is an error here at the
+//! call.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -7474,6 +7481,111 @@ fn a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segmen
             };
             let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
             assert_eq!(lines(&printed), expected, "{simulator} {version}");
+        }
+    }
+}
+
+/// A type query calls nothing: `$bits(f())` reads the type `f` returns and
+/// runs none of it (IEEE 1800-2017 §20.6.2), so a function a query alone
+/// names is no constant function and §13.4.3 does not keep it out of a
+/// generate block. Both references run a range written with the query, in
+/// the block and in a task of the block, and elaboration gives the variable
+/// the seven bits. A call of the function for a value is the disagreement
+/// `elaboration-coverage.md` records: Icarus Verilog 13.0 reads it and
+/// Verilator 5.054 refuses it, as elaboration does at the call.
+#[test]
+fn a_type_query_of_a_function_in_a_generate_block_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-function-query");
+    let in_block = |items: &str| {
+        format!(
+            "module top;
+  if (1) begin : g
+    function automatic [6:0] f(input int a = 1); return a; endfunction
+    {items}
+  end
+endmodule
+"
+        )
+    };
+    for (index, (items, variable)) in [
+        (
+            r#"logic [$bits(f())-1:0] w;
+    initial begin w = f(); $display("w=%0d b=%0d", w, $bits(w)); end"#,
+            "top.g.w",
+        ),
+        (
+            r#"task automatic t();
+      logic [$bits(f())-1:0] w;
+      w = f();
+      $display("w=%0d b=%0d", w, $bits(w));
+    endtask
+    initial t();"#,
+            "top.g.t.w",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = in_block(items);
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let Some(Found::Object(w)) = found.design.find(variable) else {
+            panic!("`{variable}` is not an object: {}", found.render());
+        };
+        assert_eq!(
+            found.design.r#type(found.design.object(w).ty).packed,
+            [Dim::new(6, 0)],
+            "{variable}"
+        );
+        let source = work.path().join(format!("query{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let printed = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), index)
+            } else {
+                run_verilator(&source, work.path(), index)
+            };
+            let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), ["w=1 b=7"], "{simulator} {version}");
+        }
+    }
+
+    let program = in_block(
+        r#"localparam int P = f();
+    initial $display("P=%0d", P);"#,
+    );
+    let Err(error) = ours(&program, Language::SystemVerilog) else {
+        panic!("iapyx read a call of a function a generate block declares");
+    };
+    assert!(
+        error.contains(
+            "top.sv:4:24: error: a constant function may not be declared inside a generate block"
+        ),
+        "{error}"
+    );
+    let source = work.path().join("call.sv");
+    fs::write(&source, &program).expect("the source");
+    for (simulator, _, version) in &references {
+        // What each reference does with the call, so that a moved pin which
+        // changes either reading makes the record be written again.
+        if *simulator == "iverilog" {
+            let printed = run_iverilog(&source, work.path(), 2)
+                .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&printed), ["P=1"], "{simulator} {version}");
+        } else {
+            let Err(error) = run_verilator(&source, work.path(), 2) else {
+                panic!(
+                    "{simulator} {version} reads the call otherwise than \
+                     docs/elaboration-coverage.md records; make the record again"
+                );
+            };
+            assert!(
+                error.contains("Constant function may not be declared under generate"),
+                "{simulator} {version}: {error}"
+            );
         }
     }
 }
