@@ -283,6 +283,24 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A parameter value assignment written inside a parameter override, the
+  `#(8)` of the class type in `leaf #(.T(C#(8))) c ();` or of the class
+  scope in `val #(.W(C#(8)::P)) h ();`, gives its values to the class it
+  specializes and none to the instance (IEEE 1800-2017 §6.20.3, §8.25,
+  §23.10). The overrides of an instance are the values of its own list:
+  the instance recorded each nested value as a further override,
+  `Instance::params`, and the hierarchy pass reported ``the parameter `T`
+  is overridden twice``, ``too many parameter overrides: `leaf` takes at
+  most 1`` or, for the named value of `C#(.N(8))`, ``no parameter named
+  `N` in `leaf` ``, for text that holds no such error. A positional value
+  of the class also took the place of the next positional override, so
+  `two #(C#(8, 9), 5)` gave the second parameter 8, and name resolution,
+  which reads the parameters of an instance from the same pass, gave the
+  first type of `child #(.U(C#(t_t, s_t)::TD), .W(s_t))` to `W`.
+  Verilator 5.054 accepts each form; Icarus Verilog 13.0 reads no class
+  declaration and gives no verdict. A class type and a name in a class
+  scope given to a parameter are reported as not elaborated yet, as
+  before.
 - A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
   for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
   type that is no scope, where the name after it was read in the class of
@@ -437,3 +455,22 @@ The entry format and the release steps are in
   at 8 bits is `8'b10000000`, where it was `8'b00000000`. Both types now run
   one signed-division kernel and one power kernel, `limbs::divmod_signed` and
   `limbs::pow`.
+- An instantiation that mixes positional and named port connections, such
+  as `leaf u(p, .b(q), .y(r));`, `leaf u(.*, p);` and `leaf u(p, .*);`, is
+  refused by elaboration with one error at the first connection written in
+  the other form than the first, where the `iapyx` command accepted all
+  three and reported `leaf u(.a(p), q, r)` and `leaf u(p, .a(q), .y(r))` as
+  a port connected twice. "Positional and named module port connections
+  shall not be mixed in the same module instantiation" (IEEE 1800-2017
+  §23.3.2): name resolution already held the rule, Icarus Verilog 13.0
+  refuses each form with a syntax error, and so does Verilator, with
+  `Mixing positional and .*/named instantiation connection` (measured with
+  the unpinned local 5.050 on 2026-12-22; `tools/oracle/pins.toml` pins
+  5.054, which the `pinned-oracles` job runs). The connections of an
+  instantiation are now matched to the ports of its definition by one
+  function, `match_connections`, that name resolution and elaboration both
+  read: which port a connection reaches by position or by name, which ports
+  `.*` connects, and the four refusals, a port the definition does not
+  have, a connection past the last port, a port connected twice and mixed
+  forms. Each layer keeps the wording and the position of its diagnostics,
+  and a connection of a mixed list connects nothing.

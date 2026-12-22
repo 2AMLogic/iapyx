@@ -38,7 +38,7 @@ Done and on `main`:
   [`docs/elaborated-design.md`](docs/elaborated-design.md)).
 - **Constant evaluation during elaboration** now uses the typing evaluator in
   the scope of each instance. #526 removed the elaborator's evaluator. All
-  15 sub-issues of #481 are closed ([`docs/constant-evaluators.md`](docs/constant-evaluators.md)).
+  15 sub-issues of #481 are closed ([`docs/elaboration-coverage.md`](docs/elaboration-coverage.md)).
 - **Kernel groundwork** (epic #17, phase 1, two of three): the four-state value
   library `iapyx-value` (#19) and the scheduling specification (#20,
   [`docs/specs/scheduling.md`](docs/specs/scheduling.md)).

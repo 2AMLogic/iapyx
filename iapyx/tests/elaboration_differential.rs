@@ -189,7 +189,12 @@
 //! refuses. Verilator reads an unpacked array concatenation (§10.10),
 //! Icarus Verilog 13.0 stops with an internal error, and elaboration
 //! reports it as not elaborated yet.
-//! A thirty-seventh holds the module paths of a specify block (IEEE 1800
+//! A thirty-seventh pins an instantiation that mixes positional and named
+//! connections (IEEE 1800 §23.3.2): Icarus Verilog 13.0 refuses it with a
+//! syntax error, Verilator with `Mixing positional and .*/named
+//! instantiation connection`, and elaboration reports the first connection
+//! written in the other form than the first, and refuses the design.
+//! A thirty-eighth holds the module paths of a specify block (IEEE 1800
 //! clause 30): Icarus Verilog 13.0, which elaborates them under
 //! `-gspecify`, and elaboration read the same simple, edge-sensitive and
 //! state-dependent paths and refuse the same ends, widths, delay counts
@@ -2144,6 +2149,72 @@ fn an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_
                     "leaf",
                 ],
                 &[":1:19: Unsupported: complex ports"],
+            )
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        assert!(
+            !accepted && expected.iter().all(|text| printed.contains(text)),
+            "{simulator} {version} {changed}: {printed}"
+        );
+    }
+}
+
+/// "Positional and named module port connections shall not be mixed in the
+/// same module instantiation" (IEEE 1800 §23.3.2). Icarus Verilog 13.0
+/// refuses `leaf u(p, .b(q), .y(r))` with a syntax error in the instance
+/// port expressions, and Verilator 5.050, the unpinned local release, with
+/// `Mixing positional and .*/named instantiation connection`, measured on
+/// 2026-12-22; `tools/oracle/pins.toml` pins 5.054, which the
+/// `pinned-oracles` job runs. Elaboration reports the first connection
+/// written in the other form than the first, and refuses the design.
+#[test]
+fn positional_and_named_connections_mixed_are_refused_as_the_references_refuse_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "mixed-connections");
+    let program = concat!(
+        "module leaf(input logic a, input logic b, output logic y);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  logic p, q, r;\n",
+        "  leaf u(p, .b(q), .y(r));\n",
+        "endmodule\n",
+    );
+    let source = work.path().join("case0.sv");
+    let model = work.path().join("case0.vvp");
+    fs::write(&source, program).expect("the source");
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let changed = "reads an instantiation that mixes positional and named connections \
+                   otherwise than docs/elaboration-coverage.md records; make the record again";
+    assert_eq!(
+        elaborated.render(),
+        "top.sv:5:13: error: positional and named port connections shall not be mixed in \
+         one instantiation of `leaf`\n",
+        "iapyx {changed}"
+    );
+    for (simulator, _path, version) in &references {
+        let (flags, expected): (&[&str], &[&str]) = if *simulator == "iverilog" {
+            (
+                &["-g2012"],
+                &[
+                    "case0.sv:5: syntax error",
+                    "error: Syntax error in instance port expression(s).",
+                ],
+            )
+        } else {
+            (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+                &[
+                    "case0.sv:5:",
+                    "Mixing positional and .*/named instantiation connection",
+                ],
             )
         };
         let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);

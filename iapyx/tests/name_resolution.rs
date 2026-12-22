@@ -4653,6 +4653,37 @@ fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn a_mixed_ordered_connection_does_not_displace_a_wildcard_interface_actual() {
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p); endmodule\n",
+        "module top; bus p(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:14: error: positional and named port connections shall not be mixed in one instantiation of `leaf`",
+            "t.sv:4:14: error: `leaf` declares one port; ordered connection 2 (`x`) has no port",
+        ]
+    );
+
+    // Even when position two exists, the accepted wildcard supplies its interface.
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p, bus q); endmodule\n",
+        "module top; bus p(), q(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:14:", "positional and named port connections"],
+    );
+}
+
+#[test]
 fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
     // "The port expressions listed for the module instance shall be in the
     // same order as the ports listed in the module declaration" (§23.3.2.1):
@@ -9623,6 +9654,32 @@ fn positional_and_named_checker_connections_are_not_mixed() {
     one_error(
         &design,
         &["positional and named port connections shall not be mixed in one instantiation of `c`"],
+    );
+}
+
+#[test]
+fn checker_and_bind_connections_report_independent_errors() {
+    let design = resolve(concat!(
+        "checker ck(input logic x); endchecker\n",
+        "module monitor(input logic v); endmodule\n",
+        "module leaf; logic x; endmodule\n",
+        "module top; logic x; leaf l();\n",
+        "  ck u(.x(x), x);\n",
+        "  ck w(.missing(x), .missing(x));\n",
+        "endmodule\n",
+        "bind leaf monitor m(.v(x), x);\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:5:15: error: positional and named port connections shall not be mixed in one instantiation of `ck`",
+            "t.sv:5:15: error: `ck` declares one port; ordered connection 2 (`x`) has no port",
+            "t.sv:6:9: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is connected more than once",
+            "t.sv:8:28: error: positional and named port connections shall not be mixed in one instantiation of `monitor`",
+            "t.sv:8:28: error: `monitor` declares one port; ordered connection 2 (`x`) has no port",
+        ]
     );
 }
 
@@ -17525,6 +17582,28 @@ fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
         assert_eq!(errors.len(), 1, "{member}: {errors:?}");
         assert!(errors[0].contains("no member `n`"), "{member}: {errors:?}");
     }
+}
+
+#[test]
+fn a_type_a_class_is_specialized_with_in_an_override_is_not_given_to_the_instance() {
+    // `t_t` and `s_t` in `.U(C#(t_t, s_t)::TD)` are the values of `X` and
+    // `Y` of the class (§8.25) and no override of `child` (§23.10): `W`
+    // takes the override written for it, or its default.
+    let declared = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C #(type X = int, type Y = int); typedef X TD; endclass\n",
+        "module child #(type U = int, type W = int); U v; W w; endmodule\n",
+    );
+    clean(&resolve(&format!(
+        "{declared}module top; child #(.U(C#(t_t, s_t)::TD), .W(s_t)) u(); int y; initial y = u.v.c + u.w.a; endmodule\n"
+    )));
+    one_error(
+        &resolve(&format!(
+            "{declared}module top; child #(.U(C#(t_t, s_t)::TD)) u(); int y; initial y = u.w.c; endmodule\n"
+        )),
+        &["`w` is a variable and has no member `c`"],
+    );
 }
 
 #[test]
@@ -26805,6 +26884,145 @@ fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_in
             format!("`v` is a variable and has no member `{lacking}` ({read})"),
         );
     }
+}
+
+#[test]
+fn a_dependent_class_override_binds_the_final_class_in_each_instance() {
+    let program = nested_type_actual::class_override(
+        "type X = s_t",
+        "child #(.U(T::Inner#(.X(A)))) u(); child #(.U(T::Inner#())) v();",
+        "m a(); m #(Outer, d_t) b();",
+        "a.u.h.f.c + b.u.h.f.d + a.v.h.f.a",
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, ty, field) in [
+        ("a.u.h.f.c", "t_t", "c"),
+        ("b.u.h.f.d", "d_t", "d"),
+        ("a.v.h.f.a", "s_t", "a"),
+    ] {
+        let symbol = design.symbols_of(design.unit())[ty];
+        let fields = design.symbol(symbol).members.unwrap();
+        assert_eq!(
+            target(&design, read),
+            Target::Member(design.symbols_of(fields)[field])
+        );
+    }
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "A")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_dependent_class_override_checks_the_final_class_arguments() {
+    let program = |actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U(T::Inner#({actual}))) u();"),
+            "m a();",
+            read,
+        )
+    };
+    clean(&resolve(&program("t_t", "a.u.h.f.c")));
+    one_error(
+        &resolve(&program("Missing", "0")),
+        &["`Missing` is not declared"],
+    );
+    one_error(
+        &resolve(&program("", "0")),
+        &["`Inner` has no default specialization", "(Inner#())"],
+    );
+    one_error(
+        &resolve(&program("t_t, byte", "0")),
+        &["`Inner` has 1 overridable parameter and its assignment gives more"],
+    );
+}
+
+#[test]
+fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
+    // A struct, a union or an enum written in place as the argument of the
+    // final class declares its members where it is written (IEEE 1800 §7.2,
+    // §7.3, §6.19). What declaring them reports is said once, at the
+    // declaration, however many instances read the override, as when the
+    // class is named without the type parameter.
+    let variable = "`z` is already declared in this scope as a variable";
+    let literal = "`Z` is already declared in this scope as an enum literal";
+    let range = "expanding the range of enum literal `Z` requires constant evaluation";
+    let program = |qualifier: &str, actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U({qualifier}::Inner#({actual}))) u();"),
+            "m a(), b();",
+            read,
+        )
+    };
+    for (actual, read, at, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        ("union packed {int z; int z;}", "a.u.h.f.z", "z;}", variable),
+        ("enum {Z, Z}", "a.u.h.f", "Z}", literal),
+        ("enum {Z[2]}", "a.u.h.f", "[2]", range),
+        (
+            ".X(struct packed {int z; int z;})",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        // The argument of a class the argument names declares its own.
+        (
+            "Outer::Inner#(struct packed {int z; int z;})",
+            "a.u.h.f.f.z",
+            "z;}",
+            variable,
+        ),
+    ] {
+        for qualifier in ["T", "Outer"] {
+            one_error_at(
+                &program(qualifier, actual, read),
+                6,
+                at,
+                &[expected.to_owned()],
+            );
+        }
+    }
+    // A member declared once is the one a name read through the child names.
+    for qualifier in ["T", "Outer"] {
+        let design = resolve(&program(
+            qualifier,
+            "struct packed {int z; int w;}",
+            "a.u.h.f.w + b.u.h.f.z",
+        ));
+        clean(&design);
+        for (read, field) in [("a.u.h.f.w", "w"), ("b.u.h.f.z", "z")] {
+            let Target::Member(member) = target(&design, read) else {
+                panic!("{read} names a member");
+            };
+            assert_eq!(design.symbol(member).name, field, "{qualifier} {read}");
+        }
+    }
+    // A class named before the last name of the path is given its argument
+    // the same way, `T::Inner#(X)::TD`.
+    one_error_at(
+        &through_a_specialized_class(
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#(struct packed {int z; int z;})::TD)) u();",
+            "m a(), b();",
+            "a.u.v.z",
+        ),
+        10,
+        "z;}",
+        &[variable.to_owned()],
+    );
 }
 
 #[test]
