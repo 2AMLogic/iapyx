@@ -1615,11 +1615,9 @@ impl Builder {
                         let TypeActual::Held { path, shape } = actual else {
                             return None;
                         };
-                        let ty = self.held_type(path, shape, &enclosing).unwrap_or(TypeRef {
-                            shape: Default::default(),
-                            name: TypeName::Unknown,
-                            arguments: Vec::new(),
-                        });
+                        let ty = self
+                            .held_type(path, shape, &enclosing)
+                            .unwrap_or_else(TypeRef::unknown);
                         Some((*symbol, ClassArgument::Type(ty)))
                     }));
                     let mut bindings = Vec::new();
