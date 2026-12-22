@@ -13911,7 +13911,10 @@ impl Builder {
         // What the scope rules resolve is the name before `::`, and what
         // they do not is a package (§23.7.1). A declaration that is no
         // scope is still what the name is there, so it hides a package
-        // of its name, which the report says.
+        // of its name, which the report says. The lookup of a `bind`
+        // directive stops before the names of the compilation unit, which
+        // the directive does not see (§23.11); a package is none of them
+        // (§3.13), so the directive names it by the same rule.
         let hidden = |this: &Self| {
             this.package_named(&first.text).map_or_else(String::new, |_| {
                 format!(
