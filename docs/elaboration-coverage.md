@@ -30,51 +30,1102 @@ run.
 
 ## The table
 
-| Section | Clauses | Status | What is not elaborated | Tests |
-|---|---|---|---|---|
-| Integer, real, string and time literals | IEEE 1364-2005 §2.5, §2.6; IEEE 1800 §5.7, §5.8, §5.9 | done | | `tests/elaboration_coverage.rs::literals`, `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`, `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`, `tests/elaboration.rs::real_string_and_time_literals_take_their_values`, `tests/elaboration.rs::literal_values_and_sizing_survive_a_diagnostic_round_trip`, `tests/elaboration.rs::a_string_parameter_keeps_each_byte_of_its_literal`, `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`, `tests/elaboration.rs::a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression`, `tests/elaboration.rs::an_undefined_escape_is_reported_once_per_occurrence_in_an_expression`, `tests/elaboration_differential.rs::an_undefined_escape_is_reported_once_and_what_each_reference_holds_is_pinned` |
-| Operators, concatenation, replication, and bit- and part-selects | IEEE 1364-2005 §5.1, §5.2; IEEE 1800 clause 11 | done | | `tests/elaboration_coverage.rs::expressions`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`, `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`, `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression`, `tests/elaboration.rs::a_second_select_and_a_select_of_an_lvalue_are_syntax_errors` |
-| Expression width, signedness and constant evaluation | IEEE 1364-2005 §5.4; IEEE 1800 clause 11 | partial | Parameters, generate conditions and declaration bounds are read by the typing layer's evaluator over the scope of the instance, and a call of a constant function, on its own or inside another construct, is that evaluator's own reading (#521), run with the parameters of the instance. Parentheses, a `min:typ:max` and an attribute instance are read by it too (#526): all three expressions of a `min:typ:max` are typed and the typical one gives the value (§11.11), and an instance before an operand, a syntax error, is not one. The elaborator's own constant evaluator is retired; a method of a string the typing layer reads, as `atoi` (§6.16), and a system function written in another case, in its words (§5.6.3), are read as a constant function reads them. A name in a constant expression is the typing layer's reading of it, in the scope the expression stands in (IEEE 1800-2017 §6.20.2, §23.9): a parameter, a loop index or a type parameter gives its value, and a name the scope does not know, a net or a variable is rejected in the typing layer's words, as is a system task read as a value (§21.1). An instance, a generate block, an event or a genvar outside its loop (§27.4) names no value at all. Two readings stay elaboration's own. A type parameter read as a value hands its data type on, so that the parameter or the operator that cannot take it reports it (§6.20.3). Read on its own as a parameter initializer or an instance override, it is reported by the elaborator under its name, `` `T` is a type parameter and is not a value ``; the typing evaluator alone gives no value and no diagnostic for it at the top of an expression. As an operand of an operator, in a concatenation or in a select index, the words are the typing layer's and name the type it stands for, `` `int` is a type, not a value `` where `T` is `int`. A name that is no value at all, read on its own, is reported by the elaborator as what it names, `` `u` does not name a parameter or a loop index variable in this scope ``; where the typing evaluator reads it, in a concatenation, in an argument, in a select index and inside a constant function, the words are that layer's, `` `u` is not a name this scope knows ``, an open difference in words. Icarus Verilog 13.0 and Verilator 5.054 reject a type parameter, an instance and a generate block each read as a parameter (measured on 2026-12-22). A hierarchical name stays an error of the design at the name, reported by elaboration and, where the typing evaluator reaches it, by it with the same words, and a name a package qualifies stays a construct not read yet (the row of the parameters says where). The typing layer's evaluator reads selects of named constants (§11.5.1). A concatenation, a replication and the select after them are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe, so both layers give the family one value (IEEE 1800 §11.4.12, §11.5.1). A number, string or unbased literal is read by the same evaluator in each of those places: an unsized decimal is 32 signed bits whatever its value (IEEE 1364-2005 §5.4.1, Table 5-22), a based number is as wide as it is written (IEEE 1800 §5.7.1), an unbased literal fills the width of its context (§5.7.1), a string literal is the packed constant of its characters or the string it writes where a string is read (§5.9, §6.16), and a time literal is a real in the unit of the scale of time of its module, rounded to its precision (§5.8). The lowering pass reads an unsized decimal through the typing layer's reader for a process expression and for a net declaration assignment, since #539, so those hold the 32 signed bits a parameter holds. In a parameter initializer, an index of a named string reads the signed `byte` that `getc` returns (IEEE 1800 §6.16, Table 6-9 and §6.11.1). Elaboration reads the whole index through the typing evaluator, as it reads a constant function. The methods `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` of a string parameter are read through the typing evaluator (IEEE 1800 §6.16.1, §6.16.3 to §6.16.8) in a parameter initializer, a range bound, a generate condition, an instance override and a `$display` probe. A conditional expression is read by the typing layer's evaluator with the names of the scope, as a constant function is run: the arm a known condition selects is evaluated and the other is typed and not run (IEEE 1800 §11.4.11), and the arms are read in the width and the signedness of the expression around them, their context (§11.8.2); an ambiguous condition with string arms returns the common string if they agree and the empty string if they differ (§11.4.11, Table 7-1), a bare integral arm beside a string is converted to a string as an iapyx extension, and a parameter with no written type takes the state of its type from the typing layer. The bit-vector queries and `$countbits` (IEEE 1800 §20.9), and `$bits`, `$clog2` and the array query functions (§20.6, §20.7, §20.8; #523), are read through the typing layer's evaluator, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a `$display` probe alike, as a constant function is: a specparam, a net or a variable by its declared type and none of its value (§11.2.1), an array and a type parameter by their own, a type parameter written with a packed dimension as a packed array of it, and a string value as the packed constant of its characters, one NUL byte for none. A named argument, an omitted one, a `with` clause and a range after an integer atom type are errors at the call or at the argument, in a branch a known condition leaves too. The elaborator no longer reads the family itself. A cast (IEEE 1800 §6.24) and `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7) are read by the typing layer's evaluator over the scope of the instance, as a constant function is, so a parameter and a constant function give them one value: in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe. The size of a size cast is read among declaration-time constants: an input of a constant function cannot supply it (§6.24.1, §11.2.1). The differential case `fixed-size queries of nets and variables` compares `8` for `wire [7:0] n` and `5` for `logic [4:0] v`, alone, selected, concatenated and as an unpacked array, with both references. A constant system function is matched as written, and a name in another case is rejected at the call (IEEE 1800 §5.6.3). A fixed-size unpacked bit-stream operand of the bit-vector queries and of `$countbits`, an array of bit-stream elements or an unpacked struct of bit-stream members, is read as a constant function reads it, in a parameter initializer, a range bound, a generate condition, an instance override and a probe (IEEE 1800 §20.9, §6.24.3): `$countones(A)` of `localparam int A[2] = '{1, 2}` is 2, and the three predicates give a two-state `bit`. A dynamically sized bit-stream operand, a queue, a dynamic or associative array, a string or an aggregate that holds one, is read the same way (§6.24.3): `$countones(S)` of `localparam string S = "A"` is 2, and a constant function reads a queue, a dynamic array and an associative array it names, as a local of a constant function alone can: elaboration reports an array parameter of a dynamic, a queue or an associative dimension as not elaborated yet. An operand that is no bit-stream type, such as a `real`, is a language error at the operand. A `string` operand of a concatenation is a string in a parameter initializer and in a constant function alike, where the typing evaluator reads it (IEEE 1800 §11.4.12 with §6.16): a parameter with no written type takes the string type, and an integral parameter refuses it. In a process expression a bit-vector query reports an operand of the string type, or an array of strings, as unsupported at the operand (`Code::Unsupported`, typing section), and nothing else of a process expression is typed. `$bits` reads a data type too, and the array query functions give a dimension of the declared type of a parameter, of a net or a variable, of a data type or of a type parameter, and of the width of another integral value (IEEE 1800-2017 §20.7). A query that needs a runtime length reports an error when evaluated as a constant. The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8) and `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4) are read in each of those places by the typing layer's evaluator, in the scope of the call, as a constant function is (#524); the elaborator no longer reads the family itself, and a string parameter, a type parameter, a real argument of `$itor` and a named argument are errors at the argument, as the typing layer reports them. An integral value becomes a real by its known bits, an `x` or a `z` bit reading 0, in a real operator, in a real conditional, and as the value of a real parameter and of an element of an array of reals; a cast to a real type reads the same way, and a string by its bytes, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE 1800 §6.24.1); the typing layer's evaluator reads an unknown bit the same way (#524). A cast to `real` or to `string` of an aggregate and a cast to `string` of a real are errors at the operand, and so is a value of the string type as the operand of a size cast, whose operand is an integral expression. The conversions of a `shortreal`, `$shortrealtobits` and `$bitstoshortreal`, which no reference reads; and general process expression typing remain open. A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9). A short-circuited logical operator checks that its skipped operand is a legal constant expression without evaluating it (§11.2.1, §11.4.7). An explicit real cast of a string reads the unsigned constant of its bytes (IEEE 1364-2005 §2.6.1, §4.8.2). A directly written wide plain decimal range bound retains the full signed 64-bit index range through the typing layer. A parameter with no written type takes the state of its type from the operands as that layer reads them. The step of a loop generate construct, a compound assignment over the loop index (§27.4, §10.7), is the same operation read over two values. An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names. A `matches` expression (§11.4.13), an assignment pattern (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places; an instance override that writes one is still read by the lowering pass, which reports it as not elaborated yet. `new`, a tagged union expression, an increment and a decrement, and an assertion or a constraint expression are reported by elaboration where they stand. | `tests/elaboration_coverage.rs::typing`, `tests/elaboration.rs::a_name_in_a_constant_expression_is_read_by_the_typing_layer`, `tests/elaboration.rs::a_select_reports_a_name_that_has_no_value_or_type`, `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`, `tests/elaboration.rs::string_methods_are_read_in_a_range_bound_a_generate_condition_and_an_instance_override`, `tests/elaboration.rs::a_display_probe_reads_a_method_argument_where_the_call_stands`, `tests/elaboration.rs::bit_vector_queries_require_systemverilog`, `tests/elaboration.rs::countbits_is_an_int_read_in_a_range_a_condition_and_an_override`, `tests/elaboration.rs::bit_queries_report_string_operands_as_unsupported_in_process_expressions`, `tests/elaboration.rs::a_string_operand_of_a_concatenation_is_read_in_an_initializer_and_in_a_constant_function`, `tests/elaboration.rs::countbits_runs_inside_a_constant_function`, `tests/elaboration_differential.rs::a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it`, `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_read`, `tests/elaboration.rs::a_display_probe_reads_a_concatenation_in_the_scope_of_the_call`, `tests/elaboration.rs::a_concatenation_in_an_untaken_branch_is_typed_and_not_evaluated`, `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`, `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`, `tests/elaboration.rs::a_select_after_a_parenthesized_expression_is_a_syntax_error`, `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration_differential.rs::an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it`, `tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`, `tests/elaboration.rs::casts_the_elaborator_did_not_read_are_read_by_the_typing_layer`, `tests/elaboration.rs::casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does`, `tests/elaboration.rs::sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read`, `tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`, `tests/elaboration.rs::signing_casts_contribute_the_same_state_in_parameters_and_constant_functions`, `tests/elaboration.rs::standalone_casts_keep_the_callers_declared_function_dimensions`, `tests/elaboration_differential.rs::a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it`, `tests/elaboration_differential.rs::a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it`, `tests/elaboration.rs::constant_system_functions_match_the_name_as_written`, `tests/elaboration_differential.rs::a_system_function_name_in_another_case_is_rejected_as_the_references_reject_it`, `tests/elaboration.rs::mathematical_functions_and_conversions_are_read_where_a_constant_expression_stands`, `tests/elaboration.rs::mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use`, `tests/elaboration.rs::a_display_probe_reads_the_mathematical_functions_and_the_conversions`, `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`, `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`, `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`, `tests/elaboration_differential.rs::a_string_parameter_and_a_real_are_refused_as_the_number_functions_take_a_number`, `tests/elaboration.rs::size_queries_read_the_declared_type_in_each_place_a_constant_expression_stands`, `tests/elaboration.rs::bits_counts_an_array_a_string_and_a_type_parameter_with_a_dimension`, `tests/elaboration.rs::array_queries_of_a_string_read_its_bytes_as_icarus_reads_it`, `tests/elaboration.rs::size_queries_refuse_a_named_argument_in_each_scope`, `tests/elaboration.rs::clog2_gives_one_value_in_a_parameter_and_in_a_constant_function`, `tests/elaboration.rs::the_constant_system_functions_report_invalid_calls_at_the_source`, `tests/typing_sv.rs::logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant`, `tests/typing_sv.rs::a_conditional_gives_one_type_with_and_without_a_value`, `tests/elaboration.rs::generate_loop_steps_read_their_compound_assignment_through_the_typing_layer`, `tests/elaboration.rs::short_circuited_logical_operators_check_constant_reads`, `tests/elaboration.rs::a_string_to_real_cast_preserves_its_value_in_operators`, `tests/elaboration.rs::a_failed_conditional_does_not_supply_a_real_zero_to_generate`, `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order`, `tests/elaboration.rs::inside_and_streaming_concatenation_are_read_where_a_constant_is_read`, `tests/elaboration.rs::matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words`, `tests/elaboration.rs::a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function`, `tests/elaboration_differential.rs::rtoi_beyond_32_bits_wraps_as_icarus_wraps_it`, `tests/elaboration.rs::a_display_probe_reads_bits_of_a_block_variable_alone_selected_and_concatenated`, `tests/elaboration.rs::a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand`, `tests/elaboration.rs::a_real_parameter_reads_an_integral_value_by_its_known_bits`, `tests/elaboration.rs::a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand`, `tests/elaboration.rs::every_scope_of_elaboration_reads_an_index_of_a_string_through_the_typing_layer`, `tests/typing_sv.rs::countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value`, `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function`, `tests/typing_sv.rs::bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read`, `tests/elaboration.rs::bit_queries_read_dynamically_sized_operands_in_constant_expressions`, `tests/typing_differential.rs::isunknown_of_dynamically_sized_values_match_verilator_at_runtime`, `tests/typing_sv.rs::bit_query_typing_takes_one_written_argument`, `tests/typing_sv.rs::bit_query_typing_rejects_a_named_argument`, `tests/typing_sv.rs::bit_query_functions`, `tests/elaboration.rs::a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it`, `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`, `tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`, `tests/elaboration.rs::a_real_index_of_a_select_is_an_error_at_the_real`, `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`, `tests/elaboration.rs::a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression`, `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`, `tests/elaboration.rs::array_queries_of_objects_agree_inside_and_outside_conditionals`, `tests/elaboration.rs::array_queries_of_objects_need_a_runtime_length_only_when_evaluated`, `tests/elaboration.rs::a_conditional_gives_one_value_in_a_parameter_and_in_a_constant_function`, `tests/elaboration.rs::a_conditional_with_a_mathematical_function_or_conversion_checks_calls_and_selected_arguments`, `tests/elaboration.rs::a_conditional_of_two_array_arms_is_the_array`, `tests/elaboration.rs::an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string`, `tests/elaboration.rs::a_conditional_only_needs_a_string_index_value_in_the_selected_arm`, `tests/elaboration.rs::a_string_index_requires_constant_values_only_in_selected_arms`, `tests/elaboration.rs::bit_query_requires_constant_values_only_in_selected_arms`, `tests/elaboration.rs::bit_query_does_not_evaluate_an_untaken_array_query_dimension`, `tests/elaboration.rs::a_conditional_in_a_select_requires_only_the_selected_value` |
-| System tasks and functions | IEEE 1364-2005 clause 17; IEEE 1800 clause 20, clause 21 | partial | Module scopes and hierarchical references as arguments, for example `$dumpvars(0, top)`, are reported under `names`. | `tests/elaboration_coverage.rs::system_calls`, `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names` |
-| Net types, strengths and delays | IEEE 1364-2005 clause 3, §7.10; IEEE 1800 clause 6 | partial | `vectored` and `scalared` are read: the net is declared as the net it is, and `NetProps::vector` gives the keyword. The modifiers are advisory, and an implementation may restrict the bit and part selects of a `vectored` net (IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2); elaboration does, as an implementation choice, and reads the selects of a `scalared` net and of a net with no keyword. A packed select of a `vectored` net is an error at the select, `` `v` is declared `vectored`: iapyx does not read a bit or part select of it ``, reported once for each name selected, past the unpacked dimensions of an array (`words[0]` of `wire vectored [3:0] words [0:1];` reads a whole word, `words[1][2]` is refused), in each expression elaboration lowers: a continuous assignment, a gate terminal, a port connection and a process statement, and in a select of a port of a non-ANSI header, where the port then binds nothing. The expression keeps the select. Icarus Verilog 13.0 and Verilator 5.054 read a select of a `vectored` net without a diagnostic; two rows of the table of disagreements below record it. A net with the keyword and no range is an error at the keyword, as the grammar requires a range (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax 6-2 note 16); `[0:0]` is a range. Icarus Verilog 13.0 refuses it and Verilator 5.054 reads it as a scalar. The check uses the resolved type, including a type parameter’s packed dimensions. An explicit scalar `logic` or `bit` also produces the range diagnostic. Not checked: a select of a `vectored` net inside a constant expression, `$bits(v[1:0])`, which the typing layer reads by the declared type and reports nothing of, since the typing layer holds no vector kind. | `tests/elaboration_coverage.rs::nets`, `tests/elaboration.rs::vectored_and_scalared_nets_are_declared_with_their_vector_kind`, `tests/elaboration.rs::a_select_of_a_vectored_net_is_an_error_at_the_select`, `tests/elaboration.rs::a_select_of_an_array_of_vectored_nets_is_refused_only_past_the_unpacked_dimensions`, `tests/elaboration.rs::a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword`, `tests/elaboration.rs::a_typed_vectored_or_scalared_net_requires_a_packed_dimension`, `tests/elaboration.rs::a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused`, `tests/elaboration_differential.rs::a_select_of_a_vectored_net_is_rejected_where_the_references_read_it`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
-| Variable declarations and initialization | IEEE 1364-2005 clause 3; IEEE 1800 §6.3 | partial | An initializer on a named event (IEEE 1800 §15.5). The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`. The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it. A slice of an unpacked array of fixed size, which the evaluator does not read, has the type of the elements it takes. Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array. Verilator 5.054 and elaboration accept both. Both pinned references and elaboration reject a slice assigned to a scalar. The unpinned local 5.050 build of Verilator accepted that assignment in lint mode. Verilator accepts an unpacked array as an operand of a concatenation, which elaboration refuses. Braces give the elements of an unpacked array (§10.10), which is reported as not elaborated yet. | `tests/elaboration.rs::block_event_initializers_are_reported_at_the_expression`, `tests/elaboration_coverage.rs::variables`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`, `tests/elaboration.rs::declaration_initialization_is_distinct_from_an_initial_block`, `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`, `tests/elaboration_differential.rs::assignment_types_agree_with_the_references` |
-| Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done | | `tests/elaboration_coverage.rs::arrays`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`, `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order` |
-| Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started | `[]`, `[$]` and `[*]`. | `tests/elaboration_coverage.rs::dynamic_arrays` |
-| Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | not started | `struct`, `union`, `enum`, `typedef`, a type named by an identifier, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`. | `tests/elaboration_coverage.rs::aggregate_types`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
-| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done | | `tests/elaboration_coverage.rs::implicit_nets`, `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`, `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand` |
-| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done | | `tests/elaboration_coverage.rs::hierarchy`, `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`, `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported` |
-| Instance arrays of modules and gates | IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28 | partial | One instance is recorded per element. Verilog-2005 requires both bounds. In SystemVerilog a positive `[size]` is `[0:size-1]` (§7.4.2). A terminal of a gate array and a port of an array of modules bind by bit (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054 cites them): an actual as wide as the port goes to every element whole, and an actual as wide as the port times the elements is split between them, the element of the left bound as written taking the most significant bits, whichever bound is the larger and whichever way the actual is declared. The width of a port is read in each instance, so an override reaches it. The declared right bound of a packed vector is its least significant bit. The bits are read of a name, a select of a name, a concatenation, a replication, an integer literal and a packed string literal. Each decoded character contributes eight bits, most significant character first. The empty literal contributes one zero byte. A select bound, indexed-select base or width, and a replication count can read an integral specparam of the enclosing instance. An input can use a variable integral bit index or indexed part-select base. A non-integral selector is reported once at its operand and the actual is left unconnected on every element (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1). Icarus Verilog 13.0 and Verilator 5.054 both reject real-valued bit indices and indexed part-select bases in Verilog-2005 and SystemVerilog-2012. Splitting an indexed part select preserves the base expression in each share. For a gate output or a module output or inout, iapyx follows Icarus Verilog 13.0 and requires a known constant bit index or indexed part-select base (IEEE 1800 Annex A.8.3, `net_lvalue`). It reports the select once and leaves that connection unbound for every element. Verilator 5.054 accepts both variable forms. An actual of another width is an error at the connection, reported once for the array, and the port or the terminal is left unconnected. Both references reject the tested multi-element width mismatches. For a three-bit actual on a one-element module array with a scalar port, Icarus Verilog 13.0 warns and truncates. Elaboration follows Verilator 5.054 and rejects the mismatch (§23.3.3). An unpacked formal is reported at the connection and left unconnected. An explicit select of a scalar is an error. A declared one-bit vector can be selected. Not elaborated: an actual whose bits the elaborator does not read, an operator expression, a call, an unpacked array, a select of an array word or multidimensional packed value, or a part select with reversed or out-of-range bounds, which is reported where it stands and leaves the port unconnected; terminal binding for arrays of user-defined primitives, reported at the array range; and an instance array of several dimensions, which the parser reads as IEEE 1800 alone and the hierarchy pass reports. | `tests/elaboration_coverage.rs::instance_arrays`, `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`, `tests/elaboration.rs::gate_arrays_bind_their_terminals_by_bit`, `tests/elaboration.rs::instance_arrays_bind_their_ports_by_bit`, `tests/elaboration_differential.rs::instance_array_string_literals_match_the_packed_reference_values`, `tests/elaboration.rs::instance_arrays_leave_mismatched_string_actuals_unconnected`, `tests/elaboration.rs::instance_arrays_leave_driven_string_literals_unconnected`, `tests/elaboration.rs::instance_arrays_preserve_the_direction_of_packed_slices`, `tests/elaboration.rs::instance_arrays_split_indexed_part_selects_with_variable_bases`, `tests/elaboration.rs::instance_arrays_require_integral_input_selectors`, `tests/elaboration_differential.rs::instance_array_input_selectors_must_be_integral`, `tests/elaboration.rs::instance_arrays_read_specparams_in_selects_and_replication_counts`, `tests/elaboration_differential.rs::instance_array_specparam_operands_follow_the_recorded_references`, `tests/elaboration.rs::instance_arrays_leave_variable_destination_selects_unconnected`, `tests/elaboration_differential.rs::instance_array_driven_net_selects_follow_icarus`, `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`, `tests/elaboration.rs::instance_arrays_report_selects_they_cannot_split`, `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`, `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`, `tests/elaboration.rs::instance_arrays_distinguish_scalars_from_one_bit_vectors`, `tests/elaboration_differential.rs::instance_arrays_preserve_declared_bit_order_at_the_references`, `tests/elaboration.rs::an_actual_of_an_instance_array_of_another_width_is_an_error`, `tests/elaboration.rs::an_actual_of_an_instance_array_that_is_not_read_is_reported_once`, `tests/elaboration_differential.rs::instance_arrays_bind_their_bits_as_the_references_bind_them`, `tests/elaboration_differential.rs::instance_array_width_errors_match_the_recorded_reference_outcomes`, `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration.rs::an_instance_array_written_as_a_size_elaborates_from_zero`, `tests/elaboration.rs::instance_array_size_shorthand_is_specific_to_systemverilog` |
-| Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial | The default of an input declared in an ANSI-style header is the value the port takes in an instance that leaves it unconnected, left out of the connection list or written empty: a continuous assignment drives a net port and a variable port takes its initializer, read in each instance from the parameters of that instance (IEEE 1800 §23.2.2.4). Elaboration checks each declared default as a constant expression, including on connected inputs. A port of a non-ANSI header written `.EXT(sig)` names the port apart from the object it binds: an instance connects the port as `EXT`, by order, by name and with `.*`, and the object is the `sig` the body declares with its direction and its net or variable declaration, as for any port of a header of names (IEEE 1364-2005 §12.3.2). An explicit ANSI port `input .EXT(sig)` keeps its name and direction for instance connections. Elaboration reports the unsupported binding at the header and leaves the design incomplete (IEEE 1800 §23.2.2.1/2). A bit or part select of a non-ANSI header port, `bus[1]`, `bus[3:0]` or `.SEL(bus[1])`, binds the port to that part of the object: the object is declared whole, and each instance reads the index or the bounds with its own parameters, as a range bound; they shall be known integers within the range of the declaration, a part select shall run as the range does, and an indexed part select and a second select are errors, as both references refuse them. A plain select port has no name and connects by position alone; `.*` connects nothing to it. A concatenation of references in a port of a non-ANSI header, `{b, c}` in the list or `.CX({b, c})` in the parentheses of a port, binds the port to the concatenation of its references, each whole or the part its select gives (IEEE 1364-2005 §12.3.2): `Port::members` names the references in order, `Port::object_name` is empty, each reference is declared as the object of a port of a header of names is, from its own declarations, and `Design::port_select` gives the concatenation for each instance. A port of the list has no name and connects by position alone; `.CX({b, c})` connects by `CX`, by position and with `.*`. A reference nothing gives a direction, a reference declared twice, a select of a reference outside its object and a member that is not a port reference are errors where they stand. Not elaborated: a concatenation port whose references are declared with different directions, a port written with an empty pair of parentheses, `.E()`, another expression in the parentheses, a concatenation in a `ref` port of the header, a select in a `ref` formal, and binding a `ref` port to a selected element of an unpacked array. A whole variable of equivalent type binds by reference. In a header of port declarations, a port that is not a plain name is reported where it stands and the design is incomplete, where it used to be dropped without a report: a concatenation, a select before the first declaration, `bus[1], input a`, `.EXT(sig)` or another expression in place of a name (IEEE 1800 §23.2.2, A.2.1.2); a leading `.EXT(sig)` keeps its name in the port list and has no direction of its own. After a declaration, `input a, bus[1]` declares an array port (IEEE 1800 §7.4.2), as both references read it. An instantiation that mixes positional and named connections is refused with one error at the first connection written in the other form than the first, and a connection of a mixed list connects nothing (IEEE 1800 §23.3.2), as both references refuse it. The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution. | `tests/elaboration_coverage.rs::ports`, `tests/elaboration.rs::an_input_port_default_applies_where_the_port_is_left_unconnected`, `tests/elaboration.rs::an_input_port_default_drives_only_the_instances_that_leave_it_unconnected`, `tests/elaboration_differential.rs::input_port_defaults_drive_the_unconnected_ports_as_verilator_drives_them`, `tests/elaboration.rs::a_port_named_apart_from_its_object_binds_the_object`, `tests/elaboration.rs::a_port_named_apart_from_its_object_agrees_with_the_declarations_of_the_object`, `tests/elaboration.rs::a_port_named_apart_from_its_object_connects_by_the_port_name`, `tests/elaboration.rs::a_ref_port_named_apart_from_its_object_binds_its_actual`, `tests/elaboration.rs::a_port_bound_to_an_empty_pair_of_parentheses_or_an_expression_is_reported`, `tests/elaboration_differential.rs::a_port_named_apart_from_its_object_binds_it_as_icarus_binds_it`, `tests/elaboration.rs::a_select_in_a_port_of_the_header_binds_the_selected_bits`, `tests/elaboration.rs::a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance`, `tests/elaboration.rs::a_plain_select_port_connects_by_position_alone`, `tests/elaboration.rs::a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object`, `tests/elaboration_differential.rs::a_select_in_a_port_of_the_header_binds_the_bits_icarus_binds`, `tests/elaboration_differential.rs::a_plain_select_port_binds_one_bit_in_icarus_and_the_whole_object_in_verilator`, `tests/elaboration_differential.rs::a_select_in_a_port_of_the_header_the_references_refuse_is_refused`, `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_binds_its_references`, `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance`, `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_of_its_references`, `tests/elaboration.rs::a_concatenation_in_a_ref_port_of_the_header_is_reported`, `tests/elaboration_differential.rs::a_concatenation_in_a_port_of_the_header_binds_its_references_as_icarus_binds_them`, `tests/elaboration_differential.rs::a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is_reported`, `tests/elaboration_differential.rs::an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it`, `tests/elaboration.rs::a_non_ansi_port_initializer_is_an_error_at_the_initializer`, `tests/elaboration.rs::a_non_ansi_output_variable_initializer_initializes_the_port`, `tests/elaboration.rs::ports_of_a_header_of_names_agree_with_their_declarations`, `tests/elaboration.rs::connections_bind_by_order_by_name_and_implicitly`, `tests/elaboration.rs::a_connection_the_definition_cannot_take_is_reported`, `tests/elaboration.rs::positional_and_named_connections_are_not_mixed_in_one_instantiation`, `tests/elaboration_differential.rs::positional_and_named_connections_mixed_are_refused_as_the_references_refuse_them`, `tests/elaboration.rs::empty_connections_and_multiplication_keep_their_port_slots`, `tests/elaboration.rs::port_kind_uses_direction_and_explicit_kind`, `tests/elaboration.rs::ref_ports_bind_by_order_and_name`, `tests/elaboration.rs::ref_ports_reject_nets_and_non_equivalent_variables`, `tests/elaboration.rs::ref_ports_compare_the_elaborated_types_of_each_instance`, `tests/elaboration.rs::ref_ports_bind_equivalent_event_arrays`, `tests/elaboration.rs::ref_ports_leave_unread_dimensions_unbound`, `tests/elaboration.rs::ref_ports_report_missing_and_selected_actuals`, `tests/elaboration.rs::an_output_of_an_integer_or_a_time_type_declares_an_output_variable`, `tests/elaboration_differential.rs::an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005`, `tests/elaboration.rs::an_ansi_port_named_apart_from_its_object_is_reported_at_its_declaration`, `tests/elaboration_differential.rs::an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it`, `tests/elaboration.rs::a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported`, `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it` |
-| Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial | Value, type, unpacked array and `string` parameters, localparams, instance overrides and defparam are evaluated per instance. A parameter declared `real`, `shortreal` or `realtime` keeps its element (IEEE 1800 §6.3.3, §6.20.2): a `shortreal` parameter, a scalar, an element of an array or one typed by a type parameter, by default and from an override, is listed as `shortreal`, matches `type(shortreal)` and holds its value rounded to single precision as a `shortreal` variable does, once from the value it is given, as the cast `shortreal'(...)` rounds it: an integral value or a string is not rounded to a `real` on the way, and an `x` or a `z` bit reads 0, and a `realtime` parameter is listed as `realtime` and matches `type(real)` and `type(realtime)` (§6.22.1); no reference separates the two types, as `docs/typing-coverage.md` records. An assignment pattern gives an unpacked array parameter its elements by position, by index key or from a replication, with a `default` for the rest, and a packed parameter one value per bit from the left bound of its range (IEEE 1800 §10.9). An index of a string parameter in an initializer is the `int` argument of `getc` (IEEE 1800 §6.16, Table 6-9; §6.16.3): cut to 32 signed bits, so a bit at or above the 32nd is dropped, known or not, with an unbased literal as wide as that `int` (§5.7.1) and any other index self-determined (§11.6.1), read through the typing layer's evaluator, so both layers give one value; an index that is not known or outside the string reads 0. A parameter of a named or an aggregate type, a type key of an assignment pattern and a pattern of both forms, and defparam dependencies that would need another elaboration pass remain open. A `parameter` or a `localparam` declared in a block is an object of the scope of the block, with its value read as a constant expression in that scope for each instance (IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1, §6.20.1): a parameter of an enclosing block, of a generate block or of the instance gives a name, a variable of the block gives none, the name hides a parameter of an enclosing scope and is no name after the block, no instance override reaches it, and a procedural assignment to it is an error. A hierarchical name in a constant expression is an error of the design at the name, not an unread construct: a value parameter takes none, in a declaration, an instance override and a defparam value, and neither does a call of a function through one (IEEE 1800-2017 §6.20.2); a range bound, a generate condition, a case item and a loop limit refuse one too (§11.2.1; §23.10.4 computes parameter values before it resolves hierarchical names). The rule reads downward, `u.W`, upward, `top.P0`, and into a generate block, `g.G`, in either language, and a constant function contains none (§13.4.3). The typing evaluator reports the same words where elaboration reads through it, in a concatenation, in a method of a string and in an argument of a constant function, in a taken arm and in an untaken one, for a receiver it reads through a module instance, upward or into a generate block and for a call through a hierarchy, and it never names its `error` placeholder as the receiver of a member select. A parameter read by its simple name from an enclosing scope, and a defparam that names its target through the hierarchy, are unchanged. For a simple string parameter, `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` are read in a constant expression through the typing evaluator: `S.len()` and `S.len` give its byte count as a signed 32-bit `int` (IEEE 1800-2017 §6.16.1 and Annex A.8.2), a method that needs an argument is an error without its parentheses, and a method of a string called on a value that is not a string is an error (§6.16). Package and class qualification, other member selections and other method calls in parameter initializers remain open. | `tests/elaboration_coverage.rs::parameters`, `tests/elaboration.rs::a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands`, `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`, `tests/elaboration_differential.rs::a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it`, `tests/elaboration_differential.rs::hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements`, `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration.rs::type_array_and_string_parameters_are_read_into_the_design`, `tests/elaboration.rs::string_length_in_a_constant_expression_returns_a_signed_int`, `tests/elaboration.rs::string_methods_are_read_in_a_parameter_initializer_and_in_a_constant_function`, `tests/elaboration.rs::string_methods_report_a_misused_call_and_keep_other_methods_unread`, `tests/elaboration_differential.rs::string_lengths_select_generate_blocks_per_instance`, `tests/elaboration_differential.rs::string_methods_in_parameter_initializers_match_verilator`, `tests/elaboration.rs::assignment_patterns_are_read_in_the_types_of_their_elements`, `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`, `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block`, `tests/elaboration.rs::a_parameter_of_a_block_takes_the_type_its_declaration_writes`, `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`, `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`, `tests/elaboration.rs::block_parameters_cannot_be_written_through_assignment_targets`, `tests/elaboration.rs::a_shortreal_parameter_keeps_its_element_type`, `tests/elaboration.rs::a_shortreal_parameter_rounds_an_integral_value_once` |
-| Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | done | | `tests/elaboration_coverage.rs::generate`, `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`, `tests/elaboration.rs::a_generate_case_selects_by_a_real_selector`, `tests/elaboration.rs::a_generate_case_stops_evaluating_items_at_the_first_match`, `tests/elaboration_differential.rs::a_generate_case_with_a_later_real_item_uses_real_comparisons`, `tests/elaboration_differential.rs::real_generate_cases_with_unknown_bits_in_a_literal_or_localparam`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration_differential.rs::a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_references_refuse_it`, `tests/elaboration_differential.rs::a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it` |
-| Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial | A reference to a module scope, a hierarchical reference in an expression, including one into a generate block, named or unnamed, or a `disable`. The design records the paths of instances and objects. A hierarchical name in a constant expression is an error at the name, as a value parameter takes none (IEEE 1800-2017 §6.20.2, §11.2.1; the row of the parameters says where). | `tests/elaboration_coverage.rs::names`, `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`, `tests/elaboration.rs::a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands`, `tests/elaboration_differential.rs::a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it`, `tests/elaboration_differential.rs::hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements`, `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one` |
-| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::continuous_assign`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
-| Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::procedural_assign`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`, `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`, `tests/elaboration_differential.rs::assignment_types_agree_with_the_references` |
-| Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | partial | An increment or a decrement inside an expression, `y = x++`, which the row of the expressions of IEEE 1800 reports. An unpacked array concatenation (IEEE 1800 §10.10), braces whose elements are assigned to an unpacked array, is reported as not elaborated yet, in an assignment and in an initializer: it is not lowered as a concatenation of bits. Verilator reads it and Icarus Verilog 13.0 stops with an internal error on it, as the table of disagreements below records. | `tests/elaboration_coverage.rs::sv_assignments`, `tests/elaboration.rs::operator_assignments_and_increments_lower_to_the_assignments_they_stand_for`, `tests/elaboration_differential.rs::operator_assignments_and_increments_read_as_the_assignments_they_stand_for`, `tests/elaboration_differential.rs::an_increment_of_a_concatenation_is_lowered_as_icarus_reads_it`, `tests/elaboration_differential.rs::an_operator_assignment_requires_systemverilog`, `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`, `tests/elaboration_differential.rs::assignment_types_agree_with_the_references` |
-| `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done | | `tests/elaboration_coverage.rs::processes`, `tests/elaboration.rs::a_consumer_reads_every_process_through_the_design_alone` |
-| The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks | IEEE 1364-2005 clause 9, clause 11; IEEE 1800 clause 12, clause 15 | done | | `tests/elaboration_coverage.rs::statements`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`, `tests/elaboration.rs::event_operands_repeat_counts_and_nested_selects_remain_distinct` |
-| Declarations in named blocks and loop headers | IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1 | partial | A block variable inheriting automatic lifetime from its module. A `parameter` or a `localparam` declared in a block is read, with the parameters (row "Parameters, localparams, overrides and defparam"). Block parameter initializers, declaration ranges and `$display` probes read `$bits` of fixed-size selects and concatenations of block variables by the typing layer's evaluator (#523). A width query requires a fixed-size bit-stream type. A `for` header with two or more assignments in its initialization or in its step, read as IEEE 1800, lowers each in order, two or more of a clause as a block without a name (IEEE 1800 Annex A.6.8); read as Verilog-2005, which gives each clause one assignment, a second is an error at the comma before it, as Icarus Verilog 13.0 refuses the header under `-g2005`. A procedural SystemVerilog step can call a function in any position in the list. Elaboration keeps the call and its arguments. Calls to user-defined functions in a process carry the diagnostic in the tasks and functions row. Every variable assignment in a procedural `for` initializer, including one in a constant function, uses `=` (IEEE 1800 Annex A.6.8). The parser reports increments, decrements and compound assignments at the operator, whether they occur alone or in a list. Icarus Verilog 13.0 and Verilator both reject `++i`, `i++`, `--i`, `i--` and `i += 1` as single initializers in SystemVerilog and Verilog-2005. A SystemVerilog step can still use those operators. | `tests/elaboration_coverage.rs::local_declarations`, `tests/elaboration.rs::block_prefix_labels_name_the_scope_and_the_disable_target`, `tests/elaboration.rs::block_display_arguments_resolve_at_their_reference_position`, `tests/elaboration.rs::a_named_block_declares_its_variables_and_events_in_a_scope_of_its_own`, `tests/elaboration.rs::a_block_inside_a_block_declares_in_a_scope_of_its_own`, `tests/elaboration.rs::a_declaration_assignment_inside_a_block_initializes_the_block_variable`, `tests/elaboration.rs::a_for_header_that_declares_opens_a_scope_for_the_loop`, `tests/elaboration.rs::a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once`, `tests/elaboration.rs::a_block_declaration_assignment_and_an_unnamed_block_declaration_require_systemverilog`, `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block`, `tests/elaboration.rs::a_parameter_of_a_block_takes_the_type_its_declaration_writes`, `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`, `tests/elaboration.rs::a_parameter_of_a_block_hides_an_enclosing_name_and_is_no_name_after_the_block`, `tests/elaboration.rs::a_parameter_of_a_block_reads_no_variable_and_no_specparam`, `tests/elaboration.rs::a_parameter_of_a_block_calls_a_constant_function_and_names_a_type`, `tests/elaboration.rs::a_parameter_in_a_block_without_a_name_requires_systemverilog`, `tests/elaboration.rs::a_parameter_of_a_block_declared_twice_is_reported`, `tests/elaboration.rs::a_parameter_of_a_block_reads_the_names_declared_before_it`, `tests/elaboration.rs::block_parameter_names_reserve_paths_for_nested_scopes`, `tests/elaboration_differential.rs::forward_references_to_block_parameters_have_recorded_reference_disagreements`, `tests/elaboration.rs::a_constant_function_argument_reads_the_parameter_of_the_block`, `tests/elaboration.rs::a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select`, `tests/elaboration.rs::an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into`, `tests/elaboration_differential.rs::block_and_loop_declarations_are_read_as_the_references_read_them`, `tests/elaboration.rs::a_declaration_range_in_a_block_reads_the_names_of_the_block`, `tests/elaboration.rs::a_for_header_variable_requires_an_initializer`, `tests/elaboration.rs::a_named_block_inside_an_unnamed_block_that_declares_is_found_by_its_path`, `tests/elaboration.rs::a_display_probe_reads_the_names_of_the_blocks_around_it`, `tests/elaboration.rs::block_declarations_query_the_width_of_a_variable_expression`, `tests/elaboration.rs::a_display_probe_reads_bits_of_a_block_variable_alone_selected_and_concatenated`, `tests/elaboration_differential.rs::a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segment`, `tests/elaboration.rs::block_labels_share_the_module_and_generate_declaration_namespace`, `tests/elaboration.rs::disable_binds_to_the_nearest_canonical_block_label`, `tests/elaboration.rs::procedural_ranges_resolve_names_at_the_reference_position`, `tests/elaboration.rs::a_block_variable_in_an_automatic_module_is_reported_before_static_initialization`, `tests/elaboration_differential.rs::procedural_block_ranges_follow_the_reference_position`, `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements`, `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`, `tests/elaboration.rs::a_second_assignment_in_a_for_header_requires_systemverilog`, `tests/elaboration_differential.rs::for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them`, `tests/elaboration.rs::a_for_step_call_uses_function_call_lowering`, `tests/elaboration.rs::a_constant_function_runs_its_for_step_calls_after_the_body`, `tests/elaboration_differential.rs::subroutine_calls_in_for_steps_keep_their_position`, `tests/elaboration.rs::a_for_initialization_assigns_with_equals_only`, `tests/elaboration.rs::a_constant_function_for_initialization_requires_equals`, `tests/elaboration.rs::a_for_initialization_with_an_increment_is_a_syntax_error_as_verilog_2005`, `tests/elaboration_differential.rs::a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_references_refuse_it` |
-| `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements | IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18 | partial | A `do` loop is read whole (IEEE 1800 §12.7.5): the design holds its statement and the condition tested after each pass, so the statement runs once at least, and the statement is lowered once, as it is written, with the names of the scope the loop stands in. A block of it opens a scope, a `disable` in it finds the block, and a name the statement declares is no name in the condition, which stands outside the statement; Icarus Verilog 13.0 and Verilator 5.054 refuse the name too. Both references produce matching traces for the selected `do` loops and their hand-written `while` comparisons. The fixtures cover a block, a single statement, an unknown condition, a named block where `disable` skips an update on two of three passes, event and delay controls, nested loops and a loop in a `fork` branch. Copying a body that declares a static local would give the two declarations separate storage. The loop is of IEEE 1800: read as Verilog-2005, `do` is an identifier and the statement is a syntax error here, as both references refuse it read as 1364-2005. A `foreach` is read into the design (IEEE 1800 §12.7.3), where it was reported as not elaborated yet: `StmtKind::Foreach` holds the array, the statement, and a loop variable for each slot of the header, none for an empty slot, with the dimension the variable iterates. The dimensions are counted as §20.7 numbers them, the unpacked ones as they are written, then the packed ones, and after them the bits of an integer atom, and their bounds are those of the instance the loop stands in. A loop variable takes the indices of its dimension from the left bound to the right bound, the first loop variable the outermost loop, and a slot left empty iterates no dimension. Each loop variable is an `int` of the scope the loop opens, a scope without a name: it hides a name around the loop, is no name after it, and a block of the statement is named as a block of a `for` that declares its index is. A statement label before the loop is read as a block around the loop, as one before a `for` is, where §12.7.3 has the label name the block of the loop: a block of the statement is found through the label either way, and the loop variable through the `unnamedblk<n>` segment of its loop inside the label. A `foreach` is a loop a `break` and a `continue` control. A header names no more loop variables than the array has dimensions, and no loop variable with the name of the array: each is an error at the loop variable, with code `loop`. The identifier of the header designates an array, whatever the header names: a scalar, a `real` and an event have no dimension, and a loop over one is one error at its name, with code `loop`, with a loop variable and with none, `foreach (r[])`. The characters of a string are one dimension, counted once, after the ones its declaration gives: a loop variable past them, also past a slot left empty for them, `foreach (str[, j])`, is past the dimensions of the array. A loop variable named twice is a name declared twice, and a statement that writes a loop variable, which is read-only, is an error at the target. Three forms are reported as not elaborated yet: a select of an array as the array, `foreach (m[1][j])`, an array through a hierarchy, and a loop variable over the characters of a string. A loop over a dynamic array, a queue or an associative array is left unread with the declaration of its array, which is reported. Whether the kernel runs the loop as the standard says, and what a loop variable holds in each pass, is for the kernel to check as the design runs, which it does not yet. The loop is of IEEE 1800: read as Verilog-2005, `foreach` is an identifier, the header a call of a task and the statement after it a syntax error. With the pinned references, both print the same for loops over unpacked and packed dimensions, an empty slot, a header with no loop variable, an integer atom, a net, loops one inside another, loops with delays and in the branches of a `fork`, the arrays of two instances, and loops with a `break` and a `continue`, and the lines they print are the ones the dimensions the design holds give. Both refuse a loop variable past the dimensions of the array and one named twice, and both read a loop variable that is written and one with the name of the array. Verilator 5.054 refuses a loop over a `real` and Icarus Verilog 13.0 reads it where the header names a loop variable and stops with a fault of the tool where it names none; both refuse a loop over a scalar or an event that names no loop variable, and a loop variable past the characters of a string, which Icarus Verilog refuses as a header it does not support; Verilator reads a select and an array through a hierarchy as the array, and Icarus Verilog refuses each with a syntax error; Verilator iterates the characters of a string, where Icarus Verilog runs the statement once; read as 1364-2005, Icarus Verilog refuses the statement and Verilator reads it; eight rows of the table of disagreements below record it. `break` and `continue` are held on the statement as statements of their own (IEEE 1800 §12.8), where each was reported as not elaborated yet: `break;` jumps out of the enclosing loop, and `continue;` jumps to the end of its statement and on to the control of the loop, the step of a `for`, when it has one. Each can only be used in a loop, and neither can be used inside a fork-join block to control a loop outside the block; each is an error at the keyword where it stands so, with code `jump`, and the statement is held. Whether the kernel jumps as the standard says is for the kernel to check as the design runs, which it does not yet. With the pinned references, both print the same for loops with each as for the loops written without it, in each kind of loop, in loops one inside another and in a function, and both refuse the statements outside a loop; read as 1364-2005, `break` and `continue` are identifiers and each statement a call of a task nothing declares, which both refuse too. Verilator 5.054 reads a `break` and a `continue` wherever they stand in their loop; Icarus Verilog 13.0 prints the statement after the loop twice for a `break` in a block of the body of the loop and stops with a fault of the tool for one as an item of a `case`. A `break` inside a fork-join block written to end the loop outside it is an error here, as the standard gives, where neither reference refuses it; five rows of the table of disagreements below record it. A `unique`, `unique0` or `priority` before an `if` or a `case` is held on the statement as its qualifier (IEEE 1800 §12.4.2, §12.5.3), and the statement is lowered as it is without one, its condition, its branches, its selector and its arms unchanged; whether the claim of the qualifier holds is for the kernel to check as the design runs, which it does not yet. The `edge` keyword and the `iff` qualifier of an event control (IEEE 1800 §9.4.2, §9.4.2.3) are held on each item of the control, where each was reported as not elaborated yet: `Edge::Both` is a posedge or a negedge, detected on the least significant bit of the expression, and `Sensitivity::cond` is the condition after `iff`, an expression of the statement lowered in the scope the control stands in; the item triggers only while the condition is true, the condition is evaluated when the expression it qualifies changes and is not waited on itself, and `iff` has precedence over `or`, qualifying the item it follows: `@(a or b iff c)` waits for a change of `a`, or of `b` while `c` is true. Each edge keyword requires an integral result (IEEE 1800 §6.12.1, §9.4.2). Both references reject an edge on a real variable or real sum and accept a change of the variable or an edge on a comparison of reals. Whether an edge is detected and a condition holds is for the kernel to check as the design runs, which it does not yet. Both are of IEEE 1800: read as Verilog-2005, `edge` is a keyword that opens no event and `iff` an identifier, and the control is a syntax error, where Verilator 5.054 reads `edge` and Icarus Verilog 13.0 refuses it. An `iff` belongs to the form in parentheses, an unparenthesized `@` names one event, and the `edge [01]` of a timing check (A.7.5.3) is no form of an event control (A.6.5): each is a syntax error of the parser, as Verilator 5.054 and Icarus Verilog 13.0 refuse each. `disable fork` and `wait fork` (IEEE 1800 clause 9) are statements of their own, where each was reported as not elaborated yet, and `wait fork;` was reported as a `wait` without a condition: the design holds `StmtKind::DisableFork` and `StmtKind::WaitFork`, which end, and wait for the end of, every descendant process of the process that runs them, and nothing else. The nonblocking event trigger `->>` (IEEE 1800 §15.5.1) is held on the trigger with the event it names and the delay or event control written before it, `->> #2 ready;`, `->> @(posedge clk) ready;` and `->> repeat (2) @(posedge clk) ready;`, lowered as the control of an assignment is: `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its event alone, and the text of the statement prints `->>` with its control as it is written. A `wait` whose statement is a `fork` block is a `wait` on its condition still. Whether the processes end, wait and resume as the standard says is for the kernel to check as the design runs, which it does not yet. All three are of IEEE 1800: read as Verilog-2005, each is a syntax error of the parser, where Icarus Verilog 13.0 refuses `disable fork` and `wait fork` with `requires SystemVerilog` and stops with a fault of the tool on `->>`, and Verilator 5.054 reads `disable fork` and `wait fork` and refuses `->>` with a syntax error; three rows of the table of disagreements below record it. A `return` is held with the tasks and functions it stands in (the row of the tasks and functions). Every other statement of IEEE 1800. | `tests/elaboration_coverage.rs::sv_statements`, `tests/elaboration.rs::disable_fork_wait_fork_and_nonblocking_triggers_are_held_as_written`, `tests/elaboration_differential.rs::disable_fork_and_wait_fork_run_as_the_references_run_them`, `tests/elaboration_differential.rs::nonblocking_event_triggers_are_held_where_icarus_refuses_them`, `tests/elaboration.rs::disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog`, `tests/elaboration.rs::a_constant_function_refuses_disable_fork_wait_fork_and_a_nonblocking_trigger`, `tests/elaboration.rs::a_do_loop_holds_its_statement_and_the_condition_tested_after_each_pass`, `tests/elaboration_differential.rs::selected_do_loops_match_their_while_comparisons`, `tests/elaboration_differential.rs::a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition`, `tests/elaboration.rs::a_qualified_if_or_case_holds_its_qualifier`, `tests/elaboration_differential.rs::qualified_statements_select_as_the_unqualified_ones_do`, `tests/elaboration_differential.rs::a_violated_qualifier_stops_verilator_and_warns_in_icarus_verilog`, `tests/elaboration_differential.rs::a_qualified_statement_requires_systemverilog`, `tests/elaboration.rs::an_event_control_item_holds_its_edge_and_its_iff_condition`, `tests/elaboration.rs::an_edge_requires_an_integral_result_at_the_event_operand`, `tests/elaboration_differential.rs::edge_controls_agree_with_the_references_on_real_expressions`, `tests/elaboration_differential.rs::edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do`, `tests/elaboration_differential.rs::iff_qualifies_the_item_it_follows_as_verilator_reads_it`, `tests/elaboration_differential.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them`, `tests/elaboration.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors`, `tests/elaboration.rs::break_and_continue_are_held_as_statements_of_their_loop`, `tests/elaboration_differential.rs::break_and_continue_run_as_the_references_run_them`, `tests/elaboration_differential.rs::a_jump_in_a_case_item_or_a_nested_block_is_read_where_icarus_faults`, `tests/elaboration.rs::a_break_or_a_continue_outside_a_loop_is_an_error_where_it_stands`, `tests/elaboration_differential.rs::a_break_inside_a_fork_join_block_may_not_control_the_loop_outside`, `tests/elaboration_differential.rs::a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_them`, `tests/elaboration.rs::a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task`, `tests/elaboration.rs::a_foreach_holds_its_array_its_loop_variables_and_their_dimensions`, `tests/elaboration.rs::a_foreach_reads_its_dimensions_in_each_instance`, `tests/elaboration.rs::a_foreach_header_error_is_reported_where_it_stands`, `tests/elaboration.rs::a_foreach_elaboration_does_not_read_is_reported_where_it_stands`, `tests/elaboration.rs::a_foreach_counts_the_characters_of_a_string_as_one_dimension`, `tests/elaboration.rs::a_foreach_is_a_loop_and_opens_a_scope_without_a_name`, `tests/elaboration.rs::a_foreach_read_as_verilog_2005_is_a_call_of_a_task`, `tests/elaboration_differential.rs::foreach_loops_run_as_the_references_run_them`, `tests/elaboration_differential.rs::a_foreach_is_a_loop_whose_scope_the_references_name_apart`, `tests/elaboration_differential.rs::a_foreach_header_is_checked_as_the_standard_gives_it`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section` |
-| Tasks and functions | IEEE 1364-2005 clause 10; IEEE 1800 clause 13 | partial | A task or a function declared in a module, or in a generate block, is held in the design: its name in the scope, its arguments and the variables of its body in a scope of its own, the variable a function returns its result through, or none for a function declared `void`, the lifetime written and the one an `automatic` module gives, and the body a call the design lowers reaches, lowered as a process is. A call in an expression or as a statement names the subroutine; a named argument binds to the argument of its name and the actuals are held in the order the declaration lists them; a call that does not fit is an error at the call with code `call`. A function only a constant expression calls is read by the constant evaluator alone and keeps its body out of the design. `return` is held in the body it stands in and is an error elsewhere, as is, read as Verilog-2005, a function called as a statement. The default value of an input argument (IEEE 1800 §13.5.4) is lowered once per declaration, in the scope of the subroutine and as the body is, so it names an argument, a variable of the body and the objects of the instance as a statement of the body does, and `Argument::default` holds it. A call that leaves the argument out passes it: by position, `f(5)`, by name, `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument, `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`; the call holds it as the actual of the argument. An argument with no default that a call leaves out is an error at the call, as before, and a comma after a full list gives one argument more than the subroutine takes. A call in a constant expression and a call inside a constant function read that comma the same way, where the typing layer counted no argument for it: as an argument the call leaves out, which is one too many after a full list, takes the default of its port before it, and is refused at the comma after a named argument, whether the call runs, stands in an arm that is not run, or is a statement that does not run. Read as Verilog-2005, a default value is a syntax error at the default, reported with the declaration. Icarus Verilog 13.0 and Verilator 5.054 agree on the results of calls with positional defaults and refuse the same missing required arguments. The table below records the disagreements. An initializer of a variable the body declares, `int c = 0`, is lowered once per declaration, in the scope of the subroutine and as the body is, and `Subroutine::initializers` holds each with its variable in the order of the declarations, including an initializer on a separate variable declaration of an implicitly typed input, output or inout argument; a `static` subroutine applies them once, before the processes start, and an `automatic` one at each call, which is the kernel's. A separate variable declaration completes its formal's type where the variable is declared, including bounds that depend on preceding local parameters. A redeclaration of an explicitly typed formal, conflicting bounds, and an initializer whose known type is incompatible with the variable are errors. So is a slice of a fixed unpacked array in an initializer whose bounds or width are not constant, whose bounds are in the reverse of the direction of the array, or whose width is not positive (§7.4.6). Initializer calls can bind to functions declared later in the scope and to their own function. A call in an initializer reads the default and the return type of its function in the scope that declares it (§13.4.1, §13.5.3): a function a generate block declares names a parameter of the block (§27.2), whatever the module or a block inside it declares by that name, and both references run such calls as iapyx reads them. An automatic initializer makes its callees reachable and reports its diagnostics when a call reaches its subroutine; a static initializer makes its callees reachable and reports its diagnostics independently of calls, including the diagnostics of the variables, parameters, formal arguments and return variable whose types it can need. An initializer that names nothing or names a variable declared after it is an error at the name. Read as Verilog-2005, the `=` is a syntax error reported with the declaration, as Icarus Verilog refuses it where Verilator reads it. The initializer disagreements below identify the reference versions that measured each case. Not elaborated: a default value of an `output`, an `inout` or a `ref` argument; an unpacked array concatenation as an initializer of a variable a subroutine declares (§10.10); a call through a hierarchy, `u.f(1)`; a subroutine declared in a named block; a direction declaration written after a variable declaration in the body of a task, which the parser reads as IEEE 1800 as a statement; and `disable` of a task by name, which returns from it. A subroutine nothing calls is held without its body, so a name nothing declares in that body is not reported, where both references refuse the program; a row of the table of disagreements below records it. Execution is the kernel's. | `tests/elaboration_coverage.rs::tasks_functions`, `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`, `tests/elaboration.rs::a_call_binds_its_named_arguments_and_a_return_ends_the_body`, `tests/elaboration.rs::a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call`, `tests/elaboration.rs::read_as_verilog_2005_a_function_called_as_a_statement_is_an_error`, `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`, `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array`, `tests/elaboration.rs::a_function_is_read_where_a_constant_expression_calls_it`, `tests/elaboration.rs::an_invalid_constant_function_call_is_reported_where_it_stands`, `tests/elaboration_differential.rs::tasks_and_functions_run_as_the_references_run_them`, `tests/elaboration_differential.rs::calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_them`, `tests/elaboration_differential.rs::a_function_called_as_a_statement_read_as_verilog_2005_follows_icarus`, `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`, `tests/elaboration.rs::a_default_value_of_an_argument_names_the_objects_of_each_instance`, `tests/elaboration.rs::a_call_that_omits_an_argument_with_no_default_is_an_error_at_the_call`, `tests/elaboration.rs::a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_written`, `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`, `tests/elaboration.rs::a_trailing_comma_in_a_constant_function_call_is_an_argument_the_call_leaves_out`, `tests/elaboration_differential.rs::a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_it`, `tests/elaboration_differential.rs::an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_references_refuse_it`, `tests/elaboration.rs::an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it`, `tests/elaboration.rs::an_initializer_of_a_subroutine_variable_names_the_objects_of_each_instance`, `tests/elaboration.rs::an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name`, `tests/elaboration.rs::subroutine_initializers_bind_forward_and_recursive_calls`, `tests/elaboration.rs::calls_in_subroutine_initializers_follow_the_owners_lifetime`, `tests/elaboration.rs::static_subroutine_initializer_errors_are_reported_without_calls`, `tests/elaboration.rs::a_subroutine_initializer_initializes_a_separately_declared_argument`, `tests/elaboration.rs::a_static_initializer_reports_signature_type_errors_without_calls`, `tests/elaboration_differential.rs::subroutine_variable_initializers_run_as_the_references_run_them`, `tests/elaboration.rs::a_separate_argument_initializer_uses_the_task_local_bound`, `tests/elaboration.rs::an_explicitly_typed_argument_cannot_be_redeclared`, `tests/elaboration.rs::subroutine_initializers_require_assignment_compatible_types`, `tests/elaboration.rs::a_subroutine_initializer_reports_errors_inside_its_value`, `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`, `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`, `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block` |
-| Gate and switch instantiation | IEEE 1364-2005 clause 7; IEEE 1800 clause 28 | done | | `tests/elaboration_coverage.rs::gates`, `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength` |
-| User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | not started | `primitive` with its table, and an instance of one. | `tests/elaboration_coverage.rs::udps` |
-| Specify blocks, specparams, paths and timing checks | IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31 | partial | A specparam a specify block declares is declared in each instance with its value, with the specparams of the body (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and a specify block that declares nothing else is read whole. A path declaration is read into the design as a module path of each instance (IEEE 1800 §30.4, §30.5): its condition, its edge, its polarity, its ends as ports of the instance or constant selects of them, its data source and its delays, with the restrictions of clause 30 checked, as [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows) gives them; a specify block that holds specparams and paths alone is read whole. In a specify block, a system timing check and a pulse style declaration, each reported where it stands; a `PATHPULSE$` specparam, whose pulse limits nothing reads. Of a path, the operators Table 30-1 allows in a condition and the rule that the declarations of one edge-sensitive path name its port the same way (§30.4.4.3) are not checked, and a terminal written `interface.port` (A.7.3) is not parsed. A specify block inside a generate block, in an interface and in a program is an error of the design at its keyword; one written directly in a generate region is a specify block of the module. | `tests/elaboration_coverage.rs::specify`, `tests/elaboration.rs::a_specparam_declaration_is_read_with_its_value`, `tests/elaboration.rs::a_specparam_read_in_a_constant_expression_is_rejected`, `tests/elaboration.rs::a_specparam_is_not_overridden_by_an_instance_or_a_defparam`, `tests/elaboration.rs::a_specparam_that_is_not_read_is_reported_where_it_stands`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration_differential.rs::a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it`, `tests/elaboration.rs::a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`, `tests/elaboration_differential.rs::a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it`, `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`, `tests/elaboration_differential.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it`, `tests/elaboration.rs::bits_of_a_select_after_a_concatenation_reads_its_width_with_a_specparam`, `tests/elaboration.rs::a_specparam_of_a_specify_block_is_declared_in_each_instance`, `tests/elaboration.rs::the_unread_items_of_a_specify_block_are_reported_where_they_stand`, `tests/elaboration.rs::the_module_paths_of_a_specify_block_are_held_by_each_instance`, `tests/elaboration.rs::an_edge_sensitive_path_takes_edge_in_systemverilog`, `tests/elaboration.rs::the_ends_of_a_module_path_are_ports_of_the_right_direction`, `tests/elaboration.rs::a_select_in_a_terminal_of_a_module_path_reads_the_constants_of_the_instance`, `tests/elaboration.rs::a_terminal_of_a_module_path_does_not_select_a_vectored_net`, `tests/elaboration.rs::a_parallel_connection_joins_one_source_and_one_destination_of_one_width`, `tests/elaboration.rs::the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve`, `tests/elaboration.rs::an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_path`, `tests/elaboration.rs::an_edge_sensitive_path_writes_its_data_source_with_its_destination`, `tests/elaboration.rs::a_path_that_is_reported_is_held_by_no_instance_of_its_module`, `tests/elaboration_differential.rs::module_paths_are_read_as_clause_30_gives_them_beside_the_references`, `tests/elaboration.rs::a_specparam_of_a_specify_block_shares_the_namespace_and_gives_no_constant_a_value`, `tests/elaboration.rs::a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement`, `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`, `tests/elaboration_differential.rs::specify_blocks_and_their_specparams_are_read_as_the_references_read_them` |
-| `timescale`, `timeunit` and `timeprecision` | IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2 | done | | `tests/elaboration_coverage.rs::time_scales`, `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`, `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`, `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults` |
-| Packages and imports | IEEE 1800 clause 26 | not started | `package`, `import` and `export`. | `tests/elaboration_coverage.rs::packages` |
-| Interfaces and modports | IEEE 1800 clause 25 | partial | An interface definition and its instance scopes are retained. Full interface semantics, modports and interface ports are reported. | `tests/elaboration_coverage.rs::interfaces` |
-| Program blocks | IEEE 1800 clause 24 | partial | A program definition and its instance scopes are retained. Program scheduling is reported as a gap. | `tests/elaboration_coverage.rs::programs` |
-| Classes | IEEE 1800 clause 8 | not started | `class` and an interface class. | `tests/elaboration_coverage.rs::classes` |
-| Checkers | IEEE 1800 clause 17 | not started | `checker`. | `tests/elaboration_coverage.rs::checkers` |
-| Assertions, properties and sequences | IEEE 1800 clause 16 | not started | An immediate or a concurrent assertion, `property`, `sequence` and `default disable iff`. | `tests/elaboration_coverage.rs::assertions` |
-| Clocking blocks | IEEE 1800 clause 14 | not started | `clocking`, `default clocking` and `global clocking`. | `tests/elaboration_coverage.rs::clocking` |
-| Covergroups | IEEE 1800 clause 19 | not started | `covergroup`. | `tests/elaboration_coverage.rs::coverage` |
-| Constraint blocks and randomization | IEEE 1800 clause 18 | not started | A constraint block and `dist`. | `tests/elaboration_coverage.rs::constraints` |
-| Configurations | IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5 | not started | `config`. | `tests/elaboration_coverage.rs::config` |
-| Bind directives | IEEE 1800 clause 23 | not started | `bind`. | `tests/elaboration_coverage.rs::bind` |
-| Direct programming interface declarations | IEEE 1800 clause 35 | not started | `import "DPI-C"` and `export "DPI-C"`. | `tests/elaboration_coverage.rs::dpi` |
-| Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist` | IEEE 1800 clause 11, clause 16 | not started | Every expression of IEEE 1800 in a process expression, and `let`. A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where). | `tests/elaboration_coverage.rs::sv_expressions`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`, `tests/elaboration_differential.rs::a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it` |
-| Text macros left unexpanded | IEEE 1364-2005 §19.3.1 | not started | A text macro in text that was not preprocessed; a macro left unexpanded is an error, not a gap of the elaborator. | `tests/elaboration_coverage.rs::macros`, `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read` |
-| Attribute instances | IEEE 1364-2005 §5.1; IEEE 1800 §5.12 | partial | An attribute is read and none is honoured or kept; none has a simulation semantic in the standard. Read and dropped: before a description, an item, a statement or a declaration; after a unary operator, a binary operator or the `?` of a conditional; before the arguments of a call, `f (* k *) (b)`, and before an argument, `f((* k *) b)`. Before a bare operand, as in `{(* k *) b, c}`, it is a syntax error, and the operand stays. | `tests/elaboration_coverage.rs::attributes`, `tests/elaboration_coverage.rs::an_attribute_instance_is_read_after_an_operator_and_rejected_before_an_operand`, `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read`, `tests/elaboration.rs::an_attribute_instance_after_an_operator_is_dropped_and_its_operand_kept`, `tests/elaboration.rs::an_attribute_instance_after_an_operator_is_dropped_in_a_constant_expression`, `tests/elaboration.rs::an_attribute_instance_before_the_arguments_of_a_call_is_dropped`, `tests/elaboration.rs::an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_operand`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`, `tests/elaboration_differential.rs::a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too` |
+The table is the index. What a row says beyond it is in its block under the
+table, under a heading that names the row: `What is not elaborated` and
+`Tests`, a statement or a test a line.
+
+| Section | Clauses | Status |
+|---|---|---|
+| Integer, real, string and time literals | IEEE 1364-2005 §2.5, §2.6; IEEE 1800 §5.7, §5.8, §5.9 | done |
+| Operators, concatenation, replication, and bit- and part-selects | IEEE 1364-2005 §5.1, §5.2; IEEE 1800 clause 11 | done |
+| Expression width, signedness and constant evaluation | IEEE 1364-2005 §5.4; IEEE 1800 clause 11 | partial |
+| System tasks and functions | IEEE 1364-2005 clause 17; IEEE 1800 clause 20, clause 21 | partial |
+| Net types, strengths and delays | IEEE 1364-2005 clause 3, §7.10; IEEE 1800 clause 6 | partial |
+| Variable declarations and initialization | IEEE 1364-2005 clause 3; IEEE 1800 §6.3 | partial |
+| Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done |
+| Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started |
+| Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | not started |
+| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done |
+| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done |
+| Instance arrays of modules and gates | IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28 | partial |
+| Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial |
+| Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10 | partial |
+| Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | done |
+| Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial |
+| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done |
+| Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done |
+| Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | partial |
+| `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done |
+| The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks | IEEE 1364-2005 clause 9, clause 11; IEEE 1800 clause 12, clause 15 | done |
+| Declarations in named blocks and loop headers | IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1 | partial |
+| `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements | IEEE 1800 §9.4.2, clause 12, clause 14, clause 15, clause 16, clause 18 | partial |
+| Tasks and functions | IEEE 1364-2005 clause 10; IEEE 1800 clause 13 | partial |
+| Gate and switch instantiation | IEEE 1364-2005 clause 7; IEEE 1800 clause 28 | done |
+| User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | not started |
+| Specify blocks, specparams, paths and timing checks | IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31 | partial |
+| `timescale`, `timeunit` and `timeprecision` | IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2 | done |
+| Packages and imports | IEEE 1800 clause 26 | not started |
+| Interfaces and modports | IEEE 1800 clause 25 | partial |
+| Program blocks | IEEE 1800 clause 24 | partial |
+| Classes | IEEE 1800 clause 8 | not started |
+| Checkers | IEEE 1800 clause 17 | not started |
+| Assertions, properties and sequences | IEEE 1800 clause 16 | not started |
+| Clocking blocks | IEEE 1800 clause 14 | not started |
+| Covergroups | IEEE 1800 clause 19 | not started |
+| Constraint blocks and randomization | IEEE 1800 clause 18 | not started |
+| Configurations | IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5 | not started |
+| Bind directives | IEEE 1800 clause 23 | not started |
+| Direct programming interface declarations | IEEE 1800 clause 35 | not started |
+| Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist` | IEEE 1800 clause 11, clause 16 | not started |
+| Text macros left unexpanded | IEEE 1364-2005 §19.3.1 | not started |
+| Attribute instances | IEEE 1364-2005 §5.1; IEEE 1800 §5.12 | partial |
+
+### Integer, real, string and time literals
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::literals`
+- `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`
+- `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`
+- `tests/elaboration.rs::real_string_and_time_literals_take_their_values`
+- `tests/elaboration.rs::literal_values_and_sizing_survive_a_diagnostic_round_trip`
+- `tests/elaboration.rs::a_string_parameter_keeps_each_byte_of_its_literal`
+- `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
+- `tests/elaboration.rs::a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression`
+- `tests/elaboration.rs::an_undefined_escape_is_reported_once_per_occurrence_in_an_expression`
+- `tests/elaboration_differential.rs::an_undefined_escape_is_reported_once_and_what_each_reference_holds_is_pinned`
+
+### Operators, concatenation, replication, and bit- and part-selects
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::expressions`
+- `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
+- `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`
+- `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression`
+- `tests/elaboration.rs::a_second_select_and_a_select_of_an_lvalue_are_syntax_errors`
+
+### Expression width, signedness and constant evaluation
+
+**What is not elaborated**
+
+- Parameters, generate conditions and declaration bounds are read by the typing layer's evaluator over the scope of the instance, and a call of a constant function, on its own or inside another construct, is that evaluator's own reading (#521), run with the parameters of the instance.
+- Parentheses, a `min:typ:max` and an attribute instance are read by it too (#526): all three expressions of a `min:typ:max` are typed and the typical one gives the value (§11.11), and an instance before an operand, a syntax error, is not one.
+- The elaborator's own constant evaluator is retired;
+- a method of a string the typing layer reads, as `atoi` (§6.16), and a system function written in another case, in its words (§5.6.3), are read as a constant function reads them.
+- A name in a constant expression is the typing layer's reading of it, in the scope the expression stands in (IEEE 1800-2017 §6.20.2, §23.9): a parameter, a loop index or a type parameter gives its value, and a name the scope does not know, a net or a variable is rejected in the typing layer's words, as is a system task read as a value (§21.1).
+- An instance, a generate block, an event or a genvar outside its loop (§27.4) names no value at all.
+- Two readings stay elaboration's own.
+- A type parameter read as a value hands its data type on, so that the parameter or the operator that cannot take it reports it (§6.20.3).
+- Read on its own as a parameter initializer or an instance override, it is reported by the elaborator under its name, `` `T` is a type parameter and is not a value ``;
+- the typing evaluator alone gives no value and no diagnostic for it at the top of an expression.
+- As an operand of an operator, in a concatenation or in a select index, the words are the typing layer's and name the type it stands for, `` `int` is a type, not a value `` where `T` is `int`.
+- A name that is no value at all, read on its own, is reported by the elaborator as what it names, `` `u` does not name a parameter or a loop index variable in this scope ``;
+- where the typing evaluator reads it, in a concatenation, in an argument, in a select index and inside a constant function, the words are that layer's, `` `u` is not a name this scope knows ``, an open difference in words.
+- Icarus Verilog 13.0 and Verilator 5.054 reject a type parameter, an instance and a generate block each read as a parameter (measured on 2026-12-22).
+- A hierarchical name stays an error of the design at the name, reported by elaboration and, where the typing evaluator reaches it, by it with the same words, and a name a package qualifies stays a construct not read yet (the row of the parameters says where).
+- The typing layer's evaluator reads selects of named constants (§11.5.1).
+- A concatenation, a replication and the select after them are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe, so both layers give the family one value (IEEE 1800 §11.4.12, §11.5.1).
+- A number, string or unbased literal is read by the same evaluator in each of those places: an unsized decimal is 32 signed bits whatever its value (IEEE 1364-2005 §5.4.1, Table 5-22), a based number is as wide as it is written (IEEE 1800 §5.7.1), an unbased literal fills the width of its context (§5.7.1), a string literal is the packed constant of its characters or the string it writes where a string is read (§5.9, §6.16), and a time literal is a real in the unit of the scale of time of its module, rounded to its precision (§5.8).
+- The lowering pass reads an unsized decimal through the typing layer's reader for a process expression and for a net declaration assignment, since #539, so those hold the 32 signed bits a parameter holds.
+- In a parameter initializer, an index of a named string reads the signed `byte` that `getc` returns (IEEE 1800 §6.16, Table 6-9 and §6.11.1).
+- Elaboration reads the whole index through the typing evaluator, as it reads a constant function.
+- The methods `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` of a string parameter are read through the typing evaluator (IEEE 1800 §6.16.1, §6.16.3 to §6.16.8) in a parameter initializer, a range bound, a generate condition, an instance override and a `$display` probe.
+- A conditional expression is read by the typing layer's evaluator with the names of the scope, as a constant function is run: the arm a known condition selects is evaluated and the other is typed and not run (IEEE 1800 §11.4.11), and the arms are read in the width and the signedness of the expression around them, their context (§11.8.2);
+- an ambiguous condition with string arms returns the common string if they agree and the empty string if they differ (§11.4.11, Table 7-1), a bare integral arm beside a string is converted to a string as an iapyx extension, and a parameter with no written type takes the state of its type from the typing layer.
+- The bit-vector queries and `$countbits` (IEEE 1800 §20.9), and `$bits`, `$clog2` and the array query functions (§20.6, §20.7, §20.8; #523), are read through the typing layer's evaluator, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a `$display` probe alike, as a constant function is: a specparam, a net or a variable by its declared type and none of its value (§11.2.1), an array and a type parameter by their own, a type parameter written with a packed dimension as a packed array of it, and a string value as the packed constant of its characters, one NUL byte for none.
+- A named argument, an omitted one, a `with` clause and a range after an integer atom type are errors at the call or at the argument, in a branch a known condition leaves too.
+- The elaborator no longer reads the family itself.
+- A cast (IEEE 1800 §6.24) and `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7) are read by the typing layer's evaluator over the scope of the instance, as a constant function is, so a parameter and a constant function give them one value: in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe.
+- The size of a size cast is read among declaration-time constants: an input of a constant function cannot supply it (§6.24.1, §11.2.1).
+- The differential case `fixed-size queries of nets and variables` compares `8` for `wire [7:0] n` and `5` for `logic [4:0] v`, alone, selected, concatenated and as an unpacked array, with both references.
+- A constant system function is matched as written, and a name in another case is rejected at the call (IEEE 1800 §5.6.3).
+- A fixed-size unpacked bit-stream operand of the bit-vector queries and of `$countbits`, an array of bit-stream elements or an unpacked struct of bit-stream members, is read as a constant function reads it, in a parameter initializer, a range bound, a generate condition, an instance override and a probe (IEEE 1800 §20.9, §6.24.3): `$countones(A)` of `localparam int A[2] = '{1, 2}` is 2, and the three predicates give a two-state `bit`.
+- A dynamically sized bit-stream operand, a queue, a dynamic or associative array, a string or an aggregate that holds one, is read the same way (§6.24.3): `$countones(S)` of `localparam string S = "A"` is 2, and a constant function reads a queue, a dynamic array and an associative array it names, as a local of a constant function alone can: elaboration reports an array parameter of a dynamic, a queue or an associative dimension as not elaborated yet.
+- An operand that is no bit-stream type, such as a `real`, is a language error at the operand.
+- A `string` operand of a concatenation is a string in a parameter initializer and in a constant function alike, where the typing evaluator reads it (IEEE 1800 §11.4.12 with §6.16): a parameter with no written type takes the string type, and an integral parameter refuses it.
+- In a process expression a bit-vector query reports an operand of the string type, or an array of strings, as unsupported at the operand (`Code::Unsupported`, typing section), and nothing else of a process expression is typed.
+- `$bits` reads a data type too, and the array query functions give a dimension of the declared type of a parameter, of a net or a variable, of a data type or of a type parameter, and of the width of another integral value (IEEE 1800-2017 §20.7).
+- A query that needs a runtime length reports an error when evaluated as a constant.
+- The mathematical functions (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8) and `$itor`, `$rtoi`, `$realtobits` and `$bitstoreal` (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4) are read in each of those places by the typing layer's evaluator, in the scope of the call, as a constant function is (#524);
+- the elaborator no longer reads the family itself, and a string parameter, a type parameter, a real argument of `$itor` and a named argument are errors at the argument, as the typing layer reports them.
+- An integral value becomes a real by its known bits, an `x` or a `z` bit reading 0, in a real operator, in a real conditional, and as the value of a real parameter and of an element of an array of reals;
+- a cast to a real type reads the same way, and a string by its bytes, the unsigned constant it stands for (IEEE 1364-2005 §2.6.1; IEEE 1800 §6.24.1);
+- the typing layer's evaluator reads an unknown bit the same way (#524).
+- A cast to `real` or to `string` of an aggregate and a cast to `string` of a real are errors at the operand, and so is a value of the string type as the operand of a size cast, whose operand is an integral expression.
+- The conversions of a `shortreal`, `$shortrealtobits` and `$bitstoshortreal`, which no reference reads;
+- and general process expression typing remain open.
+- A unary and a binary operator (IEEE 1364-2005 §5.1; IEEE 1800 §11.4.2 to §11.4.10) is read by the typing layer's evaluator in each of those places as well, whole and with each operand of it (#517): the operands take the width and the signedness the context gives them (§11.8.2, Table 11-21), `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (§11.4.9, Table 11-21), a string literal is the packed constant of its characters (§5.9), and two strings or a string and a string literal compare in lexicographic order (§6.16, Table 6-9).
+- A short-circuited logical operator checks that its skipped operand is a legal constant expression without evaluating it (§11.2.1, §11.4.7).
+- An explicit real cast of a string reads the unsigned constant of its bytes (IEEE 1364-2005 §2.6.1, §4.8.2).
+- A directly written wide plain decimal range bound retains the full signed 64-bit index range through the typing layer.
+- A parameter with no written type takes the state of its type from the operands as that layer reads them.
+- The step of a loop generate construct, a compound assignment over the loop index (§27.4, §10.7), is the same operation read over two values.
+- An `inside` expression (§11.4.13) and a streaming concatenation (§11.4.14) are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, a case selector, a loop limit and a defparam value alike (#526): the left operand is compared with each candidate by `==`, a string among them, and the bits are taken in the order the slice size names.
+- A `matches` expression (§11.4.13), an assignment pattern (§10.9) and `type(...)` as a value (§6.23) are refused in that layer's words, in each of those places;
+- an instance override that writes one is still read by the lowering pass, which reports it as not elaborated yet.
+- `new`, a tagged union expression, an increment and a decrement, and an assertion or a constraint expression are reported by elaboration where they stand.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::typing`
+- `tests/elaboration.rs::a_name_in_a_constant_expression_is_read_by_the_typing_layer`
+- `tests/elaboration.rs::a_select_reports_a_name_that_has_no_value_or_type`
+- `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
+- `tests/elaboration.rs::string_methods_are_read_in_a_range_bound_a_generate_condition_and_an_instance_override`
+- `tests/elaboration.rs::a_display_probe_reads_a_method_argument_where_the_call_stands`
+- `tests/elaboration.rs::bit_vector_queries_require_systemverilog`
+- `tests/elaboration.rs::countbits_is_an_int_read_in_a_range_a_condition_and_an_override`
+- `tests/elaboration.rs::bit_queries_report_string_operands_as_unsupported_in_process_expressions`
+- `tests/elaboration.rs::a_string_operand_of_a_concatenation_is_read_in_an_initializer_and_in_a_constant_function`
+- `tests/elaboration.rs::countbits_runs_inside_a_constant_function`
+- `tests/elaboration_differential.rs::a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it`
+- `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`
+- `tests/elaboration.rs::a_select_after_a_concatenation_or_a_replication_is_read`
+- `tests/elaboration.rs::a_display_probe_reads_a_concatenation_in_the_scope_of_the_call`
+- `tests/elaboration.rs::a_concatenation_in_an_untaken_branch_is_typed_and_not_evaluated`
+- `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+- `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+- `tests/elaboration.rs::a_select_after_a_parenthesized_expression_is_a_syntax_error`
+- `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`
+- `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration_differential.rs::an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it`
+- `tests/elaboration.rs::size_casts_are_read_by_the_typing_layer_where_a_constant_is_read`
+- `tests/elaboration.rs::casts_the_elaborator_did_not_read_are_read_by_the_typing_layer`
+- `tests/elaboration.rs::casts_and_the_sign_functions_report_invalid_uses_as_the_typing_layer_does`
+- `tests/elaboration.rs::sign_functions_are_read_by_the_typing_layer_where_a_constant_is_read`
+- `tests/elaboration.rs::a_function_input_is_no_size_of_a_size_cast`
+- `tests/elaboration.rs::signing_casts_contribute_the_same_state_in_parameters_and_constant_functions`
+- `tests/elaboration.rs::standalone_casts_keep_the_callers_declared_function_dimensions`
+- `tests/elaboration_differential.rs::a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it`
+- `tests/elaboration_differential.rs::a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it`
+- `tests/elaboration.rs::constant_system_functions_match_the_name_as_written`
+- `tests/elaboration_differential.rs::a_system_function_name_in_another_case_is_rejected_as_the_references_reject_it`
+- `tests/elaboration.rs::mathematical_functions_and_conversions_are_read_where_a_constant_expression_stands`
+- `tests/elaboration.rs::mathematical_functions_and_conversions_give_one_value_in_parameter_and_constant_function_use`
+- `tests/elaboration.rs::a_display_probe_reads_the_mathematical_functions_and_the_conversions`
+- `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`
+- `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`
+- `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`
+- `tests/elaboration_differential.rs::a_string_parameter_and_a_real_are_refused_as_the_number_functions_take_a_number`
+- `tests/elaboration.rs::size_queries_read_the_declared_type_in_each_place_a_constant_expression_stands`
+- `tests/elaboration.rs::bits_counts_an_array_a_string_and_a_type_parameter_with_a_dimension`
+- `tests/elaboration.rs::array_queries_of_a_string_read_its_bytes_as_icarus_reads_it`
+- `tests/elaboration.rs::size_queries_refuse_a_named_argument_in_each_scope`
+- `tests/elaboration.rs::clog2_gives_one_value_in_a_parameter_and_in_a_constant_function`
+- `tests/elaboration.rs::the_constant_system_functions_report_invalid_calls_at_the_source`
+- `tests/typing_sv.rs::logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant`
+- `tests/typing_sv.rs::a_conditional_gives_one_type_with_and_without_a_value`
+- `tests/elaboration.rs::generate_loop_steps_read_their_compound_assignment_through_the_typing_layer`
+- `tests/elaboration.rs::short_circuited_logical_operators_check_constant_reads`
+- `tests/elaboration.rs::a_string_to_real_cast_preserves_its_value_in_operators`
+- `tests/elaboration.rs::a_failed_conditional_does_not_supply_a_real_zero_to_generate`
+- `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order`
+- `tests/elaboration.rs::inside_and_streaming_concatenation_are_read_where_a_constant_is_read`
+- `tests/elaboration.rs::matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words`
+- `tests/elaboration.rs::a_string_in_bits_inside_and_case_is_read_in_an_initializer_and_in_a_constant_function`
+- `tests/elaboration_differential.rs::rtoi_beyond_32_bits_wraps_as_icarus_wraps_it`
+- `tests/elaboration.rs::a_display_probe_reads_bits_of_a_block_variable_alone_selected_and_concatenated`
+- `tests/elaboration.rs::a_size_query_that_names_no_fixed_size_type_is_reported_at_the_operand`
+- `tests/elaboration.rs::a_real_parameter_reads_an_integral_value_by_its_known_bits`
+- `tests/elaboration.rs::a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand`
+- `tests/elaboration.rs::every_scope_of_elaboration_reads_an_index_of_a_string_through_the_typing_layer`
+- `tests/typing_sv.rs::countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control`
+- `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`
+- `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`
+- `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value`
+- `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function`
+- `tests/typing_sv.rs::bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read`
+- `tests/elaboration.rs::bit_queries_read_dynamically_sized_operands_in_constant_expressions`
+- `tests/typing_differential.rs::isunknown_of_dynamically_sized_values_match_verilator_at_runtime`
+- `tests/typing_sv.rs::bit_query_typing_takes_one_written_argument`
+- `tests/typing_sv.rs::bit_query_typing_rejects_a_named_argument`
+- `tests/typing_sv.rs::bit_query_functions`
+- `tests/elaboration.rs::a_display_probe_reads_the_bit_vector_queries_of_the_parameters_around_it`
+- `tests/elaboration.rs::every_reader_of_a_constant_expression_reads_a_select_through_the_typing_layer`
+- `tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`
+- `tests/elaboration.rs::a_real_index_of_a_select_is_an_error_at_the_real`
+- `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
+- `tests/elaboration.rs::a_malformed_literal_is_reported_where_it_is_written_in_a_constant_expression`
+- `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`
+- `tests/elaboration.rs::array_queries_of_objects_agree_inside_and_outside_conditionals`
+- `tests/elaboration.rs::array_queries_of_objects_need_a_runtime_length_only_when_evaluated`
+- `tests/elaboration.rs::a_conditional_gives_one_value_in_a_parameter_and_in_a_constant_function`
+- `tests/elaboration.rs::a_conditional_with_a_mathematical_function_or_conversion_checks_calls_and_selected_arguments`
+- `tests/elaboration.rs::a_conditional_of_two_array_arms_is_the_array`
+- `tests/elaboration.rs::an_ambiguous_string_conditional_returns_the_common_string_or_the_empty_string`
+- `tests/elaboration.rs::a_conditional_only_needs_a_string_index_value_in_the_selected_arm`
+- `tests/elaboration.rs::a_string_index_requires_constant_values_only_in_selected_arms`
+- `tests/elaboration.rs::bit_query_requires_constant_values_only_in_selected_arms`
+- `tests/elaboration.rs::bit_query_does_not_evaluate_an_untaken_array_query_dimension`
+- `tests/elaboration.rs::a_conditional_in_a_select_requires_only_the_selected_value`
+
+### System tasks and functions
+
+**What is not elaborated**
+
+- Module scopes and hierarchical references as arguments, for example `$dumpvars(0, top)`, are reported under `names`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::system_calls`
+- `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names`
+
+### Net types, strengths and delays
+
+**What is not elaborated**
+
+- `vectored` and `scalared` are read: the net is declared as the net it is, and `NetProps::vector` gives the keyword.
+- The modifiers are advisory, and an implementation may restrict the bit and part selects of a `vectored` net (IEEE 1364-2005 §4.3.2; IEEE 1800-2023 §6.9.2);
+- elaboration does, as an implementation choice, and reads the selects of a `scalared` net and of a net with no keyword.
+- A packed select of a `vectored` net is an error at the select, `` `v` is declared `vectored`: iapyx does not read a bit or part select of it ``, reported once for each name selected, past the unpacked dimensions of an array (`words[0]` of `wire vectored [3:0] words [0:1];` reads a whole word, `words[1][2]` is refused), in each expression elaboration lowers: a continuous assignment, a gate terminal, a port connection and a process statement, and in a select of a port of a non-ANSI header, where the port then binds nothing.
+- The expression keeps the select.
+- Icarus Verilog 13.0 and Verilator 5.054 read a select of a `vectored` net without a diagnostic;
+- two rows of the table of disagreements below record it.
+- A net with the keyword and no range is an error at the keyword, as the grammar requires a range (IEEE 1364-2005 §4.2.1, Syntax 4-1; IEEE 1800-2023 §6.7, Syntax 6-2 note 16);
+- `[0:0]` is a range.
+- Icarus Verilog 13.0 refuses it and Verilator 5.054 reads it as a scalar.
+- The check uses the resolved type, including a type parameter’s packed dimensions.
+- An explicit scalar `logic` or `bit` also produces the range diagnostic.
+- Not checked: a select of a `vectored` net inside a constant expression, `$bits(v[1:0])`, which the typing layer reads by the declared type and reports nothing of, since the typing layer holds no vector kind.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::nets`
+- `tests/elaboration.rs::vectored_and_scalared_nets_are_declared_with_their_vector_kind`
+- `tests/elaboration.rs::a_select_of_a_vectored_net_is_an_error_at_the_select`
+- `tests/elaboration.rs::a_select_of_an_array_of_vectored_nets_is_refused_only_past_the_unpacked_dimensions`
+- `tests/elaboration.rs::a_vectored_or_scalared_net_with_no_range_is_refused_at_the_keyword`
+- `tests/elaboration.rs::a_typed_vectored_or_scalared_net_requires_a_packed_dimension`
+- `tests/elaboration.rs::a_select_in_a_port_of_the_header_of_a_vectored_net_is_refused`
+- `tests/elaboration_differential.rs::a_select_of_a_vectored_net_is_rejected_where_the_references_read_it`
+- `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`
+
+### Variable declarations and initialization
+
+**What is not elaborated**
+
+- An initializer on a named event (IEEE 1800 §15.5).
+- The value of a variable initializer shall be assignment-compatible with the type of the variable (IEEE 1800 §6.22, §7.6), as the value of an assignment is: a scalar into an unpacked array, an unpacked array into a scalar and arrays of different lengths are errors at the value, for an initializer at the module level, in a named block and in the header of a `for`.
+- The type of the value is read by the typing layer's evaluator in the scope of the initializer, which also reports a type error inside the value that lowering does not, a select of a `real` or an unpacked array as an operand of a concatenation, at it.
+- A slice of an unpacked array of fixed size, which the evaluator does not read, has the type of the elements it takes.
+- Icarus Verilog 13.0 refuses a slice assigned to an array of the same length and an assignment of a whole array.
+- Verilator 5.054 and elaboration accept both.
+- Both pinned references and elaboration reject a slice assigned to a scalar.
+- The unpinned local 5.050 build of Verilator accepted that assignment in lint mode.
+- Verilator accepts an unpacked array as an operand of a concatenation, which elaboration refuses.
+- Braces give the elements of an unpacked array (§10.10), which is reported as not elaborated yet.
+
+**Tests**
+
+- `tests/elaboration.rs::block_event_initializers_are_reported_at_the_expression`
+- `tests/elaboration_coverage.rs::variables`
+- `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`
+- `tests/elaboration.rs::declaration_initialization_is_distinct_from_an_initial_block`
+- `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+
+### Packed and unpacked array dimensions
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::arrays`
+- `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
+- `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order`
+
+### Dynamic arrays, queues and associative arrays
+
+**What is not elaborated**
+
+- `[]`, `[$]` and `[*]`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::dynamic_arrays`
+
+### Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers
+
+**What is not elaborated**
+
+- `struct`, `union`, `enum`, `typedef`, a type named by an identifier, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::aggregate_types`
+- `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`
+
+### Implicit nets and `default_nettype`
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::implicit_nets`
+- `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`
+- `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+
+### Modules, instances and the top-level modules
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::hierarchy`
+- `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`
+- `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported`
+
+### Instance arrays of modules and gates
+
+**What is not elaborated**
+
+- One instance is recorded per element.
+- Verilog-2005 requires both bounds.
+- In SystemVerilog a positive `[size]` is `[0:size-1]` (§7.4.2).
+- A terminal of a gate array and a port of an array of modules bind by bit (IEEE 1800 §23.3.3, §28.3.6, numbered as Verilator 5.054 cites them): an actual as wide as the port goes to every element whole, and an actual as wide as the port times the elements is split between them, the element of the left bound as written taking the most significant bits, whichever bound is the larger and whichever way the actual is declared.
+- The width of a port is read in each instance, so an override reaches it.
+- The declared right bound of a packed vector is its least significant bit.
+- The bits are read of a name, a select of a name, a concatenation, a replication, an integer literal and a packed string literal.
+- Each decoded character contributes eight bits, most significant character first.
+- The empty literal contributes one zero byte.
+- A select bound, indexed-select base or width, and a replication count can read an integral specparam of the enclosing instance.
+- An input can use a variable integral bit index or indexed part-select base.
+- A non-integral selector is reported once at its operand and the actual is left unconnected on every element (IEEE 1364-2005 §5.2.1; IEEE 1800 §11.5.1).
+- Icarus Verilog 13.0 and Verilator 5.054 both reject real-valued bit indices and indexed part-select bases in Verilog-2005 and SystemVerilog-2012.
+- Splitting an indexed part select preserves the base expression in each share.
+- For a gate output or a module output or inout, iapyx follows Icarus Verilog 13.0 and requires a known constant bit index or indexed part-select base (IEEE 1800 Annex A.8.3, `net_lvalue`).
+- It reports the select once and leaves that connection unbound for every element.
+- Verilator 5.054 accepts both variable forms.
+- An actual of another width is an error at the connection, reported once for the array, and the port or the terminal is left unconnected.
+- Both references reject the tested multi-element width mismatches.
+- For a three-bit actual on a one-element module array with a scalar port, Icarus Verilog 13.0 warns and truncates.
+- Elaboration follows Verilator 5.054 and rejects the mismatch (§23.3.3).
+- An unpacked formal is reported at the connection and left unconnected.
+- An explicit select of a scalar is an error.
+- A declared one-bit vector can be selected.
+- Not elaborated: an actual whose bits the elaborator does not read, an operator expression, a call, an unpacked array, a select of an array word or multidimensional packed value, or a part select with reversed or out-of-range bounds, which is reported where it stands and leaves the port unconnected;
+- terminal binding for arrays of user-defined primitives, reported at the array range;
+- and an instance array of several dimensions, which the parser reads as IEEE 1800 alone and the hierarchy pass reports.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::instance_arrays`
+- `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
+- `tests/elaboration.rs::gate_arrays_bind_their_terminals_by_bit`
+- `tests/elaboration.rs::instance_arrays_bind_their_ports_by_bit`
+- `tests/elaboration_differential.rs::instance_array_string_literals_match_the_packed_reference_values`
+- `tests/elaboration.rs::instance_arrays_leave_mismatched_string_actuals_unconnected`
+- `tests/elaboration.rs::instance_arrays_leave_driven_string_literals_unconnected`
+- `tests/elaboration.rs::instance_arrays_preserve_the_direction_of_packed_slices`
+- `tests/elaboration.rs::instance_arrays_split_indexed_part_selects_with_variable_bases`
+- `tests/elaboration.rs::instance_arrays_require_integral_input_selectors`
+- `tests/elaboration_differential.rs::instance_array_input_selectors_must_be_integral`
+- `tests/elaboration.rs::instance_arrays_read_specparams_in_selects_and_replication_counts`
+- `tests/elaboration_differential.rs::instance_array_specparam_operands_follow_the_recorded_references`
+- `tests/elaboration.rs::instance_arrays_leave_variable_destination_selects_unconnected`
+- `tests/elaboration_differential.rs::instance_array_driven_net_selects_follow_icarus`
+- `tests/elaboration.rs::udp_array_terminals_are_reported_and_left_unbound`
+- `tests/elaboration.rs::instance_arrays_report_selects_they_cannot_split`
+- `tests/elaboration.rs::instance_arrays_size_select_bounds_and_replication_counts_in_the_parent_scope`
+- `tests/elaboration.rs::instance_arrays_leave_an_unpacked_formal_unconnected`
+- `tests/elaboration.rs::instance_arrays_distinguish_scalars_from_one_bit_vectors`
+- `tests/elaboration_differential.rs::instance_arrays_preserve_declared_bit_order_at_the_references`
+- `tests/elaboration.rs::an_actual_of_an_instance_array_of_another_width_is_an_error`
+- `tests/elaboration.rs::an_actual_of_an_instance_array_that_is_not_read_is_reported_once`
+- `tests/elaboration_differential.rs::instance_arrays_bind_their_bits_as_the_references_bind_them`
+- `tests/elaboration_differential.rs::instance_array_width_errors_match_the_recorded_reference_outcomes`
+- `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration.rs::an_instance_array_written_as_a_size_elaborates_from_zero`
+- `tests/elaboration.rs::instance_array_size_shorthand_is_specific_to_systemverilog`
+
+### Port declarations and connections
+
+**What is not elaborated**
+
+- The default of an input declared in an ANSI-style header is the value the port takes in an instance that leaves it unconnected, left out of the connection list or written empty: a continuous assignment drives a net port and a variable port takes its initializer, read in each instance from the parameters of that instance (IEEE 1800 §23.2.2.4).
+- Elaboration checks each declared default as a constant expression, including on connected inputs.
+- A port of a non-ANSI header written `.EXT(sig)` names the port apart from the object it binds: an instance connects the port as `EXT`, by order, by name and with `.*`, and the object is the `sig` the body declares with its direction and its net or variable declaration, as for any port of a header of names (IEEE 1364-2005 §12.3.2).
+- An explicit ANSI port `input .EXT(sig)` keeps its name and direction for instance connections.
+- Elaboration reports the unsupported binding at the header and leaves the design incomplete (IEEE 1800 §23.2.2.1/2).
+- A bit or part select of a non-ANSI header port, `bus[1]`, `bus[3:0]` or `.SEL(bus[1])`, binds the port to that part of the object: the object is declared whole, and each instance reads the index or the bounds with its own parameters, as a range bound;
+- they shall be known integers within the range of the declaration, a part select shall run as the range does, and an indexed part select and a second select are errors, as both references refuse them.
+- A plain select port has no name and connects by position alone;
+- `.*` connects nothing to it.
+- A concatenation of references in a port of a non-ANSI header, `{b, c}` in the list or `.CX({b, c})` in the parentheses of a port, binds the port to the concatenation of its references, each whole or the part its select gives (IEEE 1364-2005 §12.3.2): `Port::members` names the references in order, `Port::object_name` is empty, each reference is declared as the object of a port of a header of names is, from its own declarations, and `Design::port_select` gives the concatenation for each instance.
+- A port of the list has no name and connects by position alone;
+- `.CX({b, c})` connects by `CX`, by position and with `.*`.
+- A reference nothing gives a direction, a reference declared twice, a select of a reference outside its object and a member that is not a port reference are errors where they stand.
+- Not elaborated: a concatenation port whose references are declared with different directions, a port written with an empty pair of parentheses, `.E()`, another expression in the parentheses, a concatenation in a `ref` port of the header, a select in a `ref` formal, and binding a `ref` port to a selected element of an unpacked array.
+- A whole variable of equivalent type binds by reference.
+- In a header of port declarations, a port that is not a plain name is reported where it stands and the design is incomplete, where it used to be dropped without a report: a concatenation, a select before the first declaration, `bus[1], input a`, `.EXT(sig)` or another expression in place of a name (IEEE 1800 §23.2.2, A.2.1.2);
+- a leading `.EXT(sig)` keeps its name in the port list and has no direction of its own.
+- After a declaration, `input a, bus[1]` declares an array port (IEEE 1800 §7.4.2), as both references read it.
+- An instantiation that mixes positional and named connections is refused with one error at the first connection written in the other form than the first, and a connection of a mixed list connects nothing (IEEE 1800 §23.3.2), as both references refuse it.
+- The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::ports`
+- `tests/elaboration.rs::an_input_port_default_applies_where_the_port_is_left_unconnected`
+- `tests/elaboration.rs::an_input_port_default_drives_only_the_instances_that_leave_it_unconnected`
+- `tests/elaboration_differential.rs::input_port_defaults_drive_the_unconnected_ports_as_verilator_drives_them`
+- `tests/elaboration.rs::a_port_named_apart_from_its_object_binds_the_object`
+- `tests/elaboration.rs::a_port_named_apart_from_its_object_agrees_with_the_declarations_of_the_object`
+- `tests/elaboration.rs::a_port_named_apart_from_its_object_connects_by_the_port_name`
+- `tests/elaboration.rs::a_ref_port_named_apart_from_its_object_binds_its_actual`
+- `tests/elaboration.rs::a_port_bound_to_an_empty_pair_of_parentheses_or_an_expression_is_reported`
+- `tests/elaboration_differential.rs::a_port_named_apart_from_its_object_binds_it_as_icarus_binds_it`
+- `tests/elaboration.rs::a_select_in_a_port_of_the_header_binds_the_selected_bits`
+- `tests/elaboration.rs::a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance`
+- `tests/elaboration.rs::a_plain_select_port_connects_by_position_alone`
+- `tests/elaboration.rs::a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object`
+- `tests/elaboration_differential.rs::a_select_in_a_port_of_the_header_binds_the_bits_icarus_binds`
+- `tests/elaboration_differential.rs::a_plain_select_port_binds_one_bit_in_icarus_and_the_whole_object_in_verilator`
+- `tests/elaboration_differential.rs::a_select_in_a_port_of_the_header_the_references_refuse_is_refused`
+- `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_binds_its_references`
+- `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance`
+- `tests/elaboration.rs::a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_of_its_references`
+- `tests/elaboration.rs::a_concatenation_in_a_ref_port_of_the_header_is_reported`
+- `tests/elaboration_differential.rs::a_concatenation_in_a_port_of_the_header_binds_its_references_as_icarus_binds_them`
+- `tests/elaboration_differential.rs::a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is_reported`
+- `tests/elaboration_differential.rs::an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it`
+- `tests/elaboration.rs::a_non_ansi_port_initializer_is_an_error_at_the_initializer`
+- `tests/elaboration.rs::a_non_ansi_output_variable_initializer_initializes_the_port`
+- `tests/elaboration.rs::ports_of_a_header_of_names_agree_with_their_declarations`
+- `tests/elaboration.rs::connections_bind_by_order_by_name_and_implicitly`
+- `tests/elaboration.rs::a_connection_the_definition_cannot_take_is_reported`
+- `tests/elaboration.rs::positional_and_named_connections_are_not_mixed_in_one_instantiation`
+- `tests/elaboration_differential.rs::positional_and_named_connections_mixed_are_refused_as_the_references_refuse_them`
+- `tests/elaboration.rs::empty_connections_and_multiplication_keep_their_port_slots`
+- `tests/elaboration.rs::port_kind_uses_direction_and_explicit_kind`
+- `tests/elaboration.rs::ref_ports_bind_by_order_and_name`
+- `tests/elaboration.rs::ref_ports_reject_nets_and_non_equivalent_variables`
+- `tests/elaboration.rs::ref_ports_compare_the_elaborated_types_of_each_instance`
+- `tests/elaboration.rs::ref_ports_bind_equivalent_event_arrays`
+- `tests/elaboration.rs::ref_ports_leave_unread_dimensions_unbound`
+- `tests/elaboration.rs::ref_ports_report_missing_and_selected_actuals`
+- `tests/elaboration.rs::an_output_of_an_integer_or_a_time_type_declares_an_output_variable`
+- `tests/elaboration_differential.rs::an_output_of_an_integer_or_a_time_type_is_read_as_the_references_read_it_in_verilog_2005`
+- `tests/elaboration.rs::an_ansi_port_named_apart_from_its_object_is_reported_at_its_declaration`
+- `tests/elaboration_differential.rs::an_ansi_port_named_apart_from_its_object_is_refused_as_the_references_refuse_it`
+- `tests/elaboration.rs::a_port_that_is_not_a_name_in_a_header_of_port_declarations_is_reported`
+- `tests/elaboration_differential.rs::a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuses_it`
+
+### Parameters, localparams, overrides and defparam
+
+**What is not elaborated**
+
+- Value, type, unpacked array and `string` parameters, localparams, instance overrides and defparam are evaluated per instance.
+- A parameter declared `real`, `shortreal` or `realtime` keeps its element (IEEE 1800 §6.3.3, §6.20.2): a `shortreal` parameter, a scalar, an element of an array or one typed by a type parameter, by default and from an override, is listed as `shortreal`, matches `type(shortreal)` and holds its value rounded to single precision as a `shortreal` variable does, once from the value it is given, as the cast `shortreal'(...)` rounds it: an integral value or a string is not rounded to a `real` on the way, and an `x` or a `z` bit reads 0, and a `realtime` parameter is listed as `realtime` and matches `type(real)` and `type(realtime)` (§6.22.1);
+- no reference separates the two types, as `docs/typing-coverage.md` records.
+- An assignment pattern gives an unpacked array parameter its elements by position, by index key or from a replication, with a `default` for the rest, and a packed parameter one value per bit from the left bound of its range (IEEE 1800 §10.9).
+- An index of a string parameter in an initializer is the `int` argument of `getc` (IEEE 1800 §6.16, Table 6-9; §6.16.3): cut to 32 signed bits, so a bit at or above the 32nd is dropped, known or not, with an unbased literal as wide as that `int` (§5.7.1) and any other index self-determined (§11.6.1), read through the typing layer's evaluator, so both layers give one value;
+- an index that is not known or outside the string reads 0.
+- A parameter of a named or an aggregate type, a type key of an assignment pattern and a pattern of both forms, and defparam dependencies that would need another elaboration pass remain open.
+- A `parameter` or a `localparam` declared in a block is an object of the scope of the block, with its value read as a constant expression in that scope for each instance (IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1, §6.20.1): a parameter of an enclosing block, of a generate block or of the instance gives a name, a variable of the block gives none, the name hides a parameter of an enclosing scope and is no name after the block, no instance override reaches it, and a procedural assignment to it is an error.
+- A hierarchical name in a constant expression is an error of the design at the name, not an unread construct: a value parameter takes none, in a declaration, an instance override and a defparam value, and neither does a call of a function through one (IEEE 1800-2017 §6.20.2);
+- a range bound, a generate condition, a case item and a loop limit refuse one too (§11.2.1; §23.10.4 computes parameter values before it resolves hierarchical names).
+- The rule reads downward, `u.W`, upward, `top.P0`, and into a generate block, `g.G`, in either language, and a constant function contains none (§13.4.3).
+- The typing evaluator reports the same words where elaboration reads through it, in a concatenation, in a method of a string and in an argument of a constant function, in a taken arm and in an untaken one, for a receiver it reads through a module instance, upward or into a generate block and for a call through a hierarchy, and it never names its `error` placeholder as the receiver of a member select.
+- A parameter read by its simple name from an enclosing scope, and a defparam that names its target through the hierarchy, are unchanged.
+- For a simple string parameter, `len`, `getc`, `tolower`, `toupper`, `compare`, `icompare` and `substr` are read in a constant expression through the typing evaluator: `S.len()` and `S.len` give its byte count as a signed 32-bit `int` (IEEE 1800-2017 §6.16.1 and Annex A.8.2), a method that needs an argument is an error without its parentheses, and a method of a string called on a value that is not a string is an error (§6.16).
+- Package and class qualification, other member selections and other method calls in parameter initializers remain open.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::parameters`
+- `tests/elaboration.rs::a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands`
+- `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
+- `tests/elaboration_differential.rs::a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it`
+- `tests/elaboration_differential.rs::hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements`
+- `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`
+- `tests/elaboration.rs::type_array_and_string_parameters_are_read_into_the_design`
+- `tests/elaboration.rs::string_length_in_a_constant_expression_returns_a_signed_int`
+- `tests/elaboration.rs::string_methods_are_read_in_a_parameter_initializer_and_in_a_constant_function`
+- `tests/elaboration.rs::string_methods_report_a_misused_call_and_keep_other_methods_unread`
+- `tests/elaboration_differential.rs::string_lengths_select_generate_blocks_per_instance`
+- `tests/elaboration_differential.rs::string_methods_in_parameter_initializers_match_verilator`
+- `tests/elaboration.rs::assignment_patterns_are_read_in_the_types_of_their_elements`
+- `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+- `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block`
+- `tests/elaboration.rs::a_parameter_of_a_block_takes_the_type_its_declaration_writes`
+- `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
+- `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
+- `tests/elaboration.rs::block_parameters_cannot_be_written_through_assignment_targets`
+- `tests/elaboration.rs::a_shortreal_parameter_keeps_its_element_type`
+- `tests/elaboration.rs::a_shortreal_parameter_rounds_an_integral_value_once`
+
+### Generate constructs and genvars
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::generate`
+- `tests/elaboration.rs::generated_instances_use_their_evaluated_parameters_and_parent_scope`
+- `tests/elaboration.rs::a_generate_case_selects_by_a_real_selector`
+- `tests/elaboration.rs::a_generate_case_stops_evaluating_items_at_the_first_match`
+- `tests/elaboration_differential.rs::a_generate_case_with_a_later_real_item_uses_real_comparisons`
+- `tests/elaboration_differential.rs::real_generate_cases_with_unknown_bits_in_a_literal_or_localparam`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration_differential.rs::a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_references_refuse_it`
+- `tests/elaboration_differential.rs::a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it`
+
+### Hierarchical names and references
+
+**What is not elaborated**
+
+- A reference to a module scope, a hierarchical reference in an expression, including one into a generate block, named or unnamed, or a `disable`.
+- The design records the paths of instances and objects.
+- A hierarchical name in a constant expression is an error at the name, as a value parameter takes none (IEEE 1800-2017 §6.20.2, §11.2.1; the row of the parameters says where).
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::names`
+- `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names`
+- `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`
+- `tests/elaboration.rs::a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands`
+- `tests/elaboration_differential.rs::a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject_it`
+- `tests/elaboration_differential.rs::hierarchical_names_in_a_range_and_a_generate_condition_have_recorded_reference_disagreements`
+- `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
+
+### Continuous assignments and net declaration assignments
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::continuous_assign`
+- `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes`
+
+### Blocking and nonblocking assignments, procedural continuous assignments
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::procedural_assign`
+- `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
+- `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+
+### Operator assignment and increment and decrement
+
+**What is not elaborated**
+
+- An increment or a decrement inside an expression, `y = x++`, which the row of the expressions of IEEE 1800 reports.
+- An unpacked array concatenation (IEEE 1800 §10.10), braces whose elements are assigned to an unpacked array, is reported as not elaborated yet, in an assignment and in an initializer: it is not lowered as a concatenation of bits.
+- Verilator reads it and Icarus Verilog 13.0 stops with an internal error on it, as the table of disagreements below records.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::sv_assignments`
+- `tests/elaboration.rs::operator_assignments_and_increments_lower_to_the_assignments_they_stand_for`
+- `tests/elaboration_differential.rs::operator_assignments_and_increments_read_as_the_assignments_they_stand_for`
+- `tests/elaboration_differential.rs::an_increment_of_a_concatenation_is_lowered_as_icarus_reads_it`
+- `tests/elaboration_differential.rs::an_operator_assignment_requires_systemverilog`
+- `tests/elaboration.rs::a_statement_assignment_whose_value_does_not_fit_its_target_is_reported`
+- `tests/elaboration_differential.rs::assignment_types_agree_with_the_references`
+
+### `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final`
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::processes`
+- `tests/elaboration.rs::a_consumer_reads_every_process_through_the_design_alone`
+
+### The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::statements`
+- `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`
+- `tests/elaboration.rs::event_operands_repeat_counts_and_nested_selects_remain_distinct`
+
+### Declarations in named blocks and loop headers
+
+**What is not elaborated**
+
+- A block variable inheriting automatic lifetime from its module.
+- A `parameter` or a `localparam` declared in a block is read, with the parameters (row "Parameters, localparams, overrides and defparam").
+- Block parameter initializers, declaration ranges and `$display` probes read `$bits` of fixed-size selects and concatenations of block variables by the typing layer's evaluator (#523).
+- A width query requires a fixed-size bit-stream type.
+- A `for` header with two or more assignments in its initialization or in its step, read as IEEE 1800, lowers each in order, two or more of a clause as a block without a name (IEEE 1800 Annex A.6.8);
+- read as Verilog-2005, which gives each clause one assignment, a second is an error at the comma before it, as Icarus Verilog 13.0 refuses the header under `-g2005`.
+- A procedural SystemVerilog step can call a function in any position in the list.
+- Elaboration keeps the call and its arguments.
+- Calls to user-defined functions in a process carry the diagnostic in the tasks and functions row.
+- Every variable assignment in a procedural `for` initializer, including one in a constant function, uses `=` (IEEE 1800 Annex A.6.8).
+- The parser reports increments, decrements and compound assignments at the operator, whether they occur alone or in a list.
+- Icarus Verilog 13.0 and Verilator both reject `++i`, `i++`, `--i`, `i--` and `i += 1` as single initializers in SystemVerilog and Verilog-2005.
+- A SystemVerilog step can still use those operators.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::local_declarations`
+- `tests/elaboration.rs::block_prefix_labels_name_the_scope_and_the_disable_target`
+- `tests/elaboration.rs::block_display_arguments_resolve_at_their_reference_position`
+- `tests/elaboration.rs::a_named_block_declares_its_variables_and_events_in_a_scope_of_its_own`
+- `tests/elaboration.rs::a_block_inside_a_block_declares_in_a_scope_of_its_own`
+- `tests/elaboration.rs::a_declaration_assignment_inside_a_block_initializes_the_block_variable`
+- `tests/elaboration.rs::a_for_header_that_declares_opens_a_scope_for_the_loop`
+- `tests/elaboration.rs::a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once`
+- `tests/elaboration.rs::a_block_declaration_assignment_and_an_unnamed_block_declaration_require_systemverilog`
+- `tests/elaboration.rs::a_parameter_declared_in_a_block_is_read_in_the_scope_of_the_block`
+- `tests/elaboration.rs::a_parameter_of_a_block_takes_the_type_its_declaration_writes`
+- `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
+- `tests/elaboration.rs::a_parameter_of_a_block_hides_an_enclosing_name_and_is_no_name_after_the_block`
+- `tests/elaboration.rs::a_parameter_of_a_block_reads_no_variable_and_no_specparam`
+- `tests/elaboration.rs::a_parameter_of_a_block_calls_a_constant_function_and_names_a_type`
+- `tests/elaboration.rs::a_parameter_in_a_block_without_a_name_requires_systemverilog`
+- `tests/elaboration.rs::a_parameter_of_a_block_declared_twice_is_reported`
+- `tests/elaboration.rs::a_parameter_of_a_block_reads_the_names_declared_before_it`
+- `tests/elaboration.rs::block_parameter_names_reserve_paths_for_nested_scopes`
+- `tests/elaboration_differential.rs::forward_references_to_block_parameters_have_recorded_reference_disagreements`
+- `tests/elaboration.rs::a_constant_function_argument_reads_the_parameter_of_the_block`
+- `tests/elaboration.rs::a_bits_of_a_select_of_a_parameter_of_a_block_is_the_width_of_the_select`
+- `tests/elaboration.rs::an_unsupported_type_in_a_declaration_range_is_reported_not_recursed_into`
+- `tests/elaboration_differential.rs::block_and_loop_declarations_are_read_as_the_references_read_them`
+- `tests/elaboration.rs::a_declaration_range_in_a_block_reads_the_names_of_the_block`
+- `tests/elaboration.rs::a_for_header_variable_requires_an_initializer`
+- `tests/elaboration.rs::a_named_block_inside_an_unnamed_block_that_declares_is_found_by_its_path`
+- `tests/elaboration.rs::a_display_probe_reads_the_names_of_the_blocks_around_it`
+- `tests/elaboration.rs::block_declarations_query_the_width_of_a_variable_expression`
+- `tests/elaboration.rs::a_display_probe_reads_bits_of_a_block_variable_alone_selected_and_concatenated`
+- `tests/elaboration_differential.rs::a_block_hides_the_names_of_the_module_and_an_unnamed_block_has_no_path_segment`
+- `tests/elaboration.rs::block_labels_share_the_module_and_generate_declaration_namespace`
+- `tests/elaboration.rs::disable_binds_to_the_nearest_canonical_block_label`
+- `tests/elaboration.rs::procedural_ranges_resolve_names_at_the_reference_position`
+- `tests/elaboration.rs::a_block_variable_in_an_automatic_module_is_reported_before_static_initialization`
+- `tests/elaboration_differential.rs::procedural_block_ranges_follow_the_reference_position`
+- `tests/elaboration_differential.rs::disable_and_automatic_block_lifetime_reference_disagreements`
+- `tests/elaboration.rs::a_for_header_with_two_assignments_in_a_clause_lowers_each`
+- `tests/elaboration.rs::a_second_assignment_in_a_for_header_requires_systemverilog`
+- `tests/elaboration_differential.rs::for_headers_with_two_assignments_in_a_clause_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_for_step_call_uses_function_call_lowering`
+- `tests/elaboration.rs::a_constant_function_runs_its_for_step_calls_after_the_body`
+- `tests/elaboration_differential.rs::subroutine_calls_in_for_steps_keep_their_position`
+- `tests/elaboration.rs::a_for_initialization_assigns_with_equals_only`
+- `tests/elaboration.rs::a_constant_function_for_initialization_requires_equals`
+- `tests/elaboration.rs::a_for_initialization_with_an_increment_is_a_syntax_error_as_verilog_2005`
+- `tests/elaboration_differential.rs::a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_references_refuse_it`
+
+### `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements
+
+**What is not elaborated**
+
+- A `do` loop is read whole (IEEE 1800 §12.7.5): the design holds its statement and the condition tested after each pass, so the statement runs once at least, and the statement is lowered once, as it is written, with the names of the scope the loop stands in.
+- A block of it opens a scope, a `disable` in it finds the block, and a name the statement declares is no name in the condition, which stands outside the statement;
+- Icarus Verilog 13.0 and Verilator 5.054 refuse the name too.
+- Both references produce matching traces for the selected `do` loops and their hand-written `while` comparisons.
+- The fixtures cover a block, a single statement, an unknown condition, a named block where `disable` skips an update on two of three passes, event and delay controls, nested loops and a loop in a `fork` branch.
+- Copying a body that declares a static local would give the two declarations separate storage.
+- The loop is of IEEE 1800: read as Verilog-2005, `do` is an identifier and the statement is a syntax error here, as both references refuse it read as 1364-2005.
+- A `foreach` is read into the design (IEEE 1800 §12.7.3), where it was reported as not elaborated yet: `StmtKind::Foreach` holds the array, the statement, and a loop variable for each slot of the header, none for an empty slot, with the dimension the variable iterates.
+- The dimensions are counted as §20.7 numbers them, the unpacked ones as they are written, then the packed ones, and after them the bits of an integer atom, and their bounds are those of the instance the loop stands in.
+- A loop variable takes the indices of its dimension from the left bound to the right bound, the first loop variable the outermost loop, and a slot left empty iterates no dimension.
+- Each loop variable is an `int` of the scope the loop opens, a scope without a name: it hides a name around the loop, is no name after it, and a block of the statement is named as a block of a `for` that declares its index is.
+- A statement label before the loop is read as a block around the loop, as one before a `for` is, where §12.7.3 has the label name the block of the loop: a block of the statement is found through the label either way, and the loop variable through the `unnamedblk<n>` segment of its loop inside the label.
+- A `foreach` is a loop a `break` and a `continue` control.
+- A header names no more loop variables than the array has dimensions, and no loop variable with the name of the array: each is an error at the loop variable, with code `loop`.
+- The identifier of the header designates an array, whatever the header names: a scalar, a `real` and an event have no dimension, and a loop over one is one error at its name, with code `loop`, with a loop variable and with none, `foreach (r[])`.
+- The characters of a string are one dimension, counted once, after the ones its declaration gives: a loop variable past them, also past a slot left empty for them, `foreach (str[, j])`, is past the dimensions of the array.
+- A loop variable named twice is a name declared twice, and a statement that writes a loop variable, which is read-only, is an error at the target.
+- Three forms are reported as not elaborated yet: a select of an array as the array, `foreach (m[1][j])`, an array through a hierarchy, and a loop variable over the characters of a string.
+- A loop over a dynamic array, a queue or an associative array is left unread with the declaration of its array, which is reported.
+- Whether the kernel runs the loop as the standard says, and what a loop variable holds in each pass, is for the kernel to check as the design runs, which it does not yet.
+- The loop is of IEEE 1800: read as Verilog-2005, `foreach` is an identifier, the header a call of a task and the statement after it a syntax error.
+- With the pinned references, both print the same for loops over unpacked and packed dimensions, an empty slot, a header with no loop variable, an integer atom, a net, loops one inside another, loops with delays and in the branches of a `fork`, the arrays of two instances, and loops with a `break` and a `continue`, and the lines they print are the ones the dimensions the design holds give.
+- Both refuse a loop variable past the dimensions of the array and one named twice, and both read a loop variable that is written and one with the name of the array.
+- Verilator 5.054 refuses a loop over a `real` and Icarus Verilog 13.0 reads it where the header names a loop variable and stops with a fault of the tool where it names none;
+- both refuse a loop over a scalar or an event that names no loop variable, and a loop variable past the characters of a string, which Icarus Verilog refuses as a header it does not support;
+- Verilator reads a select and an array through a hierarchy as the array, and Icarus Verilog refuses each with a syntax error;
+- Verilator iterates the characters of a string, where Icarus Verilog runs the statement once;
+- read as 1364-2005, Icarus Verilog refuses the statement and Verilator reads it;
+- eight rows of the table of disagreements below record it.
+- `break` and `continue` are held on the statement as statements of their own (IEEE 1800 §12.8), where each was reported as not elaborated yet: `break;` jumps out of the enclosing loop, and `continue;` jumps to the end of its statement and on to the control of the loop, the step of a `for`, when it has one.
+- Each can only be used in a loop, and neither can be used inside a fork-join block to control a loop outside the block;
+- each is an error at the keyword where it stands so, with code `jump`, and the statement is held.
+- Whether the kernel jumps as the standard says is for the kernel to check as the design runs, which it does not yet.
+- With the pinned references, both print the same for loops with each as for the loops written without it, in each kind of loop, in loops one inside another and in a function, and both refuse the statements outside a loop;
+- read as 1364-2005, `break` and `continue` are identifiers and each statement a call of a task nothing declares, which both refuse too.
+- Verilator 5.054 reads a `break` and a `continue` wherever they stand in their loop;
+- Icarus Verilog 13.0 prints the statement after the loop twice for a `break` in a block of the body of the loop and stops with a fault of the tool for one as an item of a `case`.
+- A `break` inside a fork-join block written to end the loop outside it is an error here, as the standard gives, where neither reference refuses it;
+- five rows of the table of disagreements below record it.
+- A `unique`, `unique0` or `priority` before an `if` or a `case` is held on the statement as its qualifier (IEEE 1800 §12.4.2, §12.5.3), and the statement is lowered as it is without one, its condition, its branches, its selector and its arms unchanged;
+- whether the claim of the qualifier holds is for the kernel to check as the design runs, which it does not yet.
+- The `edge` keyword and the `iff` qualifier of an event control (IEEE 1800 §9.4.2, §9.4.2.3) are held on each item of the control, where each was reported as not elaborated yet: `Edge::Both` is a posedge or a negedge, detected on the least significant bit of the expression, and `Sensitivity::cond` is the condition after `iff`, an expression of the statement lowered in the scope the control stands in;
+- the item triggers only while the condition is true, the condition is evaluated when the expression it qualifies changes and is not waited on itself, and `iff` has precedence over `or`, qualifying the item it follows: `@(a or b iff c)` waits for a change of `a`, or of `b` while `c` is true.
+- Each edge keyword requires an integral result (IEEE 1800 §6.12.1, §9.4.2).
+- Both references reject an edge on a real variable or real sum and accept a change of the variable or an edge on a comparison of reals.
+- Whether an edge is detected and a condition holds is for the kernel to check as the design runs, which it does not yet.
+- Both are of IEEE 1800: read as Verilog-2005, `edge` is a keyword that opens no event and `iff` an identifier, and the control is a syntax error, where Verilator 5.054 reads `edge` and Icarus Verilog 13.0 refuses it.
+- An `iff` belongs to the form in parentheses, an unparenthesized `@` names one event, and the `edge [01]` of a timing check (A.7.5.3) is no form of an event control (A.6.5): each is a syntax error of the parser, as Verilator 5.054 and Icarus Verilog 13.0 refuse each.
+- `disable fork` and `wait fork` (IEEE 1800 clause 9) are statements of their own, where each was reported as not elaborated yet, and `wait fork;` was reported as a `wait` without a condition: the design holds `StmtKind::DisableFork` and `StmtKind::WaitFork`, which end, and wait for the end of, every descendant process of the process that runs them, and nothing else.
+- The nonblocking event trigger `->>` (IEEE 1800 §15.5.1) is held on the trigger with the event it names and the delay or event control written before it, `->> #2 ready;`, `->> @(posedge clk) ready;` and `->> repeat (2) @(posedge clk) ready;`, lowered as the control of an assignment is: `StmtKind::Trigger` carries `nonblocking` and `control`, a `->` holds its event alone, and the text of the statement prints `->>` with its control as it is written.
+- A `wait` whose statement is a `fork` block is a `wait` on its condition still.
+- Whether the processes end, wait and resume as the standard says is for the kernel to check as the design runs, which it does not yet.
+- All three are of IEEE 1800: read as Verilog-2005, each is a syntax error of the parser, where Icarus Verilog 13.0 refuses `disable fork` and `wait fork` with `requires SystemVerilog` and stops with a fault of the tool on `->>`, and Verilator 5.054 reads `disable fork` and `wait fork` and refuses `->>` with a syntax error;
+- three rows of the table of disagreements below record it.
+- A `return` is held with the tasks and functions it stands in (the row of the tasks and functions).
+- Every other statement of IEEE 1800.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::sv_statements`
+- `tests/elaboration.rs::disable_fork_wait_fork_and_nonblocking_triggers_are_held_as_written`
+- `tests/elaboration_differential.rs::disable_fork_and_wait_fork_run_as_the_references_run_them`
+- `tests/elaboration_differential.rs::nonblocking_event_triggers_are_held_where_icarus_refuses_them`
+- `tests/elaboration.rs::disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog`
+- `tests/elaboration.rs::a_constant_function_refuses_disable_fork_wait_fork_and_a_nonblocking_trigger`
+- `tests/elaboration.rs::a_do_loop_holds_its_statement_and_the_condition_tested_after_each_pass`
+- `tests/elaboration_differential.rs::selected_do_loops_match_their_while_comparisons`
+- `tests/elaboration_differential.rs::a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition`
+- `tests/elaboration.rs::a_qualified_if_or_case_holds_its_qualifier`
+- `tests/elaboration_differential.rs::qualified_statements_select_as_the_unqualified_ones_do`
+- `tests/elaboration_differential.rs::a_violated_qualifier_stops_verilator_and_warns_in_icarus_verilog`
+- `tests/elaboration_differential.rs::a_qualified_statement_requires_systemverilog`
+- `tests/elaboration.rs::an_event_control_item_holds_its_edge_and_its_iff_condition`
+- `tests/elaboration.rs::an_edge_requires_an_integral_result_at_the_event_operand`
+- `tests/elaboration_differential.rs::edge_controls_agree_with_the_references_on_real_expressions`
+- `tests/elaboration_differential.rs::edge_events_trigger_on_a_posedge_or_a_negedge_as_the_references_do`
+- `tests/elaboration_differential.rs::iff_qualifies_the_item_it_follows_as_verilator_reads_it`
+- `tests/elaboration_differential.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_the_references_refuse_them`
+- `tests/elaboration.rs::edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_syntax_errors`
+- `tests/elaboration.rs::break_and_continue_are_held_as_statements_of_their_loop`
+- `tests/elaboration_differential.rs::break_and_continue_run_as_the_references_run_them`
+- `tests/elaboration_differential.rs::a_jump_in_a_case_item_or_a_nested_block_is_read_where_icarus_faults`
+- `tests/elaboration.rs::a_break_or_a_continue_outside_a_loop_is_an_error_where_it_stands`
+- `tests/elaboration_differential.rs::a_break_inside_a_fork_join_block_may_not_control_the_loop_outside`
+- `tests/elaboration_differential.rs::a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_them`
+- `tests/elaboration.rs::a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task`
+- `tests/elaboration.rs::a_foreach_holds_its_array_its_loop_variables_and_their_dimensions`
+- `tests/elaboration.rs::a_foreach_reads_its_dimensions_in_each_instance`
+- `tests/elaboration.rs::a_foreach_header_error_is_reported_where_it_stands`
+- `tests/elaboration.rs::a_foreach_elaboration_does_not_read_is_reported_where_it_stands`
+- `tests/elaboration.rs::a_foreach_counts_the_characters_of_a_string_as_one_dimension`
+- `tests/elaboration.rs::a_foreach_is_a_loop_and_opens_a_scope_without_a_name`
+- `tests/elaboration.rs::a_foreach_read_as_verilog_2005_is_a_call_of_a_task`
+- `tests/elaboration_differential.rs::foreach_loops_run_as_the_references_run_them`
+- `tests/elaboration_differential.rs::a_foreach_is_a_loop_whose_scope_the_references_name_apart`
+- `tests/elaboration_differential.rs::a_foreach_header_is_checked_as_the_standard_gives_it`
+- `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
+
+### Tasks and functions
+
+**What is not elaborated**
+
+- A task or a function declared in a module, or in a generate block, is held in the design: its name in the scope, its arguments and the variables of its body in a scope of its own, the variable a function returns its result through, or none for a function declared `void`, the lifetime written and the one an `automatic` module gives, and the body a call the design lowers reaches, lowered as a process is.
+- A call in an expression or as a statement names the subroutine;
+- a named argument binds to the argument of its name and the actuals are held in the order the declaration lists them;
+- a call that does not fit is an error at the call with code `call`.
+- A function only a constant expression calls is read by the constant evaluator alone and keeps its body out of the design.
+- `return` is held in the body it stands in and is an error elsewhere, as is, read as Verilog-2005, a function called as a statement.
+- The default value of an input argument (IEEE 1800 §13.5.4) is lowered once per declaration, in the scope of the subroutine and as the body is, so it names an argument, a variable of the body and the objects of the instance as a statement of the body does, and `Argument::default` holds it.
+- A call that leaves the argument out passes it: by position, `f(5)`, by name, `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument, `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`;
+- the call holds it as the actual of the argument.
+- An argument with no default that a call leaves out is an error at the call, as before, and a comma after a full list gives one argument more than the subroutine takes.
+- A call in a constant expression and a call inside a constant function read that comma the same way, where the typing layer counted no argument for it: as an argument the call leaves out, which is one too many after a full list, takes the default of its port before it, and is refused at the comma after a named argument, whether the call runs, stands in an arm that is not run, or is a statement that does not run.
+- Read as Verilog-2005, a default value is a syntax error at the default, reported with the declaration.
+- Icarus Verilog 13.0 and Verilator 5.054 agree on the results of calls with positional defaults and refuse the same missing required arguments.
+- The table below records the disagreements.
+- An initializer of a variable the body declares, `int c = 0`, is lowered once per declaration, in the scope of the subroutine and as the body is, and `Subroutine::initializers` holds each with its variable in the order of the declarations, including an initializer on a separate variable declaration of an implicitly typed input, output or inout argument;
+- a `static` subroutine applies them once, before the processes start, and an `automatic` one at each call, which is the kernel's.
+- A separate variable declaration completes its formal's type where the variable is declared, including bounds that depend on preceding local parameters.
+- A redeclaration of an explicitly typed formal, conflicting bounds, and an initializer whose known type is incompatible with the variable are errors.
+- So is a slice of a fixed unpacked array in an initializer whose bounds or width are not constant, whose bounds are in the reverse of the direction of the array, or whose width is not positive (§7.4.6).
+- Initializer calls can bind to functions declared later in the scope and to their own function.
+- A call in an initializer reads the default and the return type of its function in the scope that declares it (§13.4.1, §13.5.3): a function a generate block declares names a parameter of the block (§27.2), whatever the module or a block inside it declares by that name, and both references run such calls as iapyx reads them.
+- An automatic initializer makes its callees reachable and reports its diagnostics when a call reaches its subroutine;
+- a static initializer makes its callees reachable and reports its diagnostics independently of calls, including the diagnostics of the variables, parameters, formal arguments and return variable whose types it can need.
+- An initializer that names nothing or names a variable declared after it is an error at the name.
+- Read as Verilog-2005, the `=` is a syntax error reported with the declaration, as Icarus Verilog refuses it where Verilator reads it.
+- The initializer disagreements below identify the reference versions that measured each case.
+- Not elaborated: a default value of an `output`, an `inout` or a `ref` argument;
+- an unpacked array concatenation as an initializer of a variable a subroutine declares (§10.10);
+- a call through a hierarchy, `u.f(1)`;
+- a subroutine declared in a named block;
+- a direction declaration written after a variable declaration in the body of a task, which the parser reads as IEEE 1800 as a statement;
+- and `disable` of a task by name, which returns from it.
+- A subroutine nothing calls is held without its body, so a name nothing declares in that body is not reported, where both references refuse the program;
+- a row of the table of disagreements below records it.
+- Execution is the kernel's.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::tasks_functions`
+- `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
+- `tests/elaboration.rs::a_call_binds_its_named_arguments_and_a_return_ends_the_body`
+- `tests/elaboration.rs::a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call`
+- `tests/elaboration.rs::read_as_verilog_2005_a_function_called_as_a_statement_is_an_error`
+- `tests/elaboration.rs::a_constant_function_runs_with_the_parameters_of_each_instance`
+- `tests/elaboration.rs::a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array`
+- `tests/elaboration.rs::a_function_is_read_where_a_constant_expression_calls_it`
+- `tests/elaboration.rs::an_invalid_constant_function_call_is_reported_where_it_stands`
+- `tests/elaboration_differential.rs::tasks_and_functions_run_as_the_references_run_them`
+- `tests/elaboration_differential.rs::calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_them`
+- `tests/elaboration_differential.rs::a_function_called_as_a_statement_read_as_verilog_2005_follows_icarus`
+- `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`
+- `tests/elaboration.rs::a_default_value_of_an_argument_names_the_objects_of_each_instance`
+- `tests/elaboration.rs::a_call_that_omits_an_argument_with_no_default_is_an_error_at_the_call`
+- `tests/elaboration.rs::a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_written`
+- `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`
+- `tests/elaboration.rs::a_trailing_comma_in_a_constant_function_call_is_an_argument_the_call_leaves_out`
+- `tests/elaboration_differential.rs::a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_it`
+- `tests/elaboration_differential.rs::an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_references_refuse_it`
+- `tests/elaboration.rs::an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it`
+- `tests/elaboration.rs::an_initializer_of_a_subroutine_variable_names_the_objects_of_each_instance`
+- `tests/elaboration.rs::an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name`
+- `tests/elaboration.rs::subroutine_initializers_bind_forward_and_recursive_calls`
+- `tests/elaboration.rs::calls_in_subroutine_initializers_follow_the_owners_lifetime`
+- `tests/elaboration.rs::static_subroutine_initializer_errors_are_reported_without_calls`
+- `tests/elaboration.rs::a_subroutine_initializer_initializes_a_separately_declared_argument`
+- `tests/elaboration.rs::a_static_initializer_reports_signature_type_errors_without_calls`
+- `tests/elaboration_differential.rs::subroutine_variable_initializers_run_as_the_references_run_them`
+- `tests/elaboration.rs::a_separate_argument_initializer_uses_the_task_local_bound`
+- `tests/elaboration.rs::an_explicitly_typed_argument_cannot_be_redeclared`
+- `tests/elaboration.rs::subroutine_initializers_require_assignment_compatible_types`
+- `tests/elaboration.rs::a_subroutine_initializer_reports_errors_inside_its_value`
+- `tests/elaboration_differential.rs::subroutine_initializer_type_checks_agree_with_references`
+- `tests/elaboration.rs::an_initializer_call_reads_its_function_in_the_scope_that_declares_it`
+- `tests/elaboration_differential.rs::a_local_initializer_call_reads_a_function_of_its_generate_block`
+
+### Gate and switch instantiation
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::gates`
+- `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength`
+
+### User-defined primitives
+
+**What is not elaborated**
+
+- `primitive` with its table, and an instance of one.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::udps`
+
+### Specify blocks, specparams, paths and timing checks
+
+**What is not elaborated**
+
+- A specparam a specify block declares is declared in each instance with its value, with the specparams of the body (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and a specify block that declares nothing else is read whole.
+- A path declaration is read into the design as a module path of each instance (IEEE 1800 §30.4, §30.5): its condition, its edge, its polarity, its ends as ports of the instance or constant selects of them, its data source and its delays, with the restrictions of clause 30 checked, as [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows) gives them;
+- a specify block that holds specparams and paths alone is read whole.
+- In a specify block, a system timing check and a pulse style declaration, each reported where it stands;
+- a `PATHPULSE$` specparam, whose pulse limits nothing reads.
+- Of a path, the operators Table 30-1 allows in a condition and the rule that the declarations of one edge-sensitive path name its port the same way (§30.4.4.3) are not checked, and a terminal written `interface.port` (A.7.3) is not parsed.
+- A specify block inside a generate block, in an interface and in a program is an error of the design at its keyword;
+- one written directly in a generate region is a specify block of the module.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::specify`
+- `tests/elaboration.rs::a_specparam_declaration_is_read_with_its_value`
+- `tests/elaboration.rs::a_specparam_read_in_a_constant_expression_is_rejected`
+- `tests/elaboration.rs::a_specparam_is_not_overridden_by_an_instance_or_a_defparam`
+- `tests/elaboration.rs::a_specparam_that_is_not_read_is_reported_where_it_stands`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration_differential.rs::a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it`
+- `tests/elaboration.rs::a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`
+- `tests/elaboration_differential.rs::a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it`
+- `tests/elaboration.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration_differential.rs::a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it`
+- `tests/elaboration.rs::bits_of_a_select_after_a_concatenation_reads_its_width_with_a_specparam`
+- `tests/elaboration.rs::a_specparam_of_a_specify_block_is_declared_in_each_instance`
+- `tests/elaboration.rs::the_unread_items_of_a_specify_block_are_reported_where_they_stand`
+- `tests/elaboration.rs::the_module_paths_of_a_specify_block_are_held_by_each_instance`
+- `tests/elaboration.rs::an_edge_sensitive_path_takes_edge_in_systemverilog`
+- `tests/elaboration.rs::the_ends_of_a_module_path_are_ports_of_the_right_direction`
+- `tests/elaboration.rs::a_select_in_a_terminal_of_a_module_path_reads_the_constants_of_the_instance`
+- `tests/elaboration.rs::a_terminal_of_a_module_path_does_not_select_a_vectored_net`
+- `tests/elaboration.rs::a_parallel_connection_joins_one_source_and_one_destination_of_one_width`
+- `tests/elaboration.rs::the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve`
+- `tests/elaboration.rs::an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_path`
+- `tests/elaboration.rs::an_edge_sensitive_path_writes_its_data_source_with_its_destination`
+- `tests/elaboration.rs::a_path_that_is_reported_is_held_by_no_instance_of_its_module`
+- `tests/elaboration_differential.rs::module_paths_are_read_as_clause_30_gives_them_beside_the_references`
+- `tests/elaboration.rs::a_specparam_of_a_specify_block_shares_the_namespace_and_gives_no_constant_a_value`
+- `tests/elaboration.rs::a_specify_block_inside_a_generate_block_is_rejected_as_an_invalid_placement`
+- `tests/elaboration.rs::a_specify_block_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`
+- `tests/elaboration_differential.rs::specify_blocks_and_their_specparams_are_read_as_the_references_read_them`
+
+### `timescale`, `timeunit` and `timeprecision`
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::time_scales`
+- `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`
+- `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive`
+- `tests/elaboration.rs::combined_time_declarations_and_resetall_restore_the_right_defaults`
+
+### Packages and imports
+
+**What is not elaborated**
+
+- `package`, `import` and `export`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::packages`
+
+### Interfaces and modports
+
+**What is not elaborated**
+
+- An interface definition and its instance scopes are retained.
+- Full interface semantics, modports and interface ports are reported.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::interfaces`
+
+### Program blocks
+
+**What is not elaborated**
+
+- A program definition and its instance scopes are retained.
+- Program scheduling is reported as a gap.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::programs`
+
+### Classes
+
+**What is not elaborated**
+
+- `class` and an interface class.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::classes`
+
+### Checkers
+
+**What is not elaborated**
+
+- `checker`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::checkers`
+
+### Assertions, properties and sequences
+
+**What is not elaborated**
+
+- An immediate or a concurrent assertion, `property`, `sequence` and `default disable iff`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::assertions`
+
+### Clocking blocks
+
+**What is not elaborated**
+
+- `clocking`, `default clocking` and `global clocking`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::clocking`
+
+### Covergroups
+
+**What is not elaborated**
+
+- `covergroup`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::coverage`
+
+### Constraint blocks and randomization
+
+**What is not elaborated**
+
+- A constraint block and `dist`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::constraints`
+
+### Configurations
+
+**What is not elaborated**
+
+- `config`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::config`
+
+### Bind directives
+
+**What is not elaborated**
+
+- `bind`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::bind`
+
+### Direct programming interface declarations
+
+**What is not elaborated**
+
+- `import "DPI-C"` and `export "DPI-C"`.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::dpi`
+
+### Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist`
+
+**What is not elaborated**
+
+- Every expression of IEEE 1800 in a process expression, and `let`.
+- A constant expression reads a cast, `inside` and a streaming concatenation through the typing layer (the row of the expressions says where).
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::sv_expressions`
+- `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section`
+- `tests/elaboration_differential.rs::a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it`
+
+### Text macros left unexpanded
+
+**What is not elaborated**
+
+- A text macro in text that was not preprocessed;
+- a macro left unexpanded is an error, not a gap of the elaborator.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::macros`
+- `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read`
+
+### Attribute instances
+
+**What is not elaborated**
+
+- An attribute is read and none is honoured or kept;
+- none has a simulation semantic in the standard.
+- Read and dropped: before a description, an item, a statement or a declaration;
+- after a unary operator, a binary operator or the `?` of a conditional;
+- before the arguments of a call, `f (* k *) (b)`, and before an argument, `f((* k *) b)`.
+- Before a bare operand, as in `{(* k *) b, c}`, it is a syntax error, and the operand stays.
+
+**Tests**
+
+- `tests/elaboration_coverage.rs::attributes`
+- `tests/elaboration_coverage.rs::an_attribute_instance_is_read_after_an_operator_and_rejected_before_an_operand`
+- `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read`
+- `tests/elaboration.rs::an_attribute_instance_after_an_operator_is_dropped_and_its_operand_kept`
+- `tests/elaboration.rs::an_attribute_instance_after_an_operator_is_dropped_in_a_constant_expression`
+- `tests/elaboration.rs::an_attribute_instance_before_the_arguments_of_a_call_is_dropped`
+- `tests/elaboration.rs::an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_operand`
+- `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters`
+- `tests/elaboration_differential.rs::a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too`
 
 ## Totals
 
@@ -85,15 +1136,18 @@ run.
 - [`tests/elaboration_coverage.rs`](../iapyx/tests/elaboration_coverage.rs)
   reads this table next to the sections the code reports: every row is a
   section with the label and the clauses the code gives it, a status is
-  one of the three, the cell of what is not elaborated is empty for a
-  done row and no other, every row names a test that exists, and the
-  totals agree with the rows.
+  one of the three, what is not elaborated is empty for a done row and no
+  other, every row names a test that exists, and the totals agree with the
+  rows. What is not elaborated and the tests are read from the block of
+  the row, one statement and one test a line, so that two changes to one
+  section meet on the lines both of them wrote.
 - A test named for a section elaborates a probe of it. A done row's probe
   yields a complete design without diagnostics. A probe of a gap yields an
   incomplete design and a diagnostic under the expected section.
-- A row that becomes done adds its probe to the test and empties its cell
-  in the same change; a row that starts to be read moves out of the not
-  started rows with what is still left in its cell.
+- A row that becomes done adds its probe to the test and removes the
+  `What is not elaborated` of its block in the same change; a row that
+  starts to be read moves out of the not started rows with what is still
+  left in its block.
 - The rules the rows stand on, with what the references do where they
   disagree, are in
   [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows).

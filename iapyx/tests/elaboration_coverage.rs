@@ -2,14 +2,14 @@
 //! elaboration reads as done, partial or not started. The table is
 //! written by hand, so this test keeps it honest: its rows are the
 //! sections the code reports, each with the label and the clauses the code
-//! gives it; a status is one of the three, and says whether anything is
-//! left unread; every row names tests that exist; the totals under the
-//! table agree with its rows; and a probe of each section elaborates the
-//! way its status says.
+//! gives it; a status is one of the three, and the block under the table
+//! says whether anything is left unread; every row names tests that exist,
+//! a test a line of its block; the totals under the table agree with its
+//! rows; and a probe of each section elaborates the way its status says.
 
 mod common;
 
-use common::{code_tables, coverage_table, crate_dir, defines_function, read};
+use common::{code_tables, coverage_table, crate_dir, defines_function, read, says_nothing};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -599,27 +599,46 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
             "the status of {}",
             section.id()
         );
-        assert_eq!(
-            row[3].is_empty(),
-            row[2] == "done",
-            "{} is {}, so its cell of what is not elaborated is {}",
-            section.id(),
-            row[2],
-            if row[3].is_empty() {
-                "empty"
-            } else {
-                "not empty"
-            }
-        );
+        check_what_is_left(section.id(), &row[2], &row[3]);
     }
     for section in Section::ALL {
         assert!(seen.contains(section), "{} has no row", section.id());
     }
 }
 
+/// Holds what a row says is not elaborated to its status: a row that is
+/// done says nothing, and every other row says something, which an item of
+/// formatting alone does not.
+fn check_what_is_left(id: &str, status: &str, not_elaborated: &str) {
+    let nothing = if status == "done" {
+        not_elaborated.is_empty()
+    } else {
+        says_nothing(not_elaborated)
+    };
+    assert_eq!(
+        nothing,
+        status == "done",
+        "{id} is {status}, so what is not elaborated of it is {}",
+        if nothing { "nothing" } else { "said" }
+    );
+}
+
+#[test]
+fn a_row_says_what_its_status_says_is_left() {
+    check_what_is_left("literals", "done", "");
+    check_what_is_left("ports", "partial", "A concatenation port is not read.");
+}
+
+#[test]
+#[should_panic(expected = "ports is partial, so what is not elaborated of it is nothing")]
+fn a_code_span_around_a_space_does_not_say_what_is_left() {
+    check_what_is_left("ports", "partial", "` `");
+}
+
+/// The lines of a row's `Tests`: a test a line, as `tests/file.rs::name`.
 fn check_tests_cell(section: &str, cell: &str) {
     let mut here = false;
-    for test in cell.replace('`', "").split(',').map(str::trim) {
+    for test in cell.replace('`', "").lines().map(str::trim) {
         let (file, name) = test
             .split_once("::")
             .filter(|(file, _)| file.starts_with("tests/"))
@@ -646,7 +665,7 @@ fn every_row_names_tests_that_exist() {
 fn a_repeated_separator_keeps_the_test_path_relative_to_the_crate() {
     check_tests_cell(
         "literals",
-        "tests/elaboration_coverage.rs::literals, \
+        "tests/elaboration_coverage.rs::literals\n\
          tests//elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give",
     );
 }
