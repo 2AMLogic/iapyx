@@ -9,6 +9,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
 use super::{Ctx, DefId, Elaborator, PortExpression};
+use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Diagnostic, Direction, Drive, Expr,
     ExprId, ExprKind, GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port,
@@ -324,13 +325,20 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The written parameter overrides (IEEE 1364-2005 §12.2).
+    /// The written parameter overrides (IEEE 1364-2005 §12.2): the values
+    /// of the instantiation's own list. A list nested in one of them, the
+    /// `#(8)` of `.T(C#(8))` or of `.W(C#(8)::P)`, holds the values of the
+    /// class it specializes (IEEE 1800-2017 §8.25) and no override of the
+    /// instance.
     fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
         let mut overrides = Vec::new();
-        let Some(list) = inst.params() else {
+        let Some(list) = inst
+            .params()
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        else {
             return overrides;
         };
-        for value in list.descendants().filter(|node| node.kind() == PARAM_VALUE) {
+        for value in list.child_nodes(PARAM_VALUE) {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one
@@ -363,7 +371,12 @@ impl Elaborator<'_> {
     }
 
     /// What an instance connects to the ports of its definition, by order
-    /// or by name (IEEE 1364-2005 §12.3; IEEE 1800 clause 23).
+    /// or by name: `.name` stands for `.name(name)`, `.name()` connects
+    /// nothing and `.*` connects every port left to the object of its name
+    /// (IEEE 1364-2005 §12.3; IEEE 1800 §23.3.2). Positional and named
+    /// connections are not mixed in one instantiation, a connection the
+    /// definition cannot take is reported where it is written, and a
+    /// refused connection connects nothing.
     fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
@@ -371,68 +384,36 @@ impl Elaborator<'_> {
         let Some(list) = instance.connections() else {
             return Vec::new();
         };
-        let mut positional = 0;
-        let mut star = None;
-        for connection in list.connections() {
-            let node = connection.syntax();
+        let names: Vec<Option<&str>> = ports
+            .iter()
+            .map(|port| (!port.name.is_empty()).then(|| identifier_key(&port.name)))
+            .collect();
+        let matched = match_connections(&list, &names, identifier_key);
+        if let Some(mixed) = matched.mixing() {
+            self.refused_connection(def, &ports, mixed);
+        }
+        for matched in &matched.connections {
+            let node = matched.connection.syntax();
             let loc = self.loc(node);
-            let index = if connection.is_named() {
-                if connection.is_wildcard() {
-                    star = Some(loc);
-                    continue;
+            if let Some(refusal) = matched.refusal() {
+                if refusal != Refusal::Mixed {
+                    self.refused_connection(def, &ports, matched);
                 }
-                match connection.name() {
-                    Some(name) => match ports
-                        .iter()
-                        .position(|port| identifier_key(&port.name) == identifier_key(name))
-                    {
-                        Some(index) => index,
-                        None => {
-                            let module = self.design().def(def).name.clone();
-                            self.error(
-                                Code::Connection,
-                                loc,
-                                format!("the module `{module}` has no port `{name}`"),
-                            );
-                            continue;
-                        }
-                    },
-                    None => continue,
-                }
-            } else {
-                let index = positional;
-                positional += 1;
-                if index >= ports.len() {
-                    let module = self.design().def(def).name.clone();
-                    self.error(
-                        Code::Connection,
-                        loc,
-                        format!(
-                            "the instance has more connections than the module `{module}` has ports"
-                        ),
-                    );
-                    continue;
-                }
-                index
-            };
-            if located[index].is_some() {
-                let name = ports[index].name.clone();
-                self.error(
-                    Code::Connection,
-                    loc,
-                    format!("the port `{name}` is connected twice"),
-                );
                 continue;
             }
+            let index = match matched.target {
+                Reached::Port(index) => index,
+                _ => continue,
+            };
             let driven = ports[index]
                 .direction
                 .is_some_and(|direction| direction.is_driven());
-            let expr = match connection.expr() {
+            let expr = match matched.connection.expr() {
                 Some(written) => self.connection_expr(ctx, &written, driven),
-                None if connection.is_named() && node.child_node(ARG_LIST).is_none() => {
+                None if matched.connection.is_named() && node.child_node(ARG_LIST).is_none() => {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
-                    let name = connection.name().unwrap_or_default();
+                    let name = matched.connection.name().unwrap_or_default();
                     match self.resolve(ctx, name, self.name_loc(node)) {
                         Some(object) => Some(self.builder.add_expr(Expr {
                             kind: ExprKind::Ref(object),
@@ -449,11 +430,10 @@ impl Elaborator<'_> {
                 _ => expr,
             };
         }
-        if let Some(loc) = star {
-            for (index, port) in ports.iter().enumerate() {
-                if port.name.is_empty() || located[index].is_some() {
-                    continue;
-                }
+        if let Some(wildcard) = matched.connecting_wildcard() {
+            let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
+            for &index in &wildcard.ports {
+                let port = &ports[index];
                 if let Some(object) = self.resolve(ctx, &port.name, loc) {
                     let expr = self.builder.add_expr(Expr {
                         kind: ExprKind::Ref(object),
@@ -478,6 +458,34 @@ impl Elaborator<'_> {
                 loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
             })
             .collect()
+    }
+
+    /// A connection the definition cannot take (IEEE 1800 §23.3.2),
+    /// reported at the connection.
+    fn refused_connection(&mut self, def: DefId, ports: &[Port], matched: &Matched) {
+        let module = self.design().def(def).name.clone();
+        let loc = self.loc(matched.connection.syntax());
+        let message = match matched.refusal() {
+            Some(Refusal::Mixed) => format!(
+                "positional and named port connections shall not be mixed in one instantiation of `{module}`"
+            ),
+            Some(Refusal::Unnamed) => format!(
+                "the module `{module}` has no port `{}`",
+                matched.connection.name().unwrap_or_default()
+            ),
+            Some(Refusal::PastLast) => format!(
+                "the instance has more connections than the module `{module}` has ports"
+            ),
+            Some(Refusal::Twice) => {
+                let port = match matched.target {
+                    Reached::Port(index) => &ports[index],
+                    _ => unreachable!("a connection to a port reached twice names the port"),
+                };
+                format!("the port `{}` is connected twice", port.name)
+            }
+            None => unreachable!("a connection that connects is not refused"),
+        };
+        self.error(Code::Connection, loc, message);
     }
 
     /// Bind in the child scope once its formal types include the instance's

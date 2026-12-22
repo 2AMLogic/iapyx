@@ -7,6 +7,7 @@
 //! The third resolves names; it is in `resolve`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -26,6 +27,7 @@ use super::{
     path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
+use crate::connections::Matches;
 use crate::elab::plan;
 use crate::typing::{ArrayDimension, Range};
 
@@ -208,8 +210,8 @@ pub(super) enum TypeActual {
     /// written in, `T::TD`, with the dimensions written around it. Keep
     /// the path available to the plan while deferred references are checked.
     /// `assignments` holds what each name of the path that writes a
-    /// parameter assignment gives, `T::Inner#(X)::TD`, by the segment of
-    /// the name.
+    /// parameter assignment gives, by segment, including the final name
+    /// in `T::Inner#(X)`.
     Held {
         path: Box<resolve::DependentScope>,
         shape: ArrayShape,
@@ -378,6 +380,8 @@ pub(crate) struct Builder {
     pub(super) instance_children: HashMap<(InstanceId, SymbolId), InstanceId>,
     /// A slot can be reached by its external name or its local declaration.
     pub(super) port_slots: HashMap<SymbolId, PortSlot>,
+    /// Matching depends on the written instance and the header it instantiates.
+    pub(super) connection_matches: HashMap<(FileId, TextRange, ElementId), Rc<Matches>>,
     pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
@@ -427,6 +431,11 @@ pub(crate) struct Builder {
     /// written and the scope reading it. Each bind target declares its
     /// own members, once even if the type is read again (§23.11).
     pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
+    /// What declaring the members of those aggregates reported, as a name
+    /// declared twice is (§7.2, §6.19), in the order they were declared.
+    /// Only the first reading of a type declares its members, so a reading
+    /// that discards what it reports keeps what is listed here.
+    pub(super) inline_reported: Vec<Diagnostic>,
     /// Each name a forward typedef declares, which stays one symbol
     /// whether a definition completes it (IEEE 1800 §6.18): every
     /// declaration of the type in the scope, each forward declaration and
@@ -613,6 +622,7 @@ impl Builder {
             sites_of: Vec::new(),
             instance_children: HashMap::new(),
             port_slots: HashMap::new(),
+            connection_matches: HashMap::new(),
             resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
@@ -635,6 +645,7 @@ impl Builder {
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),
             inline_aggregates: HashMap::new(),
+            inline_reported: Vec::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
             dependent_members: BTreeMap::new(),

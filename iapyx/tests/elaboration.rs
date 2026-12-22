@@ -2168,6 +2168,65 @@ fn a_connection_the_definition_cannot_take_is_reported() {
 }
 
 #[test]
+fn positional_and_named_connections_are_not_mixed_in_one_instantiation() {
+    // "Positional and named module port connections shall not be mixed in
+    // the same module instantiation" (IEEE 1800 §23.3.2). The first
+    // connection written in the other form than the first is reported, and
+    // a connection of a mixed list connects nothing. Icarus Verilog 13.0
+    // refuses each form with a syntax error, and Verilator 5.050, the
+    // unpinned local release, with `Mixing positional and .*/named
+    // instantiation connection`; `tools/oracle/pins.toml` pins 5.054, which
+    // the `pinned-oracles` job runs. Measured on 2026-12-22.
+    let leaf = "module leaf(input logic a, input logic b, output logic y); endmodule\n";
+    let top = |written: &str| {
+        format!("{leaf}module top;\n  logic p, q, r, a, b, y;\n  leaf u({written});\nendmodule\n")
+    };
+    for (written, at, connected) in [
+        ("p, .b(q), .y(r)", ".b(q)", vec![Some("p"), None, None]),
+        (".*, p", "p);", vec![Some("a"), Some("b"), Some("y")]),
+        ("p, .*", ".*);", vec![Some("p"), None, None]),
+        (".a(p), q, r", "q, r);", vec![Some("p"), None, None]),
+        ("p, .a(q), .y(r)", ".a(q)", vec![Some("p"), None, None]),
+    ] {
+        let source = top(written);
+        let found = systemverilog(&source);
+        let column = source.lines().nth(3).unwrap().find(at).unwrap() + 1;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: positional and named port connections shall not be mixed in one instantiation of `leaf`"
+            )],
+            "{written}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Connection),
+            "{written}: {:?}",
+            found.diagnostics
+        );
+        let connected = connected
+            .into_iter()
+            .map(|name| name.map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(connections(&found, "top.u"), connected, "{written}");
+    }
+    // The three forms of a named connection are mixed freely.
+    let all = |name: &str| [name, "b", "y"].map(|name| Some(name.to_owned())).to_vec();
+    for written in [".*, .a(p)", ".a(p), .*"] {
+        let found = systemverilog(&top(written));
+        assert!(!found.has_errors(), "{written}: {}", found.render());
+        assert_eq!(connections(&found, "top.u"), all("p"), "{written}");
+    }
+    let found = systemverilog(&top(".*"));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_eq!(connections(&found, "top.u"), all("a"));
+}
+
+#[test]
 fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
     let found = plain(concat!(
         "module top;\n",
@@ -3700,11 +3759,9 @@ fn a_named_data_type_override_records_no_expression() {
     ));
     for path in ["top.s", "top.t", "top.e", "top.c"] {
         let written = &found.design.instance(instance(&found, path)).params;
-        let named = written
-            .iter()
-            .find(|written| written.name.as_deref() == Some("T"))
-            .unwrap_or_else(|| panic!("`{path}` overrides `T`"));
-        assert_eq!(named.value, None, "{path}");
+        assert_eq!(written.len(), 1, "{path}");
+        assert_eq!(written[0].name.as_deref(), Some("T"), "{path}");
+        assert_eq!(written[0].value, None, "{path}");
     }
 
     // The bound is read with the data type and nowhere else, so a name it
@@ -3724,6 +3781,81 @@ fn a_named_data_type_override_records_no_expression() {
             "top.sv:5:15: `Q` is not a name this scope knows",
         ]
     );
+}
+
+/// A parameter value assignment written inside an override, the `#(8)` of
+/// the class type in `.T(C#(8))` or of the class scope in `C#(8)::P`, gives
+/// its values to the class it specializes (IEEE 1800-2017 §8.25) and none
+/// to the instance (§23.10). The instance records the overrides of its own
+/// list, one for each one written, and the hierarchy pass reports none of
+/// the nested values as a second override, as one override too many or as
+/// a parameter the module lacks.
+#[test]
+fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
+    let found = systemverilog(concat!(
+        "class C #(parameter int N = 4, parameter int M = 2);\n",
+        "  localparam int P = N;\n",
+        "  typedef logic [N-1:0] TD;\n",
+        "endclass\n",
+        "class Outer;\n",
+        "  class Inner #(type T = int);\n",
+        "    typedef T TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module val #(parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module two #(parameter type T = int, parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf #(.T(C#(8))) c ();\n",
+        "  leaf #(C#(8)) d ();\n",
+        "  leaf #(.T(C#(.N(8)))) e ();\n",
+        "  leaf #(.T(C#(8, 9))) f ();\n",
+        "  leaf #(.T(C#(8)::TD)) g ();\n",
+        "  val #(.W(C#(8)::P)) h ();\n",
+        "  val #(C#(8)::P) i ();\n",
+        "  leaf #(.T(Outer::Inner#(byte)::TD)) u ();\n",
+        "  leaf #(.T(C#(C#(8)::P, 9))) n ();\n",
+        "  two #(C#(8, 9), C#(.M(3))::P) p ();\n",
+        "  two #(.W(C#(8, 9)::P), .T(C#(.N(8), .M(9)))) q ();\n",
+        "endmodule\n",
+    ));
+    for (path, names) in [
+        ("top.c", &[Some("T")][..]),
+        ("top.d", &[None]),
+        ("top.e", &[Some("T")]),
+        ("top.f", &[Some("T")]),
+        ("top.g", &[Some("T")]),
+        ("top.h", &[Some("W")]),
+        ("top.i", &[None]),
+        ("top.u", &[Some("T")]),
+        ("top.n", &[Some("T")]),
+        ("top.p", &[None, None]),
+        ("top.q", &[Some("W"), Some("T")]),
+    ] {
+        let written: Vec<_> = found
+            .design
+            .instance(instance(&found, path))
+            .params
+            .iter()
+            .map(|written| written.name.as_deref())
+            .collect();
+        assert_eq!(written, names, "{path}");
+    }
+    let errors = problems(&found, Severity::Error);
+    for report in [
+        "is overridden twice",
+        "too many parameter overrides",
+        "no parameter named",
+    ] {
+        let misread: Vec<_> = errors
+            .iter()
+            .filter(|error| error.contains(report))
+            .collect();
+        assert!(misread.is_empty(), "{misread:#?}");
+    }
 }
 
 /// An expression in the parentheses of a named override is recorded whole,

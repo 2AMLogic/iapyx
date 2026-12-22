@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::rc::Rc;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
@@ -37,6 +38,7 @@ use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
     Target, TextRange, ROOT,
 };
+use crate::connections::{match_connections, Matches, Reached, Wildcard};
 
 /// Why an argument of a class parameter assignment is given to no parameter
 /// of the class (IEEE 1800 §8.25).
@@ -9548,14 +9550,16 @@ impl Builder {
 
     /// Checks the connections of an instantiation against the element it
     /// instantiates (IEEE 1800 §23.3.2, §23.10), a checker instance against
-    /// the formals of its checker (§17.3): a named port or parameter the
-    /// element does not declare is an error, positional and named port
-    /// connections are not mixed in one instantiation, `.*` binds each port
-    /// the instantiation does not name to the same name in the instantiating
-    /// scope, and an ordered connection reaches the port at its position in
-    /// the header (§23.3.2.1), while one past the last position is an
-    /// error. What is connected to an interface port is checked, by name
-    /// and by position; the compatibility of the other ports is not.
+    /// the formals of its checker (§17.3). The connections are matched to
+    /// the ports of the element by [`Self::matched`]: a named port or
+    /// parameter the element does not declare is an error, positional and
+    /// named port connections are not mixed in one instantiation, `.*`
+    /// binds each port the instantiation does not name to the same name in
+    /// the instantiating scope, and an ordered connection reaches the port
+    /// at its position in the header (§23.3.2.1), while one past the last
+    /// position is an error. What is connected to an interface port is
+    /// checked, by name and by position; the compatibility of the other
+    /// ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
@@ -9564,135 +9568,93 @@ impl Builder {
         let Some(element) = self.instantiated(scope, &type_node) else {
             return;
         };
-        if let Some(uses) = &mut self.wildcard_uses {
-            for instance in inst.child_nodes(INSTANCE) {
-                let Some(connections) = ast::Instance::from_syntax(instance).connections() else {
-                    continue;
-                };
-                let mut named = BTreeSet::new();
-                let mut wildcard = None;
-                for connection in connections.connections() {
-                    if connection.is_wildcard() {
-                        wildcard = Some(Use::at(file, connection.syntax()));
-                    } else if let Some(name) = connection
-                        .syntax()
-                        .child_node(NAME)
-                        .and_then(|name| path::identifier(&name))
-                    {
-                        named.insert(name);
-                    }
-                }
-                if let Some(used) = wildcard {
-                    uses.extend(
-                        self.elements[element]
-                            .ports
-                            .keys()
-                            .filter(|name| !named.contains(*name))
-                            .map(|name| (used, OrderedUse::Name(scope, name.clone()))),
-                    );
-                }
-            }
+        if self.wildcard_uses.is_some() {
+            self.add_wildcard_uses(element, scope, file, inst);
             return;
         }
         self.check_instance_parameters(scope, file, element, inst);
         for instance in inst.child_nodes(INSTANCE) {
-            let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
-            else {
+            let Some(matches) = self.matched(element, file, &instance) else {
                 continue;
             };
-            let mut named = BTreeSet::new();
-            let mut wildcard = None;
-            // Whether the connections are by name; positional and named
-            // connections are not mixed (§23.3.2), and the first connection
-            // written in the other form is reported.
-            let mut by_name: Option<bool> = None;
-            let mut mixed = false;
-            for (position, connection) in connections.connections().enumerate() {
-                let is_named = connection.is_named();
-                let connection = connection.syntax();
-                if by_name.is_some_and(|first| first != is_named) && !mixed {
-                    mixed = true;
-                    self.error(
-                        file,
-                        connection.text_range(),
-                        format!(
-                            "positional and named port connections shall not be mixed in one instantiation of `{type_name}`"
-                        ),
-                    );
-                }
-                by_name.get_or_insert(is_named);
-                if !is_named {
+            // Positional and named connections are not mixed in one
+            // instantiation (§23.3.2), and the first connection written in
+            // the other form is reported.
+            if let Some(mixed) = matches.mixing() {
+                self.error(
+                    file,
+                    mixed.connection.syntax().text_range(),
+                    format!(
+                        "positional and named port connections shall not be mixed in one instantiation of `{type_name}`"
+                    ),
+                );
+            }
+            for (index, matched) in matches.connections.iter().enumerate() {
+                let named = matched.connection.is_named();
+                let connection = matched.connection.syntax();
+                let (symbol, selected) = match matched.target {
+                    Reached::Port(port) => (
+                        self.elements[element].port_order[port],
+                        matches.by_port[port] == Some(index),
+                    ),
+                    _ => (None, false),
+                };
+                let interface_port =
+                    symbol.filter(|&formal| selected && self.is_interface_formal(formal));
+                if !named {
                     // The port an ordered connection reaches is the one at
                     // its position in the header (§23.3.2.1).
-                    let order = &self.elements[element].port_order;
-                    if position >= order.len() {
-                        self.no_port(file, connection, &type_name, position, order.len());
+                    if let Reached::PastLast(position) = matched.target {
+                        let ports = self.elements[element].port_order.len();
+                        self.no_port(file, connection, &type_name, position, ports);
                         continue;
                     }
-                    let port = order
-                        .get(position)
-                        .copied()
-                        .flatten()
-                        .filter(|&formal| self.is_interface_formal(formal));
-                    if let Some(port) = port {
+                    if let Some(port) = interface_port {
                         self.check_interface_connection(scope, file, &instance, port, connection);
                     }
                     continue;
                 }
-                match connection.child_node(NAME) {
-                    Some(name) => {
-                        let Some(text) = path::identifier(&name) else {
-                            continue;
-                        };
-                        let symbol = self.elements[element].ports.get(&text).copied();
-                        if symbol.is_none() {
-                            self.error(
-                                file,
-                                name.text_range(),
-                                format!("port `{text}` is not declared by `{type_name}`"),
-                            );
-                        }
-                        if !named.insert(text.clone()) {
-                            self.error(
-                                file,
-                                name.text_range(),
-                                format!("port `{text}` is connected more than once"),
-                            );
-                        }
-                        self.connection_reference(scope, file, name, symbol);
-                        // What is connected to an interface port, and the
-                        // named connection a generic one needs (§25.3.3).
-                        let Some(port) = symbol.filter(|&formal| self.is_interface_formal(formal))
-                        else {
-                            continue;
-                        };
-                        let generic = matches!(
-                            self.symbols[self.backing_port(port)].kind,
-                            SymbolKind::InterfacePort { generic: true, .. }
-                        );
-                        if generic && connection.child_node(ARG_LIST).is_none() {
-                            self.implicit_ports.push(connection.clone());
-                        }
-                        self.check_interface_connection(scope, file, &instance, port, connection);
-                    }
-                    None => wildcard = Some(connection.clone()),
+                let Some(name) = connection.child_node(NAME) else {
+                    continue;
+                };
+                let Some(text) = path::identifier(&name) else {
+                    continue;
+                };
+                if matched.target == Reached::UnknownName {
+                    self.error(
+                        file,
+                        name.text_range(),
+                        format!("port `{text}` is not declared by `{type_name}`"),
+                    );
                 }
+                if matched.repeated_name {
+                    self.error(
+                        file,
+                        name.text_range(),
+                        format!("port `{text}` is connected more than once"),
+                    );
+                }
+                self.connection_reference(scope, file, name, symbol);
+                // What is connected to an interface port, and the named
+                // connection a generic one needs (§25.3.3).
+                let Some(port) = interface_port else {
+                    continue;
+                };
+                let generic = matches!(
+                    self.symbols[self.backing_port(port)].kind,
+                    SymbolKind::InterfacePort { generic: true, .. }
+                );
+                if generic && connection.child_node(ARG_LIST).is_none() {
+                    self.implicit_ports.push(connection.clone());
+                }
+                self.check_interface_connection(scope, file, &instance, port, connection);
             }
-            let Some(wildcard) = wildcard else {
+            let Some(wildcard) = &matches.wildcard else {
                 continue;
             };
-            let ports: Vec<_> = self.elements[element]
-                .ports
-                .keys()
-                .filter(|name| !named.contains(*name))
-                .cloned()
-                .collect();
-            for port in ports {
-                let interface_port = self.elements[element]
-                    .ports
-                    .get(&port)
-                    .copied()
-                    .filter(|&formal| self.is_interface_formal(formal));
+            for (position, symbol) in self.wildcard_ports(element, wildcard) {
+                let port = self.symbols[symbol].name.clone();
+                let interface_port = self.is_interface_formal(symbol).then_some(symbol);
                 // No implicit connection gives a generic interface port an
                 // interface (§25.3.3): the connection is reported, and its
                 // name is not looked for.
@@ -9702,7 +9664,9 @@ impl Builder {
                         SymbolKind::InterfacePort { generic: true, .. }
                     )
                 });
-                let used = self.used(file, &wildcard);
+                let selected = matches.by_port[position] == Some(wildcard.index);
+                let wildcard = matches.connections[wildcard.index].connection.syntax();
+                let used = self.used(file, wildcard);
                 let target = match self.lookup(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
                     Err(Miss::DeclaredLater(symbol)) => {
@@ -9726,11 +9690,95 @@ impl Builder {
                     }
                 };
                 self.connection_reference(scope, file, wildcard.clone(), target);
-                if let Some(port) = interface_port {
-                    self.check_interface_connection(scope, file, &instance, port, &wildcard);
+                if let Some(port) = interface_port.filter(|_| selected) {
+                    self.check_interface_connection(scope, file, &instance, port, wildcard);
                 }
             }
         }
+    }
+
+    /// While the ordered uses of a scope are collected, the names a
+    /// connecting `.*` of each instance of `inst` reads in `scope`: one
+    /// use per port the wildcard connects, in the order of the header.
+    fn add_wildcard_uses(
+        &mut self,
+        element: ElementId,
+        scope: ScopeId,
+        file: FileId,
+        inst: &SyntaxNode,
+    ) {
+        let mut added = Vec::new();
+        for instance in inst.child_nodes(INSTANCE) {
+            let Some(matched) = self.matched(element, file, &instance) else {
+                continue;
+            };
+            let Some(wildcard) = &matched.wildcard else {
+                continue;
+            };
+            let used = Use::at(
+                file,
+                matched.connections[wildcard.index].connection.syntax(),
+            );
+            added.extend(
+                self.wildcard_ports(element, wildcard)
+                    .into_iter()
+                    .map(|(_, symbol)| {
+                        (
+                            used,
+                            OrderedUse::Name(scope, self.symbols[symbol].name.clone()),
+                        )
+                    }),
+            );
+        }
+        self.wildcard_uses
+            .as_mut()
+            .expect("the ordered uses are being collected")
+            .extend(added);
+    }
+
+    /// The connections of an instantiation of `element` matched to the
+    /// ports of its header, by position and by the name an instance
+    /// connects each one by (IEEE 1800 §23.3.2).
+    fn matched(
+        &mut self,
+        element: ElementId,
+        file: FileId,
+        instance: &SyntaxNode,
+    ) -> Option<Rc<Matches>> {
+        let key = (file, instance.text_range(), element);
+        if let Some(matches) = self.connection_matches.get(&key) {
+            return Some(Rc::clone(matches));
+        }
+        let connections = ast::Instance::cast(instance.clone())?.connections()?;
+        let ports: Vec<Option<&str>> = self.elements[element]
+            .port_order
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map(|&symbol| self.symbols[symbol].name.as_str())
+            })
+            .collect();
+        let matches = Rc::new(match_connections(
+            &connections,
+            &ports,
+            path::identifier_text,
+        ));
+        self.connection_matches.insert(key, Rc::clone(&matches));
+        Some(matches)
+    }
+
+    /// The ports a connecting `.*` of an instantiation of `element`
+    /// reaches, each once, in the order of the header.
+    fn wildcard_ports(&self, element: ElementId, wildcard: &Wildcard) -> Vec<(usize, SymbolId)> {
+        let mut seen = BTreeSet::new();
+        wildcard
+            .ports
+            .iter()
+            .filter_map(|&index| {
+                self.elements[element].port_order[index].map(|symbol| (index, symbol))
+            })
+            .filter(|(_, symbol)| seen.insert(*symbol))
+            .collect()
     }
 
     /// An ordered connection past the last position of the header of
@@ -9918,7 +9966,9 @@ impl Builder {
     /// instance the override is written for, needs the type by then. The
     /// names the arguments write are recorded, and what is wrong with them
     /// is reported, where the path is read in an instantiation, as its
-    /// other names are: this reading records and reports nothing.
+    /// other names are: this reading records none of them, and reports
+    /// only what declaring the members of a type an argument writes in
+    /// place reports, which that reading does not declare again.
     fn held_assignments(&mut self, held: &DependentScope) -> HeldAssignments {
         let mut assignments = HeldAssignments::new();
         let names = held.parsed.segments.iter().enumerate();
@@ -9950,11 +10000,15 @@ impl Builder {
     }
 
     /// The type `argument` names in `scope`, as [`Self::check_type_value`]
-    /// reads it for a type parameter, with nothing recorded or reported:
+    /// reads it for a type parameter, with no name recorded or reported:
     /// the reading that records the names of the argument comes later.
     /// `None` for what names no type there. An override is read before the
     /// walk reads what it writes, so the walk holds no path of the argument
-    /// yet that this reading could take from it.
+    /// yet that this reading could take from it. A struct, a union or an
+    /// enum the argument writes in place declares its members in the first
+    /// reading of it (§7.2, §6.19), this one: the later reading takes the
+    /// members as they are declared and reports nothing of the
+    /// declarations, so what declaring them reports stays reported here.
     fn type_value_unrecorded(
         &mut self,
         scope: ScopeId,
@@ -9964,10 +10018,13 @@ impl Builder {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
+        let declared = self.inline_reported.len();
         let ty = self.check_type_value(scope, file, argument);
         self.typed.truncate(typed);
         self.references.truncate(references);
         self.diagnostics.truncate(reported);
+        self.diagnostics
+            .extend_from_slice(&self.inline_reported[declared..]);
         ty
     }
 
@@ -10329,9 +10386,10 @@ impl Builder {
         }
         let shape = ArrayShape::of_packed(scope, dimensions);
         let Some(target) = target else {
-            let path = self.dependent_scopes.get(&location)?;
-            // What the parameter assignments on the names of the path give
-            // is read by `module_type_actual`, which alone keeps it held.
+            let path = self.dependent_scopes.get_mut(&location)?;
+            // CLASS_TYPE can carry the final assignment beside PATH_EXPR.
+            // Keep it on the selected name for both binding and validation.
+            path.parsed.segments.last_mut()?.assignment = assignment;
             return Some(TypeActual::Held {
                 path: Box::new(path.clone()),
                 shape,
@@ -10395,9 +10453,14 @@ impl Builder {
             None => {
                 let scopes = self.scopes.len();
                 let types = self.types[scope].len();
+                let reported = self.diagnostics.len();
                 let members = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
                 self.inline_aggregates.insert(at, members);
+                // No later reading declares the members again, so none
+                // repeats what declaring them reported.
+                self.inline_reported
+                    .extend_from_slice(&self.diagnostics[reported..]);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
                     // `sites_of` has one list per scope.
@@ -13076,49 +13139,36 @@ impl Builder {
     /// ordered connection gives the expression at the position of the port
     /// in the header (§23.3.2.1), and a blank one leaves the port
     /// unconnected. The names of the expression are read silently: its own
-    /// reference says what does not resolve.
+    /// reference says what does not resolve. The connection is the one
+    /// indexed by [`Self::matched`] for this instance and header position.
     fn connection(&mut self, port: SymbolId, site: InstanceId) -> Connection {
         let backing = self.backing_port(port);
-        // A top-level instance has no instantiation that connects it.
-        let Some(declaration) = self.instances[site].symbol else {
-            return Connection::Open {
-                port: backing,
-                site,
-            };
-        };
-        // An ordered connection reaches the port at its position in the header.
-        let slot = self.port_slots.get(&port);
-        let position = slot.map(|slot| slot.position);
-        let formal = slot.map_or(port, |slot| slot.formal);
-        let name = self.symbols[formal].name.clone();
-        let mut wildcard = None;
-        let mut named = None;
-        let mut ordered = None;
-        if let Some(connections) = ast::Instance::cast(self.symbols[declaration].node.clone())
-            .and_then(|i| i.connections())
-        {
-            for (index, connection) in connections.connections().enumerate() {
-                if connection.is_wildcard() {
-                    wildcard = Some(connection);
-                } else if connection.is_named() {
-                    let formal = connection.syntax().child_node(NAME);
-                    if formal.as_ref().and_then(path::identifier).as_deref() == Some(name.as_str())
-                    {
-                        named = Some(connection);
-                        break;
-                    }
-                } else if Some(index) == position {
-                    ordered = Some(connection);
-                }
-            }
-        }
         let open = Connection::Open {
             port: backing,
             site,
         };
-        let Some(connection) = named.or(ordered).or(wildcard) else {
+        // A top-level instance has no instantiation that connects it.
+        let Some(declaration) = self.instances[site].symbol else {
             return open;
         };
+        // An ordered connection reaches the port at its position in the header.
+        let Some(slot) = self.port_slots.get(&port) else {
+            return open;
+        };
+        let (position, formal) = (slot.position, slot.formal);
+        let name = self.symbols[formal].name.clone();
+        let Some(element) = self.element_of(self.symbols[port].scope) else {
+            return open;
+        };
+        let file = self.symbols[declaration].file;
+        let instance = self.symbols[declaration].node.clone();
+        let Some(matches) = self.matched(element, file, &instance) else {
+            return open;
+        };
+        let Some(index) = matches.by_port[position] else {
+            return open;
+        };
+        let connection = &matches.connections[index].connection;
         let key = (backing, site);
         if let Some(start) = self
             .resolving_connections
@@ -13137,7 +13187,6 @@ impl Builder {
             key,
             circular: false,
         });
-        let file = self.symbols[declaration].file;
         let scope = self.instances[site].scope;
         let expr = connection.expr();
         let binding = if connection.is_named() && connection.syntax().child_node(ARG_LIST).is_none()
