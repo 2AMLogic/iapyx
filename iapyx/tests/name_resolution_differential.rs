@@ -395,6 +395,19 @@
 //! `types_named_through_a_type_parameter_agree_with_verilator` holds both
 //! to. Before, the resolver reported the override as unsupported.
 //!
+//! The programs whose override writes a parameter assignment on a name of
+//! that path, `child #(.U(T::Inner#(X)::TD))` (IEEE 1800 §6.20.3,
+//! §8.25.1), have no reference that reads them: Verilator 5.054 refuses
+//! each path through the type parameter, `Parameter type pin value isn't a
+//! type`, and then stops on an internal error, and Icarus Verilog 13.0
+//! reads no class. The resolver follows the standard and gives `U` the
+//! type `TD` names in that specialization of `Inner`. Written through the
+//! class, `Outer::Inner#(X)::TD`, Verilator reads the same programs, and
+//! its verdicts are the resolver's for both spellings;
+//! `types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+//! holds each to its verdicts. Before, the resolver reported the override
+//! through the parameter as unsupported.
+//!
 //! The programs with a typedef of a type parameter (IEEE 1800 §6.18, §8.25)
 //! have a path written after the typedef, `TD::P` and `TD::new` for
 //! `typedef T TD;`. A typedef is another name of its type, so the path is
@@ -12340,6 +12353,170 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
         .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
         .collect();
     check_with_verilator("type-named-through-a-type-parameter", &programs);
+}
+
+/// A name of the path an override names its type through may write a
+/// parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`:
+/// a type parameter is given any data type (IEEE 1800 §6.20.3), and `::`
+/// after a specialization of a parameterized class reaches what the class
+/// declares, read in that specialization (§8.25.1), so `U` is the type `TD`
+/// names in `Inner#(X)` of the class each instantiation of `m` gives `T`.
+/// Verilator 5.054 refuses every such path through the type parameter,
+/// whatever it names: `Parameter type pin value isn't a type`, and then an
+/// internal error, `AstNode is not of expected type, but instead has type
+/// 'DOT'`. The resolver follows the standard: it reads two specializations
+/// with their own types, an argument that forwards a type parameter of `m`
+/// in each instance of `m`, and the default specialization written out,
+/// `Inner#()`; both refuse a value so named. Written through the class,
+/// `Outer::Inner#(X)::TD`, Verilator reads the same programs and gives each
+/// instance the type the resolver gives it through either spelling: a
+/// member the type has is read, and one it lacks is refused, `Member 'a'
+/// not found in structure`. A value named through the class ends in the
+/// same internal error. Icarus Verilog 13.0 reads no class. Before, the
+/// resolver reported the override through the parameter as unsupported.
+#[test]
+fn types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs(
+) {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class Outer;\n",
+        "  class Inner #(type X = s_t); typedef X TD; static int V; endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |header: &str, body: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = Outer{header}); {body} endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    // One override, through the type parameter `T` or the class `Outer`.
+    let one = |through: &str, assignment: &str, member: &str, read: &str| {
+        program(
+            "",
+            &format!("child #(.U({through}::Inner{assignment}::{member})) u();"),
+            "m a();",
+            read,
+        )
+    };
+    let two = |through: &str| {
+        program(
+            "",
+            &format!(
+                "child #(.U({through}::Inner#(s_t)::TD)) u1(); child #(.U({through}::Inner#(t_t)::TD)) u2();"
+            ),
+            "m a();",
+            "a.u1.v.a + a.u2.v.c",
+        )
+    };
+    let forwarded = |through: &str, read: &str| {
+        program(
+            ", type A = s_t",
+            &format!("child #(.U({through}::Inner#(A)::TD)) u();"),
+            "m a(); m #(.A(t_t)) b();",
+            read,
+        )
+    };
+    // The program of the issue that asked for the form, as it is written.
+    let example = concat!(
+        "class Outer;\n",
+        "  class Inner #(type X = int);\n",
+        "    typedef X TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m #(type T = Outer); child #(.U(T::Inner#(byte)::TD)) u(); endmodule\n",
+        "module top; m a(); endmodule\n",
+    );
+    let (refused, internal, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Internal Error",
+        "Member 'a' not found in structure",
+    );
+    let cases: [(&str, String, &[&str], &[&str]); 14] = [
+        ("the_example", example.to_owned(), &[refused, internal], &[]),
+        (
+            "a_specialization",
+            one("T", "#(t_t)", "TD", "a.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        ("two_specializations", two("T"), &[refused, internal], &[]),
+        (
+            "a_forwarded_argument",
+            forwarded("T", "a.u.v.a + b.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "the_default_specialization",
+            one("T", "#()", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "a_value",
+            one("T", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`T::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks",
+            one("T", "#(t_t)", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_specialization_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "two_specializations_through_the_class",
+            two("Outer"),
+            &[],
+            &[],
+        ),
+        (
+            "a_forwarded_argument_through_the_class",
+            forwarded("Outer", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "the_default_specialization_through_the_class",
+            one("Outer", "#()", "TD", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "a_value_through_the_class",
+            one("Outer", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`Outer::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_member_the_forwarded_type_lacks_through_the_class",
+            forwarded("Outer", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator(
+        "type-named-through-a-specialized-class-of-a-type-parameter",
+        &programs,
+    );
 }
 
 #[test]

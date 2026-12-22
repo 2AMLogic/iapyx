@@ -25043,6 +25043,323 @@ fn a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instan
     );
 }
 
+/// A program whose module `m` gives `child` a type through its type
+/// parameter `T`, which names the class `Outer` and so its nested class
+/// `Inner #(inner)`: `header` continues the parameters of `m`, `body` is
+/// what `m` instantiates, and `top` reads `read` beside `instantiations`.
+fn through_a_specialized_class(
+    inner: &str,
+    header: &str,
+    body: &str,
+    instantiations: &str,
+    read: &str,
+) -> String {
+    format!(
+        "typedef struct packed {{int a; int b;}} s_t;\n\
+         typedef struct packed {{int c; int d;}} t_t;\n\
+         class Outer;\n\
+         class Inner #({inner}); typedef X TD; static int V; endclass\n\
+         endclass\n\
+         class Other;\n\
+         class Inner #(type Z = int, type X = s_t); typedef X TD; endclass\n\
+         endclass\n\
+         module child #(type U = int); U v; endmodule\n\
+         module m #(type T = Outer{header}); {body} endmodule\n\
+         module top; {instantiations} int y = {read}; endmodule\n"
+    )
+}
+
+#[test]
+fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_instance() {
+    // A name of the path an override names its type through may write a
+    // parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`
+    // (IEEE 1800 §6.20.3, §8.25.1): `U` is the type `TD` names in that
+    // specialization of the class `Inner` of the class each instantiation
+    // of `m` gives `T`, so a member of a value of that type is read in the
+    // instance of `child`. Two specializations give two instances their own
+    // types; an argument that forwards a type parameter of `m` gives what
+    // each instance of `m` gives that parameter; the empty assignment gives
+    // the default; an argument goes to the parameter it names or the one at
+    // its position in the class the instantiation selects, a value
+    // parameter beside it. Before, each was reported as unsupported.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let default = "type X = int";
+    let two = "child #(.U(T::Inner#(s_t)::TD)) u1(); child #(.U(T::Inner#(t_t)::TD)) u2();";
+    let forwarded = "child #(.U(T::Inner#(A)::TD)) u();";
+    let given = "child #(.U(T::Inner#(t_t)::TD)) u();";
+    let valued = "int N = 1, type X = int";
+    for (inner, header, body, instantiations, read, typedef, name) in [
+        (default, "", two, "m a();", "a.u1.v.b", "s_t", "b"),
+        (default, "", two, "m a();", "a.u2.v.d", "t_t", "d"),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "b.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#()::TD)) u();",
+            "m a();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            valued,
+            "",
+            "child #(.U(T::Inner#(.X(t_t), .N(2))::TD)) u();",
+            "m a();",
+            "a.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            valued,
+            "",
+            "child #(.U(T::Inner#(3, s_t)::TD)) u();",
+            "m a();",
+            "a.u.v.a",
+            "s_t",
+            "a",
+        ),
+        (
+            default,
+            "",
+            "child #(T::Inner#(t_t)::TD) u();",
+            "m a();",
+            "a.u.v.d",
+            "t_t",
+            "d",
+        ),
+        (
+            default,
+            "",
+            "if (1) begin : g child #(.U(T::Inner#(t_t)::TD)) u(); end",
+            "m a();",
+            "a.g.u.v.c",
+            "t_t",
+            "c",
+        ),
+        // The argument at the first position is given to `X` in the class
+        // `Outer` gives, and to `Z` in the one `Other` gives, whose `X`
+        // keeps its default.
+        (
+            default,
+            "",
+            given,
+            "m a(); m #(Other) b();",
+            "a.u.v.c",
+            "t_t",
+            "c",
+        ),
+        (
+            default,
+            "",
+            given,
+            "m a(); m #(Other) b();",
+            "b.u.v.a",
+            "s_t",
+            "a",
+        ),
+    ] {
+        let program = through_a_specialized_class(inner, header, body, instantiations, read);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            member(&design, typedef, name),
+            "{body} {instantiations} {read}"
+        );
+    }
+    for (inner, header, body, instantiations, read, lacking) in [
+        (default, "", two, "m a();", "a.u1.v.c", "c"),
+        (default, "", two, "m a();", "a.u2.v.a", "a"),
+        (
+            default,
+            ", type A = s_t",
+            forwarded,
+            "m a(); m #(.A(t_t)) b();",
+            "b.u.v.a",
+            "a",
+        ),
+        (
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#()::TD)) u();",
+            "m a();",
+            "a.u.v.c",
+            "c",
+        ),
+        (default, "", given, "m a(); m #(Other) b();", "b.u.v.c", "c"),
+    ] {
+        let program = through_a_specialized_class(inner, header, body, instantiations, read);
+        member_reported(
+            &program,
+            11,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn an_override_through_a_specialized_class_of_a_type_parameter_names_a_type() {
+    // The example of the form (IEEE 1800 §6.20.3, §8.25.1): the override
+    // resolves to the typedef of the nested class, as one written without a
+    // parameter assignment does, and nothing is reported; the empty
+    // assignment, which names the default specialization, is read alike. A
+    // member that names a value is still refused as not a type, naming the
+    // path and what its last name is, once however many instantiations
+    // read it.
+    let program = |members: &str, assignment: &str, member: &str, instantiations: &str| {
+        format!(
+            "class Outer;\n\
+             class Inner #(type X = int);\n\
+             typedef X TD;{members}\n\
+             endclass\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer); child #(.U(T::Inner{assignment}::{member})) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    for assignment in ["#(byte)", "#()", "#(.X(byte))"] {
+        let design = resolve(&program("", assignment, "TD", "m a();"));
+        clean(&design);
+        let Target::Symbol(outer) = target(&design, "Outer") else {
+            panic!("`Outer` names a class");
+        };
+        let SymbolKind::Element(outer) = design.symbol(outer).kind else {
+            panic!("`Outer` names a class");
+        };
+        let inner = design.symbols_of(design.element_by_id(outer).scope)["Inner"];
+        let SymbolKind::Element(inner) = design.symbol(inner).kind else {
+            panic!("`Inner` names a class");
+        };
+        assert_eq!(
+            target(&design, &format!("T::Inner{assignment}::TD")),
+            Target::Symbol(design.symbols_of(design.element_by_id(inner).scope)["TD"]),
+            "{assignment}"
+        );
+    }
+    for (members, member, what) in [
+        (" static int V;", "V", "a variable"),
+        (" parameter Q = 1;", "Q", "a parameter"),
+    ] {
+        one_error_at(
+            &program(members, "#(byte)", member, "m a(), a2();"),
+            7,
+            &format!("{member}))"),
+            &[format!("`T::Inner::{member}` is {what}, not a type")],
+        );
+    }
+}
+
+#[test]
+fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_a_bound_instance() {
+    // The instantiation of a `bind` directive is read in its target scope
+    // (IEEE 1800 §23.11), so its override names a specialization of the
+    // nested class of the class each instance of the target gives the type
+    // parameter, with the argument that instance gives (§6.20.3, §8.25.1).
+    let program = |read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\n\
+             typedef struct packed {{int c; int d;}} t_t;\n\
+             class Outer;\n\
+             class Inner #(type X = int); typedef X TD; endclass\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer, type A = t_t); endmodule\n\
+             module top; m a(); m #(.A(s_t)) b(); int y = {read}; endmodule\n\
+             bind m child #(.U(T::Inner#(A)::TD)) u();\n"
+        )
+    };
+    clean(&resolve(&program("a.u.v.c + b.u.v.a")));
+    for (read, lacking) in [("a.u.v.a", "a"), ("b.u.v.c", "c")] {
+        member_reported(
+            &program(read),
+            8,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_parameter_assignment_in_a_held_override_is_checked_against_its_class() {
+    // What a parameter assignment written on a name of the path gives is
+    // checked against the class the name selects in the instantiation, as
+    // one written on the name of the class is (IEEE 1800 §8.25): an
+    // argument past the last parameter, a parameter the class does not
+    // declare and a parameter left without a value are reported there, once
+    // however many instantiations read the path, and nothing reports the
+    // override as unsupported. A parameter assignment written on a typedef
+    // in the path is not read: that override keeps its report.
+    let program = |inner: &str, alias: &str, written: &str| {
+        format!(
+            "class Outer;\n\
+             class Inner #({inner}); typedef X TD; endclass\n\
+             {alias}\n\
+             endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = Outer); child #(.U(T::{written}::TD)) u(); endmodule\n\
+             module top; m a(), a2(); endmodule\n"
+        )
+    };
+    for (inner, alias, written, at, expected) in [
+        (
+            "type X = int",
+            "",
+            "Inner#(byte, int)",
+            "int)",
+            "`Inner` has 1 overridable parameter and its assignment gives more",
+        ),
+        (
+            "type X = int",
+            "",
+            "Inner#(.Q(byte))",
+            "Q(",
+            "parameter `Q` is not declared by `Inner`",
+        ),
+        (
+            "type X",
+            "",
+            "Inner#()",
+            "Inner#()",
+            "`Inner` has no default specialization: parameter `X` has no default value, so the name alone is not a type (Inner#())",
+        ),
+        (
+            "type X = int",
+            "typedef Inner Alias;",
+            "Alias#(byte)",
+            "TD))",
+            "a type read through a type parameter is not supported yet (T::Alias::TD)",
+        ),
+    ] {
+        error_at(&program(inner, alias, written), 6, at, &[expected]);
+    }
+}
+
 #[test]
 fn a_type_read_through_a_type_parameter_is_given_to_a_bound_instance() {
     // A bound instance is read in its target scope (IEEE 1800 §23.11), so

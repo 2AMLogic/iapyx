@@ -24,7 +24,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    InBind, PendingTarget, PendingType, Placed, TypeActual, TypeName, TypeRef,
+    HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed, TypeActual,
+    TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -47,6 +48,18 @@ enum HeldType {
     Keep,
     /// Any other use reports it as unsupported.
     Report,
+}
+
+/// Why an argument of a class parameter assignment is given to no parameter
+/// of the class (IEEE 1800 §8.25).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unassigned {
+    /// The name is a local parameter, which is not overridden.
+    Local,
+    /// The class declares no parameter of the name.
+    Undeclared,
+    /// The position is past the last overridable parameter.
+    Excess,
 }
 
 /// A written specialization can forward a parameter whose enclosing
@@ -9758,16 +9771,82 @@ impl Builder {
                     .dependent_scopes
                     .iter()
                     .find(|((path, read_in), _)| *read_in == scope && at.contains(*path))?;
+                let held = held.clone();
+                let assignments = self.held_assignments(&held);
                 TypeActual::Held {
-                    path: Box::new(held.clone()),
+                    path: Box::new(held),
                     shape: Self::type_data(argument)
                         .map(|node| ArrayShape::of_node(scope, &node))
                         .unwrap_or_default(),
+                    assignments,
                 }
             }
         };
         self.module_type_actuals.insert((at, scope), actual.clone());
         Some(actual)
+    }
+
+    /// What the parameter assignments written on the names of the held path
+    /// `held` give, `#(X)` in `T::Inner#(X)::TD` (IEEE 1800 §8.25.1): each
+    /// argument as it is written, with the type it names where the path is
+    /// written. The class a name denotes, and so the parameter an argument
+    /// is given to, is known in each instantiation that gives the type
+    /// parameter its type, where [`Self::held_type`] binds them; a name
+    /// read before the instantiations are, a hierarchical name into the
+    /// instance the override is written for, needs the type by then. The
+    /// names the arguments write are recorded, and what is wrong with them
+    /// is reported, where the path is read in an instantiation, as its
+    /// other names are: this reading records and reports nothing.
+    fn held_assignments(&mut self, held: &DependentScope) -> HeldAssignments {
+        let mut assignments = HeldAssignments::new();
+        let names = held.parsed.segments.iter().enumerate();
+        for (index, segment) in names.skip(held.start + 1) {
+            let Some(assignment) = &segment.assignment else {
+                continue;
+            };
+            let mut arguments = Vec::new();
+            let values = assignment.child_node(PARAM_VALUE_LIST);
+            for value in values.iter().flat_map(|list| list.child_nodes(PARAM_VALUE)) {
+                let written = value.child_node(NAME);
+                let name = written.as_ref().and_then(path::identifier);
+                // An empty named assignment selects the declaration default.
+                let argument = if written.is_some() {
+                    value
+                        .child_node(ARG_LIST)
+                        .and_then(|list| list.child_node(ARG))
+                } else {
+                    Some(value)
+                };
+                let ty = argument.as_ref().and_then(|argument| {
+                    self.type_value_unrecorded(held.scope, held.file, argument)
+                });
+                arguments.push(HeldArgument { name, argument, ty });
+            }
+            assignments.insert(index, arguments);
+        }
+        assignments
+    }
+
+    /// The type `argument` names in `scope`, as [`Self::check_type_value`]
+    /// reads it for a type parameter, with nothing recorded or reported:
+    /// the reading that records the names of the argument comes later.
+    /// `None` for what names no type there. An override is read before the
+    /// walk reads what it writes, so the walk holds no path of the argument
+    /// yet that this reading could take from it.
+    fn type_value_unrecorded(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeRef> {
+        let typed = self.typed.len();
+        let references = self.references.len();
+        let reported = self.diagnostics.len();
+        let ty = self.check_type_value(scope, file, argument, HeldType::Report);
+        self.typed.truncate(typed);
+        self.references.truncate(references);
+        self.diagnostics.truncate(reported);
+        ty
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -9794,6 +9873,49 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    /// The parameters of the header of a class that a parameter assignment
+    /// may give a value, in the order the header declares them: a local
+    /// parameter is given none (IEEE 1800 §8.25, §6.20.4).
+    fn overridable_parameters(&self, element: ElementId) -> Vec<SymbolId> {
+        self.class_parameters(element)
+            .into_iter()
+            .filter(|&parameter| {
+                !matches!(
+                    self.symbols[parameter].kind,
+                    SymbolKind::Param { local: true } | SymbolKind::TypeParam { local: true }
+                )
+            })
+            .collect()
+    }
+
+    /// The parameter of the class `element` that one argument of a
+    /// parameter assignment is given to (IEEE 1800 §8.25): the parameter
+    /// `name` names, `.X(...)`, or the one at `position` among
+    /// `overridable`, the parameters [`Self::overridable_parameters`] lists
+    /// for the class.
+    fn assigned_parameter(
+        &self,
+        element: ElementId,
+        overridable: &[SymbolId],
+        position: usize,
+        name: Option<&str>,
+    ) -> Result<SymbolId, Unassigned> {
+        let Some(name) = name else {
+            return overridable.get(position).copied().ok_or(Unassigned::Excess);
+        };
+        let body = self.elements[element].scope;
+        match self.scopes[body].symbols.get(name).copied() {
+            Some(parameter) => match self.symbols[parameter].kind {
+                SymbolKind::Param { local } | SymbolKind::TypeParam { local } if local => {
+                    Err(Unassigned::Local)
+                }
+                SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => Ok(parameter),
+                _ => Err(Unassigned::Undeclared),
+            },
+            None => Err(Unassigned::Undeclared),
+        }
+    }
+
     /// Whether a parameter declares a default value.
     fn has_default(&self, parameter: SymbolId) -> bool {
         self.symbols[parameter]
@@ -9813,64 +9935,41 @@ impl Builder {
         assignment: &SyntaxNode,
         element: ElementId,
     ) -> (ClassBindings, BTreeSet<SymbolId>) {
-        let parameters: Vec<_> = self
-            .class_parameters(element)
-            .into_iter()
-            .filter(|&parameter| {
-                !matches!(
-                    self.symbols[parameter].kind,
-                    SymbolKind::Param { local: true } | SymbolKind::TypeParam { local: true }
-                )
-            })
-            .collect();
+        let parameters = self.overridable_parameters(element);
         let mut arguments = Vec::new();
         let mut given = BTreeSet::new();
         let Some(assignment) = assignment.child_node(PARAM_VALUE_LIST) else {
             return (arguments, given);
         };
         let name = self.elements[element].name.clone();
-        let body = self.elements[element].scope;
         for (position, value) in assignment.child_nodes(PARAM_VALUE).enumerate() {
             let written = value.child_node(NAME);
             let at = written
                 .as_ref()
                 .map_or_else(|| value.text_range(), |name| name.text_range());
-            let parameter = match written.as_ref().and_then(path::identifier) {
-                Some(text) => match self.scopes[body].symbols.get(&text).copied() {
-                    Some(parameter)
-                        if matches!(
-                            self.symbols[parameter].kind,
-                            SymbolKind::Param { .. } | SymbolKind::TypeParam { .. }
-                        ) =>
-                    {
-                        if matches!(
-                            self.symbols[parameter].kind,
-                            SymbolKind::Param { local: true }
-                                | SymbolKind::TypeParam { local: true }
-                        ) {
-                            self.error(
-                                file,
-                                at,
-                                format!(
-                                    "local parameter `{text}` of `{name}` cannot be overridden"
-                                ),
-                            );
-                            continue;
-                        }
-                        Some(parameter)
+            let text = written.as_ref().and_then(path::identifier);
+            let parameter =
+                match self.assigned_parameter(element, &parameters, position, text.as_deref()) {
+                    Ok(parameter) => parameter,
+                    Err(Unassigned::Local) => {
+                        let text = text.unwrap_or_default();
+                        self.error(
+                            file,
+                            at,
+                            format!("local parameter `{text}` of `{name}` cannot be overridden"),
+                        );
+                        continue;
                     }
-                    _ => {
+                    Err(Unassigned::Undeclared) => {
+                        let text = text.unwrap_or_default();
                         self.error(
                             file,
                             at,
                             format!("parameter `{text}` is not declared by `{name}`"),
                         );
-                        None
+                        continue;
                     }
-                },
-                None => match parameters.get(position) {
-                    Some(&parameter) => Some(parameter),
-                    None => {
+                    Err(Unassigned::Excess) => {
                         self.error(
                             file,
                             value.text_range(),
@@ -9885,11 +9984,7 @@ impl Builder {
                         );
                         continue;
                     }
-                },
-            };
-            let Some(parameter) = parameter else {
-                continue;
-            };
+                };
             // An empty named assignment selects the declaration default.
             let argument = if written.is_some() {
                 value
