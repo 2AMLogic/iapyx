@@ -353,8 +353,9 @@ pub(crate) struct Builder {
     pub(super) targets: Vec<PendingTarget>,
     /// Instantiated design elements whose callers can override a type.
     pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
-    /// Parameter lists resolved before walking function bodies.
-    pub(super) checked_parameters: BTreeSet<resolve::Use>,
+    /// Parameter lists resolved before walking function bodies. That of a
+    /// `bind` directive is one entry for each scope it is read in (§23.11).
+    pub(super) checked_parameters: BTreeSet<(resolve::Use, Option<ScopeId>)>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
     /// The source node elaboration uses for each generated scope. A loop body
