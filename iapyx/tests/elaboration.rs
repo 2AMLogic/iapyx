@@ -27907,6 +27907,29 @@ fn a_local_bound_by_an_earlier_local_parameter_reports_nothing() {
     }
 }
 
+#[test]
+fn a_local_array_can_share_a_declaration_with_a_task_argument() {
+    for direction in ["output", "inout"] {
+        let found = systemverilog(&format!(
+            "module top;
+               task static t;
+                 {direction} q;
+                 localparam W = 8;
+                 reg q, scratch[W-1:0];
+                 int n = $size(scratch);
+               endtask
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{direction}\n{}",
+            found.render()
+        );
+        let scratch = found.design.object(object(&found, "top.t.scratch"));
+        assert_eq!(found.design.r#type(scratch.ty).unpacked, [Dim::new(7, 0)]);
+    }
+}
+
 /// A startup initializer can query the type of a formal or the return
 /// variable. Errors in those types must be reported even without a call.
 #[test]

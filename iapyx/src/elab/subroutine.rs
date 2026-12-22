@@ -541,9 +541,8 @@ impl Elaborator<'_> {
     /// [7:0] q; reg [7:0] q;`, and a bit when none does.
     fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Vec<Formal>) {
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
-        // Only a declaration that names an output or an inout supplies the
-        // type of an object here. A local is resolved where it is declared,
-        // after the parameters before it, and reports from there.
+        // A local can share a declaration with an output or inout. Its
+        // unpacked dimensions are resolved after the preceding parameters.
         let typed: HashSet<String> = items
             .iter()
             .filter_map(|item| item.child_node(TF_PORT).map(ast::TfPort::from_syntax))
@@ -568,14 +567,9 @@ impl Elaborator<'_> {
         let mut variables = Vec::new();
         for item in &items {
             if let Some(decl) = item.child_node(VAR_DECL) {
-                let supplies = decl.child_nodes(DECL_ITEM).any(|declared| {
-                    declared
-                        .child_text(NAME)
-                        .is_some_and(|name| typed.contains(identifier_key(name)))
-                });
-                if supplies {
-                    variables.append(&mut self.declaration_views(ctx, &decl));
-                }
+                variables.extend(
+                    self.declaration_views(ctx, &decl, |name| typed.contains(identifier_key(name))),
+                );
             }
         }
         for item in &items {
@@ -628,16 +622,25 @@ impl Elaborator<'_> {
         }
     }
 
-    /// What each name of a variable declaration declares.
-    fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
-        let scan = self.scan(decl);
-        let view = self.view(ctx, decl, &scan, None);
+    /// Resolves the shared type once, when the first selected name needs it.
+    fn declaration_views(
+        &mut self,
+        ctx: Ctx,
+        decl: &SyntaxNode,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<(String, View)> {
+        let mut base = None;
         decl.child_nodes(DECL_ITEM)
             .filter_map(|item| {
-                let name = item.child_text(NAME)?.to_owned();
-                let loc = self.loc(&item.child_node(NAME)?);
-                let view = self.with_unpacked(ctx, &view, &item);
-                Some((name, View { loc, ..view }))
+                let name_node = item.child_node(NAME)?;
+                let name = name_node.first_token_text()?;
+                if !include(name) {
+                    return None;
+                }
+                let base = base.get_or_insert_with(|| self.view(ctx, decl, &self.scan(decl), None));
+                let view = self.with_unpacked(ctx, base, &item);
+                let loc = self.loc(&name_node);
+                Some((name.to_owned(), View { loc, ..view }))
             })
             .collect()
     }
@@ -682,7 +685,7 @@ impl Elaborator<'_> {
                     let explicit_static = decl
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_static);
-                    let views = self.declaration_views(ctx, &decl);
+                    let views = self.declaration_views(ctx, &decl, |_| true);
                     // The type of an output or an inout was resolved with
                     // the arguments, and its diagnostics are held from there.
                     let resolved_as_arguments = separate_arguments
