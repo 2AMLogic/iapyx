@@ -12107,7 +12107,16 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "subroutine-initializers");
     let source = concat!(
+        "module leaf(output wire q);\n",
+        "  assign q = 1'b1;\n",
+        "endmodule\n",
         "module top;\n",
+        "  leaf u(implicit_q);\n",
+        "  function automatic logic wired();\n",
+        "    logic x = implicit_q;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  initial #1 $display(\"implicit %0d\", wired());\n",
         "  parameter W = 8;\n",
         "  int m, r1, r2, r3, r4, r5, r6, q1, q2;\n",
         "  function automatic int fa(input int a);\n",
@@ -12155,8 +12164,9 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         "  end\n",
         "endmodule\n",
     );
-    let expected = ["fa 38 48 fv 4 fs 1 2 3 tt 6 120", "calls 4 4"];
-    let held: [(&str, Vec<(&str, &str)>); 7] = [
+    let expected = ["fa 38 48 fv 4 fs 1 2 3 tt 6 120", "calls 4 4", "implicit 1"];
+    let held: [(&str, Vec<(&str, &str)>); 8] = [
+        ("wired", vec![("top.wired.x", "implicit_q")]),
         ("fa", vec![("top.fa.b", "a * 10"), ("top.fa.c", "b + W")]),
         ("fv", vec![("top.fv.b", "m + 1")]),
         ("fs", vec![("top.fs.count", "0")]),

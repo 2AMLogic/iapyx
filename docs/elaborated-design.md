@@ -525,7 +525,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   of the body declared before it and the objects of the instance as a
   statement of the body does. Initializer expressions are lowered after
   all subroutine signatures in the scope are declared, so forward and
-  recursive calls can bind. `Subroutine::initializers` holds each with
+  recursive calls can bind, and where the subroutine stands among the
+  items of the scope, so they name the implicit nets declared above it. `Subroutine::initializers` holds each with
   its variable, in the order of the declarations. A `static` subroutine
   applies them once, before the processes start
   ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
@@ -541,8 +542,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   without a name over its statements. A subroutine no call reaches keeps
   its body out of the design (`Subroutine::body` is `None`). Its static
   initializer diagnostics are reported even then, because the initializers
-  run at startup. The other declaration diagnostics wait until a call
-  reaches the subroutine. A function only a constant expression calls
+  run at startup, and so are those of the variables and parameters of a
+  `static` subroutine that has an initializer, and those of an initialized
+  variable written `static`. The other declaration diagnostics wait until
+  a call reaches the subroutine. A function only a constant expression calls
   has its body read by the constant evaluator. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is

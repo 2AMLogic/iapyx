@@ -1385,7 +1385,11 @@ impl Elaborator<'_> {
         // The tasks and functions are declared before the processes, which
         // call them wherever they stand; the bodies the calls reach are
         // lowered after.
-        let subroutines = self.declare_subroutines(ctx, &scope.items);
+        let mut pending = self
+            .declare_subroutines(ctx, &scope.items)
+            .into_iter()
+            .peekable();
+        let mut subroutines = Vec::new();
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
@@ -1400,6 +1404,11 @@ impl Elaborator<'_> {
                 }) {
                     self.lower_scope(hierarchy, child, Some(ctx));
                     self.unit = unit;
+                }
+                // An initializer of a subroutine names what a statement
+                // here would, so it is lowered in its place among the items.
+                if let Some(declared) = pending.next_if(|next| next.node == *item.syntax()) {
+                    subroutines.push(self.lower_subroutine_initializers(ctx, declared));
                 }
                 self.elaborate_item(ctx, item.clone());
             }

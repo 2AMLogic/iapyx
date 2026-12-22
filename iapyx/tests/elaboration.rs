@@ -27774,6 +27774,79 @@ fn static_subroutine_initializer_errors_are_reported_without_calls() {
     }
 }
 
+/// A port connection declares an implicit net for the items after it, so
+/// an initializer of a subroutine declared there names that net.
+#[test]
+fn a_subroutine_initializer_names_an_implicit_net_declared_above() {
+    let found = systemverilog(concat!(
+        "module leaf(output wire q);\n  assign q = 1'b1;\nendmodule\n",
+        "module top;\n  leaf u(implicit_q);\n",
+        "  function automatic logic f();\n    logic x = implicit_q;\n    return x;\n",
+        "  endfunction\n",
+        "  initial $display(f());\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let value = subroutine(&found, "f").0.initializers[0].value;
+    assert_eq!(
+        expr(&found, value).kind,
+        ExprKind::Ref(object(&found, "top.implicit_q")),
+        "{}",
+        found.render()
+    );
+}
+
+/// A static initializer runs at startup, so what its variable and the
+/// declarations it can name report does not wait for a call.
+#[test]
+fn a_static_initializer_reports_the_declarations_it_needs_without_calls() {
+    for (body, column) in [
+        ("logic [MISSING:0] x = 1;", 12),
+        ("logic [MISSING:0] y; int x = y;", 12),
+        ("localparam W = MISSING; logic [W-1:0] x = 1;", 20),
+    ] {
+        for call in ["", "  initial $display(f());\n"] {
+            let found = systemverilog(&format!(
+                "module top;\n  function int f();\n    {body}\n    return 0;\n  endfunction\n{call}endmodule\n"
+            ));
+            let expected = format!("top.sv:3:{column}: `MISSING` is not a name this scope knows");
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [expected.as_str()],
+                "{body}\n{}",
+                found.render()
+            );
+        }
+    }
+    // With automatic lifetime nothing runs until a call does.
+    let found = systemverilog(
+        "module top;\n  function automatic int f();\n    logic [MISSING:0] x = 1;\n    return 0;\n  endfunction\nendmodule\n",
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+}
+
+/// A `static` variable of an `automatic` function is initialized at
+/// startup, which is not elaborated, so it is reported without a call.
+#[test]
+fn an_initialized_static_variable_of_an_automatic_function_is_reported_without_calls() {
+    let found = systemverilog(
+        "module top;\n  function automatic int f();\n    static int x = 1;\n    return x;\n  endfunction\nendmodule\n",
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::AggregateTypes],
+        "{}",
+        found.render()
+    );
+    assert!(
+        found
+            .render()
+            .contains("top.sv:3:5: error: a variable lifetime qualifier"),
+        "{}",
+        found.render()
+    );
+}
+
 #[test]
 fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
     for (statement, path) in [

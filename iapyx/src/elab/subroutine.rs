@@ -15,6 +15,7 @@ use crate::design::{
     Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
     ObjectId, Scope, ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
 };
+use crate::elab::Diagnostic;
 use crate::typing::scope::identifier_key;
 
 /// A task or a function whose declaration elaboration read. Its body is
@@ -26,6 +27,14 @@ pub(crate) struct Declared {
     pub own: ScopeId,
     /// Calls in automatic initializers become reachable with this subroutine.
     initializer_calls: HashSet<SubroutineId>,
+}
+
+/// A declared subroutine whose initializers are not lowered yet.
+pub(crate) struct PendingInitializers {
+    id: SubroutineId,
+    /// The declaration, which places it among the items of the scope.
+    pub node: SyntaxNode,
+    initializers: Vec<VariableInitializer>,
 }
 
 /// A variable declaration assignment awaiting expression lowering.
@@ -116,7 +125,7 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         items: &[ast::GenerateKind],
-    ) -> Vec<Declared> {
+    ) -> Vec<PendingInitializers> {
         let nodes: Vec<SyntaxNode> = items
             .iter()
             .filter_map(|item| match item {
@@ -125,23 +134,13 @@ impl Elaborator<'_> {
                 _ => None,
             })
             .collect();
-        let declarations: Vec<_> = nodes
+        nodes
             .into_iter()
             .filter_map(|node| self.declare_subroutine(ctx, &node))
-            .collect();
-        // Initializers can call any subroutine of this scope, including
-        // their own. Every signature and return variable must exist first.
-        declarations
-            .into_iter()
-            .map(|(id, initializers)| self.lower_subroutine_initializers(ctx, id, initializers))
             .collect()
     }
 
-    fn declare_subroutine(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-    ) -> Option<(SubroutineId, Vec<VariableInitializer>)> {
+    fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
         self.refuse_verilog_2005_defaults(node);
         self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
@@ -150,9 +149,18 @@ impl Elaborator<'_> {
         let declared = self.declare_subroutine_declaration(ctx, node);
         let held = self.deferring.take().expect("deferring");
         match declared {
-            Some((id, initializers)) => {
+            Some((id, initializers, startup)) => {
                 self.deferred.insert(id, held);
-                Some((id, initializers))
+                // What a startup initializer needs is reported whether or
+                // not a call reaches the subroutine.
+                for diagnostic in startup {
+                    self.report(diagnostic);
+                }
+                Some(PendingInitializers {
+                    id,
+                    node: node.clone(),
+                    initializers,
+                })
             }
             None => {
                 for diagnostic in held {
@@ -233,7 +241,7 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
-    ) -> Option<(SubroutineId, Vec<VariableInitializer>)> {
+    ) -> Option<(SubroutineId, Vec<VariableInitializer>, Vec<Diagnostic>)> {
         let header = Header::read(node);
         let name_node = node.child_node(NAME);
         let Some(name) = header.name else {
@@ -351,15 +359,6 @@ impl Elaborator<'_> {
             });
             SubroutineKind::Function { returns }
         };
-        let initializers = self.body_variables(inner, node);
-        // A default value is lowered once, in the scope of the subroutine
-        // and as the body is, so it names the arguments and the variables
-        // of the body as a statement of the body does (IEEE 1800
-        // §13.5.4); a call that leaves the argument out passes it.
-        for (index, default) in defaults {
-            arguments[index].default = Some(self.lower_expr(inner, &default));
-        }
-        self.builder.sort_scope(own);
         let def = self.design().instance(ctx.instance).def;
         let inherited = header.lifetime.is_none()
             && self.modules[def.index()]
@@ -371,6 +370,16 @@ impl Elaborator<'_> {
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_automatic)
                 });
+        let automatic = inherited || header.lifetime == Some("automatic");
+        let (initializers, startup) = self.body_variables(inner, node, automatic);
+        // A default value is lowered once, in the scope of the subroutine
+        // and as the body is, so it names the arguments and the variables
+        // of the body as a statement of the body does (IEEE 1800
+        // §13.5.4); a call that leaves the argument out passes it.
+        for (index, default) in defaults {
+            arguments[index].default = Some(self.lower_expr(inner, &default));
+        }
+        self.builder.sort_scope(own);
         self.subroutine_nodes.insert(id, node.clone());
         self.builder.set_subroutine(
             id,
@@ -380,26 +389,31 @@ impl Elaborator<'_> {
                 own,
                 instance: ctx.instance,
                 kind,
-                automatic: inherited || header.lifetime == Some("automatic"),
+                automatic,
                 arguments,
                 initializers: Vec::new(),
                 body: None,
                 loc,
             },
         );
-        Some((id, initializers))
+        Some((id, initializers, startup))
     }
 
-    /// Lowers the initializer expressions after the scope's declarations
-    /// are complete. Static initializers run before the processes start;
-    /// automatic ones run with each call, so hold their diagnostics and
-    /// callees until a call reaches their owner.
-    fn lower_subroutine_initializers(
+    /// Lowers the initializer expressions of one subroutine where it is
+    /// declared among the items of the scope. Every signature and return
+    /// variable of the scope exists by then, so they can call any of its
+    /// subroutines, and so does each implicit net declared above. Static
+    /// initializers run before the processes start; automatic ones run
+    /// with each call, so hold their diagnostics and callees until a call
+    /// reaches their owner.
+    pub(crate) fn lower_subroutine_initializers(
         &mut self,
         ctx: Ctx,
-        id: SubroutineId,
-        initializers: Vec<VariableInitializer>,
+        pending: PendingInitializers,
     ) -> Declared {
+        let PendingInitializers {
+            id, initializers, ..
+        } = pending;
         let mut record = self.design().subroutine(id).clone();
         let own = record.own;
         let inner = Ctx {
@@ -587,15 +601,31 @@ impl Elaborator<'_> {
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
     /// reported where it stands.
-    fn body_variables(&mut self, ctx: Ctx, node: &SyntaxNode) -> Vec<VariableInitializer> {
+    ///
+    /// Also returns the diagnostics of the declarations that cannot wait
+    /// for a call. A `static` subroutine with an initializer applies it at
+    /// startup, so those of its variables and parameters, which the
+    /// initializer can target or name, are reported. So are those of an
+    /// initialized variable written `static`, whose initializer runs at
+    /// startup whatever the lifetime of its subroutine.
+    fn body_variables(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        automatic: bool,
+    ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
         let mut initializers = Vec::new();
+        let mut declarations = Vec::new();
+        let mut startup = Vec::new();
         for item in node.child_nodes(BLOCK_ITEM) {
             let Some(decl) = item.children().next() else {
                 continue;
             };
             let loc = self.loc(&item);
+            let held = self.held_diagnostics();
             match decl.kind() {
                 VAR_DECL => {
+                    let initialized = initializers.len();
                     // A declaration that names an argument gives it its
                     // type, `output [7:0] q; reg [7:0] q;`, and declares
                     // nothing more.
@@ -629,9 +659,21 @@ impl Elaborator<'_> {
                             }
                         }
                     }
+                    let explicit_static = decl
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_static);
+                    let diagnostics = self.take_diagnostics_from(held);
+                    if explicit_static && initializers.len() > initialized {
+                        startup.extend(diagnostics);
+                    } else {
+                        declarations.extend(diagnostics);
+                    }
                 }
                 EVENT_DECL => self.declare_event(ctx, None, &decl),
-                PARAM_DECL => self.declare_block_parameters(ctx, &decl),
+                PARAM_DECL => {
+                    self.declare_block_parameters(ctx, &decl);
+                    declarations.extend(self.take_diagnostics_from(held));
+                }
                 TYPEDEF_DECL => self.unsupported(
                     Section::AggregateTypes,
                     loc,
@@ -653,7 +695,24 @@ impl Elaborator<'_> {
                 ),
             }
         }
-        initializers
+        if !automatic && !initializers.is_empty() {
+            startup.append(&mut declarations);
+        } else if let Some(deferred) = &mut self.deferring {
+            deferred.append(&mut declarations);
+        }
+        (initializers, startup)
+    }
+
+    /// How many diagnostics the declaration being read holds back.
+    fn held_diagnostics(&self) -> usize {
+        self.deferring.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Takes back the diagnostics held since there were `held` of them.
+    fn take_diagnostics_from(&mut self, held: usize) -> Vec<Diagnostic> {
+        self.deferring
+            .as_mut()
+            .map_or_else(Vec::new, |deferred| deferred.split_off(held))
     }
 
     /// Lowers the body of each task and function a call the design lowers

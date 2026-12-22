@@ -24,7 +24,9 @@ The entry format and the release steps are in
   initializer can call a function declared later or recursively call its
   owning function. Automatic initializer calls become reachable with
   their subroutine, and their diagnostics are reported then. Static
-  initializer diagnostics are reported independently of calls. A
+  initializer diagnostics are reported independently of calls, as are
+  those of the variables and parameters such an initializer can name and
+  of an initialized variable written `static`. A
   `static` initializer that reads a module variable or an argument is
   lowered here where the references disagree;
   three rows of `docs/elaboration-coverage.md` record it.
