@@ -14450,6 +14450,150 @@ fn a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported(
     ))));
 }
 
+// A `super.new()` call is the call of the constructor of the base class,
+// which is the first statement executed in a constructor (§8.15). A method
+// that is not a constructor has no first statement of a constructor for the
+// call to be, so every call in it is reported at the call: with an
+// argument list and without one, first in the method as after a statement,
+// within a block and under a condition, in a function as in a task. The
+// constructor of the same class is read as before.
+#[test]
+fn a_super_new_in_a_method_that_is_not_a_constructor_is_reported_at_the_call() {
+    const IN_F: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)";
+    const IN_T: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)";
+    let method = |header: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {header};\n",
+                "{statements}",
+                "  {footer}\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            header = header,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| method("function void f()", "endfunction", statements);
+    let t = |statements: &str| method("task t()", "endtask", statements);
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new;\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(&f("    super.new;\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &f(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        7,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    if (x) super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &t(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_T],
+    );
+    error_at(&t("    super.new();\n"), 5, "super.new", &[IN_T]);
+}
+
+// A method whose body is declared outside its class (§8.24) is read the
+// same way: a `super.new()` call in it is reported at the call, in the
+// body outside the class, in a function as in a task.
+#[test]
+fn a_super_new_in_a_method_outside_its_class_that_is_not_a_constructor_is_reported() {
+    let outside = |prototype: &str, body: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {prototype};\n",
+                "endclass\n",
+                "{body};\n",
+                "{statements}",
+                "{footer}\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            prototype = prototype,
+            body = body,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| {
+        outside(
+            "extern function void f()",
+            "function void D::f()",
+            "endfunction",
+            statements,
+        )
+    };
+    let t = |statements: &str| outside("extern task t()", "task D::t()", "endtask", statements);
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new;\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &t(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)"],
+    );
+}
+
+// A constructor and a method of the same class: the call first in the
+// constructor is read, and the call first in the method is reported at
+// that call alone.
+#[test]
+fn a_super_new_in_a_method_is_reported_and_one_in_the_constructor_is_not() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class D extends Base;\n",
+            "  int x;\n",
+            "  function new();\n",
+            "    super.new();\n",
+            "    x = 1;\n",
+            "  endfunction\n",
+            "  function void f();\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; D d = new; endmodule\n",
+        ),
+        9,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+}
+
 #[test]
 fn scoped_outer_method_needs_an_outer_object() {
     let program = |qualifier: &str| {
