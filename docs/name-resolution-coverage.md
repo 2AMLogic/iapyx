@@ -469,6 +469,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - an empty slot of the header holds its position.
 - Positional and named connections are not mixed in one instantiation;
 - the first connection written in the other form is reported.
+- `.*` is written at most once in the connections of an instance (§23.3.2.4; Annex A, footnote 29): each one after the first is reported where it is written, and the first binds the ports.
 - The connections of an instantiation are matched to the ports of its header once, by `matched`, which name resolution shares with elaboration.
 - For each remaining named port, `.*` looks up its external name in the caller.
 - Named parameter overrides bind to the declared parameter.
@@ -481,9 +482,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked;
 - the expression connected to an interface port is, by position as by name (the §25.3 rows).
 - A `.*` reference is recorded at the `.*` token.
-- Three probes differ between the references: a `.*` that finds no match for a defaulted input, a repeated `.*` and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
-- The resolver rejects the first and accepts the other two;
+- Two probes differ between the references: a `.*` that finds no match for a defaulted input and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
+- The resolver rejects the first and accepts the second;
 - the standard's rules on them are not yet settled here.
+- A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
 - A header name with no port declaration in the body is not a port.
 
 **Read by**
@@ -506,6 +508,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::named_connections_bind_formals_and_actuals_in_their_respective_scopes`
 - `tests/name_resolution.rs::body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list`
 - `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`
+- `tests/name_resolution.rs::a_wildcard_port_connection_is_written_at_most_once_in_each_instance`
 - `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`
 - `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`
 - `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`
@@ -2355,6 +2358,40 @@ Verilator does.
 | `leaf u(x, y, z)` for the same | The third connection is past them. | Reject, `Wrong number of ports. Expecting at most 2, got 3.` | Reject, `Pin not found: '__pinNumber3'` |
 | `leaf u(a, c, c)` for `leaf(interface ib, input logic c)` | An interface port is a position too. | Syntax error, as to every interface port | Reject, `Pin not found: '__pinNumber3'` |
 
+## Wildcard connection probes against the pinned simulators
+
+A list of port connections writes `.*` at most once. IEEE 1800-2017 says so
+twice: §23.3.2.4 has "The .* token can only appear at most once in the port
+list", and footnote 29 of Annex A, "The .* token shall appear at most once
+in a list of port connections", stands on `list_of_port_connections`
+(A.4.1.1), the list of a module, an interface and a program instance
+(A.4.1.2, A.4.1.3) and of the instantiation of a `bind` (A.1.4), and on
+`list_of_checker_port_connections` (A.4.1.4). The references disagree:
+Verilator 5.054 refuses each `.*` after the first, where it is written, with
+`Duplicate .* in an instance (IEEE 1800-2023 23.3.2)`, and Icarus Verilog
+13.0 accepts the list in each form it reads. The standard is with Verilator,
+so the resolver reports each `.*` after the first at the position Verilator
+does, and the first binds the ports as it does alone.
+
+Each probe has the one top `top`, the scope of its instance declares
+`logic a, b`, and it was run on 2026-12-22 with Icarus Verilog 13.0
+(`-g2012 -s top`) and Verilator 5.054 (`--lint-only --timing -Wno-fatal
+--top-module top`);
+`iapyx/tests/name_resolution_differential.rs` runs each program through
+name resolution and both references, in
+`a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `leaf u(.*)` for `leaf(input logic a, input logic b)` | One `.*` binds each port to the same name in the instantiating scope (§23.3.2.4). | Accept | Accept |
+| `leaf u(.*, .*)` | The second `.*` is one more than the list may write (Annex A, footnote 29; §23.3.2.4). | Accept | Reject, `Duplicate .* in an instance` |
+| `leaf u(.*, .a(a), .*)` | A named connection between them changes nothing: the `.*` after it is the second of the list. | Accept | Reject, `Duplicate .* in an instance` |
+| `leaf u(.*, .*, .*)` | Each `.*` after the first is reported, the second and the third. | Accept | Reject, `Duplicate .* in an instance` at each |
+| `bus u(.*, .*)` for `interface bus(input logic a, input logic b)` | An interface instance writes the same list (A.4.1.2). | Accept | Reject, `Duplicate .* in an instance` |
+| `prog u(.*, .*)` for `program prog(input logic a, input logic b)` | A program instance writes it too (A.4.1.3). | Accept | Reject, `Duplicate .* in an instance` |
+| `chk u(.*, .*)` for `checker chk(logic a, logic b)` | The footnote stands on the list of a checker instance as well (A.4.1.4). | Syntax error, as to every checker | Reject, `Duplicate .* in an instance` |
+| `bind target leaf u(.*, .*);` for a `target` that declares `logic a, b` | The instantiation of a `bind` is one of those above (A.1.4). | Syntax error, as to every `bind` | Reject, `Duplicate .* in an instance` |
+
 ## Instance select probes against the pinned simulators
 
 "Names in a hierarchical path name that refer to instance arrays or loop
@@ -3811,8 +3848,10 @@ holds the resolver and both references to these verdicts.
   through both simulators in the `pinned-oracles` job of
   `.github/workflows/oracles.yml`. The upward references of the §23.8 rows,
   the accepted programs of the declaration-order probes, the ordered
-  connection probes and the instance select probes are checked against
-  both, and so is the static lifetime of a class method and a base named
+  connection probes, the wildcard connection probes (Icarus Verilog reads
+  neither the checker nor the `bind` among them, and its syntax error is
+  what is checked there) and the instance select probes are checked
+  against both, and so is the static lifetime of a class method and a base named
   through a typedef of a class among the class probes, and a base or an
   interface class named through a typedef of an array of a class,
   `a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_references`,

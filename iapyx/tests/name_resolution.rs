@@ -12472,6 +12472,97 @@ fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() 
 }
 
 #[test]
+fn a_wildcard_port_connection_is_written_at_most_once_in_each_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections`, A.4.1.1, and on
+    // `list_of_checker_port_connections`, A.4.1.4), and "The .* token can
+    // only appear at most once in the port list" (§23.3.2.4). Each `.*`
+    // after the first is reported where it is written, and the first binds
+    // the ports as it does alone.
+    let again = |at: &str, element: &str| {
+        format!(
+            "t.sv:{at}: error: `.*` shall appear at most once in the port connections of an instance of `{element}`"
+        )
+    };
+    let leaf = "module leaf(input logic a, input logic b); endmodule\n";
+    let top =
+        |written: &str| format!("{leaf}module top;\n  logic a, b;\n  leaf {written};\nendmodule");
+    let design = resolve(&top("u(.*, .*)"));
+    assert_eq!(rendered(&design), [again("4:14", "leaf")]);
+    // The first `.*` is the one that binds: each port once, where it is
+    // written.
+    let bound: Vec<usize> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .map(|reference| reference.node.text_range().start.as_usize())
+        .collect();
+    let first = top("u(.*, .*)").find(".*").unwrap();
+    assert_eq!(bound, [first, first], "{}", design.render());
+
+    for (written, expected) in [
+        ("u(.*, .a(a), .*)", vec![again("4:21", "leaf")]),
+        ("u(.b, .*, .a, .*)", vec![again("4:22", "leaf")]),
+        (
+            "u(.*, .*, .*)",
+            vec![again("4:14", "leaf"), again("4:18", "leaf")],
+        ),
+        // Each instance of an instantiation has a list of its own.
+        ("u(.*), v(.*)", vec![]),
+        ("u(.*), v(.*, .*)", vec![again("4:21", "leaf")]),
+        // A list that mixes its forms as well is reported for both.
+        (
+            "u(a, .*, .*)",
+            vec![
+                "t.sv:4:13: error: positional and named port connections shall not be mixed in one instantiation of `leaf`".to_owned(),
+                again("4:17", "leaf"),
+            ],
+        ),
+    ] {
+        assert_eq!(rendered(&resolve(&top(written))), expected, "{written}");
+    }
+
+    // An interface, a program and a checker are instantiated with the same
+    // list, and a `bind` instantiates with it too.
+    for (declared, instance, element) in [
+        (
+            "interface bus(input logic a, input logic b); endinterface\n",
+            "bus u(.*, .*);",
+            "bus",
+        ),
+        (
+            "program prog(input logic a, input logic b); endprogram\n",
+            "prog u(.*, .*);",
+            "prog",
+        ),
+        (
+            "checker chk(logic a, logic b); endchecker\n",
+            "chk u(.*, .*);",
+            "chk",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{declared}module top;\n  logic a, b;\n  {instance}\nendmodule"
+        ));
+        let column = 2 + instance.rfind(".*").unwrap() + 1;
+        assert_eq!(
+            rendered(&design),
+            [again(&format!("4:{column}"), element)],
+            "{instance}"
+        );
+    }
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module target; logic a, b; endmodule\n",
+        "module top; target t(); endmodule\n",
+        "bind target leaf u(.*, .*);\n",
+    ));
+    assert_eq!(rendered(&design), [again("4:24", "leaf")]);
+}
+
+#[test]
 fn a_non_ansi_interface_port_is_an_interface_port_not_an_instance() {
     let design = resolve(concat!(
         "interface bus; logic s; endinterface\n",

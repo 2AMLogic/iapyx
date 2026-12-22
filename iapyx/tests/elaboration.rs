@@ -2385,6 +2385,105 @@ fn positional_and_named_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn a_wildcard_connection_is_written_at_most_once_in_the_connections_of_an_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections` in A.4.1.1), and "The .* token can only
+    // appear at most once in the port list" (§23.3.2.4). Each `.*` after
+    // the first is reported where it is written and connects nothing; the
+    // first connects as it does alone. Verilator 5.054 refuses the form
+    // with `Duplicate .* in an instance`, and Icarus Verilog 13.0 accepts
+    // it. Measured on 2026-12-22 with the pinned releases.
+    let leaf = "module leaf(input logic a, input logic b, output logic y); endmodule\n";
+    let top = |written: &str| {
+        format!("{leaf}module top;\n  logic p, q, r, a, b, y;\n  leaf u({written});\nendmodule\n")
+    };
+    let again = |column: usize| {
+        format!(
+            "top.sv:4:{column}: `.*` shall appear at most once in the port connections of an instance of `leaf`"
+        )
+    };
+    let mixed = |column: usize| {
+        format!(
+            "top.sv:4:{column}: positional and named port connections shall not be mixed in one instantiation of `leaf`"
+        )
+    };
+    // The errors of each list, as the `.*` each is written at, counted from
+    // zero, with whether it reports the repeated `.*` or the mixed forms.
+    for (written, errors, connected) in [
+        (".*, .*", vec![(1, true)], [Some("a"), Some("b"), Some("y")]),
+        (
+            ".*, .a(p), .*",
+            vec![(1, true)],
+            [Some("p"), Some("b"), Some("y")],
+        ),
+        (
+            ".a(p), .*, .b(q), .*",
+            vec![(1, true)],
+            [Some("p"), Some("q"), Some("y")],
+        ),
+        (
+            ".*, .*, .*",
+            vec![(1, true), (2, true)],
+            [Some("a"), Some("b"), Some("y")],
+        ),
+        // A connection of a mixed list is refused for the mixed forms, and
+        // the list is reported once for them.
+        ("p, .*, .*", vec![(0, false)], [Some("p"), None, None]),
+    ] {
+        let source = top(written);
+        let found = systemverilog(&source);
+        let stars: Vec<usize> = source
+            .lines()
+            .nth(3)
+            .unwrap()
+            .match_indices(".*")
+            .map(|(at, _)| at + 1)
+            .collect();
+        let expected: Vec<String> = errors
+            .into_iter()
+            .map(|(star, repeated)| {
+                if repeated {
+                    again(stars[star])
+                } else {
+                    mixed(stars[star])
+                }
+            })
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{written}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Connection),
+            "{written}: {:?}",
+            found.diagnostics
+        );
+        assert_eq!(
+            connections(&found, "top.u"),
+            connected.map(|name| name.map(str::to_owned)),
+            "{written}"
+        );
+    }
+    // Each instance of an instantiation has a list of its own.
+    let found = systemverilog(&top(".*), v(.*"));
+    assert!(!found.has_errors(), "{}", found.render());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            connections(&found, path),
+            ["a", "b", "y"].map(|name| Some(name.to_owned())),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
     let found = plain(concat!(
         "module top;\n",
