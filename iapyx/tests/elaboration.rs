@@ -2299,6 +2299,65 @@ fn a_connection_the_definition_cannot_take_is_reported() {
 }
 
 #[test]
+fn positional_and_named_connections_are_not_mixed_in_one_instantiation() {
+    // "Positional and named module port connections shall not be mixed in
+    // the same module instantiation" (IEEE 1800 §23.3.2). The first
+    // connection written in the other form than the first is reported, and
+    // a connection of a mixed list connects nothing. Icarus Verilog 13.0
+    // refuses each form with a syntax error, and Verilator 5.050, the
+    // unpinned local release, with `Mixing positional and .*/named
+    // instantiation connection`; `tools/oracle/pins.toml` pins 5.054, which
+    // the `pinned-oracles` job runs. Measured on 2026-12-22.
+    let leaf = "module leaf(input logic a, input logic b, output logic y); endmodule\n";
+    let top = |written: &str| {
+        format!("{leaf}module top;\n  logic p, q, r, a, b, y;\n  leaf u({written});\nendmodule\n")
+    };
+    for (written, at, connected) in [
+        ("p, .b(q), .y(r)", ".b(q)", vec![Some("p"), None, None]),
+        (".*, p", "p);", vec![Some("a"), Some("b"), Some("y")]),
+        ("p, .*", ".*);", vec![Some("p"), None, None]),
+        (".a(p), q, r", "q, r);", vec![Some("p"), None, None]),
+        ("p, .a(q), .y(r)", ".a(q)", vec![Some("p"), None, None]),
+    ] {
+        let source = top(written);
+        let found = systemverilog(&source);
+        let column = source.lines().nth(3).unwrap().find(at).unwrap() + 1;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: positional and named port connections shall not be mixed in one instantiation of `leaf`"
+            )],
+            "{written}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Connection),
+            "{written}: {:?}",
+            found.diagnostics
+        );
+        let connected = connected
+            .into_iter()
+            .map(|name| name.map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(connections(&found, "top.u"), connected, "{written}");
+    }
+    // The three forms of a named connection are mixed freely.
+    let all = |name: &str| [name, "b", "y"].map(|name| Some(name.to_owned())).to_vec();
+    for written in [".*, .a(p)", ".a(p), .*"] {
+        let found = systemverilog(&top(written));
+        assert!(!found.has_errors(), "{written}: {}", found.render());
+        assert_eq!(connections(&found, "top.u"), all("p"), "{written}");
+    }
+    let found = systemverilog(&top(".*"));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert_eq!(connections(&found, "top.u"), all("a"));
+}
+
+#[test]
 fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
     let found = plain(concat!(
         "module top;\n",
