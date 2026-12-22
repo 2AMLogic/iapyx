@@ -1142,6 +1142,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - When the override ends at a nested class, as in `.U(T::Inner#(A))`, the child receives that class specialized with the argument from its enclosing instance (§6.20.3, §8.25.1).
 - An empty `T::Inner#()` selects the class defaults.
 - A struct, a union or an enum an argument of the path writes in place declares its members where it is written (§7.2, §6.19), and what declaring them reports, a name declared twice, is reported once at the declaration, as when the class is named without the type parameter.
+- An intermediate typedef in `T::Via::TD` or class type parameter in `T::Y::TD` supplies its class specialization, including the default (§8.25.1).
+- Verilator 5.054 rejects these dependent overrides at the type pin and accepts the direct spelling `C::Via::TD`.
+- An alias there of an array of a specialization, by a dimension of the typedef, of a typedef it names or of the type its class type parameter is given, is reported at the alias as an array type, which is not a scope (§8.23), and the override gives the child no type;
+- Verilator 5.054 refuses a typedef that declares the dimension at the alias too, and the others at the type pin.
 - A nested class the path names may write a parameter assignment, `.U(T::Inner#(X)::TD)`: the type is the one `TD` names in that specialization of the class (§8.25.1), each argument given to the parameter it names, or the one at its position, in the class that instantiation selects, and read where the override is written against what the instantiation gives the type parameters there, so two specializations give two instances their own types, an argument that forwards a type parameter of the instantiating element gives what each instance of it gives that parameter, and the empty `Inner#()` gives the defaults;
 - what the assignment gives wrongly is reported once, as where it is written on the name of the class.
 - A name the instantiation of a `bind` directive reads through a type parameter of its target is read in the instances the directive names alone (§23.11): what another instance of the target gives the parameter is not read and is no site of the name.
@@ -1239,7 +1243,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Types and parameters inherited through `implements` are unavailable to unqualified lookup (§8.26.3).
 - Cycles through `implements` clauses are not reported.
 - A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once.
-- A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path is a typedef of a parameterized class, `T::Via::TD` with `typedef Box#(B) Via;` ([#751](https://github.com/2AMLogic/iapyx/issues/751)), or a typedef that writes a parameter assignment, `T::Alias#(X)::TD` with `typedef Inner Alias;`.
+- A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path is a typedef that writes a parameter assignment, `T::Alias#(X)::TD` with `typedef Inner Alias;`.
 - A name an argument of a parameter assignment writes in a path held at a type parameter, `A` in `T::Inner#(A)::TD`, is read by the walk and again where the path is read, so it is two references and a problem with it is reported twice.
 - Verilator 5.054 refuses a path through a type parameter that writes a parameter assignment in an override, which the resolver reads;
 - see the probes of the form below.
@@ -1434,6 +1438,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_typedef_of_a_type_parameter_is_reached_after_a_class_name`
 - `tests/name_resolution.rs::a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation`
+- `tests/name_resolution.rs::a_dependent_type_override_uses_the_specialization_named_by_an_alias`
+- `tests/name_resolution.rs::a_dependent_type_override_uses_the_default_specialization_named_by_a_typedef`
+- `tests/name_resolution.rs::a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier`
+- `tests/name_resolution.rs::a_dependent_type_override_needs_a_specialization_only_before_the_scope_operator`
+- `tests/name_resolution.rs::a_dependent_type_override_refuses_an_array_alias_before_the_scope_operator`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_given_to_a_bound_instance`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_read_in_the_instances_a_bind_names`
 - `tests/name_resolution.rs::a_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names`
@@ -3133,6 +3142,7 @@ value has no member, and the verdict is the same.
 |---|---|---|---|
 | `leaf #(s_t) u()` and `u.v.a`, by position as by name, through a typedef of `s_t` and through an import of it | The member is read in `s_t`, the type the instantiation gives (§6.20.3, §23.6). | Accept | Accept |
 | `leaf u()` and `u.v.a` | The default of the parameter is read (§6.20.3). | Reject, `Variable u.v does not have a field named: a` | Reject, `Unsupported: Member call on object` |
+| `leaf #(.T(q[1])) u(); leaf d();` with `int q` and a default type of `other [1:0]` | A type override requires a data type (§6.20.3). The resolver diagnoses the variable select and leaves `u.v[0].fallback` unresolved. The sibling read `d.v[0].fallback` resolves to the field of `other`. | Rejects the override because `q[1]` is a value | Rejects the type parameter assignment, then reports an internal error on the select |
 | `leaf #(s_t) u(); leaf #(int) w();` and `w.v.a` | Each instance is read with its own arguments. | Reject, naming `w.v` | Reject, `Unsupported: Member call on object` |
 | `leaf #(s_t) u()` and `u.v.c` | A member the type lacks is reported at the member. | Reject, `Member c is not a member of struct type of v` | Reject, `Member 'c' not found in structure` |
 | `middle #(s_t) m();`, `leaf #(U) u()` in `middle #(type U = int)`, and `m.u.v.a` | A type parameter of the instance given a type parameter of the element that instantiates it is read in the outer instantiation's type. | Accept | Accept |
@@ -3165,8 +3175,9 @@ interface port have Verilator 5.054 for their one reference, Icarus Verilog
 | `leaf(ib p)` connected to `ib i()` and `p.v.a` | The default, through an interface port. | Reject, `Unsupported: Member call on object` |
 
 `iapyx/tests/name_resolution_differential.rs` runs these programs:
-`members_through_instances_with_type_arguments_match_the_references` holds
-both references and the resolver to the verdicts of the first table,
+`members_through_instances_with_type_arguments_match_the_references` and
+`a_variable_select_as_a_type_override_is_rejected_by_both_references` check
+the first table against both references and the resolver.
 `members_through_instances_of_classes_agree_with_verilator` holds Verilator
 5.054 to the verdicts of the second. Verilator accepts two accesses the
 resolver diagnoses under §8.18. One reads the local field `u.d.x` through a
