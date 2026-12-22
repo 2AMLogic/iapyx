@@ -206,7 +206,7 @@
 //! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
 //! reports it at the literal, where all three read the one digit the
 //! grammar writes.
-//! A fortieth pins a `.*` written more than once in the connections of
+//! Another pins a `.*` written more than once in the connections of
 //! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29): Verilator 5.054
 //! refuses each `.*` after the first with `Duplicate .* in an instance`,
 //! Icarus Verilog 13.0 accepts the list, and elaboration reports each
