@@ -459,6 +459,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - In a header of port declarations, a port that is not a plain name is reported where it stands and the design is incomplete, where it used to be dropped without a report: a concatenation, a select before the first declaration, `bus[1], input a`, `.EXT(sig)` or another expression in place of a name (IEEE 1800 §23.2.2, A.2.1.2);
 - a leading `.EXT(sig)` keeps its name in the port list and has no direction of its own.
 - After a declaration, `input a, bus[1]` declares an array port (IEEE 1800 §7.4.2), as both references read it.
+- An instantiation that mixes positional and named connections is refused with one error at the first connection written in the other form than the first, and a connection of a mixed list connects nothing (IEEE 1800 §23.3.2), as both references refuse it.
+- The connections of an instantiation are matched to the ports of its definition once, by `match_connections`, for elaboration and for name resolution.
 
 **Tests**
 
@@ -491,6 +493,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::ports_of_a_header_of_names_agree_with_their_declarations`
 - `tests/elaboration.rs::connections_bind_by_order_by_name_and_implicitly`
 - `tests/elaboration.rs::a_connection_the_definition_cannot_take_is_reported`
+- `tests/elaboration.rs::positional_and_named_connections_are_not_mixed_in_one_instantiation`
+- `tests/elaboration_differential.rs::positional_and_named_connections_mixed_are_refused_as_the_references_refuse_them`
 - `tests/elaboration.rs::empty_connections_and_multiplication_keep_their_port_slots`
 - `tests/elaboration.rs::port_kind_uses_direction_and_explicit_kind`
 - `tests/elaboration.rs::ref_ports_bind_by_order_and_name`

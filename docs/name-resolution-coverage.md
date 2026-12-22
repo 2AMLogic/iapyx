@@ -469,6 +469,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - an empty slot of the header holds its position.
 - Positional and named connections are not mixed in one instantiation;
 - the first connection written in the other form is reported.
+- The connections of an instantiation are matched to the ports of its header once, by `matched`, which name resolution shares with elaboration.
 - For each remaining named port, `.*` looks up its external name in the caller.
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
@@ -489,6 +490,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - `index_ports`
 - `check_connections`
+- `matched`
 - `no_port`
 - `module_type_actual`
 - `implicit_connection`
