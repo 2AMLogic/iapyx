@@ -2473,6 +2473,61 @@ fn parameter_ports_of_a_header_match_both_references() {
     );
 }
 
+/// An inline enum in a type parameter default introduces its names in
+/// the module scope (IEEE 1800-2017 §6.19).
+#[test]
+fn parameter_ports_enum_defaults_match_both_references() {
+    let needs_both = "the run compares enumerators of a type parameter with both references";
+    if !have_reference("iverilog", needs_both) || !have_reference("verilator", needs_both) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: "",
+    };
+    let cases = cases_of(&["A", "B", "W"]);
+    let dir = Scratch::new("iapyx-typing-differential", "enum_parameter_defaults");
+    let source = module_with_header(
+        "parameter type T = enum { A = 3, B }, parameter int W = B",
+        "",
+        &fixture,
+        &cases,
+    );
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "enum_defaults", &source)),
+        ("verilator", run_verilator(&dir, "enum_defaults", &source)),
+    ] {
+        let (mismatches, comparisons) = compare(name, &fixture, &cases, &source, &output, true);
+        assert_eq!(comparisons, cases.len());
+        assert!(mismatches.is_empty(), "{name}: {mismatches:?}");
+    }
+}
+
+/// Both time literals belong to the same time scope (§3.14.2, §5.8).
+/// Without a timescale directive Icarus Verilog 13.0 gives W=0, V=2000,
+/// while Verilator 5.054 gives W=V=2000.
+#[test]
+fn parameter_ports_use_module_timeunit_like_verilator() {
+    let needs_verilator = "the run compares time literals of a module's header with Verilator";
+    if !have_reference("verilator", needs_verilator) {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "timeunit 1ps; timeprecision 1ps; localparam time V = 2ns;",
+        functions: "",
+    };
+    let cases = cases_of(&["W", "V"]);
+    let dir = Scratch::new("iapyx-typing-differential", "parameter_timeunit");
+    let source = module_with_header("parameter time W = 2ns", "", &fixture, &cases);
+    let source = source.strip_prefix("`timescale 1ns/1ps\n").unwrap();
+    let output = run_verilator(&dir, "parameter_timeunit", source);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
 /// Unpacked array and struct parameters of a header, a name continuing a
 /// typed declaration, an enum written as a parameter's type and an untyped
 /// parameter whose default sums (IEEE 1800-2017 §6.19, §6.20.2, §A.1.3.1).

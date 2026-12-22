@@ -18119,6 +18119,101 @@ fn enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope()
     assert_eq!(scope.get("Q"), Some(&Binding::constant(xy, name(3))));
 }
 
+/// An enum written as a type parameter's default introduces its enumerators
+/// in the parameter's scope, even when later type parameters name that type.
+#[test]
+fn enum_defaults_of_type_parameter_ports_bind_their_names() {
+    let scope = scope_of_sv_params(
+        "parameter type T = enum { A = 3, B }, U = T, parameter int W = B",
+        "",
+        "localparam U V = A; localparam int N = B;",
+    );
+    let ty = int_enum(&[("A", 3), ("B", 4)]);
+    assert_eq!(scope.get("T"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(scope.get("U"), Some(&Binding::Type(ty.clone())));
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(ty, Value::int(4, 32, Sign::Signed)))
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(4));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int A = 9, parameter type T = enum { A = 3, B })",
+        "",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("A = 3").unwrap()
+    );
+    assert_eq!(eval_sv(&scope, "A").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(4));
+}
+
+/// Header and body time literals use the same module time scale, including
+/// when a default must be retried after resolving a later type parameter.
+#[test]
+fn parameter_port_defaults_use_the_module_time_scale() {
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns",
+        "",
+        "timeunit 1ps; timeprecision 1ps; localparam time V = 2ns;",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2000));
+    assert_eq!(eval_sv(&scope, "V").to_u128(), Some(2000));
+
+    let scope = scope_of_sv_params(
+        "parameter time W = 2ns + f(), parameter type T = logic [7:0]",
+        "",
+        "timeunit 1ps / 1ps; function automatic int f(); return $bits(T); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "W").to_u128(), Some(2008));
+}
+
+/// A localparam cannot obtain a missing default from an instance. This
+/// applies to value and type parameters and to bare continuations.
+#[test]
+fn localparam_ports_require_defaults() {
+    for header in [
+        "#(localparam int K)",
+        "#(localparam int P = 1, K)",
+        "#(localparam K)",
+        "#(localparam type K)",
+        "#(localparam type P = int, K)",
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, "");
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find("K").unwrap());
+        assert!(
+            errors[0].message.contains("localparam"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("default"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+    }
+
+    let (scope, diagnostics, source) =
+        header_reporting("#(localparam int P = 1, parameter int K, L, type T)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for name in ["K", "L"] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(DataType::int())));
+    }
+    assert!(scope.get("T").unwrap().value().is_none());
+}
+
 /// What breaks a rule of a parameter port is reported where it is written:
 /// a default that reads a parameter declared after it, a port or a
 /// variable, neither of which a constant expression may read where the

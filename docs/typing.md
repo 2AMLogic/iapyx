@@ -443,13 +443,18 @@ first. Each is bound as the body binds a parameter declaration, through
 `add_parameters` and `bind_parameters`: by its name, with the type it
 writes and its default value, a type parameter as a type. An element of the
 list that writes `parameter` or `localparam`, a type or a signing starts a
-declaration; a name alone continues the one before it with its type, so
+declaration; a name alone continues the one before it with its type and
+localparam status, so
 `#(parameter int W = 8, N = W + 1)` makes `N` an `int` too. A default reads
 the parameters before it, and can call a constant function of the body as a
 port's range can. The ports and the items of the body then read every
-parameter. A parameter with no default has the type it writes and no value;
-one with neither a type nor a default is reported as unsupported at its
-name, since an instance gives it both. The port declarations of a module
+parameter. An inline enum used as a type parameter's default binds its names
+in the module's scope (§6.19). Header defaults use the module's time unit and
+precision (§3.14.2, §5.8), including on retries. An overridable parameter
+with no default has the type it writes and no value; one with neither a type
+nor a default is reported as unsupported at its name, since an instance
+gives it both. A localparam with no default reports an error at its name
+(§6.20.1). The port declarations of a module
 with a non-ANSI header, which a net or a variable declaration of the body
 completes, are still not read by a flat scope: name resolution's scope tree
 reads those.

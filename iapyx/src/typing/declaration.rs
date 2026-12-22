@@ -1430,12 +1430,13 @@ struct PortScope<'a> {
 
 /// What one parameter declaration gives its names: the type it writes
 /// before them, a signing alone where it writes one alone, and whether it
-/// is a declaration of type parameters.
+/// is a declaration of type parameters or localparams.
 #[derive(Clone)]
 struct ParameterDeclaration {
     written: Option<DataType>,
     signing: Option<Sign>,
     is_type: bool,
+    is_local: bool,
 }
 
 impl HeaderFunctions<'_> {
@@ -1473,9 +1474,6 @@ impl Resolver for PortScope<'_> {
         // Replay the ordinary declaration reader up to this function. The
         // module body pass owns diagnostics for these declarations.
         let mut diags = Diagnostics::new();
-        for unit in self.header.module.timeunits() {
-            bindings.add_item(&ast::Item::Timeunit(unit), &mut diags);
-        }
         for item in self.header.module.items() {
             if matches!(&item, ast::Item::Function(decl) if decl == function) {
                 break;
@@ -1646,6 +1644,12 @@ impl MapScope {
         if params.is_empty() && ports.is_none() {
             return;
         }
+        // The module's time scale applies to the header as well as the
+        // body (IEEE 1800-2017 §3.14.2, §5.8). Read it before saving the
+        // initial scope used for header retries.
+        for unit in module.timeunits() {
+            self.add_item(&ast::Item::Timeunit(unit), diags);
+        }
         let mut functions = BTreeMap::new();
         for item in module.items() {
             if let ast::Item::Function(function) = item {
@@ -1715,12 +1719,14 @@ impl MapScope {
                         written,
                         signing,
                         is_type,
+                        is_local: decl.keyword() == Some("localparam"),
                     }
                 } else {
                     continued.clone().unwrap_or(ParameterDeclaration {
                         written: None,
                         signing: None,
                         is_type: false,
+                        is_local: false,
                     })
                 };
             continued = Some(declaration.clone());
@@ -1744,6 +1750,7 @@ impl MapScope {
             written,
             signing,
             is_type: decl.is_type(),
+            is_local: decl.keyword() == Some("localparam"),
         };
         self.bind_parameters(decl, &declaration, functions, diags);
     }
@@ -1767,27 +1774,37 @@ impl MapScope {
             written,
             signing,
             is_type,
+            is_local,
         } = declaration;
-        // A value parameter of a header with neither a type nor a default
-        // has no type before an instance gives it a value (§6.20.2).
-        if !is_type && written.is_none() {
-            for assign in decl.assignments() {
-                if assign.value().is_none() {
+        if let Some(ty) = written {
+            self.bind_enum(decl.syntax(), ty, diags);
+        }
+        for assign in decl.assignments() {
+            if assign.value().is_none() {
+                if *is_local {
+                    diags.error(
+                        name_range(assign.syntax()),
+                        "a localparam must have a default",
+                    );
+                } else if !is_type && written.is_none() {
+                    // An overridable value parameter without a type or
+                    // default has no type before an instance supplies
+                    // its value (§6.20.2).
                     diags.unsupported(
                         name_range(assign.syntax()),
                         "a parameter port with neither a type nor a default value",
                     );
                 }
             }
-        }
-        if let Some(ty) = written {
-            self.bind_enum(decl.syntax(), ty, diags);
-        }
-        for assign in decl.assignments() {
             let binding = self.in_header(functions, diags, |evaluator| {
                 evaluator.parameter(&assign, written.as_ref(), *signing)
             });
             if let Some((name, binding)) = binding {
+                // An enum written in a type parameter's default introduces
+                // its names in this scope just as a written type does.
+                if let Binding::Type(ty) = &binding {
+                    self.bind_enum(assign.syntax(), ty, diags);
+                }
                 self.declare(&name, binding, name_range(assign.syntax()), diags);
             }
         }
@@ -2054,10 +2071,15 @@ impl Evaluator<'_> {
 /// The enum a declaration writes as its type, when its `data_type` is an
 /// enum declaration and not a type named by a path or a struct with an
 /// enum among its members: a typedef, a variable, a net, a parameter or a
-/// function's return type (IEEE 1800-2017 §6.19).
+/// function's return type, or a type parameter's default (IEEE 1800-2017
+/// §6.19).
 pub(super) fn declares_enum(node: &SyntaxNode) -> Option<ast::EnumDecl> {
-    ast::DataType::cast(node.child_node(SyntaxKind::DATA_TYPE)?)
-        .and_then(|data_type| data_type.enum_decl())
+    let mut data_type = node.child_node(SyntaxKind::DATA_TYPE)?;
+    // A type parameter's default has an extra DATA_TYPE wrapper.
+    while let Some(inner) = data_type.child_node(SyntaxKind::DATA_TYPE) {
+        data_type = inner;
+    }
+    ast::DataType::cast(data_type).and_then(|data_type| data_type.enum_decl())
 }
 
 /// Bind the names of the enum that `ty` is, through the arrays its type
