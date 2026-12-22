@@ -2385,6 +2385,105 @@ fn positional_and_named_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn a_wildcard_connection_is_written_at_most_once_in_the_connections_of_an_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections` in A.4.1.1), and "The .* token can only
+    // appear at most once in the port list" (§23.3.2.4). Each `.*` after
+    // the first is reported where it is written and connects nothing; the
+    // first connects as it does alone. Verilator 5.054 refuses the form
+    // with `Duplicate .* in an instance`, and Icarus Verilog 13.0 accepts
+    // it. Measured on 2026-12-22 with the pinned releases.
+    let leaf = "module leaf(input logic a, input logic b, output logic y); endmodule\n";
+    let top = |written: &str| {
+        format!("{leaf}module top;\n  logic p, q, r, a, b, y;\n  leaf u({written});\nendmodule\n")
+    };
+    let again = |column: usize| {
+        format!(
+            "top.sv:4:{column}: `.*` shall appear at most once in the port connections of an instance of `leaf`"
+        )
+    };
+    let mixed = |column: usize| {
+        format!(
+            "top.sv:4:{column}: positional and named port connections shall not be mixed in one instantiation of `leaf`"
+        )
+    };
+    // The errors of each list, as the `.*` each is written at, counted from
+    // zero, with whether it reports the repeated `.*` or the mixed forms.
+    for (written, errors, connected) in [
+        (".*, .*", vec![(1, true)], [Some("a"), Some("b"), Some("y")]),
+        (
+            ".*, .a(p), .*",
+            vec![(1, true)],
+            [Some("p"), Some("b"), Some("y")],
+        ),
+        (
+            ".a(p), .*, .b(q), .*",
+            vec![(1, true)],
+            [Some("p"), Some("q"), Some("y")],
+        ),
+        (
+            ".*, .*, .*",
+            vec![(1, true), (2, true)],
+            [Some("a"), Some("b"), Some("y")],
+        ),
+        // A connection of a mixed list is refused for the mixed forms, and
+        // the list is reported once for them.
+        ("p, .*, .*", vec![(0, false)], [Some("p"), None, None]),
+    ] {
+        let source = top(written);
+        let found = systemverilog(&source);
+        let stars: Vec<usize> = source
+            .lines()
+            .nth(3)
+            .unwrap()
+            .match_indices(".*")
+            .map(|(at, _)| at + 1)
+            .collect();
+        let expected: Vec<String> = errors
+            .into_iter()
+            .map(|(star, repeated)| {
+                if repeated {
+                    again(stars[star])
+                } else {
+                    mixed(stars[star])
+                }
+            })
+            .collect();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{written}: {}",
+            found.render()
+        );
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .all(|diagnostic| diagnostic.code == Code::Connection),
+            "{written}: {:?}",
+            found.diagnostics
+        );
+        assert_eq!(
+            connections(&found, "top.u"),
+            connected.map(|name| name.map(str::to_owned)),
+            "{written}"
+        );
+    }
+    // Each instance of an instantiation has a list of its own.
+    let found = systemverilog(&top(".*), v(.*"));
+    assert!(!found.has_errors(), "{}", found.render());
+    for path in ["top.u", "top.v"] {
+        assert_eq!(
+            connections(&found, path),
+            ["a", "b", "y"].map(|name| Some(name.to_owned())),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
     let found = plain(concat!(
         "module top;\n",
@@ -29415,28 +29514,79 @@ fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
     }
 }
 
-/// A constant call reads an omitted default among the bound arguments
-/// too, and with their values: `f(4)` is 5, the size of the array the
-/// initializer copies (IEEE 1800-2017 §13.5.3, §7.6).
+/// A constant call does not read an omitted default among the bound
+/// arguments. A default of a constant function shall be a constant
+/// expression (IEEE 1800-2017 §13.4.3), and an argument is a variable of
+/// the function, none of the operands §11.2.1 gives a constant expression,
+/// whatever constant the call bound to it: `f(4)` with `b = a + 1` is
+/// refused at the `a` of the default, as Icarus Verilog 13.0 and Verilator
+/// 5.054 refuse it. An argument the call supplies is a variable to a later
+/// default as well, and so is the argument of a function a constant
+/// function calls, which is held to the rules of a constant function too.
+/// A default that reads a parameter of the module is a constant expression,
+/// and so is one that reads the type of an argument and not its value,
+/// `$bits(a)` (§20.6.2).
 #[test]
-fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
-    for (size, expected) in [(5, None), (4, Some(Code::Assignment))] {
-        let found = systemverilog(&format!(
-            "module top;
-               function automatic int f(input int a, input int b = a + 1, input int c = b);
-                 return c;
-               endfunction
-               localparam int P = f(4);
-               task automatic t();
-                 int q[{size}];
-                 int r[P] = q;
-                 $display(r[0]);
-               endtask
-               initial t();
-             endmodule"
-        ));
-        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
-        assert_eq!(codes, expected.as_slice(), "{size}: {}", found.render());
+fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() {
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let variable = |position: &str, name: &str| {
+        format!(
+            "top.sv:{position}: `{name}` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let two = "function automatic int f(input int a, input int b = a + 1); return b; endfunction";
+    let three = "function automatic int f(input int a, input int b = a + 1, input int c = b); \
+                 return c; endfunction";
+    let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x); endfunction";
+    // An operand the default does not evaluate is an operand of it still,
+    // as one that names a variable of the module is.
+    let skipped = "function automatic int f(input int a, input int b = 0 && a); return b; \
+                   endfunction";
+    for (functions, call, position, name) in [
+        (two, "f(4)", "3:55", "a"),
+        (two, "f(.a(4))", "3:55", "a"),
+        (three, "f(4)", "3:55", "a"),
+        (three, "f(4, 5)", "3:76", "b"),
+        (nested, "f(4)", "3:55", "a"),
+        (skipped, "f(4)", "3:60", "a"),
+    ] {
+        let found = read(functions, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position, name)],
+            "{functions}, {call}: {}",
+            found.render()
+        );
+    }
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    for (functions, call, expected) in [
+        (constant, "f(4)", 5),
+        (constant, "f(.a(4))", 5),
+        (query, "f(4)", 32),
+    ] {
+        let found = read(functions, call);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{functions}, {call}: {}",
+            found.render()
+        );
+        match &found.design.object(object(&found, "top.Q")).kind {
+            ObjKind::Param { value, .. } => {
+                assert_eq!(*value, Some(int_const(expected)), "{functions}, {call}");
+            }
+            other => panic!("top.Q is {other:?}"),
+        }
     }
 }
 

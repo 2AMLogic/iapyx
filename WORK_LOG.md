@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #832**: fix: refuse a decimal number that writes a second x or z digit
+- **PR #792**: fix(names): refuse a typedef of an array of a class as a base
+- **PR #838**: fix: preserve declaring scopes in nested function queries
+- **PR #837**: fix(typing): treat unknown bits as zero in shortreal conversions
+- **PR #836**: refactor(names): share the class-member receiver rule between checks
+- **Issue #787** (closed): A decimal number that repeats an x or z digit is accepted where the grammar has one
+- **Issue #779** (closed): names: a class extends a typedef of an array of a class (`class D extends Via;` for `typedef K Via[2];`)
+- **Issue #808** (closed): A type query loses the generate-block scope of a nested function call
+- **Issue #822** (closed): A shortreal variable reads an integral value with x or z bits as NaN, where a real variable reads its known bits
+- **Issue #831** (closed): Share the class-member receiver rule between scoped access and static-method diagnostics
 - **PR #765**: docs: move the long cells of the coverage tables into a block per row
 - **PR #813**: fix: read a type query of a generate-block function for its type
 - **PR #830**: refactor(typing): share discarded-call handling in constant functions
