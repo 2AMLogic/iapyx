@@ -207,6 +207,12 @@ pub(super) enum BindForm {
 /// 1800 §23.11).
 pub(super) type BoundInstances = (ElementId, Vec<InstanceId>);
 
+/// Where a name is read: where it is written and the scope it is read in.
+/// The two differ for the instantiation of a `bind` directive alone, which
+/// is written once and read in the scope of each definition it is bound
+/// into (IEEE 1800 §23.11).
+pub(super) type ReadAt = (crate::design::Loc, ScopeId);
+
 /// The instances a `bind` directive binds into, by the element they
 /// instantiate.
 pub(super) type Placed = Vec<BoundInstances>;
@@ -353,7 +359,10 @@ pub(crate) struct Builder {
     pub(super) class_type_uses: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
-    pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeActual)>,
+    /// The instantiation of a `bind` directive is read in the scope of each
+    /// definition it is bound into (IEEE 1800 §23.11), so an actual is one
+    /// entry for each scope that reads where it is written.
+    pub(super) module_type_actuals: BTreeMap<ReadAt, TypeActual>,
     /// Actual arguments at instances placed by a bind, whose hierarchy is
     /// absent from the elaboration plan. Names are resolved in the target.
     pub(super) bound_arguments: HashMap<InstanceId, ClassBindings>,
@@ -381,8 +390,11 @@ pub(crate) struct Builder {
     /// element with a type parameter, `T::new` and `T::P`, or name it after
     /// a class qualifier that uses the enclosing bindings, such as
     /// `Box::T::new` or `Box#(T)::T::new` in `Box` (§8.25, §8.25.1,
-    /// §6.20.3), read in each specialization or instantiation used.
-    pub(super) dependent_scopes: BTreeMap<crate::design::Loc, resolve::DependentScope>,
+    /// §6.20.3), read in each specialization or instantiation used. A path
+    /// the instantiation of a `bind` directive writes is one entry for each
+    /// definition the directive is bound into, whose own type parameter it
+    /// names there (§23.11).
+    pub(super) dependent_scopes: BTreeMap<ReadAt, resolve::DependentScope>,
     /// The declaration reached by a path in each instance and the parameters
     /// in which to read its type when the path is assigned a `new` (§8.7).
     pub(super) member_bindings: BTreeMap<resolve::Use, Vec<(SymbolId, ClassBindings)>>,

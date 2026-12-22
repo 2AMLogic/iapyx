@@ -7190,7 +7190,7 @@ impl Builder {
                     // the name it calls resolves there.
                     let scoped = callee
                         .as_ref()
-                        .map(|path| source_loc(file, path))
+                        .map(|path| (source_loc(file, path), scope))
                         .filter(|at| self.dependent_scopes.contains_key(at));
                     let held = match callee
                         .and_then(|path| path.child_nodes(PATH_NAME).last())
@@ -7372,10 +7372,12 @@ impl Builder {
         // A chain after a call held at a type parameter is read with it.
         if let Some(at) = &deferred {
             let held = self.dependent_scopes.values_mut().find(|held| {
-                held.node
-                    .child_nodes(PATH_NAME)
-                    .last()
-                    .is_some_and(|last| Use::at(held.file, &last) == *at)
+                held.scope == scope
+                    && held
+                        .node
+                        .child_nodes(PATH_NAME)
+                        .last()
+                        .is_some_and(|last| Use::at(held.file, &last) == *at)
             });
             if let Some(held) = held {
                 held.tail = Some(tail);
@@ -9738,7 +9740,9 @@ impl Builder {
     /// resolves dimensions and other nested expressions in the caller. A
     /// type named through a type parameter of the element the override is
     /// written in is kept held where the walk holds it: each instantiation
-    /// of the element gives it its type, which is read there.
+    /// of the element gives it its type, which is read there. The override
+    /// of a `bind` directive is read in `scope`, the scope of one definition
+    /// it is bound into, and keeps the path held for that scope (§23.11).
     fn module_type_actual(
         &mut self,
         scope: ScopeId,
@@ -9753,7 +9757,7 @@ impl Builder {
                 let (_, held) = self
                     .dependent_scopes
                     .iter()
-                    .find(|(path, _)| at.contains(**path))?;
+                    .find(|((path, read_in), _)| *read_in == scope && at.contains(*path))?;
                 TypeActual::Held {
                     path: Box::new(held.clone()),
                     shape: Self::type_data(argument)
@@ -9762,7 +9766,7 @@ impl Builder {
                 }
             }
         };
-        self.module_type_actuals.insert(at, (scope, actual.clone()));
+        self.module_type_actuals.insert((at, scope), actual.clone());
         Some(actual)
     }
 
@@ -10059,7 +10063,10 @@ impl Builder {
         // Which type this names is known only per specialization, too late
         // to give it to a parameter.
         if held == HeldType::Report {
-            if let Some(held) = self.dependent_scopes.remove(&source_loc(file, &actual)) {
+            if let Some(held) = self
+                .dependent_scopes
+                .remove(&(source_loc(file, &actual), scope))
+            {
                 self.error(
                     file,
                     held.range,
@@ -13919,7 +13926,10 @@ impl Builder {
     /// as the parameter itself or as the typedef `alias` of it (§6.18), at
     /// the segment `start` of it, reported at `range`: it is read once the
     /// specializations or instantiations that give the parameter a type are
-    /// known, as [`Self::check_dependent_scopes`] reads it.
+    /// known, as [`Self::check_dependent_scopes`] reads it. It is held for
+    /// `scope`, the scope it is read in: the instantiation of a `bind`
+    /// directive is read in the scope of each definition it is bound into,
+    /// and `prefix` is the parameter of that definition (§23.11).
     #[allow(clippy::too_many_arguments)]
     fn hold_parameter_path(
         &mut self,
@@ -13946,7 +13956,7 @@ impl Builder {
             _ => None,
         };
         self.dependent_scopes
-            .entry(source_loc(file, node))
+            .entry((source_loc(file, node), scope))
             .or_insert_with(|| DependentScope {
                 range,
                 start,

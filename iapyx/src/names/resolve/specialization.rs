@@ -651,10 +651,23 @@ impl Builder {
     /// parameter of an instantiation is checked to name a type there, and
     /// what is not a type is no target of it. A generic class's path keeps
     /// the first successful target. A module's path keeps the first
-    /// instance's target and records each site when targets differ.
+    /// instance's target and records each site when targets differ. A path
+    /// one `bind` directive writes for target instances of several
+    /// definitions is read for each of them, against the type parameter of
+    /// that definition in its own instances: the reference in the scope of
+    /// each has what the path names there, and what two of them report
+    /// alike is said once.
     fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
         let mut targets = HashMap::new();
-        for (path, held) in std::mem::take(&mut self.dependent_scopes) {
+        // What the scopes read before this one reported of the path written
+        // at the same place.
+        let mut written = None;
+        let mut said: Vec<crate::names::Diagnostic> = Vec::new();
+        for ((path, read_in), held) in std::mem::take(&mut self.dependent_scopes) {
+            if written.replace(path) != Some(path) {
+                said.clear();
+            }
+            let first = self.diagnostics.len();
             let mut reported: Vec<crate::names::Diagnostic> = Vec::new();
             let mut target = None;
             let mut sites = Vec::new();
@@ -683,17 +696,18 @@ impl Builder {
             // The dimensions an override writes around this path, when it is
             // the type the override gives a type parameter of an
             // instantiation (§6.20.3).
-            let type_actual =
-                self.module_type_actuals
-                    .values()
-                    .find_map(|(_, actual)| match actual {
-                        TypeActual::Held { path: held, shape }
-                            if super::source_loc(held.file, &held.node) == path =>
-                        {
-                            Some(shape.clone())
-                        }
-                        _ => None,
-                    });
+            let type_actual = self
+                .module_type_actuals
+                .iter()
+                .find_map(|((_, scope), actual)| match actual {
+                    TypeActual::Held { path: held, shape }
+                        if *scope == read_in
+                            && super::source_loc(held.file, &held.node) == path =>
+                    {
+                        Some(shape.clone())
+                    }
+                    _ => None,
+                });
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
             let prefix = TypeRef {
@@ -807,12 +821,25 @@ impl Builder {
             // reads no path held at a type parameter.
             let publish = type_actual.is_some() || !self.typed.contains(&held.node);
             if publish {
-                targets.insert(path, (held.node, target, instance, sites));
+                targets.insert((path, read_in), (held.node, target, instance, sites));
+            }
+            // One directive read in the scopes of several definitions says
+            // the same of its path once, as where its instantiation is read
+            // (§23.11): what an earlier scope reported is not said again.
+            let earlier = said.len();
+            for diagnostic in self.diagnostics.split_off(first) {
+                if !said[..earlier].contains(&diagnostic) {
+                    said.push(diagnostic.clone());
+                    self.diagnostics.push(diagnostic);
+                }
             }
         }
         if !targets.is_empty() {
             for reference in &mut self.references {
-                let at = super::source_loc(reference.file, &reference.node);
+                let at = (
+                    super::source_loc(reference.file, &reference.node),
+                    reference.scope,
+                );
                 if let Some((node, target, instance, sites)) = targets.get(&at) {
                     if &reference.node == node {
                         reference.target = *target;
@@ -1808,10 +1835,10 @@ impl Builder {
                         .map(|ty| self.substituted(ty, &bindings, 0))
                 } else {
                     parameter.value_loc.and_then(|loc| {
-                        let (_, (written_in, actual)) = self
+                        let ((_, written_in), actual) = self
                             .module_type_actuals
                             .iter()
-                            .find(|(actual, _)| actual.contains(loc))?;
+                            .find(|((actual, _), _)| actual.contains(loc))?;
                         let parent = plan.scopes[site].parent?;
                         let enclosing =
                             self.plan_parameter_bindings(plan, *written_in, parent, cache);

@@ -12202,10 +12202,14 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
 /// the override as unsupported. A directive that names a target instance
 /// binds into that instance alone (§23.11), so the override is read in the
 /// class that instance gives the parameter: a value in the class of
-/// another instance is no error, and one in its own class is. Verilator
-/// 5.054 reads nothing of such a directive, as
+/// another instance is no error, and one in its own class is. One such
+/// directive whose name denotes instances of two definitions binds into
+/// each, and its override names the type parameter of each definition
+/// there (§23.11, §6.20.3): a value in the class one of them gives is an
+/// error, whichever definition is declared first. Verilator 5.054 reads
+/// nothing of such a directive, as
 /// `bind_disagreements_with_verilator_follow_the_standard` records, and
-/// accepts both; the resolver follows the standard.
+/// accepts each of them; the resolver follows the standard.
 #[test]
 fn types_named_through_a_type_parameter_agree_with_verilator() {
     let classes = concat!(
@@ -12238,7 +12242,15 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
             "class C; typedef int TD; endclass\nclass D; static int TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); m #(D) b(); bind {instance} child #(.U(T::TD)) u(); endmodule\n"
         )
     };
-    let cases: [(&str, String, &[&str], &[&str]); 14] = [
+    // One directive whose target instance `c` is an instance of `m` under
+    // `h1` and of `n` under `h2`, which give `T` the classes `C` and `D`
+    // (§23.11).
+    let bound_into_two = |d: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; {d} TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule n #(type T = D); endmodule\nmodule leaf; bind c child #(.U(T::TD)) u(); endmodule\nmodule h1; m c(); leaf l(); endmodule\nmodule h2; n c(); leaf l(); endmodule\nmodule top; h1 a(); h2 b(); endmodule\n"
+        )
+    };
+    let cases: [(&str, String, &[&str], &[&str]); 16] = [
         ("a_bound_instance", bound("rec", "other"), &[], &[]),
         (
             "a_bound_instance_whose_type_lacks_the_member",
@@ -12255,6 +12267,18 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
         (
             "an_instance_bound_whose_class_names_a_value",
             bound_into("b"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
+        ),
+        (
+            "instances_of_two_definitions_bound_by_one_directive",
+            bound_into_two("typedef logic"),
+            &[],
+            &[],
+        ),
+        (
+            "one_of_two_definitions_bound_whose_class_names_a_value",
+            bound_into_two("static int"),
             &[],
             &["`T::TD` is a variable, not a type"],
         ),
