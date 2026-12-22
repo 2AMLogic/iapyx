@@ -105,6 +105,12 @@ pub(super) struct HandlePath {
     pub(super) arguments: ClassBindings,
 }
 
+/// Arguments written on a type qualifier, with the scope of their actuals.
+struct TypeArgumentScope<'a> {
+    bindings: &'a [(SymbolId, ClassArgument)],
+    outer: Option<&'a Self>,
+}
+
 pub(super) enum MemberPrefix {
     Class(ElementId, ClassBindings),
     Handles(HandlePath),
@@ -278,9 +284,9 @@ impl Builder {
     /// The type parameters declared or inherited by the classes enclosing
     /// `scope`, or declared by the instantiated element enclosing it, that
     /// decide what members a value of the type `reference` has: a type
-    /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
-    /// 1800 §6.20.3, §8.25). A class named with an argument that depends on
-    /// a parameter has the same members whatever the argument gives.
+    /// parameter that `bindings` gives no type, possibly reached through
+    /// a typedef or another parameter's default (IEEE 1800 §6.20.3, §8.25).
+    /// A class has the same members in each specialization.
     pub(super) fn type_parameters_read(
         &self,
         reference: &TypeRef,
@@ -288,22 +294,49 @@ impl Builder {
         scope: ScopeId,
         depth: usize,
     ) -> Vec<SymbolId> {
+        self.type_parameter_read(reference, bindings, None, scope, depth)
+            .into_iter()
+            .collect()
+    }
+
+    fn type_parameter_read(
+        &self,
+        reference: &TypeRef,
+        bindings: &[(SymbolId, ClassArgument)],
+        qualifier: Option<&TypeArgumentScope<'_>>,
+        scope: ScopeId,
+        depth: usize,
+    ) -> Option<SymbolId> {
         if depth > 32 {
-            return Vec::new();
+            return None;
         }
-        let TypeName::Symbol(named) = reference.name else {
-            return Vec::new();
+        let named = reference.symbol()?;
+        let written = TypeArgumentScope {
+            bindings: &reference.arguments,
+            outer: qualifier,
         };
+        let qualifier = (!written.bindings.is_empty())
+            .then_some(&written)
+            .or(qualifier);
         match &self.symbols[named].kind {
             SymbolKind::TypeParam { .. } => {
-                // In a qualified type such as Box#(U)::T the binding for
-                // T is written at the use. Its actual can itself be free.
-                if let Some((_, arg)) = reference.arguments.iter().find(|(id, _)| *id == named) {
-                    return arg.as_type().map_or_else(Vec::new, |ty| {
-                        self.type_parameters_read(ty, bindings, scope, depth + 1)
-                    });
+                // Defaults see the arguments on the qualifier. An explicit
+                // actual is read outside that qualifier, so Box#(T)::V
+                // (V=T) can forward the lexical T even inside Box.
+                for written in std::iter::successors(qualifier, |args| args.outer) {
+                    if let Some((_, arg)) = written.bindings.iter().find(|(id, _)| *id == named) {
+                        return self.type_parameter_read(
+                            arg.as_type()?,
+                            bindings,
+                            written.outer,
+                            scope,
+                            depth + 1,
+                        );
+                    }
                 }
-                let given = bindings.iter().any(|(parameter, _)| *parameter == named);
+                if bindings.iter().any(|(parameter, _)| *parameter == named) {
+                    return None;
+                }
                 let declared = &self.scopes[self.symbols[named].scope];
                 let enclosing = match declared.kind {
                     ScopeKind::Class => declared.element.is_some_and(|owner| {
@@ -318,19 +351,15 @@ impl Builder {
                             && self.written_within(scope, self.symbols[named].scope)
                     }),
                 };
-                if given || !enclosing {
-                    Vec::new()
-                } else {
-                    vec![named]
+                if enclosing {
+                    return Some(named);
                 }
             }
-            SymbolKind::Typedef { .. } => {
-                self.named_types.get(&named).map_or_else(Vec::new, |own| {
-                    self.type_parameters_read(own, bindings, scope, depth + 1)
-                })
-            }
-            _ => Vec::new(),
+            SymbolKind::Typedef { .. } => {}
+            _ => return None,
         }
+        let declared = self.named_types.get(&named)?;
+        self.type_parameter_read(declared, bindings, qualifier, scope, depth + 1)
     }
 
     /// Whether `scope` is `within` or a scope nested in it.

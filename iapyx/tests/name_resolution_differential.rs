@@ -12173,6 +12173,17 @@ fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
             "{statics}class Box #(type T = C);\n  function void make(); int a; {body} endfunction\nendclass\nmodule top; {top} endmodule\n"
         )
     };
+    let defaulted_member = |member: &str| {
+        format!(
+            "class C; int c; endclass\n\
+             class D; int d; endclass\n\
+             class Box #(type T=C, type V=T); endclass\n\
+             class Reader #(type U=C);\n\
+               function int f(); Box#(U)::V v = new; return v.{member}; endfunction\n\
+             endclass\n\
+             module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+        )
+    };
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_typed_constructor_call_through_a_specialization",
@@ -12209,6 +12220,18 @@ fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
             &members("a = Box#(T)::T::S;", "Box#(D) b = new; initial b.make();"),
             &["Can't find definition of scope/variable/func: 'S'"],
             &["`S` is not declared in class `D` (Box#(T)::T::S)"],
+        ),
+        (
+            "a_defaulted_parameter_inherits_the_forwarded_type",
+            &defaulted_member("d"),
+            &[],
+            &[],
+        ),
+        (
+            "a_defaulted_parameter_does_not_keep_the_original_members",
+            &defaulted_member("c"),
+            &["Member 'c' not found in class 'D'"],
+            &["has no member `c` where `U` is `D`"],
         ),
         (
             "the_default_specialization_written",

@@ -25493,6 +25493,46 @@ fn forwarded_scope_arguments_are_read_in_the_enclosing_specialization() {
 }
 
 #[test]
+fn a_qualified_type_parameter_default_follows_forwarded_arguments() {
+    let program = |declaration: &str, member: &str| {
+        format!(
+            "class C; int c; endclass\n\
+             class D; int d; endclass\n\
+             class Box #(type T=C, type V=T, type W=V); endclass\n\
+             class Reader #(type U=C);\n\
+               {declaration}\n\
+               function int f(); return v.{member}; endfunction\n\
+             endclass\n\
+             module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+        )
+    };
+    for declaration in [
+        "Box#(U)::V v = new;",
+        "Box#(U)::W v = new;",
+        "typedef Box#(U)::V Item; Item v = new;",
+    ] {
+        let design = resolve(&program(declaration, "d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "v.d"),
+            Target::Member(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(
+            &resolve(&program(declaration, "c")),
+            &["has no member `c` where `U` is `D`"],
+        );
+    }
+
+    // An explicit actual for V takes precedence over its default.
+    let design = resolve(&program("Box#(U,C)::V v = new;", "c"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v.c"),
+        Target::Member(design.symbols_of(body(&design, "C"))["c"])
+    );
+}
+
+#[test]
 fn invalid_bare_class_prefix_stops_before_looking_up_its_type_parameter() {
     for tail in ["new()", "missing"] {
         let program = format!(
