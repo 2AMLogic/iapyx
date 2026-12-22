@@ -515,6 +515,8 @@ table, under a heading that names the row: `What is not elaborated` and
 **What is not elaborated**
 
 - Value, type, unpacked array and `string` parameters, localparams, instance overrides and defparam are evaluated per instance.
+- A parameter declared `real`, `shortreal` or `realtime` keeps its element (IEEE 1800 §6.3.3, §6.20.2): a `shortreal` parameter, a scalar, an element of an array or one typed by a type parameter, by default and from an override, is listed as `shortreal`, matches `type(shortreal)` and holds its value rounded to single precision as a `shortreal` variable does, once from the value it is given, as the cast `shortreal'(...)` rounds it: an integral value or a string is not rounded to a `real` on the way, and an `x` or a `z` bit reads 0, and a `realtime` parameter is listed as `realtime` and matches `type(real)` and `type(realtime)` (§6.22.1);
+- no reference separates the two types, as `docs/typing-coverage.md` records.
 - An assignment pattern gives an unpacked array parameter its elements by position, by index key or from a replication, with a `default` for the rest, and a packed parameter one value per bit from the left bound of its range (IEEE 1800 §10.9).
 - An index of a string parameter in an initializer is the `int` argument of `getc` (IEEE 1800 §6.16, Table 6-9; §6.16.3): cut to 32 signed bits, so a bit at or above the 32nd is dropped, known or not, with an unbased literal as wide as that `int` (§5.7.1) and any other index self-determined (§11.6.1), read through the typing layer's evaluator, so both layers give one value;
 - an index that is not known or outside the string reads 0.
@@ -551,6 +553,8 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_parameter_of_a_block_is_read_for_each_instance_and_each_iteration`
 - `tests/elaboration.rs::a_defparam_does_not_reach_a_parameter_of_a_block`
 - `tests/elaboration.rs::block_parameters_cannot_be_written_through_assignment_targets`
+- `tests/elaboration.rs::a_shortreal_parameter_keeps_its_element_type`
+- `tests/elaboration.rs::a_shortreal_parameter_rounds_an_integral_value_once`
 
 ### Generate constructs and genvars
 
