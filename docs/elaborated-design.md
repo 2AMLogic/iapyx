@@ -526,9 +526,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   statement of the body does. Initializer expressions are lowered after
   all subroutine signatures in the scope are declared, so forward and
   recursive calls can bind, and where the subroutine stands among the
-  items of the scope, so they name the implicit nets declared above it. `Subroutine::initializers` holds each with
-  its variable, in the order of the declarations. A `static` subroutine
-  applies them once, before the processes start
+  items of the scope, so they name the implicit nets declared above it.
+  `Subroutine::initializers` holds each with its variable, in the order
+  of the declarations. An initializer on a separate variable declaration
+  of an output or inout argument initializes the argument's object.
+  A `static` subroutine applies them once, before the processes start
   ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
   each call, which is the kernel's. Read as Verilog-2005, the `=` is a
   syntax error reported with the declaration, as Icarus Verilog refuses
@@ -542,9 +544,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   without a name over its statements. A subroutine no call reaches keeps
   its body out of the design (`Subroutine::body` is `None`). Its static
   initializer diagnostics are reported even then, because the initializers
-  run at startup, and so are those of the variables and parameters of a
-  `static` subroutine that has an initializer, and those of an initialized
-  variable written `static`. The other declaration diagnostics wait until
+  run at startup, and so are those of the arguments, return variable,
+  local variables and parameters of a `static` subroutine that has an
+  initializer, and those of an initialized variable written `static`.
+  The other declaration diagnostics wait until
   a call reaches the subroutine. A function only a constant expression calls
   has its body read by the constant evaluator. A call in an expression
   or as a statement names the subroutine it declares, and the nearest

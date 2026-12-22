@@ -371,7 +371,19 @@ impl Elaborator<'_> {
                         .any(|part| part.kind() == KW_automatic)
                 });
         let automatic = inherited || header.lifetime == Some("automatic");
-        let (initializers, startup) = self.body_variables(inner, node, automatic);
+        let signature_diagnostics = self.held_diagnostics();
+        let (initializers, mut startup) =
+            self.body_variables(inner, node, automatic, header.ports.is_none());
+        // Startup initializers can also name arguments and the return
+        // variable, whose types were constructed before the body declarations.
+        if !automatic && !initializers.is_empty() {
+            startup.extend(
+                self.deferring
+                    .as_mut()
+                    .expect("deferring")
+                    .drain(..signature_diagnostics),
+            );
+        }
         // A default value is lowered once, in the scope of the subroutine
         // and as the body is, so it names the arguments and the variables
         // of the body as a statement of the body does (IEEE 1800
@@ -595,8 +607,9 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The variables and events the body declares, other than its
-    /// arguments. An initializer of a variable is read as IEEE 1800 and
+    /// The variables and events the body declares. An initializer on the
+    /// separate variable declaration of an output or inout initializes
+    /// the argument's existing object. An initializer is read as IEEE 1800 and
     /// returned with the variable it initializes, to be lowered in the
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
@@ -613,6 +626,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         automatic: bool,
+        separate_arguments: bool,
     ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
         let mut initializers = Vec::new();
         let mut declarations = Vec::new();
@@ -626,27 +640,35 @@ impl Elaborator<'_> {
             match decl.kind() {
                 VAR_DECL => {
                     let initialized = initializers.len();
-                    // A declaration that names an argument gives it its
-                    // type, `output [7:0] q; reg [7:0] q;`, and declares
-                    // nothing more.
                     for (name, view) in self.declaration_views(ctx, &decl) {
-                        if self.design().lookup(ctx.scope, &name).is_some() {
-                            continue;
-                        }
                         let written = decl
                             .child_nodes(DECL_ITEM)
                             .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
                             .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
-                        let object = self.declare(Object {
-                            name,
-                            scope: ctx.scope,
-                            kind: ObjKind::Var,
-                            ty: view.ty,
-                            port: None,
-                            implicit: false,
-                            net: None,
-                            loc: view.loc,
-                        });
+                        let object = match self.design().lookup(ctx.scope, &name) {
+                            // The separate declaration gives the argument its
+                            // type and may also give it an initializer.
+                            Some(object)
+                                if separate_arguments
+                                    && matches!(
+                                        self.design().object(object).port,
+                                        Some(Direction::Output | Direction::Inout)
+                                    ) =>
+                            {
+                                Some(object)
+                            }
+                            Some(_) => continue,
+                            None => self.declare(Object {
+                                name,
+                                scope: ctx.scope,
+                                kind: ObjKind::Var,
+                                ty: view.ty,
+                                port: None,
+                                implicit: false,
+                                net: None,
+                                loc: view.loc,
+                            }),
+                        };
                         if node.language().is_systemverilog() {
                             if let (Some(object), Some((declaration, Some(value)))) =
                                 (object, written)

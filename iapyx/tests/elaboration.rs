@@ -27796,6 +27796,68 @@ fn a_subroutine_initializer_names_an_implicit_net_declared_above() {
     );
 }
 
+/// A separate variable declaration of an output or inout initializes
+/// the argument's own object, as a local declaration initializes its object.
+#[test]
+fn a_subroutine_initializer_initializes_a_separately_declared_argument() {
+    for direction in ["output", "inout"] {
+        let found = systemverilog(&format!(
+            "module top;\n  task automatic t;\n    {direction} q;\n    reg q = 1;\n  endtask\n  reg v;\n  initial t(v);\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (task, _) = subroutine(&found, "t");
+        assert_eq!(task.arguments.len(), 1);
+        assert_eq!(task.initializers.len(), 1);
+        let initializer = &task.initializers[0];
+        assert_eq!(initializer.object, task.arguments[0].object);
+        assert_eq!(initializer.object, object(&found, "top.t.q"));
+        assert_eq!(
+            expr(&found, initializer.value).kind,
+            ExprKind::Const(Const::int(1, 32, true))
+        );
+    }
+}
+
+/// A startup initializer can query the type of a formal or the return
+/// variable. Errors in those types must be reported even without a call.
+#[test]
+fn a_static_initializer_reports_signature_type_errors_without_calls() {
+    for (header, operand, column, actual) in [
+        ("int f(input logic [MISSING:0] data)", "data", 38, "0"),
+        ("logic [MISSING:0] f()", "f", 26, ""),
+    ] {
+        for lifetime in ["static", "automatic"] {
+            for called in [false, true] {
+                let call = if called {
+                    format!("  initial $display(f({actual}));\n")
+                } else {
+                    String::new()
+                };
+                let found = systemverilog(&format!(
+                    "module top;\n  function {lifetime} {header};\n    int width = $bits({operand});\n    return width;\n  endfunction\n{call}endmodule\n"
+                ));
+                let column = column + lifetime.len() - "static".len();
+                let expected = format!(
+                    "top.sv:2:{column}: `MISSING` is not a name this scope knows"
+                );
+                let expected = if lifetime == "static" || called {
+                    vec![expected]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    expected,
+                    "{lifetime} {header}, called={called}\n{}",
+                    found.render()
+                );
+                assert_eq!(subroutine(&found, "f").0.body.is_some(), called);
+            }
+        }
+    }
+}
+
 /// A static initializer runs at startup, so what its variable and the
 /// declarations it can name report does not wait for a call.
 #[test]

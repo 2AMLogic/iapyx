@@ -12138,6 +12138,11 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         "    for (int i = 1; i <= n; i++) acc = acc * i;\n",
         "    o = acc;\n",
         "  endtask\n",
+        "  task automatic separate;\n",
+        "    output q;\n",
+        "    reg q = 1;\n",
+        "  endtask\n",
+        "  reg v;\n",
         "  function automatic int forward();\n",
         "    int x = later();\n",
         "    return x;\n",
@@ -12161,16 +12166,24 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         "    tt(5, q2);\n",
         "    $display(\"fa %0d %0d fv %0d fs %0d %0d %0d tt %0d %0d\", r1, r2, r3, r4, r5, r6, q1, q2);\n",
         "    $display(\"calls %0d %0d\", forward(), recurse(3));\n",
+        "    separate(v);\n",
+        "    $display(\"v=%b\", v);\n",
         "  end\n",
         "endmodule\n",
     );
-    let expected = ["fa 38 48 fv 4 fs 1 2 3 tt 6 120", "calls 4 4", "implicit 1"];
-    let held: [(&str, Vec<(&str, &str)>); 8] = [
+    let expected = [
+        "fa 38 48 fv 4 fs 1 2 3 tt 6 120",
+        "calls 4 4",
+        "implicit 1",
+        "v=1",
+    ];
+    let held: [(&str, Vec<(&str, &str)>); 9] = [
         ("wired", vec![("top.wired.x", "implicit_q")]),
         ("fa", vec![("top.fa.b", "a * 10"), ("top.fa.c", "b + W")]),
         ("fv", vec![("top.fv.b", "m + 1")]),
         ("fs", vec![("top.fs.count", "0")]),
         ("tt", vec![("top.tt.acc", "1")]),
+        ("separate", vec![("top.separate.q", "1")]),
         ("forward", vec![("top.forward.x", "later(3)")]),
         ("later", vec![]),
         (
@@ -12242,6 +12255,42 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
                 "the program, {simulator} {version}: printed {output:?}, wanted {wanted:?}"
             ));
         }
+    }
+    // The separate declaration of an inout also initializes its formal.
+    // Icarus and Verilator differ on the order of initialization and copy-in.
+    let source = concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    inout q;\n",
+        "    reg q = 1;\n",
+        "  endtask\n",
+        "  reg v = 0;\n",
+        "  initial begin t(v); $display(\"inout=%b\", v); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    let task = &found.design.subroutines()[0];
+    assert_eq!(task.initializers.len(), 1);
+    assert_eq!(task.initializers[0].object, task.arguments[0].object);
+    let path = work.path().join("inout.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 25),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 25),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+        let expected = match *simulator {
+            "iverilog" => "inout=1",
+            _ => "inout=0",
+        };
+        assert_eq!(lines(&output), [expected], "{simulator} {version}");
     }
     // Read as Verilog-2005, a variable declaration assignment in a task or
     // a function is a syntax error at the `=` here and in Icarus Verilog,
@@ -12414,6 +12463,49 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
             !accepted && stderr.contains("missing"),
             "{simulator} {version}: {stderr}"
         );
+    }
+    // A startup initializer's type query requires the argument or return
+    // type even if the function is never called.
+    for (index, (header, operand, column)) in [
+        ("int f(input logic [MISSING:0] data)", "data", 38),
+        ("logic [MISSING:0] f()", "f", 26),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  function static {header};\n    int width = $bits({operand});\n    return width;\n  endfunction\nendmodule\n"
+        );
+        let Err(rendered) = ours(&source, Language::SystemVerilog) else {
+            failures.push(format!("iapyx accepted an invalid type in `{header}`"));
+            continue;
+        };
+        let expected = format!("top.sv:2:{column}: error: `MISSING` is not a name this scope knows");
+        assert!(rendered.contains(&expected), "{rendered}");
+        let path = work.path().join(format!("invalid-type{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join(format!("invalid-type{index}.vvp")),
+            );
+            assert!(
+                !accepted && stderr.contains("MISSING"),
+                "{simulator} {version}: {stderr}"
+            );
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
