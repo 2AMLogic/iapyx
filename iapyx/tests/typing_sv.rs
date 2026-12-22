@@ -18174,12 +18174,18 @@ fn parameter_port_defaults_use_the_module_time_scale() {
 }
 
 /// A localparam cannot obtain a missing default from an instance. This
-/// applies to value and type parameters and to bare continuations.
+/// applies to value and type parameters until an explicit parameter keyword
+/// changes the declaration, including when a different data type is written.
 #[test]
 fn localparam_ports_require_defaults() {
     for header in [
         "#(localparam int K)",
         "#(localparam int P = 1, K)",
+        "#(localparam int P = 1, int K)",
+        "#(localparam int P = 1, type K)",
+        "#(localparam type P = int, byte K)",
+        "#(localparam int P = 1, bit Q = 0, K)",
+        "#(localparam int P = 1, (* keep = 1 *) type K)",
         "#(localparam K)",
         "#(localparam type K)",
         "#(localparam type P = int, K)",
@@ -18201,8 +18207,10 @@ fn localparam_ports_require_defaults() {
         assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
     }
 
-    let (scope, diagnostics, source) =
-        header_reporting("#(localparam int P = 1, parameter int K, L, type T)", "");
+    let (scope, diagnostics, source) = header_reporting(
+        "#(localparam int P = 1, parameter int K, L, type T, logic [7:0] B)",
+        "",
+    );
     assert!(
         diagnostics.is_empty(),
         "{source}: {:?}",
@@ -18212,6 +18220,114 @@ fn localparam_ports_require_defaults() {
         assert_eq!(scope.get(name), Some(&Binding::variable(DataType::int())));
     }
     assert!(scope.get("T").unwrap().value().is_none());
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+/// Only a type parameter can take a data type as its default.
+#[test]
+fn parameter_defaults_must_match_the_declaration_kind() {
+    for (header, body, at) in [
+        ("#(parameter int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, P = int)", "", "int)"),
+        ("#(parameter P = int)", "", "int)"),
+        ("#(parameter type T = int, int P = int)", "", "int)"),
+        ("#(parameter int Q = 1, (* keep = 1 *) P = int)", "", "int)"),
+        ("", "localparam int P = int;", "int;"),
+        ("", "localparam int Q = 1, P = int;", "int;"),
+        ("", "localparam P = int;", "int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains("value parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(scope.get("P").is_none(), "{source}");
+    }
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam int P = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("int;").unwrap()
+    );
+    assert!(errors[0].message.contains("value parameter"));
+
+    let scope = scope_of_sv_params(
+        "parameter type T = int, U = logic [3:0], type(7) P = 7",
+        "output U y",
+        "localparam type C = int, D = logic; localparam type(P) Q = 8; \
+         function automatic int f(); localparam type X = int; localparam type(P) Y = 9; return X'(Y); endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(scope.get("T"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("C"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(scope.get("D"), Some(&Binding::Type(DataType::logic())));
+    assert_eq!(eval_sv(&scope, "P").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(9));
+}
+
+/// A signing or packed dimension with an implicit base requires an
+/// explicit parameter or localparam keyword (IEEE 1800 Annex A.1.3.1).
+#[test]
+fn implicit_types_of_parameter_ports_require_a_keyword() {
+    for implicit in [
+        "signed",
+        "unsigned",
+        "[3:0]",
+        "signed [3:0]",
+        "unsigned [3:0]",
+    ] {
+        for prefix in [
+            "",
+            "parameter int P = 1, ",
+            "localparam int P = 1, (* keep = 1 *) ",
+        ] {
+            let header = format!("#({prefix}{implicit} K = 2)");
+            let (_, diagnostics, source) = header_reporting(&header, "");
+            let errors = diagnostics.errors();
+            assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+            assert_eq!(
+                errors[0].range.start.as_usize(),
+                source.find(implicit).unwrap()
+            );
+            assert!(
+                errors[0].message.contains("requires"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+            assert!(
+                errors[0].message.contains("keyword"),
+                "{source}: {:?}",
+                diagnostics.messages()
+            );
+        }
+    }
+
+    let scope = scope_of_sv_params(
+        "parameter int P = 1, parameter signed [3:0] K = 2, L = 3, \
+         logic signed [3:0] M = 2, N = 3, localparam [3:0] O = 2, R = 3",
+        "",
+        "",
+    );
+    for name in ["K", "L", "M", "N", "O", "R"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(4)
+        );
+    }
 }
 
 /// What breaks a rule of a parameter port is reported where it is written:
@@ -18426,6 +18542,33 @@ fn a_parameter_port_without_a_default_keeps_its_unpacked_dimensions() {
     );
     assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16));
     assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter A[2], B[3], parameter signed C[2][3], parameter int W = $bits(A))",
+        "",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    for (name, width) in [("A", 2), ("B", 3), ("C", 6)] {
+        assert_eq!(
+            scope.get(name).unwrap().ty().unwrap().value_bits(),
+            Some(width)
+        );
+        assert!(scope.get(name).unwrap().value().is_none());
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width as i128)
+        );
+    }
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+    assert_eq!(
+        typed_sv(&scope, "C[0][0]"),
+        DataType::logic().with_sign(Sign::Signed)
+    );
 }
 
 /// A constant function of the body reads a type parameter the header

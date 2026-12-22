@@ -1360,9 +1360,18 @@ impl ParamDecl {
         has_signed_keyword(&self.0)
     }
 
-    /// Whether the declaration is of a type parameter, `parameter type T`.
+    /// Whether the declaration (or the first declaration of a header list)
+    /// is of a type parameter, `parameter type T`.
     pub fn is_type(&self) -> bool {
-        tokens_before_value(&self.0).any(|token| token.kind() == KW_type)
+        if let Some(first) = self.declarations().next() {
+            return first.is_type();
+        }
+        // A type reference such as `type(expr) P` is a DATA_TYPE node,
+        // whereas the keyword declaring a type parameter is a direct token.
+        self.0
+            .children_with_tokens()
+            .take_while(|element| element.kind() != PARAM_ASSIGN)
+            .any(|element| element.kind() == KW_type)
     }
 
     /// The assignments of the declaration, a header's `#( ... )` list

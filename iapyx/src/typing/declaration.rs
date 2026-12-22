@@ -1226,6 +1226,7 @@ impl Evaluator<'_> {
         assign: &ast::ParamAssign,
         written: Option<&DataType>,
         signing: Option<Sign>,
+        is_type: bool,
     ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
@@ -1233,28 +1234,36 @@ impl Evaluator<'_> {
         // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
         // the type its declaration writes and no value.
         let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
+        // Dimensions after the name give even an implicit array a logic
+        // element type (§6.20.2, §7.4.2, §10.9), with or without a default.
+        let declared_element = written.cloned().or_else(|| {
+            dimensions
+                .peek()
+                .map(|_| DataType::logic().with_sign(signing.unwrap_or_default()))
+        });
         let Some(value) = assign.value() else {
-            let ty = match written {
-                Some(ty) => self.with_unpackaged(ty.clone(), dimensions),
-                None => DataType::Error,
-            };
+            let ty = self.with_unpackaged(declared_element.unwrap_or(DataType::Error), dimensions);
             return Some((name, Binding::variable(ty)));
         };
-        if value.kind() == SyntaxKind::DATA_TYPE {
+        if is_type {
+            if value.kind() != SyntaxKind::DATA_TYPE {
+                self.diags
+                    .error(value.text_range(), "a type parameter requires a data type");
+                return None;
+            }
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
             return Some((name, Binding::Type(ty)));
         }
-        // The unpacked dimensions after the name make the parameter an
-        // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
-        let inferred = written.is_none() && dimensions.peek().is_none();
-        let element = match written {
-            Some(ty) => ty.clone(),
-            // The dimensions make an implicit array type with logic
-            // elements, so the pattern can use it as its target (§6.20.2,
-            // §10.9).
-            None if dimensions.peek().is_some() => {
-                DataType::logic().with_sign(signing.unwrap_or_default())
-            }
+        if value.kind() == SyntaxKind::DATA_TYPE {
+            self.diags.error(
+                value.text_range(),
+                "a value parameter requires a constant expression",
+            );
+            return None;
+        }
+        let inferred = declared_element.is_none();
+        let element = match declared_element {
+            Some(ty) => ty,
             None => {
                 // The type of the value, with the signedness the declaration
                 // writes when it writes one (§3.11: `parameter signed P`).
@@ -1431,7 +1440,7 @@ struct PortScope<'a> {
 /// What one parameter declaration gives its names: the type it writes
 /// before them, a signing alone where it writes one alone, and whether it
 /// is a declaration of type parameters or localparams.
-#[derive(Clone)]
+#[derive(Default)]
 struct ParameterDeclaration {
     written: Option<DataType>,
     signing: Option<Sign>,
@@ -1696,40 +1705,43 @@ impl MapScope {
     /// Declares, in the order of the list, the parameters a module's
     /// `#( ... )` list declares (IEEE 1364-2005 §12.2.1; IEEE 1800-2017
     /// §A.1.3.1), each as the body reads a parameter declaration. An
-    /// element that writes a keyword, a type or a signing starts a
-    /// declaration; a name alone continues the declaration before it, as
-    /// elaboration's reader of parameters reads it. The module's functions
-    /// are in scope for a default value.
+    /// element that writes a keyword or data type starts a new type
+    /// declaration; a name alone inherits the preceding type. The active
+    /// parameter keyword persists until the next explicit keyword. The
+    /// module's functions are in scope for a default value.
     fn read_parameters(
         &mut self,
         params: &[ast::ParamDecl],
         header: &HeaderFunctions<'_>,
         diags: &mut Diagnostics,
     ) {
-        // The declaration a name alone continues.
-        let mut continued: Option<ParameterDeclaration> = None;
+        let mut declaration = ParameterDeclaration::default();
         for decl in params {
+            let keyword = decl.keyword();
+            if let Some(keyword) = keyword {
+                declaration.is_local = keyword == "localparam";
+            } else if let Some(implicit) = decl
+                .syntax()
+                .children_with_tokens()
+                .find(|element| !element.is_trivia() && element.kind() != SyntaxKind::ATTRIBUTE)
+                .filter(|element| {
+                    matches!(element.kind(), SyntaxKind::SIGNING | SyntaxKind::DIMENSION)
+                })
+            {
+                diags.error(
+                    implicit.text_range(),
+                    "an implicit parameter data type requires a parameter or localparam keyword",
+                );
+            }
             let (signing, written) = self.in_header(Some(header), diags, |evaluator| {
                 parameter_type(evaluator, decl.syntax())
             });
             let is_type = decl.is_type();
-            let declaration =
-                if is_type || decl.keyword().is_some() || written.is_some() || signing.is_some() {
-                    ParameterDeclaration {
-                        written,
-                        signing,
-                        is_type,
-                        is_local: decl.keyword() == Some("localparam"),
-                    }
-                } else {
-                    continued.clone().unwrap_or(ParameterDeclaration {
-                        written: None,
-                        signing: None,
-                        is_type: false,
-                        is_local: false,
-                    })
-                };
-            continued = Some(declaration.clone());
+            if is_type || keyword.is_some() || written.is_some() || signing.is_some() {
+                declaration.written = written;
+                declaration.signing = signing;
+                declaration.is_type = is_type;
+            }
             self.bind_parameters(decl, &declaration, Some(header), diags);
         }
     }
@@ -1786,10 +1798,16 @@ impl MapScope {
                         name_range(assign.syntax()),
                         "a localparam must have a default",
                     );
-                } else if !is_type && written.is_none() {
-                    // An overridable value parameter without a type or
-                    // default has no type before an instance supplies
-                    // its value (§6.20.2).
+                } else if !is_type
+                    && written.is_none()
+                    && assign
+                        .syntax()
+                        .child_node(SyntaxKind::UNPACKED_DIMENSION)
+                        .is_none()
+                {
+                    // An overridable value parameter without a type,
+                    // unpacked dimensions or default has no type before
+                    // an instance supplies its value (§6.20.2).
                     diags.unsupported(
                         name_range(assign.syntax()),
                         "a parameter port with neither a type nor a default value",
@@ -1797,7 +1815,7 @@ impl MapScope {
                 }
             }
             let binding = self.in_header(functions, diags, |evaluator| {
-                evaluator.parameter(&assign, written.as_ref(), *signing)
+                evaluator.parameter(&assign, written.as_ref(), *signing, *is_type)
             });
             if let Some((name, binding)) = binding {
                 // An enum written in a type parameter's default introduces
