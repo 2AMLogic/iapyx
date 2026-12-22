@@ -135,8 +135,7 @@ pub fn collect(decl: &iapyx_syntax::ast::ParamDecl, header: bool) -> Vec<Declare
         // The parser gives each header entry its own PARAM_DECL. An entry
         // with only an assignment continues the preceding declaration.
         let starts_declaration = list.children_with_tokens().any(|element| {
-            !element.is_trivia()
-                && !matches!(element.kind(), ATTRIBUTE | ATTRIBUTE_LIST | PARAM_ASSIGN)
+            !element.is_trivia() && !matches!(element.kind(), ATTRIBUTE | PARAM_ASSIGN)
         });
         if !header || starts_declaration {
             local = list

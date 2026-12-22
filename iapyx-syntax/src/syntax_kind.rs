@@ -402,7 +402,6 @@ pub enum SyntaxKind {
     /// An `(* attribute_name = constant_expression *)` instance (§A.1.5,
     /// §5.1).
     ATTRIBUTE,
-    ATTRIBUTE_LIST,
     /// A module or macromodule declaration (§A.1.3, §12.1).
     MODULE_DECL,
     /// A user-defined primitive declaration (§A.1.4, §8).
@@ -420,14 +419,10 @@ pub enum SyntaxKind {
     PORT,
     /// `input`/`output`/`inout` with a type, a range and names (§12.3.3).
     PORT_DECL,
-    /// A port direction keyword with its type.
-    PORT_DIRECTION,
     /// `net_type [signed] [delay] {list_of_net_identifiers}` (§A.2.1.1).
     NET_DECL,
     /// The net type keyword.
     NET_TYPE,
-    /// `reg [signed] [range] {list_of_variable_identifiers}` (§A.2.1.2).
-    REG_DECL,
     /// `integer`, `real`, `time` or `realtime` declarations (§A.2.1.2).
     VAR_DECL,
     /// `event ...` (§A.2.1.3).
@@ -451,12 +446,8 @@ pub enum SyntaxKind {
     VECTOR_KIND,
     /// `#(a)` or `#(a, b, c)`, and `#a`, after a net, gate or instance.
     DELAY,
-    /// The `[msb_constant_expression : lsb_constant_expression]` of a range.
-    RANGE,
     /// An item of a module body (§A.1.4, §12.1.2).
     MODULE_ITEM,
-    /// `parameter ... ;`, an override inside a module (§12.2.1).
-    PARAM_OVERRIDE,
     /// `assign [drive_strength] [delay] lvalue = expression , ... ;`
     /// (§A.6.1, §6.1).
     CONT_ASSIGN,
@@ -497,8 +488,6 @@ pub enum SyntaxKind {
     BLOCK_END_LABEL,
     /// A block's declaration (§9.8.1).
     BLOCK_ITEM,
-    /// The name before a block's semicolon.
-    BLOCK_NAME,
     /// `lvalue = [delay_or_event_control] expression` (§9.2.1).
     BLOCKING_ASSIGN,
     /// `lvalue <= [delay_or_event_control] expression` (§9.2.2).
@@ -590,8 +579,6 @@ pub enum SyntaxKind {
     TASK_DECL,
     /// A function declaration (§A.1.4, §10.2).
     FUNCTION_DECL,
-    /// An item declaration at the start of a task or function (§10.1.1).
-    TF_ITEM,
     /// One port of a task or function (§A.2.1.1): `[input] [reg] [signed] [range] name`.
     TF_PORT,
     /// `generate ... endgenerate` and what is inside (§12.4).
@@ -602,8 +589,6 @@ pub enum SyntaxKind {
     GENERATE_IF,
     /// `case (expr) ... endcase` inside a generate region (§12.4.4).
     GENERATE_CASE,
-    /// One arm of a generate case.
-    GENERATE_CASE_ITEM,
     /// `for (genvar = a; b; c) generate_block` (§12.4.2).
     GENERATE_FOR,
     /// The three clauses of a generate `for` header.
@@ -640,8 +625,6 @@ pub enum SyntaxKind {
     PATH_TERMINAL,
     /// `[min:typ:max]` of a path delay.
     PATH_DELAY_VALUE,
-    /// `if (expr) path_description = ...` (§13.3.3, §13.3.4).
-    STATE_DEPENDENT_PATH,
     /// A state-dependent path's `if (expr)` condition.
     SDP_CONDITION,
     /// `$setup(...) ;` and the other system timing checks (§13.5).
@@ -676,8 +659,6 @@ pub enum SyntaxKind {
     CONFIG_PARAM,
     /// A list of comma-separated elements.
     LIST,
-    /// A parenthesised list `( ... )` not covered by a more specific kind.
-    PAREN_LIST,
 
     // ---- nodes of IEEE 1800, a production of Annex A each
     /// A data type that is not one keyword: a struct, a union, an enum, a
