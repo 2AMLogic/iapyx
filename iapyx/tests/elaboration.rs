@@ -28044,6 +28044,18 @@ fn a_subroutine_initializer_reports_errors_inside_its_value() {
             "int w[2]; int n; int a[2] = n ? {1, 2} : w;",
             Code::Unsupported,
         ),
+        (
+            "localparam K = 1; int w[4]; int a[3] = w[0:K];",
+            Code::Assignment,
+        ),
+        ("int w[4]; int n; int a[2] = w[n:n+1];", Code::Range),
+        ("int w[4]; int n; int a[2] = w[0 +: n];", Code::Range),
+        ("int w[3]; int a[2] = w[1:0];", Code::Range),
+        ("int w[3]; real r; int a[2] = w[r[0] +: 2];", Code::Range),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : w[0:2];",
+            Code::Assignment,
+        ),
     ] {
         for (lifetime, call) in [("automatic", "initial t();"), ("static", "")] {
             let found = systemverilog(&format!(
@@ -28066,6 +28078,9 @@ fn a_subroutine_initializer_reports_errors_inside_its_value() {
         "int m[2][3]; int a[1][3] = m[0:0];",
         "int w[3]; int a = first(w[0:1]);",
         "logic [7:0] b; logic [15:0] a = {b, b};",
+        "localparam K = 1; int w[4]; int a[2] = w[0:K];",
+        "int w[4]; int n; int a[2] = n ? w[0:1] : w[2:3];",
+        "int w[4]; int n; int a[2] = w[n -: 2];",
     ] {
         let found = systemverilog(&format!(
             "module top;\n  function automatic int first(input int a[2]); return a[0]; endfunction\n  task automatic t();\n    {declarations}\n  endtask\n  initial t();\nendmodule\n"
@@ -28075,6 +28090,35 @@ fn a_subroutine_initializer_reports_errors_inside_its_value() {
             "{declarations}: {}",
             found.render()
         );
+    }
+}
+
+/// A call of its own function inside an initializer does not hide what
+/// else the value gets wrong.
+#[test]
+fn a_recursive_subroutine_initializer_reports_errors_beside_the_call() {
+    for (value, wrong) in [
+        ("n > 0 ? f(n - 1) : r[0]", true),
+        ("f(n - 1) + r[0]", true),
+        ("f(r[0])", true),
+        ("f + f(n - 1) + r[0]", true),
+        ("f(n - 1) + f(n - 2)", false),
+        ("f(n - 1) + f", false),
+        ("f(n - 1) + $bits(f)", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int f(input int n);\n    real r = 1.0; int a = {value};\n    return a;\n  endfunction\n  initial $display(f(1));\nendmodule\n"
+        ));
+        assert_eq!(
+            found.diagnostics.len(),
+            usize::from(wrong),
+            "{value}: {}",
+            found.render()
+        );
+        if wrong {
+            assert_eq!(found.diagnostics[0].code, Code::Assignment, "{value}");
+            assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+        }
     }
 }
 

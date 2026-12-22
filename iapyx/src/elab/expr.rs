@@ -358,7 +358,7 @@ impl Elaborator<'_> {
     /// What one `[ ... ]` after a name selects. In a process expression a
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
-    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
+    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
         let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
         let mut operands = Vec::new();
         for bound in &bounds {
@@ -371,6 +371,10 @@ impl Elaborator<'_> {
                     .children_with_tokens()
                     .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
                     .map(|token| token.kind());
+                if ctx.initializer {
+                    let up_or_down = token.is_some();
+                    self.check_initializer_slice(ctx, node, base, &bounds, &operands, up_or_down);
+                }
                 Some(match token {
                     Some(PLUS_COLON) => Select::Up {
                         base: *first,

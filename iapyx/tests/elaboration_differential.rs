@@ -12612,6 +12612,24 @@ fn subroutine_initializer_type_checks_agree_with_references() {
         ("int a[2]; int b[3] = a;", "", Code::Assignment),
         ("real r = 1.0; int a = r[0];", "", Code::Assignment),
         ("real r = 1.0; int a = r[1:0];", "", Code::Assignment),
+        (
+            "localparam K = 1; int w[4]; int a[3] = w[0:K];",
+            "",
+            Code::Assignment,
+        ),
+        ("int w[4]; int n; int a[2] = w[n:n+1];", "", Code::Range),
+        ("int w[4]; int n; int a[2] = w[0 +: n];", "", Code::Range),
+        ("int w[3]; int a[2] = w[1:0];", "", Code::Range),
+        (
+            "int w[3]; real r; int a[2] = w[r[0] +: 2];",
+            "",
+            Code::Range,
+        ),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : w[0:2];",
+            "",
+            Code::Assignment,
+        ),
     ] {
         let source = format!("module top;\n  task automatic t;\n    {declarations}\n  endtask\n  int v; initial t({actual});\nendmodule\n");
         let parsed = Language::SystemVerilog.parse(&source);

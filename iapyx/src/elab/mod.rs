@@ -118,6 +118,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
+    /// Check the slices of an initializer of a variable of a subroutine.
+    initializer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1183,6 +1185,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
+                        initializer: false,
                     },
                     None,
                 )
@@ -1267,6 +1270,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
+                    initializer: false,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
