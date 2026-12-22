@@ -7524,9 +7524,11 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
 /// §23.11): the ports and the parameters of the instantiation refer to
 /// objects from the viewpoint of the target, so a name of the scope the
 /// directive is written in is not seen and a hierarchical name is read
-/// from the target; the connections are checked as those of any
-/// instantiation; and an instance name that clashes with a name of the
-/// target is refused.
+/// from the target; a package is named before `::` there, as the package
+/// name space is apart from that of the compilation unit (§3.13), and a
+/// value, a type and a port connection are read through it (§26.3); the
+/// connections are checked as those of any instantiation; and an instance
+/// name that clashes with a name of the target is refused.
 #[test]
 fn bind_directives_agree_with_verilator() {
     check_ports(
@@ -7595,6 +7597,42 @@ fn bind_directives_agree_with_verilator() {
                     "module cpu; parameter P = 4; import p::*; endmodule\n",
                     "module top; parameter P = 8; cpu c(); endmodule\n",
                     "bind cpu sub #(.W(P)) s(V);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_value_read_through_a_package",
+                program: concat!(
+                    "package p; parameter int N = 3; endpackage\n",
+                    "module child #(int W = 1); logic [W-1:0] v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child #(.W(p::N)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_type_read_through_a_package",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+                    "bind m child #(.U(p::t_t)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_port_connection_read_through_a_package",
+                program: concat!(
+                    "package p; logic sig; endpackage\n",
+                    "module child(input logic i); endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child u(.i(p::sig));\n",
                 ),
                 verilator: "",
                 ours: &[],
@@ -7778,6 +7816,18 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_typedef_of_the_compilation_unit",
+                program: concat!(
+                    "typedef struct packed {int c; int d;} t_t;\n",
+                    "module sub #(type U = int); U v; endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub #(.U(t_t)) s();\n",
+                ),
+                verilator: "",
+                ours: &["`t_t` is declared in the compilation unit"],
             },
             Port {
                 name: "a_program_as_the_target_scope",
@@ -10709,6 +10759,229 @@ fn members_through_instances_of_classes_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
+/// named type with packed dimensions after it is one (§7.4.1): an element
+/// of a value of the parameter is a value of the named type, and a member is
+/// read in it as it is where the value is declared with the type in place.
+/// Both references read the member through the instance the override is
+/// written for, by name and by position, with two dimensions, with a bound
+/// the instantiating scope declares, through an element that forwards the
+/// parameter and in the body of the element, and both report a member the
+/// struct lacks. Before, the resolver did not keep the dimensions an
+/// override writes after the name, so it read the element as a bit of the
+/// struct and refused the programs both references accept.
+#[test]
+fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_references() {
+    let read = |declarations: &str, body: &str| {
+        format!("{TYPED_LEAF}{declarations}module top; {body} endmodule\n")
+    };
+    let through = "module m; leaf #(.T(s_t [1:0])) u(); endmodule\n";
+    let programs = [
+        Typed {
+            name: "by_name_through_another_instance",
+            program: &read(through, "m a(); int x = a.u.v[0].a;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "by_position",
+            program: &read("", "leaf #(s_t [1:0]) u(); int x = u.v[1].b;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "the_type_declared_in_place",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf; s_t [1:0] v; endmodule\n",
+                "module m; leaf u(); endmodule\n",
+                "module top; m a(); int x = a.u.v[0].a; endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "ascending_indexed_part_select",
+            program: &read("", "leaf #(.T(s_t [0+:2])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "descending_indexed_part_select",
+            program: &read("", "leaf #(s_t [1-:2]) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "single_index_as_a_dimension",
+            program: &read("", "leaf #(.T(s_t [1])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "two_dimensions",
+            program: &read("", "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;"),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_bound_the_instantiating_scope_declares",
+            program: &read(
+                "",
+                "parameter N = 2; leaf #(.T(s_t [N-1:0])) u(); int x = u.v[1].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "forwarded_through_another_element",
+            program: &read(
+                "module middle #(type U = int); leaf #(U) u(); endmodule\n",
+                "middle #(s_t [1:0]) m(); int x = m.u.v[0].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "dimensions_after_a_forwarded_parameter",
+            program: &read(
+                "module middle #(type U = int); leaf #(U [1:0]) u(); endmodule\n",
+                "middle #(s_t) m(); int x = m.u.v[0].a;",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "in_the_body_of_the_element",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module leaf #(type T = int); T v; int y = v[0].a; endmodule\n",
+                "module top; leaf #(s_t [1:0]) u(); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_the_element_lacks",
+            program: &read(through, "m a(); int x = a.u.v[0].missing;"),
+            verilator: "Member 'missing' not found in structure",
+            iverilog: "Member missing is not a member of struct type of v",
+            ours: &["`v` is a variable and has no member `missing` (a.u.v[0].missing)"],
+        },
+    ];
+    check_typed("type-parameter-packed-dimensions", &programs);
+}
+
+/// The instance gives U the class C, so U::TD names s_t (§6.20.3).
+/// Verilator 5.054 rejects the type override when a packed range follows it.
+#[test]
+fn a_deferred_type_given_packed_dimensions_follows_the_standard() {
+    let program = format!(
+        "{TYPED_LEAF}class C; typedef s_t TD; endclass\n\
+         module m #(type U = C); leaf #(.T(U::TD [1:0])) u(); endmodule\n\
+         module top; m a(); int x = a.u.v[0].a; endmodule"
+    );
+    check_with_verilator(
+        "deferred-type-packed-dimensions",
+        &[(
+            "range_after_a_deferred_type",
+            &program,
+            &["Parameter type pin value isn't a type"],
+            &[],
+        )],
+    );
+}
+
+/// The same rule where Verilator 5.054 is the one reference. A type named
+/// through a class, `C::TD [1:0]`, is given with packed dimensions as a type
+/// of the compilation unit is, and a class is given one as an element is
+/// (IEEE 1800 §6.20.3, §8.25); Icarus Verilog 13.0 reads no class. A packed
+/// array of structs is not a struct (§7.4.1), so a member read before each
+/// dimension the override writes is indexed is refused, in the whole value
+/// and in an element of the outer dimension alone, and each instance keeps
+/// the dimensions of its own instantiation; Icarus Verilog 13.0 fails an
+/// internal assertion on each of those three, so it does not say.
+#[test]
+fn members_of_an_element_of_a_class_scoped_type_given_packed_dimensions_agree_with_verilator() {
+    let read = |declarations: &str, body: &str| {
+        format!("{TYPED_LEAF}{declarations}module top; {body} endmodule\n")
+    };
+    let scoped = "class C; typedef s_t TD; endclass\n";
+    let through =
+        "class C; typedef s_t TD; endclass\nmodule m; leaf #(.T(C::TD [1:0])) u(); endmodule\n";
+    let not_a_struct = "Member selection of non-struct/union object";
+    let (through_another, by_position, lacking, whole, outer, each) = (
+        read(through, "m a(); int x = a.u.v[0].a;"),
+        read(scoped, "leaf #(C::TD [1:0]) u(); int x = u.v[1].b;"),
+        read(through, "m a(); int x = a.u.v[0].missing;"),
+        read("", "leaf #(s_t [1:0]) u(); int x = u.v.a;"),
+        read("", "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0].a;"),
+        read(
+            "",
+            "leaf #(s_t [1:0]) u(); leaf #(s_t) w(); int x = u.v[0].a; int y = w.v[0].a;",
+        ),
+    );
+    check_with_verilator(
+        "type-parameter-packed-dimensions-verilator",
+        &[
+            (
+                "a_class_scoped_type_through_another_instance",
+                &through_another,
+                &[],
+                &[],
+            ),
+            ("a_class_scoped_type_by_position", &by_position, &[], &[]),
+            (
+                "a_member_the_class_scoped_type_lacks",
+                &lacking,
+                &["Member 'missing' not found in structure"],
+                &["`v` is a variable and has no member `missing` (a.u.v[0].missing)"],
+            ),
+            (
+                "a_class_given_the_type",
+                concat!(
+                    "typedef struct packed {int a; int b;} s_t;\n",
+                    "class K #(type U = int); U v;\n",
+                    "  function int f(); return v[0].a; endfunction\n",
+                    "endclass\n",
+                    "module top; K #(s_t [1:0]) k = new; int x = k.v[1].b; endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "the_whole_value",
+                &whole,
+                &[not_a_struct],
+                &["`v` is a variable and has no member `a` (u.v.a)"],
+            ),
+            (
+                "an_element_of_the_outer_dimension_alone",
+                &outer,
+                &[not_a_struct],
+                &["`v` is a variable and has no member `a` (u.v[0].a)"],
+            ),
+            (
+                "each_instance_with_its_own_dimensions",
+                &each,
+                &["Unsupported: Member call on object"],
+                &["`v` is a variable and has no member `a` (w.v[0].a)"],
+            ),
+        ],
+    );
 }
 
 /// An element with the type parameter `T` whose value `v` has that type,
