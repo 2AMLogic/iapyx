@@ -325,6 +325,19 @@ The entry format and the release steps are in
   Icarus Verilog 13.0 refuses each of the four literals named first with a
   syntax error, and Verilator 5.054 reads each.
 
+- A field, a union member or an enum name declared twice in a type written
+  in place as the argument of a class type parameter is reported when a
+  class extends or implements a typedef of that specialization (IEEE
+  1800-2017 §7.2, §6.19, §8.26). For
+  `typedef C#(struct packed {int z; int z;}) td_t;` name resolution
+  reported the second `z` only while no class named `td_t` as its base:
+  with `class D extends td_t;` the program resolved with no diagnostic,
+  and the report that the range of `enum {Z[2]}` is not expanded was lost
+  the same way. Each is now reported once, where it is declared, however
+  many classes extend the typedef, through a chain of typedefs and for a
+  typedef declared in a module or in a class. Verilator 5.054 refuses the
+  duplicates at the same line and column; `docs/name-resolution-coverage.md`
+  records the probe.
 - In a constant function, converting an integral value to a `shortreal`
   variable, return value or argument now reads each `x` or `z` bit as
   zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
