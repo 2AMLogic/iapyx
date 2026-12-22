@@ -44,6 +44,14 @@
 //! included, and each accepts a connection at an empty slot of a non-ANSI
 //! header, which holds its position.
 //!
+//! The programs about a `.*` written more than once in the connections of
+//! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29) are where the
+//! references disagree: Verilator 5.054 refuses each `.*` after the first
+//! and Icarus Verilog 13.0 accepts the list. The standard gives a list one
+//! `.*`, so the resolver reports each where Verilator does, which
+//! `a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it`
+//! holds all three to.
+//!
 //! The programs with a checker (IEEE 1800 §17.2, §17.3) have Verilator
 //! 5.054 as their one reference as well: it connects the formals of a
 //! checker's instance as a module's ports are connected, and resolves a
@@ -1686,6 +1694,134 @@ fn unit_scope_forms_match_the_references() {
             assert!(
                 verdict_as_expected(&verdict, expected),
                 "case {index} ({name}): {simulator} {version} {verdict:?}"
+            );
+        }
+    }
+}
+
+/// "The .* token shall appear at most once in a list of port connections"
+/// (IEEE 1800-2017 Annex A, footnote 29, on `list_of_port_connections`,
+/// A.4.1.1, and on `list_of_checker_port_connections`, A.4.1.4), and "The
+/// .* token can only appear at most once in the port list" (§23.3.2.4).
+/// Verilator 5.054 refuses each `.*` after the first where it is written,
+/// `Duplicate .* in an instance`, and the resolver reports each at the same
+/// position. Icarus Verilog 13.0 accepts the list in each form it reads,
+/// the instance of a module, of an interface and of a program; a checker
+/// and a `bind` are syntax errors to it. All three read the one `.*`.
+#[test]
+fn a_repeated_wildcard_connection_follows_the_standard_and_verilator_where_icarus_accepts_it() {
+    let leaf = "module leaf(input logic a, input logic b);\nendmodule\n";
+    let top = |instance: &str| format!("module top;\n  logic a, b;\n  {instance}\nendmodule\n");
+    // Each program with the element its instance names, where each `.*`
+    // after the first is written, and whether Icarus Verilog reads the form.
+    let programs: [(&str, String, &str, &[&str], bool); 8] = [
+        (
+            "one_wildcard",
+            format!("{leaf}{}", top("leaf u(.*);")),
+            "leaf",
+            &[],
+            true,
+        ),
+        (
+            "two_wildcards",
+            format!("{leaf}{}", top("leaf u(.*, .*);")),
+            "leaf",
+            &["5:14"],
+            true,
+        ),
+        (
+            "a_wildcard_after_a_named_connection_after_a_wildcard",
+            format!("{leaf}{}", top("leaf u(.*, .a(a), .*);")),
+            "leaf",
+            &["5:21"],
+            true,
+        ),
+        (
+            "three_wildcards",
+            format!("{leaf}{}", top("leaf u(.*, .*, .*);")),
+            "leaf",
+            &["5:14", "5:18"],
+            true,
+        ),
+        (
+            "two_wildcards_of_an_interface_instance",
+            format!(
+                "interface bus(input logic a, input logic b);\nendinterface\n{}",
+                top("bus u(.*, .*);")
+            ),
+            "bus",
+            &["5:13"],
+            true,
+        ),
+        (
+            "two_wildcards_of_a_program_instance",
+            format!(
+                "program prog(input logic a, input logic b);\nendprogram\n{}",
+                top("prog u(.*, .*);")
+            ),
+            "prog",
+            &["5:14"],
+            true,
+        ),
+        (
+            "two_wildcards_of_a_checker_instance",
+            format!(
+                "checker chk(logic a, logic b);\nendchecker\n{}",
+                top("chk u(.*, .*);")
+            ),
+            "chk",
+            &["5:13"],
+            false,
+        ),
+        (
+            "two_wildcards_of_a_bound_instance",
+            format!(
+                "{leaf}module target;\n  logic a, b;\nendmodule\nmodule top;\n  target t();\nendmodule\n\
+                 bind target leaf u(.*, .*);\n"
+            ),
+            "leaf",
+            &["9:24"],
+            false,
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "repeated-wildcard");
+    let simulators = references();
+    for (index, (name, program, element, refused, icarus_reads)) in programs.iter().enumerate() {
+        let expected: Vec<String> = refused
+            .iter()
+            .map(|at| {
+                format!(
+                    "top.sv:{at}: error: `.*` shall appear at most once in the port \
+                     connections of an instance of `{element}`"
+                )
+            })
+            .collect();
+        assert_eq!(
+            ours(program).unwrap(),
+            expected,
+            "case {index} ({name}): make the record of docs/name-resolution-coverage.md again"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &simulators {
+            let (verdict, fragments): (_, Vec<String>) = if *simulator == "iverilog" {
+                let fragments = if *icarus_reads {
+                    Vec::new()
+                } else {
+                    vec!["syntax error".to_owned()]
+                };
+                (iverilog(&source, work.path(), index), fragments)
+            } else {
+                let fragments = refused
+                    .iter()
+                    .map(|at| format!("case{index}.sv:{at}: Duplicate .* in an instance"))
+                    .collect();
+                (verilator(&source), fragments)
+            };
+            assert!(
+                verdict_as_expected(&verdict, &fragments[..]),
+                "case {index} ({name}): {simulator} {version} reads a repeated `.*` otherwise \
+                 than docs/name-resolution-coverage.md records; make the record again: {verdict:?}"
             );
         }
     }
