@@ -24,7 +24,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    InBind, PendingTarget, PendingType, Placed, TypeActual, TypeName, TypeRef,
+    HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed, TypeActual,
+    TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -36,6 +37,18 @@ use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
     Target, TextRange, ROOT,
 };
+
+/// Why an argument of a class parameter assignment is given to no parameter
+/// of the class (IEEE 1800 §8.25).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unassigned {
+    /// The name is a local parameter, which is not overridden.
+    Local,
+    /// The class declares no parameter of the name.
+    Undeclared,
+    /// The position is past the last overridable parameter.
+    Excess,
+}
 
 /// A written specialization can forward a parameter whose enclosing
 /// specialization has not been selected yet (§8.25.1).
@@ -2168,6 +2181,7 @@ impl Builder {
         for (scope, file, element, inst) in parameterized {
             self.check_instance_parameters(scope, file, element, &inst);
         }
+        self.check_bind_parameters();
         self.check_nested_binds();
         self.check_recursion();
         for scope in other {
@@ -9234,10 +9248,7 @@ impl Builder {
         }) else {
             return;
         };
-        let (form, placed) = (
-            self.binds[bind].form.clone(),
-            self.binds[bind].placed.clone(),
-        );
+        let form = self.binds[bind].form.clone();
         if matches!(form, BindForm::Unread | BindForm::Rejected) {
             return;
         }
@@ -9266,15 +9277,34 @@ impl Builder {
             self.references
                 .extend(targets.iter().filter_map(|target| target.reference.clone()));
         }
-        // Where the names of the instantiation are read: the scope of the
-        // target, and, for a directive that names target instances, the
-        // instances of the element it is bound into. Nothing is bound for
-        // a directive that no instance reads or that names no instance it
-        // can bind into, so nothing is read.
-        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &form {
-            BindForm::Scope(element) if placed.is_empty() => return,
+        let Some(instantiation) = node.child_node(INSTANTIATION) else {
+            return;
+        };
+        self.read_bind(bind, |this, target| {
+            this.check_connections(target, file, &instantiation);
+            for item in instantiation
+                .children()
+                .filter(|item| item.kind() != PATH_EXPR)
+            {
+                this.walk(target, file, &item);
+            }
+        });
+    }
+
+    /// Reads the instantiation of the directive `bind` with `read`, once in
+    /// each scope its names are read in: the scope of the target, and, for
+    /// a directive that names target instances, the scope of each element
+    /// it is bound into, in the instances of that element alone. Nothing
+    /// is bound for a directive that no instance reads or that names no
+    /// instance it can bind into, so nothing is read. What reading it in
+    /// several scopes reports the same way is reported once.
+    fn read_bind(&mut self, bind: usize, mut read: impl FnMut(&mut Self, ScopeId)) {
+        let placed = &self.binds[bind].placed;
+        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &self.binds[bind].form {
+            BindForm::Unread | BindForm::Rejected => return,
+            BindForm::Scope(_) if placed.is_empty() => return,
             BindForm::Scope(element) => vec![(self.elements[*element].scope, None)],
-            _ => placed
+            BindForm::Instances { .. } => placed
                 .iter()
                 .map(|(element, parents)| {
                     (
@@ -9284,24 +9314,12 @@ impl Builder {
                 })
                 .collect(),
         };
-        if reading.is_empty() {
-            return;
-        }
-        let Some(instantiation) = node.child_node(INSTANTIATION) else {
-            return;
-        };
         let before = self.diagnostics.len();
         self.in_bind = InBind::Target;
-        self.checker_scope = Some(scope);
+        self.checker_scope = Some(self.binds[bind].scope);
         for (target, sites) in reading {
             self.bind_sites = sites;
-            self.check_connections(target, file, &instantiation);
-            for item in instantiation
-                .children()
-                .filter(|item| item.kind() != PATH_EXPR)
-            {
-                self.walk(target, file, &item);
-            }
+            read(self, target);
         }
         self.bind_sites = None;
         self.checker_scope = None;
@@ -9313,6 +9331,31 @@ impl Builder {
             }
         }
         self.diagnostics.extend(reported);
+    }
+
+    /// Reads what each `bind` directive gives the parameters of the element
+    /// it instantiates, before the names of the design are read. The
+    /// instance a directive binds is in its target wherever the directive is
+    /// written (IEEE 1800 §23.11), and a hierarchical name reaches it
+    /// through the instance tree, not in source order (§23.6): a name
+    /// written before the directive reads a variable of the bound instance
+    /// with the type the directive gives its type parameter. The walk
+    /// reaches the directive later and does not read the overrides again.
+    fn check_bind_parameters(&mut self) {
+        for bind in 0..self.binds.len() {
+            let file = self.binds[bind].file;
+            let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) else {
+                continue;
+            };
+            let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
+                continue;
+            };
+            self.read_bind(bind, |this, target| {
+                if let Some(element) = this.instantiated(target, &type_node) {
+                    this.check_instance_parameters(target, file, element, &instantiation);
+                }
+            });
+        }
     }
 
     /// A module header. The name of a non-ANSI port and the expression of
@@ -9370,8 +9413,12 @@ impl Builder {
         else {
             return;
         };
-        // A single bind can supply arguments in several distinct target scopes.
-        if self.in_bind != InBind::Target && !self.checked_parameters.insert(Use::at(file, &params))
+        // A single bind can supply arguments in several distinct target
+        // scopes, and reads them once in each.
+        let target = (self.in_bind == InBind::Target).then_some(scope);
+        if !self
+            .checked_parameters
+            .insert((Use::at(file, &params), target))
         {
             return;
         }
@@ -9481,6 +9528,24 @@ impl Builder {
         symbol
     }
 
+    /// The element the instantiation written in `scope` instantiates, which
+    /// `type_node` names: a module is named in the definitions namespace; a
+    /// checker where the instance is written (IEEE 1800 §17.3).
+    fn instantiated(&self, scope: ScopeId, type_node: &SyntaxNode) -> Option<ElementId> {
+        let element = |symbol: SymbolId| match self.symbols[symbol].kind {
+            SymbolKind::Element(element) => element,
+            _ => unreachable!("a definition or a checker is a design element"),
+        };
+        path::identifier(type_node)
+            .and_then(|name| self.definitions.get(&name).copied())
+            .map(element)
+            .filter(|&element| self.elements[element].kind.is_instantiated())
+            .or_else(|| {
+                self.checker_named(self.checker_scope.unwrap_or(scope), type_node)
+                    .map(element)
+            })
+    }
+
     /// Checks the connections of an instantiation against the element it
     /// instantiates (IEEE 1800 §23.3.2, §23.10), a checker instance against
     /// the formals of its checker (§17.3): a named port or parameter the
@@ -9496,24 +9561,8 @@ impl Builder {
             return;
         };
         let type_name = path::parse(&type_node).text();
-        // A module is named in the definitions namespace; a checker where
-        // the instance is written (§17.3).
-        let element = match path::identifier(&type_node)
-            .and_then(|name| self.definitions.get(&name).copied())
-            .map(|symbol| match self.symbols[symbol].kind {
-                SymbolKind::Element(element) => element,
-                _ => unreachable!("a definition is a design element"),
-            })
-            .filter(|&element| self.elements[element].kind.is_instantiated())
-        {
-            Some(element) => element,
-            None => match self.checker_named(self.checker_scope.unwrap_or(scope), &type_node) {
-                Some(declared) => match self.symbols[declared].kind {
-                    SymbolKind::Element(element) => element,
-                    _ => unreachable!("checker_named returns a design element"),
-                },
-                None => return,
-            },
+        let Some(element) = self.instantiated(scope, &type_node) else {
+            return;
         };
         if let Some(uses) = &mut self.wildcard_uses {
             for instance in inst.child_nodes(INSTANCE) {
@@ -9847,10 +9896,79 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
-        let actual = self.type_override(scope, file, argument)?;
+        let mut actual = self.type_override(scope, file, argument)?;
+        if let TypeActual::Held {
+            path, assignments, ..
+        } = &mut actual
+        {
+            *assignments = self.held_assignments(path);
+        }
         self.module_type_actuals
             .insert((source_loc(file, argument), scope), actual.clone());
         Some(actual)
+    }
+
+    /// What the parameter assignments written on the names of the held path
+    /// `held` give, `#(X)` in `T::Inner#(X)::TD` (IEEE 1800 §8.25.1): each
+    /// argument as it is written, with the type it names where the path is
+    /// written. The class a name denotes, and so the parameter an argument
+    /// is given to, is known in each instantiation that gives the type
+    /// parameter its type, where [`Self::held_type`] binds them; a name
+    /// read before the instantiations are, a hierarchical name into the
+    /// instance the override is written for, needs the type by then. The
+    /// names the arguments write are recorded, and what is wrong with them
+    /// is reported, where the path is read in an instantiation, as its
+    /// other names are: this reading records and reports nothing.
+    fn held_assignments(&mut self, held: &DependentScope) -> HeldAssignments {
+        let mut assignments = HeldAssignments::new();
+        let names = held.parsed.segments.iter().enumerate();
+        for (index, segment) in names.skip(held.start + 1) {
+            let Some(assignment) = &segment.assignment else {
+                continue;
+            };
+            let mut arguments = Vec::new();
+            let values = assignment.child_node(PARAM_VALUE_LIST);
+            for value in values.iter().flat_map(|list| list.child_nodes(PARAM_VALUE)) {
+                let written = value.child_node(NAME);
+                let name = written.as_ref().and_then(path::identifier);
+                // An empty named assignment selects the declaration default.
+                let argument = if written.is_some() {
+                    value
+                        .child_node(ARG_LIST)
+                        .and_then(|list| list.child_node(ARG))
+                } else {
+                    Some(value)
+                };
+                let ty = argument.as_ref().and_then(|argument| {
+                    self.type_value_unrecorded(held.scope, held.file, argument)
+                });
+                arguments.push(HeldArgument { name, argument, ty });
+            }
+            assignments.insert(index, arguments);
+        }
+        assignments
+    }
+
+    /// The type `argument` names in `scope`, as [`Self::check_type_value`]
+    /// reads it for a type parameter, with nothing recorded or reported:
+    /// the reading that records the names of the argument comes later.
+    /// `None` for what names no type there. An override is read before the
+    /// walk reads what it writes, so the walk holds no path of the argument
+    /// yet that this reading could take from it.
+    fn type_value_unrecorded(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeRef> {
+        let typed = self.typed.len();
+        let references = self.references.len();
+        let reported = self.diagnostics.len();
+        let ty = self.check_type_value(scope, file, argument);
+        self.typed.truncate(typed);
+        self.references.truncate(references);
+        self.diagnostics.truncate(reported);
+        ty
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -9877,6 +9995,49 @@ impl Builder {
             .unwrap_or_default()
     }
 
+    /// The parameters of the header of a class that a parameter assignment
+    /// may give a value, in the order the header declares them: a local
+    /// parameter is given none (IEEE 1800 §8.25, §6.20.4).
+    fn overridable_parameters(&self, element: ElementId) -> Vec<SymbolId> {
+        self.class_parameters(element)
+            .into_iter()
+            .filter(|&parameter| {
+                !matches!(
+                    self.symbols[parameter].kind,
+                    SymbolKind::Param { local: true } | SymbolKind::TypeParam { local: true }
+                )
+            })
+            .collect()
+    }
+
+    /// The parameter of the class `element` that one argument of a
+    /// parameter assignment is given to (IEEE 1800 §8.25): the parameter
+    /// `name` names, `.X(...)`, or the one at `position` among
+    /// `overridable`, the parameters [`Self::overridable_parameters`] lists
+    /// for the class.
+    fn assigned_parameter(
+        &self,
+        element: ElementId,
+        overridable: &[SymbolId],
+        position: usize,
+        name: Option<&str>,
+    ) -> Result<SymbolId, Unassigned> {
+        let Some(name) = name else {
+            return overridable.get(position).copied().ok_or(Unassigned::Excess);
+        };
+        let body = self.elements[element].scope;
+        match self.scopes[body].symbols.get(name).copied() {
+            Some(parameter) => match self.symbols[parameter].kind {
+                SymbolKind::Param { local } | SymbolKind::TypeParam { local } if local => {
+                    Err(Unassigned::Local)
+                }
+                SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => Ok(parameter),
+                _ => Err(Unassigned::Undeclared),
+            },
+            None => Err(Unassigned::Undeclared),
+        }
+    }
+
     /// Whether a parameter declares a default value.
     fn has_default(&self, parameter: SymbolId) -> bool {
         self.symbols[parameter]
@@ -9896,64 +10057,41 @@ impl Builder {
         assignment: &SyntaxNode,
         element: ElementId,
     ) -> (ClassBindings, BTreeSet<SymbolId>) {
-        let parameters: Vec<_> = self
-            .class_parameters(element)
-            .into_iter()
-            .filter(|&parameter| {
-                !matches!(
-                    self.symbols[parameter].kind,
-                    SymbolKind::Param { local: true } | SymbolKind::TypeParam { local: true }
-                )
-            })
-            .collect();
+        let parameters = self.overridable_parameters(element);
         let mut arguments = Vec::new();
         let mut given = BTreeSet::new();
         let Some(assignment) = assignment.child_node(PARAM_VALUE_LIST) else {
             return (arguments, given);
         };
         let name = self.elements[element].name.clone();
-        let body = self.elements[element].scope;
         for (position, value) in assignment.child_nodes(PARAM_VALUE).enumerate() {
             let written = value.child_node(NAME);
             let at = written
                 .as_ref()
                 .map_or_else(|| value.text_range(), |name| name.text_range());
-            let parameter = match written.as_ref().and_then(path::identifier) {
-                Some(text) => match self.scopes[body].symbols.get(&text).copied() {
-                    Some(parameter)
-                        if matches!(
-                            self.symbols[parameter].kind,
-                            SymbolKind::Param { .. } | SymbolKind::TypeParam { .. }
-                        ) =>
-                    {
-                        if matches!(
-                            self.symbols[parameter].kind,
-                            SymbolKind::Param { local: true }
-                                | SymbolKind::TypeParam { local: true }
-                        ) {
-                            self.error(
-                                file,
-                                at,
-                                format!(
-                                    "local parameter `{text}` of `{name}` cannot be overridden"
-                                ),
-                            );
-                            continue;
-                        }
-                        Some(parameter)
+            let text = written.as_ref().and_then(path::identifier);
+            let parameter =
+                match self.assigned_parameter(element, &parameters, position, text.as_deref()) {
+                    Ok(parameter) => parameter,
+                    Err(Unassigned::Local) => {
+                        let text = text.unwrap_or_default();
+                        self.error(
+                            file,
+                            at,
+                            format!("local parameter `{text}` of `{name}` cannot be overridden"),
+                        );
+                        continue;
                     }
-                    _ => {
+                    Err(Unassigned::Undeclared) => {
+                        let text = text.unwrap_or_default();
                         self.error(
                             file,
                             at,
                             format!("parameter `{text}` is not declared by `{name}`"),
                         );
-                        None
+                        continue;
                     }
-                },
-                None => match parameters.get(position) {
-                    Some(&parameter) => Some(parameter),
-                    None => {
+                    Err(Unassigned::Excess) => {
                         self.error(
                             file,
                             value.text_range(),
@@ -9968,11 +10106,7 @@ impl Builder {
                         );
                         continue;
                     }
-                },
-            };
-            let Some(parameter) = parameter else {
-                continue;
-            };
+                };
             // An empty named assignment selects the declaration default.
             let argument = if written.is_some() {
                 value
@@ -10196,9 +10330,12 @@ impl Builder {
         let shape = ArrayShape::of_packed(scope, dimensions);
         let Some(target) = target else {
             let path = self.dependent_scopes.get(&location)?;
+            // What the parameter assignments on the names of the path give
+            // is read by `module_type_actual`, which alone keeps it held.
             return Some(TypeActual::Held {
                 path: Box::new(path.clone()),
                 shape,
+                assignments: HeldAssignments::new(),
             });
         };
         let mut ty = self.argument_type(
