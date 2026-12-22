@@ -366,6 +366,24 @@
 //! definition, which Verilator reads for an instance and not for an array
 //! of them; the array has a rule test only.
 //!
+//! The programs with a type parameter declared at the compilation unit
+//! (IEEE 1800 A.1.1, A.1.2), `parameter type T = C;`, have a path written
+//! after it, `T::new` and `T::P`, read from the class its default names,
+//! as it is after a type parameter of a package: the unit is instantiated
+//! nowhere, so nothing gives the parameter another type (§6.20.1). Icarus
+//! Verilog 13.0 reads a typed constructor call through the parameter and
+//! none of the other names after `::` in these programs, so Verilator
+//! 5.054 is the one reference for everything but those calls: it reads
+//! and refuses the same programs,
+//! `names_after_a_type_parameter_of_the_unit_agree_with_verilator`
+//! holding both to, and
+//! `names_after_a_type_parameter_of_the_unit_match_the_references`
+//! holding both references and the resolver to the verdicts of the calls.
+//! Where Verilator differs from the standard, in
+//! `names_after_a_type_parameter_of_the_unit_follow_the_standard_where_verilator_differs`,
+//! the resolver follows the standard. Before, the resolver reported the
+//! parameter as no scope for `::`.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -12140,6 +12158,282 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
         ),
     ];
     check_with_verilator("type-parameter-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_match_the_references() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), `parameter type T = C;`. The unit is instantiated nowhere, so
+    // nothing gives the parameter another type: the names after `::` are
+    // read from the class its default names, as they are after a type
+    // parameter of a package (§6.20.1). Icarus Verilog 13.0 reads a typed
+    // constructor call through the parameter, `T::new`, and none of the
+    // other names after `::` these programs write: it accepts the call,
+    // with and without arguments,
+    // and refuses an abstract class (§8.21), a named argument the
+    // constructor does not declare (§13.5.2.1) and a built-in type given
+    // to the parameter; Verilator 5.054 reads and refuses the same
+    // programs. Before, the resolver reported the parameter as no scope.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs = [
+        Typed {
+            name: "a_typed_constructor_call_through_the_type_parameter_of_the_unit",
+            program: "class C; endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_without_an_argument_list",
+            program: "class C; endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new; endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_with_a_named_argument",
+            program: "class C; int x; function new(int y); x = y; endfunction endclass\nparameter type T = C;\nmodule top; T item; initial begin item = T::new(.y(2)); $display(item.x); end endmodule\n",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_virtual_class_given_to_the_parameter",
+            program: "virtual class V; endclass\nparameter type T = V;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "Illegal to call 'new' using an abstract virtual class 'V'",
+            iverilog: "Can not create object of virtual class `V`",
+            ours: &[&typed_virtual("T::new")],
+        },
+        Typed {
+            name: "a_named_argument_the_constructor_does_not_declare",
+            program: "class C; function new(int y); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(.zzz(2)); endmodule\n",
+            verilator: "No such argument 'zzz' in call to function 'new'",
+            iverilog: "No argument called `zzz`",
+            ours: &["argument `zzz` is not declared by `new`"],
+        },
+        Typed {
+            name: "a_built_in_type_given_to_the_parameter",
+            program: "parameter type T = int;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            verilator: "dotted expressions in parameters",
+            iverilog: "Class/null r-value not allowed in this context",
+            ours: &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)",
+            ],
+        },
+    ];
+    check_typed("unit-type-parameter-scope", &programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_agree_with_verilator() {
+    // The names written after `::` after a type parameter of the
+    // compilation unit are read from the class its default names as they
+    // are after the name of a class (§8.7, §8.10, §8.18, §8.25.1): a typed
+    // constructor call (§8.8), which shall not be abstract (§8.21,
+    // §8.26.5) and whose constructor is called under §8.18; a class
+    // parameter, a static property, a static method, a nested class and a
+    // static member inherited from a base; a member the class lacks; a
+    // member declared `local`; the named arguments of a call; and a member
+    // of the result of a static method (§13.4.1). The path is read in a
+    // module, in a function of the unit, in an interface, in a program, in
+    // a class and in each instantiation of a module with a type parameter.
+    // Verilator 5.054 reads and refuses the same programs. Icarus
+    // Verilog 13.0 reports a syntax error for each of the other names
+    // after `::` these programs write.
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_class_parameter_after_the_type_parameter",
+            "class C; parameter P = 3; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_type_parameter_named_through_the_unit",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nmodule top; int a; initial a = $unit::T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_local_parameter_of_the_unit",
+            "class C; static int P = 3; endclass\nlocalparam type T = C;\nmodule top; int a; initial a = T::P; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_interface_class_given_to_the_parameter",
+            "interface class I; endclass\nparameter type T = I;\nmodule top; T item; initial item = T::new; endmodule\n",
+            &["Illegal to call 'new' using an abstract virtual class 'I'"],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_protected_in_the_class_given",
+            "class C; protected function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+            &["'new' is hidden as 'protected' within this context"],
+            &[
+                "`new` is `protected` in the class `C`, so it is read in that class and in a class derived from it, and this name is written in module `top` (T::new)",
+            ],
+        ),
+        (
+            "a_static_property_and_a_static_method",
+            "class C; static int S = 1; static function int f(); return 4; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial begin a = T::S; a = T::f(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            "class C; class N; static int q = 2; endclass endclass\nparameter type T = C;\nmodule top; int a; initial a = T::N::q; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            "class Base; static int s = 1; endclass\nclass C extends Base; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass\ntypedef C D;\nparameter type T = D;\nmodule top; int a; initial a = T::S; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            "class C; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::zzz; endmodule\n",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            "class C; local static int l = 1; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::l; endmodule\n",
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            "class C; static function int f(int y); return y; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::f(.zzz(1)); endmodule\n",
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_type_parameter",
+            "class C; function int g(); return 5; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::g(); endmodule\n",
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)",
+            ],
+        ),
+        (
+            "a_member_after_a_static_method_called_through_the_parameter",
+            "class R; int good; endclass\nclass C; static function R make(); return null; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::make().good; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_after_the_call_the_result_lacks",
+            "class R; int good; endclass\nclass C; static function R make(); return null; endfunction endclass\nparameter type T = C;\nmodule top; int a; initial a = T::make().missing; endmodule\n",
+            &["Member 'missing' not found in class 'R'"],
+            &["`make()` returns `R`, which has no member `missing`"],
+        ),
+        (
+            "an_array_type_given_to_the_parameter",
+            "class C; endclass\ntypedef C A[2];\nparameter type T = A;\nmodule top; C x; initial x = T::new(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "in_a_function_of_the_unit",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nfunction int f(); return T::P; endfunction\nmodule top; initial $display(f()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_an_interface",
+            "class C; static int P = 3; endclass\nparameter type T = C;\ninterface i; int a; initial a = T::P; endinterface\nmodule top; i u(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_a_program",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nprogram pg; int a; initial a = T::P; endprogram\nmodule top; pg p(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_a_class",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nclass D; function int f(); return T::P; endfunction endclass\nmodule top; initial $display(1); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "in_each_instantiation_of_a_module_with_a_type_parameter",
+            "class C; static int P = 3; endclass\nparameter type T = C;\nmodule m #(type U = int); int a; initial a = T::P; endmodule\nmodule top; m#(int) u(); m#(C) v(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_value_of_the_type_the_parameter_names",
+            "class C; int x; endclass\nparameter type T = C;\nmodule top; T v; int a; initial a = v.x; endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("unit-type-parameter-scope-verilator", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_of_the_unit_follow_the_standard_where_verilator_differs() {
+    // After the name of a class, `::` reaches a member that is not static
+    // only through an implicit object of the class (§8.10), and the names
+    // of an enum are read through the type after `::` (§6.19). The class a
+    // type parameter of the compilation unit names is the one its default
+    // names. Verilator 5.054 reads a property that is not static after the
+    // parameter, as it does after the name of a class, and refuses the
+    // name of an enum, `dotted expressions in parameters`.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static",
+            "class C; int x; endclass\nparameter type T = C;\nmodule top; int a; initial a = T::x; endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)",
+            ],
+        ),
+        (
+            "a_nested_class_property_that_is_not_static",
+            "class C; class N; int q = 2; endclass endclass\nparameter type T = C;\nmodule top; int a; initial a = T::N::q; endmodule\n",
+            &[],
+            &[
+                "`q` is a property of the class `N` that is not static, so it is read through an object, not after `::` outside the class (T::N::q)",
+            ],
+        ),
+        (
+            "an_enum_given_to_the_parameter",
+            "typedef enum { RED, BLUE } E;\nparameter type T = E;\nmodule top; int a; initial a = T::RED; endmodule\n",
+            &["dotted expressions in parameters"],
+            &[],
+        ),
+    ];
+    check_with_verilator("unit-type-parameter-scope-disagreements", programs);
 }
 
 #[test]

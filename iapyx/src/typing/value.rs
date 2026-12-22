@@ -831,8 +831,8 @@ pub(crate) fn collapse_unknown(bits: &Vec4) -> Vec4 {
 
 /// The bytes of an integral value, most significant first, without the
 /// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
-/// is 0 gives no character.
-fn bytes_of(bits: &Vec4) -> Vec<u8> {
+/// is 0 gives no character. A bit that is not 1 reads as 0.
+pub(crate) fn bytes_of(bits: &Vec4) -> Vec<u8> {
     // Bytes are aligned at bit zero, so a short group stands at the high end
     // and is padded with zeros there.
     (0..bits.width().div_ceil(8))
