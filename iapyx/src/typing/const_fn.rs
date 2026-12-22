@@ -923,6 +923,8 @@ impl<'a> Evaluator<'a> {
     /// Match positional and named actuals to their ports before reading any
     /// values. Omitted arguments use their declaration-scope defaults (§13.5).
     /// A comma that ends the list `args` is an argument the call leaves out.
+    /// A call read for its value checks a default the call does not use as
+    /// well (§13.4.3).
     fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
@@ -992,6 +994,17 @@ impl<'a> Evaluator<'a> {
                 );
                 return None;
             }
+            // A default the call does not use is a default of the constant
+            // function still (§13.4.3).
+            if want && supplied.is_some() {
+                let default = port.default_value();
+                self.check_unused_default(
+                    name,
+                    port_name,
+                    default.map_or(range, |default| default.text_range()),
+                    &read_default,
+                )?;
+            }
             let value = if !want && self.folding_skipped_predicates() {
                 if let Some(argument) = supplied {
                     self.skipped_value(|probe| {
@@ -1019,6 +1032,38 @@ impl<'a> Evaluator<'a> {
             );
         }
         Some(variables)
+    }
+
+    /// A default the call does not use shall be a constant expression as
+    /// well: a constant function may have default argument values, but any
+    /// of them shall be one (IEEE 1800-2017 §13.4.3), and the argument the
+    /// call supplies decides the value passed and nothing more. The default
+    /// is read for a value where the function was declared, among the
+    /// arguments as variables, and the value is done without. `None` after
+    /// its diagnostic; a port with no default has nothing to check.
+    fn check_unused_default(
+        &mut self,
+        name: &str,
+        port_name: &str,
+        at: TextRange,
+        read_default: &dyn Fn(&mut Self, bool) -> Option<Evaluated>,
+    ) -> Option<()> {
+        let Some(default) = read_default(self, true) else {
+            return Some(());
+        };
+        if default.ty == DataType::Error {
+            return None;
+        }
+        if default.value.is_some() {
+            return Some(());
+        }
+        self.diags.error(
+            at,
+            format!(
+                "the default value of the argument `{port_name}` of `{name}` is not a constant"
+            ),
+        );
+        None
     }
 
     fn folding_skipped_predicates(&self) -> bool {

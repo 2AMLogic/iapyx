@@ -10308,10 +10308,14 @@ endmodule"
 
 #[test]
 fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
+    // A default the call does not use is read where the call is constant
+    // too, so the default of `x` cannot name `N`, which the call defines;
+    // `N` is read in the arms the call does not take.
     let found = systemverilog(
         "module top;
   integer v;
-  function automatic int f(input int x = N);
+  localparam int D = 2;
+  function automatic int f(input int x = D);
     if (x == 0) begin : unused
       int v = 3;
       for (int i = 0; i < x; i++) v += i;
@@ -29374,7 +29378,7 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
         )
     };
     let two = "function automatic int f(input int a, input int b = a + 1); return b; endfunction";
-    let three = "function automatic int f(input int a, input int b = a + 1, input int c = b); \
+    let three = "function automatic int f(input int a, input int b = 2, input int c = b); \
                  return c; endfunction";
     let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
                   endfunction\n  \
@@ -29386,8 +29390,8 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
     for (functions, call, position, name) in [
         (two, "f(4)", "3:55", "a"),
         (two, "f(.a(4))", "3:55", "a"),
-        (three, "f(4)", "3:55", "a"),
-        (three, "f(4, 5)", "3:76", "b"),
+        (three, "f(4)", "3:72", "b"),
+        (three, "f(4, 5)", "3:72", "b"),
         (nested, "f(4)", "3:55", "a"),
         (skipped, "f(4)", "3:60", "a"),
     ] {
@@ -29421,6 +29425,114 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
             other => panic!("top.Q is {other:?}"),
         }
     }
+}
+
+/// A constant call checks a default the call does not use. Every default
+/// value of a constant function shall be a constant expression (IEEE
+/// 1800-2017 §13.4.3), and supplying the argument does not waive that:
+/// `localparam int Q = f(4, 9);` is refused at the name in the default for
+/// `b = v`, a variable of the module, and for `b = a + 1`, an argument of
+/// the function (§11.2.1), by position and by name, for a later default
+/// that reads an argument the call supplies, for the default of a function
+/// a constant function calls, and where the call is the operand of `&&`
+/// that the other operand leaves unread (§11.4.7). Icarus Verilog 13.0
+/// refuses each; where Verilator 5.054 parts is in
+/// `docs/elaboration-coverage.md`. A default that names a parameter of
+/// the module, `K + 1`, is a constant expression, and so is one that reads
+/// the type of an argument and not its value, `$bits(a)` (§20.6.2). The
+/// same function, called where the call runs, is read as before.
+#[test]
+fn a_constant_call_checks_a_default_the_call_does_not_use() {
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let variable = |position: &str, name: &str| {
+        format!(
+            "top.sv:{position}: `{name}` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let module_variable =
+        "int v; function automatic int f(input int a, input int b = v); return b; endfunction";
+    let argument = "function automatic int f(input int a, input int b = a + 1); return b; \
+                    endfunction";
+    let later = "function automatic int f(input int a, input int b, input int c = a + 1); \
+                 return c; endfunction";
+    let nested = "int v; function automatic int g(input int a, input int b = v); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x, 9); endfunction";
+    // An omitted default is checked the same way where the operand is not
+    // read, and an argument it names is a variable there, not a name the
+    // scope does not know.
+    for (functions, call, position, name) in [
+        (module_variable, "f(4, 9)", "3:62", "v"),
+        (module_variable, "f(.a(4), .b(9))", "3:62", "v"),
+        (module_variable, "0 && f(4, 9)", "3:62", "v"),
+        (module_variable, "0 && f(4)", "3:62", "v"),
+        (argument, "f(4, 9)", "3:55", "a"),
+        (argument, "f(.a(4), .b(9))", "3:55", "a"),
+        (argument, "0 && f(4, 9)", "3:55", "a"),
+        (argument, "0 && f(4)", "3:55", "a"),
+        (later, "f(4, 5, 6)", "3:68", "a"),
+        (nested, "f(4)", "3:62", "v"),
+    ] {
+        let found = read(functions, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position, name)],
+            "{functions}, {call}: {}",
+            found.render()
+        );
+    }
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    for (functions, call) in [
+        (constant, "f(4, 9)"),
+        (constant, "f(.a(4), .b(9))"),
+        (query, "f(4, 9)"),
+    ] {
+        let found = read(functions, call);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{functions}, {call}: {}",
+            found.render()
+        );
+        match &found.design.object(object(&found, "top.Q")).kind {
+            ObjKind::Param { value, .. } => {
+                assert_eq!(*value, Some(int_const(9)), "{functions}, {call}");
+            }
+            other => panic!("top.Q is {other:?}"),
+        }
+    }
+    // Where the call runs, the default is read only when the call uses it.
+    let found = systemverilog(
+        "module top;\n  \
+         int v; function automatic int f(input int a, input int b = v); return b; endfunction\n  \
+         task automatic t();\n    int x = f(4, 9);\n    $display(\"x=%0d\", x);\n  endtask\n  \
+         initial t();\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    // A default that gives no value is reported at the default, as an
+    // argument that gives none is at the call.
+    let found = systemverilog(
+        "module top;\n  \
+         function automatic void g(); $display(1); endfunction\n  \
+         function automatic int f(input int a, input int b = g()); return b; endfunction\n  \
+         localparam int Q = f(4, 9);\nendmodule\n",
+    );
+    assert!(
+        has(
+            &problems(&found, Severity::Error),
+            "top.sv:3:55: the default value of the argument `b` of `f` is not a constant"
+        ),
+        "{}",
+        found.render()
+    );
 }
 
 /// A call in an initializer reads the default and the return type of its
