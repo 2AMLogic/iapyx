@@ -1727,6 +1727,9 @@ const REJECTED: &[&str] = &[
     "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
     "module top; localparam unsigned U = '{1, 0}; endmodule\n",
     r#"module top; localparam string S = '{"a"}; endmodule"#,
+    // A decimal number that mixes a digit with `x`, in a net declaration
+    // assignment, which the lowering pass reads (IEEE 1364-2005 §2.5.1).
+    "module top; wire [7:0] w = 8'd1x; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.

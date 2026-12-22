@@ -76,7 +76,7 @@ pub enum ParamType {
     /// Only `signed` or `unsigned`: the value keeps its width and takes this
     /// signing (IEEE 1364-2005 §12.2.2).
     Signing(Sign),
-    Real,
+    Real(Element),
     /// `string` (IEEE 1800 §6.16).
     String,
     /// A type parameter, whose value is a data type (IEEE 1800 §6.20.3).
@@ -301,7 +301,9 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
         }
     }
     match element {
-        Some(Element::Real | Element::ShortReal | Element::RealTime) => ParamType::Real,
+        Some(element @ (Element::Real | Element::ShortReal | Element::RealTime)) => {
+            ParamType::Real(element)
+        }
         Some(Element::String) => ParamType::String,
         Some(element) if element.bits().is_some() => ParamType::Integer {
             element,
@@ -327,7 +329,7 @@ pub(crate) enum ResolvedType {
         two_state: bool,
     },
     Signing(Sign),
-    Real,
+    Real(Element),
     String,
     /// The parameter is a type parameter: its value is a data type.
     Type,
@@ -409,7 +411,9 @@ impl ResolvedType {
     pub(crate) fn of_type(cx: &mut impl Expressions, node: &SyntaxNode, ty: &Type) -> Self {
         let Some(width) = ty.width() else {
             return match ty.element {
-                Element::Real | Element::ShortReal | Element::RealTime => Self::Real,
+                element @ (Element::Real | Element::ShortReal | Element::RealTime) => {
+                    Self::Real(element)
+                }
                 Element::String => Self::String,
                 _ => {
                     unsupported_type(cx, node, "a parameter of a type that holds no value");
@@ -634,7 +638,7 @@ pub(crate) fn resolve_type(
             cx.unsupported_type(node, what);
             ResolvedType::Error
         }
-        ParamType::Real => ResolvedType::Real,
+        ParamType::Real(element) => ResolvedType::Real(*element),
         ParamType::String => ResolvedType::String,
         ParamType::Type => ResolvedType::Type,
         ParamType::Signing(sign) => ResolvedType::Signing(*sign),
@@ -982,7 +986,7 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match value.real() {
+        ResolvedType::Real(element) => match value.real_of(*element) {
             Some(real) => Value::Real(real),
             None => mismatch(cx, value, node, "a real parameter given"),
         },

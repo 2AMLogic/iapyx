@@ -257,6 +257,24 @@ The entry format and the release steps are in
   pull-request gates before it packages the crates, and a check that the tag,
   the crates and this changelog agree on a version.
 
+### Changed
+
+- A parameter declared `shortreal` keeps that element through elaboration
+  (IEEE 1800-2017 §6.3.3, §6.20.2), where the keyword was read as `real`:
+  the design lists it as `shortreal`, `type(p) == type(shortreal)` is true
+  of it, and its value is rounded to single precision as a `shortreal`
+  variable's is: once, from the value it is given, as the cast
+  `shortreal'(...)` rounds it, so an integral value or a string is not
+  rounded to a `real` on the way. The same holds for an element of an
+  array of them, for a parameter whose type is a type parameter given
+  `shortreal`, and for an instance override. A `realtime` parameter is
+  listed as `realtime` and still matches `type(real)` and `type(realtime)`
+  (§6.22.1), and a `real` parameter is not a `shortreal`. The public
+  `iapyx::elab::ParamType::Real` now carries the element it names:
+  `ParamType::Real(Element)`. No reference separates the two types:
+  Verilator 5.054 promotes `shortreal` to `real` and Icarus Verilog 13.0
+  refuses an unpacked array parameter, so this is read from the standard.
+
 ### Removed
 
 - `iapyx::elab::eval`, the elaborator's own constant-expression evaluator with
@@ -267,6 +285,24 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
+  `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
+  `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and
+  Annex A.8.7; IEEE 1800-2017 §5.7.1). Each was refused in a parameter, a
+  generate condition, a variable initializer and a procedural assignment,
+  and read without a diagnostic in a net declaration assignment, a
+  continuous assignment, a condition, a case item, a system task argument,
+  a delay, a port connection, an operand of an operator and a gate
+  terminal; `8'h_` was also read as 0 in a range bound. An unsized based
+  number whose digits need more than 1048576 bits is an error in those
+  places as well, where its low 1048576 bits were kept without a
+  diagnostic. Elaboration now reads the size, the base and the digits of
+  an integer literal with one reader in every place. A literal of size
+  zero draws its error alone, where a warning that it has more digits than
+  its size keeps followed it, and a literal that is refused holds a zero,
+  where one wider than 1048576 bits held its low digits. Icarus Verilog
+  13.0 and Verilator 5.054 refuse each of the four literals named here in
+  every one of those places.
 - A parameter value assignment written inside a parameter override, the
   `#(8)` of the class type in `leaf #(.T(C#(8))) c ();` or of the class
   scope in `val #(.W(C#(8)::P)) h ();`, gives its values to the class it
@@ -285,6 +321,11 @@ The entry format and the release steps are in
   declaration and gives no verdict. A class type and a name in a class
   scope given to a parameter are reported as not elaborated yet, as
   before.
+- Name resolution keeps a member read unresolved when an instance supplies
+  an invalid type override. For example, `leaf #(.T(q[1])) u()` with
+  `int q` reports the error at `q[1]`, and `u.v[0].fallback` no longer
+  binds to a field of the default type. An omitted or empty override still
+  selects the default (IEEE 1800-2017 §6.20.3).
 - A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
   for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
   type that is no scope, where the name after it was read in the class of
@@ -329,6 +370,12 @@ The entry format and the release steps are in
   resolution now does, and so does Icarus Verilog 13.0 where the type is
   not named through a class, which it does not read;
   `docs/name-resolution-coverage.md` records the probes.
+- A module type override such as `.U(T::Via::TD)` now resolves `TD` in the
+  class specialization named by the typedef `Via`. A class type parameter
+  can supply the specialization in the same way. Each child receives the
+  type selected in its own instance (IEEE 1800 §6.20.3, §8.25.1). An alias
+  of an array of a specialization is reported where it is written, as an
+  array type that is no scope, and gives the child no type (§8.23).
 - The override an instance records for a named parameter override,
   `Override::value`, is what its parentheses hold, as it is for a
   positional one, where it was the first expression found anywhere below

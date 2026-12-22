@@ -892,7 +892,7 @@ pub(in crate::elab::plan) fn declared_parameter_type(ty: &ResolvedType) -> Optio
                 .map(|&(left, right)| Range::new(left, right))
                 .collect(),
         }),
-        ResolvedType::Real => DataType::real(),
+        ResolvedType::Real(element) => data_type(&Type::of(*element)),
         ResolvedType::String => DataType::String,
         ResolvedType::Array {
             left,
