@@ -10654,12 +10654,15 @@ impl Builder {
     /// A `super.new()` call is the first statement executed in a
     /// constructor (IEEE 1800 §8.15), after its declarations. A call a
     /// statement precedes is reported at the call, in a constructor declared
-    /// in its class and in one whose body is declared outside it (§8.24).
+    /// in its class and in one whose body is declared outside it (§8.24). A
+    /// method that is not a constructor has no first statement of a
+    /// constructor for the call to be, so every call in it is reported at
+    /// the call, a function as a task, in the class as outside it.
     fn check_super_new_placement(&mut self) {
         let mut reports = Vec::new();
         for symbol in 0..self.symbols.len() {
             let declared = &self.symbols[symbol];
-            if !self.is_constructor(symbol) {
+            if !matches!(declared.kind, SymbolKind::Function | SymbolKind::Task) {
                 continue;
             }
             let Some(class) = self.scopes[declared.scope]
@@ -10668,7 +10671,9 @@ impl Builder {
             else {
                 continue;
             };
-            let class = self.elements[class].name.clone();
+            let class = &self.elements[class].name;
+            let method = &declared.name;
+            let constructor = self.is_constructor(symbol);
             let mut bodies = vec![(declared.node.clone(), declared.file)];
             if let Some((body, file, _)) = declared
                 .members
@@ -10679,22 +10684,29 @@ impl Builder {
             for (body, file) in bodies {
                 let statements: Vec<SyntaxNode> = body.child_nodes(STMT).collect();
                 let mut calls = Vec::new();
-                late_super_new_calls(&statements, &mut calls);
-                reports.extend(
-                    calls
-                        .into_iter()
-                        .map(|call| (file, call.text_range(), class.clone())),
-                );
+                if constructor {
+                    late_super_new_calls(&statements, &mut calls);
+                } else {
+                    for statement in &statements {
+                        calls.extend(super_new_calls_in(statement));
+                    }
+                }
+                reports.extend(calls.into_iter().map(|call| {
+                    let report = if constructor {
+                        format!(
+                            "`super.new()` shall be the first statement executed in the constructor of the class `{class}`, after its declarations, and a statement is executed before this one (§8.15)"
+                        )
+                    } else {
+                        format!(
+                            "`super.new()` shall be the first statement executed in a constructor of the class `{class}`, and `{method}` is not a constructor (§8.15)"
+                        )
+                    };
+                    (file, call.text_range(), report)
+                }));
             }
         }
-        for (file, at, class) in reports {
-            self.error(
-                file,
-                at,
-                format!(
-                    "`super.new()` shall be the first statement executed in the constructor of the class `{class}`, after its declarations, and a statement is executed before this one (§8.15)"
-                ),
-            );
+        for (file, at, report) in reports {
+            self.error(file, at, report);
         }
     }
 
