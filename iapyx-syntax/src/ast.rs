@@ -3160,6 +3160,36 @@ impl TypedefDecl {
                 .is_some_and(|data_type| data_type.is_forward())
     }
 
+    /// The basic data type the declaration names, when it names one: the
+    /// `class`, `interface class`, `enum`, `struct` or `union` a forward
+    /// declaration writes, and the `enum`, `struct` or `union` a definition
+    /// writes (§6.18). `None` for a forward declaration by name alone and
+    /// for a definition of any other type.
+    pub fn basic_data_type(&self) -> Option<&'static str> {
+        if let Some(data_type) = self.data_type() {
+            if data_type.struct_decl().is_some() {
+                return Some("struct");
+            }
+            if data_type.union_decl().is_some() {
+                return Some("union");
+            }
+            if data_type.enum_decl().is_some() {
+                return Some("enum");
+            }
+        }
+        let keywords: Vec<_> = direct_tokens(&self.0)
+            .filter(|token| !token.kind().is_trivia())
+            .map(|token| token.kind())
+            .collect();
+        if keywords.contains(&KW_interface) {
+            Some("interface class")
+        } else if keywords.contains(&KW_class) {
+            Some("class")
+        } else {
+            None
+        }
+    }
+
     /// The name the type is given.
     pub fn name(&self) -> Option<&str> {
         name_of(&self.0)
