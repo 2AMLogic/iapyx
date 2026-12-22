@@ -271,13 +271,22 @@ fn subroutines(
             {
                 continue;
             }
-            let object = design.object(*object);
+            let id = *object;
+            let initializer = subroutine
+                .initializers
+                .iter()
+                .find(|initializer| initializer.object == id)
+                .map_or_else(String::new, |initializer| {
+                    format!(" = {}", design.expr_text(initializer.value))
+                });
+            let object = design.object(id);
             let _ = writeln!(
                 out,
-                "{indent}  {} {} {}",
+                "{indent}  {} {} {}{}",
                 object.name,
                 kind(object),
-                design.r#type(object.ty)
+                design.r#type(object.ty),
+                initializer
             );
         }
     }

@@ -49,7 +49,7 @@ pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
 };
 
-pub use subroutine::{Argument, Subroutine, SubroutineKind};
+pub use subroutine::{Argument, Initializer, Subroutine, SubroutineKind};
 
 macro_rules! index_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -662,6 +662,7 @@ impl Builder {
             kind: SubroutineKind::Task,
             automatic: false,
             arguments: Vec::new(),
+            initializers: Vec::new(),
             body: None,
             loc: Loc::new(0, 0, 0),
         });

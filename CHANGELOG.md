@@ -11,6 +11,21 @@ The entry format and the release steps are in
 
 ### Added
 
+- An initializer of a variable a task or a function declares, `int c = 0`,
+  is read (IEEE 1800 clause 6, clause 13), where it was reported as not
+  elaborated yet. It is lowered once per declaration, in the scope of the
+  subroutine and as the body is, so it names an argument, a variable of
+  the body declared before it and the objects of the instance as a
+  statement of the body does, and `Subroutine::initializers` holds each
+  with its variable, in the order of the declarations. A `static`
+  subroutine applies them once, before the processes start, and an
+  `automatic` one at each call. Read as Verilog-2005, the `=` is a syntax
+  error, as Icarus Verilog refuses it where Verilator reads it. An
+  initializer that names nothing is an error at the name when a call
+  reaches the subroutine. A `static` initializer that reads a module
+  variable or an argument is lowered here where the references disagree;
+  three rows of `docs/elaboration-coverage.md` record it.
+
 - The default value of an input argument of a task or a function is read
   (IEEE 1800 §13.5.4), where it was reported as not elaborated yet. The
   default is lowered once per declaration, in the scope of the subroutine,

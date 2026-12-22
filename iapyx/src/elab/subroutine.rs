@@ -4,14 +4,14 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::inherits_port_type;
 use super::decl::View;
 use super::{direction_of, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
-    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Loc, ObjKind, Object, Scope,
-    ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
+    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
+    ObjectId, Scope, ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
 };
 use crate::typing::scope::identifier_key;
 
@@ -123,6 +123,7 @@ impl Elaborator<'_> {
 
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
         self.refuse_verilog_2005_defaults(node);
+        self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
         // subroutine; a declaration nothing declares is reported at once.
         self.deferring = Some(Vec::new());
@@ -161,6 +162,39 @@ impl Elaborator<'_> {
                     at,
                     "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
                      A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// Read as Verilog-2005, a variable declaration assignment in a task
+    /// or a function is a syntax error at its `=`: a task and a function
+    /// declare their variables as a block does, and the grammar of a
+    /// block item gives no assignment (IEEE 1364-2005 A.2.4), as Icarus
+    /// Verilog refuses it where Verilator reads it. It is the program's
+    /// error and not the call's, so it is reported at once, whether or not
+    /// a call reaches the subroutine. The initializers of a block inside
+    /// the body are refused as the body is lowered.
+    fn refuse_verilog_2005_initializers(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() {
+            return;
+        }
+        for item in node
+            .child_nodes(BLOCK_ITEM)
+            .filter_map(|item| item.child_node(VAR_DECL))
+            .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+        {
+            for token in item
+                .children_with_tokens()
+                .filter_map(SyntaxElement::into_token)
+                .filter(|token| token.kind() == EQ)
+            {
+                self.error(
+                    Code::Syntax,
+                    self.token_loc(&token),
+                    "a variable declaration assignment inside a task or a function requires \
+                     SystemVerilog (IEEE 1364-2005 A.2.4)"
                         .to_owned(),
                 );
             }
@@ -293,7 +327,7 @@ impl Elaborator<'_> {
             });
             SubroutineKind::Function { returns }
         };
-        self.body_variables(inner, node);
+        let initializers = self.body_variables(inner, node);
         // A default value is lowered once, in the scope of the subroutine
         // and as the body is, so it names the arguments and the variables
         // of the body as a statement of the body does (IEEE 1800
@@ -301,6 +335,21 @@ impl Elaborator<'_> {
         for (index, default) in defaults {
             arguments[index].default = Some(self.lower_expr(inner, &default));
         }
+        // An initializer is lowered once, in the scope of the subroutine
+        // and as the body is, so it names the arguments and the variables
+        // of the body declared before it as a statement of the body does
+        // (IEEE 1800 clause 6, clause 13); the subroutine holds each with
+        // its variable. Read as Verilog-2005 none is held, since the `=`
+        // is refused with the declaration.
+        let initializers = initializers
+            .into_iter()
+            .filter(|_| node.language().is_systemverilog())
+            .map(|(object, declared, written)| Initializer {
+                object,
+                value: self.lower_expr(inner, &written),
+                loc: self.initializer_loc(&declared, &written),
+            })
+            .collect();
         self.builder.sort_scope(own);
         let def = self.design().instance(ctx.instance).def;
         let inherited = header.lifetime.is_none()
@@ -324,6 +373,7 @@ impl Elaborator<'_> {
                 kind,
                 automatic: inherited || header.lifetime == Some("automatic"),
                 arguments,
+                initializers,
                 body: None,
                 loc,
             },
@@ -477,9 +527,17 @@ impl Elaborator<'_> {
     }
 
     /// The variables and events the body declares, other than its
-    /// arguments. An initializer of one is not read. Anything else a
-    /// block item may declare is reported where it stands.
-    fn body_variables(&mut self, ctx: Ctx, node: &SyntaxNode) {
+    /// arguments. An initializer of a variable is read as IEEE 1800 and
+    /// returned with the variable it initializes, to be lowered in the
+    /// scope of the subroutine; read as Verilog-2005 it is refused with
+    /// the declaration. Anything else a block item may declare is
+    /// reported where it stands.
+    fn body_variables(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+    ) -> Vec<(ObjectId, SyntaxNode, SyntaxNode)> {
+        let mut initializers = Vec::new();
         for item in node.child_nodes(BLOCK_ITEM) {
             let Some(decl) = item.children().next() else {
                 continue;
@@ -494,18 +552,11 @@ impl Elaborator<'_> {
                         if self.design().lookup(ctx.scope, &name).is_some() {
                             continue;
                         }
-                        if decl
+                        let written = decl
                             .child_nodes(DECL_ITEM)
                             .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
-                            .is_some_and(|declared| ast::exprs(&declared).next().is_some())
-                        {
-                            self.unsupported(
-                                Section::TasksFunctions,
-                                view.loc,
-                                "an initializer of a variable a task or a function declares",
-                            );
-                        }
-                        self.declare(Object {
+                            .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
+                        let object = self.declare(Object {
                             name,
                             scope: ctx.scope,
                             kind: ObjKind::Var,
@@ -515,6 +566,11 @@ impl Elaborator<'_> {
                             net: None,
                             loc: view.loc,
                         });
+                        if let Some(object) = object {
+                            if let Some((declared, Some(written))) = written {
+                                initializers.push((object, declared, written));
+                            }
+                        }
                     }
                 }
                 EVENT_DECL => self.declare_event(ctx, None, &decl),
@@ -540,6 +596,7 @@ impl Elaborator<'_> {
                 ),
             }
         }
+        initializers
     }
 
     /// Lowers the body of each task and function a call the design lowers

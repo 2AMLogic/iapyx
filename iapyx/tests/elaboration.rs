@@ -27253,6 +27253,278 @@ fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_wri
     }
 }
 
+/// An initializer of a variable a task or a function declares, `int c = 0`,
+/// is the blocking assignment the declaration stands for, lowered once per
+/// declaration in the scope of the subroutine and as the body is: it names
+/// an argument, a variable of the body declared before it, a parameter and
+/// a variable of the instance. The subroutine holds each with its variable,
+/// in the order of the declarations.
+#[test]
+fn an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  int m, r1, r2;\n",
+        "  function automatic int f(input int a);\n",
+        "    int b = a * 10;\n",
+        "    int c = b + W;\n",
+        "    return c;\n",
+        "  endfunction\n",
+        "  function automatic int g;\n",
+        "    int b = m + 1;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q);\n",
+        "    int acc = 1;\n",
+        "    acc = acc + W;\n",
+        "    q = acc;\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    r1 = f(3);\n",
+        "    r2 = g();\n",
+        "    t(r1);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let initializers = |name: &str| -> Vec<(String, String)> {
+        subroutine(&found, name)
+            .0
+            .initializers
+            .iter()
+            .map(|initializer| {
+                (
+                    found.design.object_path(initializer.object),
+                    found.design.expr_text(initializer.value),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        initializers("f"),
+        [
+            ("top.f.b".to_owned(), "a * 10".to_owned()),
+            ("top.f.c".to_owned(), "b + W".to_owned())
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        initializers("g"),
+        [("top.g.b".to_owned(), "m + 1".to_owned())],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        initializers("t"),
+        [("top.t.acc".to_owned(), "1".to_owned())],
+        "{}",
+        found.render()
+    );
+    // An initializer is lowered in the scope of the subroutine: it names an
+    // argument and a variable of the body declared before it, the parameter
+    // and the variable of the instance, each as a statement of the body does.
+    let (f, _) = subroutine(&found, "f");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, f.initializers[0].value).kind else {
+        panic!("`a * 10` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.f.a");
+    let ExprKind::Binary { lhs, rhs, .. } = &expr(&found, f.initializers[1].value).kind else {
+        panic!("`b + W` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.f.b");
+    assert_eq!(path_of(&found, *rhs), "top.W");
+    let (g, _) = subroutine(&found, "g");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, g.initializers[0].value).kind else {
+        panic!("`m + 1` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.m");
+    // Where an initializer was written: from its `=` to the end of its value.
+    let positions: Vec<String> = f
+        .initializers
+        .iter()
+        .map(|initializer| {
+            let loc = initializer.loc;
+            format!(
+                "{} `{}`",
+                found.design.position(loc).unwrap(),
+                found.design.sources().text(loc).unwrap_or("")
+            )
+        })
+        .collect();
+    assert_eq!(
+        positions,
+        ["top.sv:5:11 `= a * 10`", "top.sv:6:11 `= b + W`"]
+    );
+}
+
+/// An initializer is a subroutine's, and a subroutine is declared in each
+/// instance: the initializer of an instance names the parameters and the
+/// variables of that instance.
+#[test]
+fn an_initializer_of_a_subroutine_variable_names_the_objects_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf(input int x, output int y);\n",
+        "  parameter W = 4;\n",
+        "  function automatic int f;\n",
+        "    int b = W + x;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  initial y = f();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  int y1, y2;\n",
+        "  leaf u(.x(1), .y(y1));\n",
+        "  leaf #(.W(9)) v(.x(2), .y(y2));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let mut held: Vec<(String, Vec<String>)> = Vec::new();
+    for subroutine in found.design.subroutines() {
+        if subroutine.name != "f" {
+            continue;
+        }
+        assert_eq!(subroutine.initializers.len(), 1, "{}", found.render());
+        let ExprKind::Binary { lhs, rhs, .. } =
+            &expr(&found, subroutine.initializers[0].value).kind
+        else {
+            panic!("`W + x` is a binary expression");
+        };
+        held.push((
+            found.design.instance_path(subroutine.instance),
+            vec![path_of(&found, *lhs), path_of(&found, *rhs)],
+        ));
+    }
+    held.sort();
+    let held: Vec<(&str, Vec<&str>)> = held
+        .iter()
+        .map(|(instance, operands)| {
+            (
+                instance.as_str(),
+                operands.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("top.u", vec!["top.u.W", "top.u.x"]),
+            ("top.v", vec!["top.v.W", "top.v.x"]),
+        ]
+    );
+}
+
+/// An initializer that names nothing is an error at the name when a call
+/// reaches the subroutine, and is not reported when none does; one that
+/// names a variable declared after it is an error at the name, as a
+/// statement of the body is. Read as Verilog-2005, a variable declaration
+/// assignment in a task or a function is a syntax error at the `=`, as
+/// Icarus Verilog refuses it, reported with the declaration whether or not
+/// a call reaches the subroutine; none is held.
+#[test]
+fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name() {
+    let declarations = "module top; int r; function automatic int k; int a = nosuch; \
+                        return a; endfunction ";
+    let called = systemverilog(&format!("{declarations}initial r = k(); endmodule\n"));
+    assert_eq!(
+        problems(&called, Severity::Error),
+        ["top.sv:1:54: nothing declares `nosuch`"],
+        "{}",
+        called.render()
+    );
+    let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
+    assert!(uncalled.diagnostics.is_empty(), "{}", uncalled.render());
+    assert!(uncalled.design.is_complete());
+    // A variable of the body declared after the initializer, and one of the
+    // module declared after the subroutine.
+    for (declaration, at) in [
+        (
+            concat!(
+                "  function automatic int f;\n",
+                "    int a = c + 1;\n",
+                "    int c;\n",
+                "    return a;\n",
+                "  endfunction\n",
+            ),
+            (4, 13),
+        ),
+        (
+            concat!(
+                "  function automatic int f;\n",
+                "    int a = c + 1;\n",
+                "    return a;\n",
+                "  endfunction\n",
+                "  int c = 5;\n",
+            ),
+            (4, 13),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n{declaration}  initial r = f();\nendmodule\n"
+        ));
+        let (line, column) = at;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:{line}:{column}: `c` is used before its declaration"
+            )],
+            "{}",
+            found.render()
+        );
+    }
+    let requires = "a variable declaration assignment inside a task or a function requires \
+                    SystemVerilog (IEEE 1364-2005 A.2.4)";
+    // A function a call reaches, and a task none reaches.
+    for (items, wanted) in [
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    reg [7:0] a = 8'd1;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  initial r = f();\n",
+            ),
+            vec![(4, 17)],
+        ),
+        (
+            concat!(
+                "  task t;\n",
+                "    integer a = 1, b = 2;\n",
+                "    r = a;\n",
+                "  endtask\n",
+            ),
+            vec![(4, 15), (4, 22)],
+        ),
+    ] {
+        let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
+        let syntax: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|(line, column)| format!("top.v:{line}:{column} `=`: {requires}"))
+            .collect();
+        assert_eq!(syntax, wanted, "{}", found.render());
+        assert!(found.has_errors(), "{}", found.render());
+        for subroutine in found.design.subroutines() {
+            assert!(subroutine.initializers.is_empty(), "{}", found.render());
+        }
+    }
+}
+
 #[test]
 fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
     for (statement, path) in [
