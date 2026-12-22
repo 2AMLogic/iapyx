@@ -530,16 +530,24 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let args = Self::arguments(call);
-        self.call_at(call.syntax(), function, &args, want)
+        self.call_at(
+            call.syntax(),
+            function,
+            &args,
+            Self::trailing_comma(call),
+            want,
+        )
     }
 
     /// [`Self::call_function`] of a call written at `node`: the call itself,
     /// or the name of a function called as a statement by its name alone.
+    /// `trailing_comma` is the comma that ends the list of `args`.
     pub(crate) fn call_at(
         &mut self,
         node: &SyntaxNode,
         function: &ast::FunctionDecl,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
         want: bool,
     ) -> Evaluated {
         let range = node.text_range();
@@ -553,7 +561,9 @@ impl Evaluator<'_> {
         let Some(name) = function.name() else {
             return self.error(range, "the function has no name");
         };
-        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
+        let Some(variables) =
+            self.bind_arguments(function, name, args, trailing_comma, range, want)
+        else {
             return Self::poison();
         };
         if !want {
@@ -778,16 +788,19 @@ impl Evaluator<'_> {
 
     /// Match positional and named actuals to their ports before reading any
     /// values. Omitted arguments use their declaration-scope defaults (§13.5).
+    /// A comma that ends the list, `trailing_comma`, is an argument the call
+    /// leaves out.
     fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
         name: &str,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
         range: TextRange,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let actuals = validate::match_arguments(name, &ports, args, range)
+        let actuals = validate::match_arguments(name, &ports, args, trailing_comma, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
@@ -1601,7 +1614,15 @@ impl Frame {
                         .and_then(|call| call.callee())
                         .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
                     let args = call.as_ref().map(Evaluator::arguments).unwrap_or_default();
-                    if self.check_call_statement(evaluator, mode, &node, callee, &args)? {
+                    let trailing_comma = call.as_ref().and_then(Evaluator::trailing_comma);
+                    if self.check_call_statement(
+                        evaluator,
+                        mode,
+                        &node,
+                        callee,
+                        &args,
+                        trailing_comma,
+                    )? {
                         continue;
                     }
                 }
@@ -1973,6 +1994,7 @@ impl Frame {
                         call.syntax(),
                         callee.clone(),
                         &Evaluator::arguments(&call),
+                        Evaluator::trailing_comma(&call),
                     )? {
                         return Ok(Flow::Next);
                     }
@@ -1990,7 +2012,13 @@ impl Frame {
                         return Err(());
                     }
                     // A function called by its name alone takes no argument.
-                    if self.call_statement(evaluator, callee.syntax(), Some(callee.clone()), &[])? {
+                    if self.call_statement(
+                        evaluator,
+                        callee.syntax(),
+                        Some(callee.clone()),
+                        &[],
+                        None,
+                    )? {
                         return Ok(Flow::Next);
                     }
                 }
@@ -2026,6 +2054,7 @@ impl Frame {
                         call.syntax(),
                         callee.clone(),
                         &Evaluator::arguments(&call),
+                        Evaluator::trailing_comma(&call),
                     )? {
                         return Ok(Flow::Next);
                     }
@@ -3089,6 +3118,7 @@ impl Frame {
         at: &SyntaxNode,
         callee: Option<ast::PathExpr>,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
     ) -> Result<bool, ()> {
         if !at.language().is_systemverilog() {
             return Ok(false);
@@ -3099,7 +3129,9 @@ impl Frame {
         // A callee that reports an error where it runs ends where it stands,
         // and its own caller gives no value: both end this function too.
         let errors = evaluator.diags.error_count();
-        let evaluated = self.read(evaluator, |inner| inner.call_at(at, &function, args, true));
+        let evaluated = self.read(evaluator, |inner| {
+            inner.call_at(at, &function, args, trailing_comma, true)
+        });
         if evaluated.ty == DataType::Error || evaluator.diags.error_count() != errors {
             return Err(());
         }
@@ -3116,6 +3148,7 @@ impl Frame {
         at: &SyntaxNode,
         callee: Option<ast::PathExpr>,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
     ) -> Result<bool, ()> {
         let Some(function) = self.called_function(evaluator, callee) else {
             return Ok(false);
@@ -3129,7 +3162,7 @@ impl Frame {
             );
         }
         let evaluated = self.read_for_check(evaluator, mode, |inner| {
-            inner.call_at(at, &function, args, false)
+            inner.call_at(at, &function, args, trailing_comma, false)
         });
         if evaluated.ty == DataType::Error {
             return Err(());

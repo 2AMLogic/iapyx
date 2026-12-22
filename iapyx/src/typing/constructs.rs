@@ -111,6 +111,15 @@ impl Evaluator<'_> {
             .unwrap_or_default()
     }
 
+    /// The comma that ends the list of arguments of `call`, when the list
+    /// has one: an argument the call leaves out after its last, as an
+    /// empty argument is (IEEE 1800-2017 A.6.10).
+    pub(crate) fn trailing_comma(call: &ast::Call) -> Option<TextRange> {
+        call.args()?
+            .trailing_comma()
+            .map(|comma| comma.text_range())
+    }
+
     /// Reads one argument of a call in a context.
     pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
         match argument.expr() {
