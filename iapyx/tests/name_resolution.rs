@@ -22511,7 +22511,11 @@ fn typed_leaf(params: &str) -> String {
 
 /// The member `name` of `s_t` declared at the compilation unit.
 fn field(design: &Design, name: &str) -> Target {
-    let item = design.symbols_of(design.unit())["s_t"];
+    struct_field(design, "s_t", name)
+}
+
+fn struct_field(design: &Design, ty: &str, name: &str) -> Target {
+    let item = design.symbols_of(design.unit())[ty];
     let fields = design.symbol(item).members.unwrap();
     Target::Member(design.symbols_of(fields)[name])
 }
@@ -22992,6 +22996,93 @@ fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
         assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
         assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
     }
+}
+
+#[test]
+fn an_invalid_type_override_leaves_the_default_field_unresolved() {
+    let requires_type = "a type parameter override requires a type";
+    for (assignment, diagnostic) in [
+        (".T(q[1])", "`q[1]` is a variable, not a type"),
+        (".T(q)", "`q` is a variable, not a type"),
+        ("q", "`q` is a variable, not a type"),
+        (".T(w)", "`w` is a net, not a type"),
+        (".T(W)", "`W` is a parameter, not a type"),
+        (".T(f)", "`f` is a function, not a type"),
+        (".T(nope)", "`nope` is not declared"),
+        (".T(3)", requires_type),
+        (".T(q + 1)", requires_type),
+    ] {
+        let design = resolve(&format!(
+            "typedef struct packed {{int fallback;}} other;\n\
+             module leaf #(type T = other [1:0]); T v; endmodule\n\
+             module top; int q; wire w; parameter W = 3;\n\
+             function int f(); return 0; endfunction\n\
+             leaf #({assignment}) u(); leaf d();\n\
+             int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.starts_with("t.sv:5:") && line.contains(diagnostic)),
+            "{assignment}: {}",
+            design.render()
+        );
+        assert_eq!(
+            reference(&design, "u.v[0].fallback").target,
+            None,
+            "{assignment}"
+        );
+        assert_eq!(
+            target(&design, "d.v[0].fallback"),
+            struct_field(&design, "other", "fallback")
+        );
+    }
+}
+
+#[test]
+fn an_invalid_type_override_is_used_inside_the_element_and_through_its_instance() {
+    for element in ["module", "interface", "program"] {
+        let design = resolve(&format!(
+            "typedef struct packed {{int fallback;}} other;\n\
+             {element} leaf #(type T = other [1:0]); T v;\n\
+             function int f(); return v[0].fallback; endfunction end{element}\n\
+             module top; int q; leaf #(.T(q)) u(); int bad = u.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.contains("`q` is a variable, not a type")),
+            "{element}"
+        );
+        for read in ["v[0].fallback", "u.v[0].fallback"] {
+            assert_eq!(reference(&design, read).target, None, "{element}: {read}");
+        }
+    }
+}
+
+#[test]
+fn a_bound_instance_with_an_invalid_type_override_has_no_default_fields() {
+    let design = resolve(concat!(
+        "typedef struct packed {int fallback;} other;\n",
+        "typedef struct packed {int intended;} rec;\n",
+        "module leaf #(type T = other [1:0]); T v; endmodule\n",
+        "module m; int q; endmodule\n",
+        "module top; m a(); bind a leaf #(.T(q)) u();\n",
+        "leaf #(.T()) d(); leaf #(.T(rec [1:0])) r();\n",
+        "int bad = a.u.v[0].fallback; int good = d.v[0].fallback; int chosen = r.v[0].intended; endmodule",
+    ));
+    assert!(rendered(&design)
+        .iter()
+        .any(|line| line.contains("`q` is a variable, not a type")));
+    assert_eq!(reference(&design, "a.u.v[0].fallback").target, None);
+    assert_eq!(
+        target(&design, "d.v[0].fallback"),
+        struct_field(&design, "other", "fallback")
+    );
+    assert_eq!(
+        target(&design, "r.v[0].intended"),
+        struct_field(&design, "rec", "intended")
+    );
 }
 
 #[test]

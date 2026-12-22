@@ -234,6 +234,11 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- Name resolution keeps a member read unresolved when an instance supplies
+  an invalid type override. For example, `leaf #(.T(q[1])) u()` with
+  `int q` reports the error at `q[1]`, and `u.v[0].fallback` no longer
+  binds to a field of the default type. An omitted or empty override still
+  selects the default (IEEE 1800-2017 §6.20.3).
 - A type parameter given a named type with packed dimensions after it, as
   in `child #(.U(rec [1:0])) u();` and `child #(.U(C::TD [1:0])) u();`,
   keeps the dimensions, in a module, an interface, a program and a class
