@@ -39,6 +39,19 @@ The entry format and the release steps are in
   A type error inside such an initializer is reported, and an unpacked
   array concatenation as one is not elaborated yet.
 
+- A module type override that names its type through a type parameter of
+  the instantiating module may write a parameter assignment on a nested
+  class of the path, `child #(.U(T::Inner#(byte)::TD)) u();` in `module m
+  #(type T = Outer)`: name resolution gives `U` the type `TD` names in that
+  specialization of the class each instantiation of `m` gives `T` (IEEE
+  1800-2017 §6.20.3, §8.25.1), where the override was reported as not
+  supported yet. An argument that forwards a type parameter of `m` is read
+  in each instance of `m`, and the empty `Inner#()` gives the defaults.
+  Verilator 5.054 refuses every such path, with `Parameter type pin value
+  isn't a type` and an internal error, and reads the same override written
+  through the class, where it agrees with the resolver; Icarus Verilog
+  13.0 stops at the nested class with a syntax error.
+
 - The `size` method of an associative array counts its entries, as `num`
   does, in a constant expression and in a constant function (IEEE
   1800-2017 §7.9.1), where it was reported as not supported yet. `first`,
@@ -249,6 +262,17 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A hierarchical name written before a `bind` directive reads the instance
+  the directive binds as one written after it does (IEEE 1800-2017 §23.6,
+  §23.11). In `m a(); initial $display(a.u.v.c); bind m child
+  #(.U(p::t_t)) u();` the member `c` resolves to the field of the struct
+  the directive gives the type parameter `U`, where name resolution
+  reported `` `v` is a variable and has no member `c` `` unless the
+  directive came first. The same holds where the directive names a target
+  instance, `bind a child #(.U(p::t_t)) u();`, where another module writes
+  it, and where the type is named through a type parameter of the target
+  or written in place. Verilator reads the form that names a target scope
+  in either order; `docs/name-resolution-coverage.md` records the probe.
 - A type parameter given a named type with packed dimensions after it, as
   in `child #(.U(rec [1:0])) u();` and `child #(.U(C::TD [1:0])) u();`,
   keeps the dimensions, in a module, an interface, a program and a class
