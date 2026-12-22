@@ -9377,6 +9377,56 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
     assert_eq!(value("top.blk.R"), integer(8));
 }
 
+/// A system function written as an override is lowered into the instance's
+/// record, as `$clog2(K)` is; a function of the design called among its
+/// arguments is not, so `$clog2(twice(K))` has no expression. The child's
+/// parameter takes the value of either.
+#[test]
+fn a_system_function_in_an_override_is_lowered_unless_it_calls_a_function_of_the_design() {
+    let top = concat!(
+        "module leaf #(parameter P = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 9;\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  leaf #(.P($clog2(K))) a ();\n",
+        "  leaf #(.P($clog2(twice(K)))) b ();\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let written = |path: &str| found.design.instance(instance(&found, path)).params.clone();
+    let line = |loc: iapyx::design::Loc| found.design.position(loc).map(|at| at.line);
+    let a = written("top.a");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].name.as_deref(), Some("P"));
+    assert_eq!(line(a[0].loc), Some(8));
+    let ExprKind::Call {
+        callee: iapyx::design::Callee::System(name),
+        args,
+    } = &found.design.expr(a[0].value.unwrap()).kind
+    else {
+        panic!("the override `$clog2(K)` is lowered, {}", found.render());
+    };
+    assert_eq!(name, "clog2");
+    assert_eq!(args.len(), 1);
+    assert_eq!(refers(&found, args[0]), "K");
+    let b = written("top.b");
+    assert_eq!(b.len(), 1);
+    assert_eq!((b[0].name.as_deref(), b[0].value), (Some("P"), None));
+    assert_eq!(line(b[0].loc), Some(9));
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let integer = |n: u64| Some(Const::int(n, 32, true));
+    assert_eq!(value("top.a.P"), integer(4));
+    assert_eq!(value("top.b.P"), integer(5));
+}
+
 /// A constant function is called wherever a constant is needed: by a
 /// `defparam`, inside a generate block, on an array and a real argument, and
 /// recursively.
