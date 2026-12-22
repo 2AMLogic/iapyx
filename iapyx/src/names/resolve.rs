@@ -9918,7 +9918,9 @@ impl Builder {
     /// instance the override is written for, needs the type by then. The
     /// names the arguments write are recorded, and what is wrong with them
     /// is reported, where the path is read in an instantiation, as its
-    /// other names are: this reading records and reports nothing.
+    /// other names are: this reading records none of them, and reports
+    /// only what declaring the members of a type an argument writes in
+    /// place reports, which that reading does not declare again.
     fn held_assignments(&mut self, held: &DependentScope) -> HeldAssignments {
         let mut assignments = HeldAssignments::new();
         let names = held.parsed.segments.iter().enumerate();
@@ -9950,11 +9952,15 @@ impl Builder {
     }
 
     /// The type `argument` names in `scope`, as [`Self::check_type_value`]
-    /// reads it for a type parameter, with nothing recorded or reported:
+    /// reads it for a type parameter, with no name recorded or reported:
     /// the reading that records the names of the argument comes later.
     /// `None` for what names no type there. An override is read before the
     /// walk reads what it writes, so the walk holds no path of the argument
-    /// yet that this reading could take from it.
+    /// yet that this reading could take from it. A struct, a union or an
+    /// enum the argument writes in place declares its members in the first
+    /// reading of it (§7.2, §6.19), this one: the later reading takes the
+    /// members as they are declared and reports nothing of the
+    /// declarations, so what declaring them reports stays reported here.
     fn type_value_unrecorded(
         &mut self,
         scope: ScopeId,
@@ -9964,10 +9970,13 @@ impl Builder {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
+        let declared = self.inline_reported.len();
         let ty = self.check_type_value(scope, file, argument);
         self.typed.truncate(typed);
         self.references.truncate(references);
         self.diagnostics.truncate(reported);
+        self.diagnostics
+            .extend_from_slice(&self.inline_reported[declared..]);
         ty
     }
 
@@ -10334,9 +10343,10 @@ impl Builder {
         }
         let shape = ArrayShape::of_packed(scope, dimensions);
         let Some(target) = target else {
-            let path = self.dependent_scopes.get(&location)?;
-            // What the parameter assignments on the names of the path give
-            // is read by `module_type_actual`, which alone keeps it held.
+            let path = self.dependent_scopes.get_mut(&location)?;
+            // CLASS_TYPE can carry the final assignment beside PATH_EXPR.
+            // Keep it on the selected name for both binding and validation.
+            path.parsed.segments.last_mut()?.assignment = assignment;
             return Some(TypeActual::Held {
                 path: Box::new(path.clone()),
                 shape,
@@ -10403,9 +10413,14 @@ impl Builder {
             None => {
                 let scopes = self.scopes.len();
                 let types = self.types[scope].len();
+                let reported = self.diagnostics.len();
                 let members = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
                 self.inline_aggregates.insert(at, members);
+                // No later reading declares the members again, so none
+                // repeats what declaring them reported.
+                self.inline_reported
+                    .extend_from_slice(&self.diagnostics[reported..]);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
                     // `sites_of` has one list per scope.
