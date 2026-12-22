@@ -8,6 +8,7 @@ use super::{
     SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
+use crate::names::ElementKind;
 use crate::typing::{ArrayDimension, Binding, DataType, Diagnostics, Evaluator, Resolver};
 use iapyx_syntax::ast::{AstNode, ParamAssign};
 use iapyx_syntax::text::TextSize;
@@ -184,6 +185,9 @@ pub(in crate::names) struct DependentScope {
     /// The argument list of a call, whose named arguments name the formals
     /// of the method each specialization selects.
     pub(super) arguments: Option<SyntaxNode>,
+    /// The members read after the value a call returns, `T::make().x`, read
+    /// once the method each specialization selects is known.
+    pub(super) tail: Option<ResultTail>,
 }
 
 impl Builder {
@@ -216,37 +220,17 @@ impl Builder {
         let mut incomplete = BTreeSet::new();
         let specializations = self.receiver_specializations(&mut incomplete);
         for (at, member) in members {
-            let owner = self.scopes[self.symbols[member.symbol].scope]
-                .element
-                .unwrap();
-            let mismatch = |object: &[(SymbolId, ClassArgument)]| {
-                self.selected_specialization(&member.qualifier, object)
-                    .is_some_and(|requested| {
-                        self.different_specializations(owner, object, &requested, 0)
-                    })
-            };
-            let mismatch = if !self.in_generic_class(self.elements[member.receiver].scope) {
+            let mismatched = if !self.in_generic_class(self.elements[member.receiver].scope) {
                 self.concrete_class_bindings(member.receiver)
-                    .any(|(_, args)| mismatch(&args))
+                    .any(|(_, args)| self.selects_other(&member, &args))
             } else {
                 specializations
                     .get(&member.receiver)
-                    .is_some_and(|uses| uses.iter().any(|args| mismatch(args)))
+                    .is_some_and(|uses| uses.iter().any(|args| self.selects_other(&member, args)))
             };
-            if mismatch {
+            if mismatched {
                 incomplete.remove(&member.receiver);
-                let name = &self.symbols[member.symbol].name;
-                let class = &self.elements[owner].name;
-                let path = member.path;
-                let message = match member.visibility {
-                    Some(visibility) => format!(
-                        "`{name}` is `{visibility}` in the class `{class}`, and this access selects a different specialization ({path})"
-                    ),
-                    None => format!(
-                        "the implicit object belongs to a different specialization of class `{class}` than the one selected for `{name}` ({path})"
-                    ),
-                };
-                self.error(at.file, member.range, message);
+                self.report_other_specialization(at, member);
             }
         }
         self.check_dependent_uses(&specializations);
@@ -257,6 +241,34 @@ impl Builder {
                 declaration.name
             ));
         }
+    }
+
+    /// Whether `member` is selected in a specialization other than the one
+    /// of the object it is read from.
+    fn selects_other(&self, member: &ScopedMember, object: &[(SymbolId, ClassArgument)]) -> bool {
+        let owner = self.scopes[self.symbols[member.symbol].scope]
+            .element
+            .unwrap();
+        self.selected_specialization(&member.qualifier, object)
+            .is_some_and(|requested| self.different_specializations(owner, object, &requested, 0))
+    }
+
+    fn report_other_specialization(&mut self, at: Use, member: ScopedMember) {
+        let owner = self.scopes[self.symbols[member.symbol].scope]
+            .element
+            .unwrap();
+        let name = &self.symbols[member.symbol].name;
+        let class = &self.elements[owner].name;
+        let path = member.path;
+        let message = match member.visibility {
+            Some(visibility) => format!(
+                "`{name}` is `{visibility}` in the class `{class}`, and this access selects a different specialization ({path})"
+            ),
+            None => format!(
+                "the implicit object belongs to a different specialization of class `{class}` than the one selected for `{name}` ({path})"
+            ),
+        };
+        self.error(at.file, member.range, message);
     }
 
     /// The type parameters declared or inherited by the classes enclosing
@@ -584,6 +596,18 @@ impl Builder {
             self.used_specializations(held.scope, found, |instance, enclosing| {
                 readings.push((instance, enclosing.clone()));
             });
+            // A package has no instance or specialization, and its type
+            // parameter cannot be overridden (§6.20.1): read its default.
+            let declared = &self.scopes[self.symbols[held.parameter].scope];
+            if readings.is_empty()
+                && declared
+                    .element
+                    .is_some_and(|element| self.elements[element].kind == ElementKind::Package)
+            {
+                readings.push((None, ClassBindings::new()));
+            }
+            let mut callees = Callees::default();
+            let mut receivers = Vec::new();
             let parameter = TypeRef {
                 shape: Default::default(),
                 name: TypeName::Symbol(held.parameter),
@@ -614,9 +638,27 @@ impl Builder {
                         bindings,
                     );
                     self.type_parameter_qualifier = None;
-                    if let Some(arguments) = &held.arguments {
-                        let callees = super::Callees::from_receivers(&resolved.calls);
-                        self.named_arguments(held.scope, held.file, arguments, &callees);
+                    // Members selected through the parameter are checked
+                    // here, where both specializations are known.
+                    for (at, member) in std::mem::take(&mut self.scoped_members) {
+                        if self.selects_other(&member, enclosing) {
+                            self.report_other_specialization(at, member);
+                        }
+                    }
+                    for mut receiver in self.module_result_receivers(resolved.calls, held.scope) {
+                        if let Some(Cursor::Member(symbol)) = receiver.value {
+                            callees.add(symbol, *instance);
+                        }
+                        receiver.enclosing = Some(enclosing.clone());
+                        if self.in_generic_class(held.scope) {
+                            receiver.qualifier.get_or_insert_with(HandlePath::default);
+                        }
+                        receiver.site = instance.map(|instance| Site {
+                            instance,
+                            target: resolved.target,
+                            descended: resolved.instance,
+                        });
+                        receivers.push(receiver);
                     }
                     (resolved.target, resolved.instance)
                 } else {
@@ -657,6 +699,14 @@ impl Builder {
                 }
             }
             self.diagnostics.append(&mut reported);
+            // What the call writes is one reference each, however many
+            // specializations read it.
+            if let Some(arguments) = &held.arguments {
+                self.held_named_arguments(held.scope, held.file, arguments, &callees);
+            }
+            if let Some(tail) = held.tail {
+                self.read_result_steps(held.scope, held.file, receivers, tail);
+            }
             let instance = sites.first().copied().and_then(|first| {
                 target = first.target;
                 super::compact_lexical_sites(&mut sites, target);
@@ -675,6 +725,44 @@ impl Builder {
                         reference.sites.clone_from(sites);
                     }
                 }
+            }
+        }
+    }
+
+    /// The named arguments of a call held at a type parameter. The formal a
+    /// name denotes is recorded for each instance when the instances select
+    /// different ones.
+    fn held_named_arguments(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        arguments: &SyntaxNode,
+        callees: &Callees,
+    ) {
+        let before = self.references.len();
+        self.named_arguments(scope, file, arguments, callees);
+        for index in before..self.references.len() {
+            let Some(name) = super::path::identifier(&self.references[index].node) else {
+                continue;
+            };
+            let mut sites = Vec::new();
+            for (callee, instances) in &callees.found {
+                let formal = self.symbols[*callee]
+                    .members
+                    .and_then(|formals| self.scopes[formals].symbols.get(&name))
+                    .map(|&formal| Target::Symbol(formal));
+                sites.extend(instances.iter().map(|&instance| Site {
+                    instance,
+                    target: formal,
+                    descended: None,
+                }));
+            }
+            sites.sort_by_key(|site| site.instance);
+            if let Some(first) = sites.first().copied() {
+                super::compact_lexical_sites(&mut sites, first.target);
+                let reference = &mut self.references[index];
+                reference.target = first.target;
+                reference.sites = sites;
             }
         }
     }

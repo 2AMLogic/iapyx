@@ -7342,6 +7342,19 @@ impl Builder {
             path_node: None,
             dotted: 0,
         };
+        // A chain after a call held at a type parameter is read with it.
+        if let Some(at) = &deferred {
+            let held = self.dependent_scopes.values_mut().find(|held| {
+                held.node
+                    .child_nodes(PATH_NAME)
+                    .last()
+                    .is_some_and(|last| Use::at(held.file, &last) == *at)
+            });
+            if let Some(held) = held {
+                held.tail = Some(tail);
+                return;
+            }
+        }
         let held = match deferred {
             Some(at) if self.dependent_members.contains_key(&at) => Some((at, false)),
             Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
@@ -9973,6 +9986,18 @@ impl Builder {
             .as_ref()
             .and_then(|data_type| data_type.child_node(CLASS_TYPE));
         let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
+        // Which type this names is known only per specialization, too late
+        // to give it to a parameter.
+        if let Some(held) = self.dependent_scopes.remove(&source_loc(file, &actual)) {
+            self.error(
+                file,
+                held.range,
+                format!(
+                    "a type read through a type parameter is not supported yet ({})",
+                    held.text
+                ),
+            );
+        }
         let reference = self.checked_type(reference);
         let target = reference.target;
         self.typed.push(actual.clone());
@@ -13548,6 +13573,7 @@ impl Builder {
                             parameter: symbol,
                             text: text.to_owned(),
                             arguments: None,
+                            tail: None,
                         });
                     None
                 }

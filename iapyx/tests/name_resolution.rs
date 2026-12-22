@@ -24682,3 +24682,100 @@ fn a_deferred_scope_uses_the_first_successful_class_specialization() {
     );
     assert!(qualified.sites.is_empty());
 }
+
+#[test]
+fn a_member_selected_through_a_type_parameter_is_checked_against_the_specialization() {
+    let program = |given: &str| {
+        resolve(&format!(
+            "class B #(int N=0);\n\
+             protected function new(); endfunction\n\
+             int field;\n\
+             endclass\n\
+             class D #(type T=B#(2)) extends B#(1);\n\
+             function B#(2) make(); return T::new(); endfunction\n\
+             function int get(); return T::field; endfunction\n\
+             endclass\n\
+             module top; D#({given}) d; endmodule\n"
+        ))
+    };
+    let messages = rendered(&program("B#(2)"));
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("`new` is `protected` in the class `B`"));
+    assert!(messages[1].contains("the implicit object belongs to a different specialization"));
+    clean(&program("B#(1)"));
+}
+
+#[test]
+fn a_package_type_parameter_qualifies_a_path() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class C; static int P; endclass\n\
+             package p; parameter type T=C;\n\
+             function int f(); return T::{member}; endfunction\n\
+             endpackage\n\
+             module top; initial $display(p::f()); endmodule\n"
+        ))
+    };
+    let design = program("P");
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    one_error(
+        &program("missing"),
+        &["`missing` is not declared in class `C`"],
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_reported() {
+    for actual in ["T::P", "T::TD"] {
+        let design = resolve(&format!(
+            "class R; static int P; endclass\n\
+             class C; static int P; typedef R TD; endclass\n\
+             module child #(type U=R); endmodule\n\
+             module m #(type T=C); child #(.U({actual})) u(); endmodule\n\
+             module top; m a(); endmodule\n"
+        ));
+        one_error(
+            &design,
+            &["a type read through a type parameter is not supported yet"],
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_call_held_at_a_type_parameter_is_read() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class R; int good; endclass\n\
+             class C; static function R make(); return null; endfunction endclass\n\
+             module m #(type T=C); function int f(); return T::make().{member}; endfunction endmodule\n\
+             module top; m a(); m b(); endmodule\n"
+        ))
+    };
+    let design = program("good");
+    clean(&design);
+    reference(&design, "good");
+    one_error(&program("missing"), &["has no member `missing`"]);
+}
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_is_one_reference() {
+    let design = resolve(concat!(
+        "class C; static function int f(int y); return y; endfunction endclass\n",
+        "class D; static function int f(int y); return y; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+        "module top; m#(C) u(); m#(D) v(); endmodule\n",
+    ));
+    clean(&design);
+    let formals: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "y" && !reference.sites.is_empty())
+        .collect();
+    assert_eq!(formals.len(), 1, "{formals:?}");
+    assert_eq!(formals[0].sites.len(), 2);
+    assert_ne!(formals[0].sites[0].target, formals[0].sites[1].target);
+}
