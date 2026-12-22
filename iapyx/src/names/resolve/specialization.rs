@@ -958,6 +958,10 @@ impl Builder {
                 return None;
             }
             if let Some(symbol) = selected.take() {
+                // The reading of the path reports an array before `::`.
+                if self.array_qualifier(symbol, &arguments) {
+                    return None;
+                }
                 let reference = match &self.symbols[symbol].kind {
                     SymbolKind::Typedef { .. } => self.named_types.get(&symbol).cloned()?,
                     _ => TypeRef {
@@ -972,16 +976,6 @@ impl Builder {
             let class = self.scopes[scope]
                 .element
                 .filter(|&class| self.elements[class].kind == ElementKind::Class)?;
-            // A parameterized class is named with its specialization outside
-            // the class (§8.25.1).
-            let previous = index.checked_sub(1).map(|index| &names[index]);
-            if previous.is_some_and(|previous| {
-                previous.assignment.is_none()
-                    && !self.class_parameters(class).is_empty()
-                    && !self.written_in_class(held.scope, held.file, &previous.node, class)
-            }) {
-                return None;
-            }
             let symbol = self.scopes[scope]
                 .symbols
                 .get(&segment.text)
@@ -991,8 +985,19 @@ impl Builder {
             // parameters belongs to the specialization its name is read in.
             self.bind_scope_type_defaults(class, &mut arguments);
             self.bind_class_bases(class, &mut arguments, 0, false, Substitution::Forwarding);
+            let last = index + 1 == names.len();
             match self.symbols[symbol].kind {
                 SymbolKind::Element(inner) if self.elements[inner].kind == ElementKind::Class => {
+                    // A bare class name used before `::` needs a specialization
+                    // outside the class. An alias already denotes one (§8.25.1).
+                    // The last name is the type the path names, not a qualifier.
+                    if !last
+                        && segment.assignment.is_none()
+                        && !self.class_parameters(inner).is_empty()
+                        && !self.written_in_class(held.scope, held.file, &segment.node, inner)
+                    {
+                        return None;
+                    }
                     scope = self.elements[inner].scope;
                     if segment.assignment.is_some() {
                         let written = assignments.get(&(held.start + 1 + index))?;
@@ -1007,7 +1012,7 @@ impl Builder {
                 }
                 _ => return None,
             }
-            if index + 1 == names.len() {
+            if last {
                 return Some(TypeRef {
                     shape: shape.clone(),
                     name: TypeName::Symbol(symbol),
@@ -1016,6 +1021,20 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// Whether the typedef or the type parameter `symbol`, read in the
+    /// specialization `arguments` of the class that declares it, is an array
+    /// type. Type substitution retains the dimensions each typedef on the way
+    /// declares, and the scope of an array's element cannot qualify a path.
+    fn array_qualifier(&self, symbol: SymbolId, arguments: &ClassBindings) -> bool {
+        let reference = TypeRef {
+            shape: Default::default(),
+            name: TypeName::Symbol(symbol),
+            arguments: Vec::new(),
+        };
+        let actual = self.substituted(&reference, arguments, 0);
+        !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty()
     }
 
     /// What the parameter assignment `written` on a name of a held path
