@@ -27135,6 +27135,156 @@ fn a_call_that_omits_an_argument_with_no_default_is_an_error_at_the_call() {
     }
 }
 
+/// A comma that ends the list of arguments of a call in a constant
+/// expression is an argument the call leaves out, as a statement reads it
+/// (IEEE 1800-2017 A.6.10), where the typing layer counted no argument
+/// there. After the last argument the function takes, it is one argument
+/// too many, an error at the call; the argument left out takes the default
+/// of its port, and is an error when the port has none. After a named
+/// argument it is refused as a positional argument after a named one is,
+/// at the comma. The same holds for a call in an arm that is not run and
+/// for a call inside a constant function, whether the statement runs or
+/// not. Both references refuse and accept the same calls.
+#[test]
+fn a_trailing_comma_in_a_constant_function_call_is_an_argument_the_call_leaves_out() {
+    const FUNCTIONS: &str = concat!(
+        "  function automatic int f(input int a, input int b, input int c);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int d(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+    );
+    let value = |found: &Elaborated| match &found.design.object(object(found, "top.P")).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`top.P` is {other:?}"),
+    };
+    // In a parameter initializer: the call runs, or stands in an arm that
+    // does not.
+    for (expr, column, message) in [
+        ("f(5, 6, 7,)", 17, "`f` takes at most 3 arguments"),
+        (
+            "f(5, 6,)",
+            17,
+            "the argument `c` of `f` has no default value",
+        ),
+        ("1 ? 42 : f(5, 6, 7,)", 26, "`f` takes at most 3 arguments"),
+        (
+            "1 ? 42 : f(5, 6,)",
+            26,
+            "the argument `c` of `f` has no default value",
+        ),
+        (
+            "d(.a(5), .b(6), .c(7),)",
+            17,
+            "`d` takes at most 3 arguments",
+        ),
+        (
+            "d(.a(5), .b(6),)",
+            31,
+            "a positional argument cannot follow a named argument",
+        ),
+        (
+            "1 ? 42 : d(.a(5), .b(6),)",
+            40,
+            "a positional argument cannot follow a named argument",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}  parameter P = {expr};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:8:{column}: {message}")],
+            "{expr}: {}",
+            found.render()
+        );
+        assert!(value(&found).is_none(), "{expr}: {}", found.render());
+    }
+    // The argument a trailing comma leaves out takes the default of its
+    // port, at the site of the call and inside a constant function. An
+    // empty argument and a trailing comma each leave one out, as both
+    // references read them.
+    const ALL_DEFAULTS: &str = concat!(
+        "  function automatic int e(input int a = 1, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+    );
+    for (body, parameter, wanted) in [
+        ("", "  parameter P = d(5, 6,);", 14),
+        (ALL_DEFAULTS, "  parameter P = e(5,,);", 10),
+        (ALL_DEFAULTS, "  parameter P = e(,5,);", 9),
+        (ALL_DEFAULTS, "  parameter P = e(,);", 6),
+        (
+            concat!(
+                "  function automatic int g(input int a);\n",
+                "    return d(5, 6,);\n",
+                "  endfunction\n",
+            ),
+            "  parameter P = g(1);",
+            14,
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}{body}{parameter}\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            value(&found),
+            Some(Const::int(wanted, 32, true)),
+            "{parameter}"
+        );
+    }
+    // Inside a constant function: the statement runs, or does not.
+    const CALLER: &str = concat!(
+        "  function automatic int g(input int a);\n",
+        "    {statement}\n",
+        "  endfunction\n",
+        "  parameter P = g(1);\n",
+    );
+    for (statement, column, message) in [
+        ("return f(5, 6, 7,);", 12, "`f` takes at most 3 arguments"),
+        (
+            "if (a == 0) return f(5, 6, 7,);",
+            24,
+            "`f` takes at most 3 arguments",
+        ),
+        (
+            "return a == 0 ? f(5, 6, 7,) : a;",
+            21,
+            "`f` takes at most 3 arguments",
+        ),
+        (
+            "return f(5, 6,);",
+            12,
+            "the argument `c` of `f` has no default value",
+        ),
+        (
+            "if (a == 0) return d(.a(5), .b(6),);",
+            38,
+            "a positional argument cannot follow a named argument",
+        ),
+        (
+            "return a == 0 ? d(.a(5), .b(6),) : a;",
+            35,
+            "a positional argument cannot follow a named argument",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}{}endmodule\n",
+            CALLER.replace("{statement}", statement)
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:9:{column}: {message}")],
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(value(&found).is_none(), "{statement}: {}", found.render());
+    }
+}
+
 /// A default value of an `output`, an `inout` or a `ref` argument is
 /// reported where it is written as not elaborated yet, and the argument is
 /// declared. Read as Verilog-2005, a default value is a syntax error at

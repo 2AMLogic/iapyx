@@ -219,6 +219,18 @@
 //! call, and a call under a condition is not executed first, which Icarus
 //! Verilog 13.0 accepts.
 //!
+//! The same clause scopes the call to the constructor: a method that is
+//! not a constructor has no first statement of a constructor for the call
+//! to be, so the resolver reports every call in one, at the call. Both
+//! references refuse a call a statement precedes, in a function as in a
+//! task and in a block of the method; those programs are among `REJECTED`
+//! too. They accept the call first in such a method, with an argument list
+//! and without one, and Icarus Verilog 13.0 accepts one under a condition
+//! in it, which is the disagreement
+//! `super_new_placement_disagreements_follow_the_standard` holds to the
+//! standard; a method declared outside the class has Verilator 5.054 for
+//! its one reference, Icarus Verilog 13.0 reading none.
+//!
 //! The programs with a class that extends itself (IEEE 1800 §8.13) have
 //! Verilator 5.054 as their one reference as well. It refuses the class at
 //! the name in its `extends` clause, as the resolver does, and both accept
@@ -1061,6 +1073,77 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; Derived d = new; initial $display(d.x); endmodule\n",
         ),
         &["`super.new()` shall be the first statement executed"],
+    ),
+    // A `super.new()` call in a method that is not a constructor (§8.15):
+    // both references refuse a call a statement precedes, in a function as
+    // in a task, with an argument list and without one, and in a block of
+    // the method. The call first in such a method, which both references
+    // accept, is among the disagreements below.
+    (
+        "a_super_new_after_a_statement_in_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_without_a_list_after_a_statement_in_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    x = 1;\n",
+            "    super.new;\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_task_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  task t();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endtask\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.t(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `t` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_block_of_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
     ),
     // A hierarchical name starts with an instance (IEEE 1800 §23.6, §23.8):
     // the name of an interface, of a module or of a program names its
@@ -4207,11 +4290,24 @@ fn super_new_after_a_parameterized_base_agrees_with_verilator() {
 /// statement is the first statement executed, which Verilator 5.054
 /// refuses; and a call under a condition is not executed first, which
 /// Icarus Verilog 13.0 accepts.
+///
+/// A method that is not a constructor has no first statement of a
+/// constructor for the call to be, so the resolver reports every call in
+/// it, which is where the references disagree most: both accept the call
+/// first in such a method, with an argument list and without one, and in a
+/// method declared outside the class, and Icarus Verilog 13.0 accepts one
+/// under a condition in it. A call a statement precedes, both refuse; the
+/// programs with both references are among `REJECTED`, and Icarus Verilog
+/// 13.0 reads no method declared outside its class, so those have Verilator
+/// 5.054 for their one reference.
 #[test]
 fn super_new_placement_disagreements_follow_the_standard() {
     const PLACEMENT: &str = "`super.new()` shall be the first statement executed";
     const NOT_FIRST: &str = "'super.new' not first statement";
     const OUTSIDE: &str = "External constructors are not yet supported";
+    const OUTSIDE_METHOD: &str = "External methods are not yet supported";
+    const IN_F: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor";
+    const IN_T: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor";
     let programs = [
         Typed {
             name: "a_super_new_after_a_statement_in_a_constructor_outside_its_class",
@@ -4276,6 +4372,98 @@ fn super_new_placement_disagreements_follow_the_standard() {
             verilator: NOT_FIRST,
             iverilog: "",
             ours: &[PLACEMENT],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    super.new();\n",
+                "    x = 1;\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_without_a_list_first_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    super.new;\n",
+                "    x = 1;\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_under_a_condition_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    if (x) super.new();\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_method_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function void f(); endclass\n",
+                "function void D::f();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endfunction\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_task_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern task t(); endclass\n",
+                "task D::t();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endtask\n",
+                "module top; D d = new; initial d.t(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_T],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_method_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function void f(); endclass\n",
+                "function void D::f();\n",
+                "  super.new();\n",
+                "  x = 1;\n",
+                "endfunction\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_F],
         },
     ];
     check_typed("super-new-placement", &programs);
