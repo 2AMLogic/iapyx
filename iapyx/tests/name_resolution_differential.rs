@@ -10951,6 +10951,30 @@ fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_r
     check_typed("type-parameter-packed-dimensions", &programs);
 }
 
+/// A bit-select of a variable is a value. Both references reject it at
+/// the type parameter override (§6.20.3).
+#[test]
+fn a_variable_select_as_a_type_override_is_rejected_by_both_references() {
+    check_typed(
+        "value-as-type-override",
+        &[Typed {
+            name: "variable_select",
+            program: concat!(
+                "typedef struct packed {int fallback;} other;\n",
+                "module leaf #(type T = other [1:0]); T v; endmodule\n",
+                "module top; int q; leaf #(.T(q[1])) u(); leaf d();\n",
+                "int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule\n",
+            ),
+            verilator: "Parameter type pin value isn't a type: Param 'T' of 'u'",
+            iverilog: "Type parameter `T` value `q['sd1]` is not a type",
+            ours: &[
+                "`q[1]` is a variable, not a type",
+                "`v` is a variable and has no member `fallback` (u.v[0].fallback)",
+            ],
+        }],
+    );
+}
+
 /// The instance gives U the class C, so U::TD names s_t (§6.20.3).
 /// Verilator 5.054 rejects the type override when a packed range follows it.
 #[test]
@@ -12961,6 +12985,50 @@ fn types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standa
         "type-named-through-a-specialized-class-of-a-type-parameter",
         &programs,
     );
+}
+
+#[test]
+fn dependent_type_overrides_through_class_aliases_follow_the_standard() {
+    // A typedef or a type parameter supplies the class specialization
+    // (IEEE 1800 §6.20.3, §8.25.1). Verilator 5.054 reads the typedef
+    // through C but refuses the three-name paths through T at the type pin.
+    // Icarus Verilog 13.0 stops at the parameterized class declaration.
+    // An alias of an array of a specialization is no scope (§8.23): Verilator
+    // refuses a typedef that declares the dimension at the alias, as the
+    // resolver does, and the others at the type pin.
+    use nested_type_actual::{
+        array_parameter, array_typedef, bare_class, default_specialization, specialized_parameter,
+        specialized_typedef, TWO_TYPEDEF_INSTANCES,
+    };
+
+    let refused = "Parameter type pin value isn't a type";
+    let no_scope = "Package/class for ':: reference' not found: 'Via'";
+    let array_alias: &[&str] = &[
+        "`Via` is an array type, which is not a scope",
+        "has no member `b`",
+    ];
+    let probe = |name, program, verilator, ours| Typed {
+        name,
+        program,
+        verilator,
+        iverilog: "syntax error",
+        ours,
+    };
+    check_typed("dependent-class-alias", &[
+        probe("typedef", &specialized_typedef("T::Via::TD", "m a();"), refused, &[]),
+        probe("direct_class", &specialized_typedef("C::Via::TD", "m a();"), "", &[]),
+        probe("two_instances", &specialized_typedef("T::Via::TD", TWO_TYPEDEF_INSTANCES), refused, &[]),
+        probe("default_specialization", &default_specialization(""), refused, &[]),
+        probe("class_type_parameter", &specialized_parameter(), refused, &[]),
+        probe("bare_class", &bare_class(), "Reference to parameterized class without #()",
+              &["`Inner` is a parameterized class; outside the class, `::` needs a specialization"]),
+        probe("array_typedef", &array_typedef("typedef Box#(B) Via[2];"), no_scope, array_alias),
+        probe("queue_typedef", &array_typedef("typedef Box#(B) Via[$];"), no_scope, array_alias),
+        probe("typedef_of_an_array_typedef",
+              &array_typedef("typedef Box#(B) Arr[2]; typedef Arr Via;"), refused, array_alias),
+        probe("array_class_type_parameter", &array_parameter(), refused,
+              &["`Y` is an array type, which is not a scope", "has no member `b`"]),
+    ]);
 }
 
 #[test]

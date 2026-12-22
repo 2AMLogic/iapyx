@@ -1528,10 +1528,13 @@ impl Elaborator<'_> {
                     self.builder.add_type(ty),
                 )
             }
-            plan::Value::Real(real) => (
-                Some(Const::Real(*real)),
-                self.builder.add_type(Type::of(Element::Real)),
-            ),
+            plan::Value::Real(real) => {
+                let ty = match ty {
+                    ResolvedType::Real(element) => Type::of(*element),
+                    _ => Type::of(Element::Real),
+                };
+                (Some(Const::Real(*real)), self.builder.add_type(ty))
+            }
             plan::Value::Str(bytes) => (
                 Some(Const::Str(bytes.clone())),
                 self.builder.add_type(Type::of(Element::String)),
@@ -1611,7 +1614,7 @@ impl Elaborator<'_> {
                     signed: *sign == Sign::Signed,
                 }
             }
-            ResolvedType::Real => Type::of(Element::Real),
+            ResolvedType::Real(element) => Type::of(*element),
             ResolvedType::String => Type::of(Element::String),
             ResolvedType::Type
             | ResolvedType::Error

@@ -7250,13 +7250,7 @@ fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() 
         // This crate: one error of the language, where the construct is
         // written, and no construct reported as unsupported.
         let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
-        let parse = Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{name}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in typing_common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
+        let (_, diagnostics) = typing_common::module_reporting_sv(&source);
         assert!(
             diagnostics.unsupported_constructs().is_empty(),
             "{name}: {diagnostics:?}"

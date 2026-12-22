@@ -900,7 +900,7 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
             Value::Int(bits, _) => DataType::vector(bits.width(), *sign),
             _ => return None,
         },
-        ResolvedType::Real => DataType::real(),
+        ResolvedType::Real(element) => data_type(&Type::of(*element)),
         ResolvedType::String => DataType::String,
         ResolvedType::Array {
             left,
