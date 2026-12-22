@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #824**: test: parse workspace members and benchmark names with toml_edit
+- **PR #827**: test(typing): build a typing test's scope and diagnostics in one helper
+- **PR #814**: fix: preserve a shortreal parameter's element through elaboration
+- **PR #767**: fix(names): preserve class specializations in dependent type overrides
+- **PR #799**: fix: keep invalid type overrides from selecting the default
+- **PR #785**: fix(elab): read an integer literal through the typing layer's reader
+- **Issue #821** (closed): Read Cargo.toml and benchmarks.toml through toml_edit in the docs test: drop its two hand-written TOML scanners
+- **Issue #820** (closed): Build a typing test's scope and its diagnostics through one typing_common helper: typing_sv.rs hand-writes the same five lines 113 times
+- **Issue #807** (closed): Preserve the shortreal element type of a parameter through elaboration
+- **Issue #751** (closed): names: read a typedef of a parameterized class in a dependent type override
+- **Issue #783** (closed): names: a variable passed as a type override lets a member bind to the default type
+- **Issue #777** (closed): One reader for an integer literal: the lowering pass's number calls integral_number and drops its own size, base and digit reading
 - **PR #815**: refactor(typing): give the argument matcher the whole argument list
 - **PR #789**: fix: refuse mixed port connections through one shared matcher
 - **PR #803**: docs: record standards-committee material in the sources register

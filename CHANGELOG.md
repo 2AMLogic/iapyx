@@ -269,6 +269,18 @@ The entry format and the release steps are in
   `ParamType::Real(Element)`. No reference separates the two types:
   Verilator 5.054 promotes `shortreal` to `real` and Icarus Verilog 13.0
   refuses an unpacked array parameter, so this is read from the standard.
+- The coverage tables of `docs/elaboration-coverage.md`,
+  `docs/typing-coverage.md` and `docs/name-resolution-coverage.md` keep one
+  row per section in the table under `## The table`: the section, its
+  clauses and its status. What a row says beyond that, its rules, what is
+  not read yet, the functions that read it and its tests, is in a block per
+  row under the table, a statement or a name a line. Every statement and
+  every test name stays, and the coverage tests read a block where they read
+  a cell. Two changes to one section no longer rewrite the one line of its
+  row, and where both append at one place they meet on those lines alone.
+  `tools/coverage_table_layout.py` writes a copy of one of the three
+  documents in the old layout in the new one, for a branch that edited a
+  row before the layout changed.
 
 ### Removed
 
@@ -287,6 +299,18 @@ The entry format and the release steps are in
   13.0 reads it, where Verilator 5.054 refuses the missing name. A port
   with no default is still reported under `.*`, and so is an implicit
   `.name` connection whose name is missing, the default written or not.
+- A type query of a function a generate block declares, `logic
+  [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
+  the query reads the type the function returns and calls nothing (IEEE
+  1800-2017 §20.6.2, §11.2.1), where it was refused with `a constant
+  function may not be declared inside a generate block`, the rule §13.4.3
+  gives a function a constant expression calls. The same holds for the
+  query in the value of a parameter, in an operand a conditional leaves or
+  a logical operator skips, and for the operand of a type reference. A
+  call of the function for a value is still that error at the call, and a
+  function a query names is still checked. Icarus Verilog 13.0 and
+  Verilator 5.054 both elaborate the query;
+  `docs/elaboration-coverage.md` records it beside the call.
 - A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
   `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
   `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and
