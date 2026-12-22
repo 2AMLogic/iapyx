@@ -30,6 +30,7 @@ pub mod diagnostic;
 pub mod expr;
 pub mod source;
 pub mod stmt;
+pub mod subroutine;
 pub mod types;
 
 use std::collections::HashMap;
@@ -47,6 +48,8 @@ pub use stmt::{
 pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
 };
+
+pub use subroutine::{Argument, Subroutine, SubroutineKind};
 
 macro_rules! index_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -101,6 +104,10 @@ index_type!(
 index_type!(
     /// A process: what the kernel schedules.
     ProcessId
+);
+index_type!(
+    /// A task or a function of the design.
+    SubroutineId
 );
 
 /// What a definition is.
@@ -532,6 +539,7 @@ pub struct Design {
     exprs: Vec<Expr>,
     stmts: Vec<Stmt>,
     processes: Vec<Process>,
+    subroutines: Vec<Subroutine>,
     roots: Vec<InstanceId>,
     /// Where the constructs elaboration could not read were, so a tool
     /// can tell a design nothing is missing from.
@@ -566,6 +574,7 @@ impl Builder {
                 exprs: Vec::new(),
                 stmts: Vec::new(),
                 processes: Vec::new(),
+                subroutines: Vec::new(),
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
@@ -639,6 +648,28 @@ impl Builder {
             .push(id);
         self.design.processes.push(process);
         id
+    }
+
+    /// A subroutine's index before its body is lowered, so that a call in
+    /// its own body can name it; fill it with [`Builder::set_subroutine`].
+    pub fn reserve_subroutine(&mut self) -> SubroutineId {
+        let id = SubroutineId::from(self.design.subroutines.len() as u32);
+        self.design.subroutines.push(Subroutine {
+            name: String::new(),
+            scope: ScopeId::from(0),
+            own: ScopeId::from(0),
+            instance: InstanceId::from(0),
+            kind: SubroutineKind::Task,
+            automatic: false,
+            arguments: Vec::new(),
+            body: None,
+            loc: Loc::new(0, 0, 0),
+        });
+        id
+    }
+
+    pub fn set_subroutine(&mut self, id: SubroutineId, subroutine: Subroutine) {
+        self.design.subroutines[id.index()] = subroutine;
     }
 
     pub fn add_instance(&mut self, instance: Instance) -> InstanceId {
@@ -764,6 +795,10 @@ impl Design {
             return None;
         }
         if object.port == Some(Direction::Ref)
+            // A port is declared in the scope of its instance alone; an
+            // argument a `ref` formal of a task or a function names is
+            // declared in the scope of the subroutine, inside it.
+            && self.scope(object.scope).parent.is_none()
             && self
                 .instance(self.scope(object.scope).instance)
                 .parent
@@ -816,6 +851,25 @@ impl Design {
 
     pub fn process(&self, id: ProcessId) -> &Process {
         &self.processes[id.index()]
+    }
+
+    /// The tasks and functions of the design, in the order they were
+    /// declared, an instance at a time.
+    pub fn subroutines(&self) -> &[Subroutine] {
+        &self.subroutines
+    }
+
+    pub fn subroutine(&self, id: SubroutineId) -> &Subroutine {
+        &self.subroutines[id.index()]
+    }
+
+    /// The tasks and functions declared in a scope.
+    pub fn subroutines_of(&self, scope: ScopeId) -> impl Iterator<Item = SubroutineId> + '_ {
+        self.subroutines
+            .iter()
+            .enumerate()
+            .filter(move |(_, subroutine)| subroutine.scope == scope)
+            .map(|(index, _)| SubroutineId::from(index as u32))
     }
 
     /// The top-level instances, in the order the design lists their
@@ -1175,9 +1229,11 @@ impl Design {
                     self.write_list(out, args);
                     out.push(')');
                 }
-                Callee::Function(name) => {
-                    out.push_str(name);
-                    out.push_str("(…)");
+                Callee::Function(id) => {
+                    Self::write_identifier(out, &self.subroutine(*id).name);
+                    out.push('(');
+                    self.write_list(out, args);
+                    out.push(')');
                 }
             },
             ExprKind::MinTypMax { min, typ, max } => {
@@ -1496,6 +1552,14 @@ impl Design {
             }
             StmtKind::Call { call } => {
                 out.push_str(&self.expr_text(*call));
+                out.push(';');
+            }
+            StmtKind::Return(value) => {
+                out.push_str("return");
+                if let Some(value) = value {
+                    out.push(' ');
+                    self.write_expr(out, *value, 0);
+                }
                 out.push(';');
             }
         }

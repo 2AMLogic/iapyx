@@ -26,6 +26,7 @@ syntax, so running one never looks at the text it came from.
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
+| subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -40,8 +41,9 @@ its escape sequences decoded, or a time literal); a reference to an
 object; a unary, binary or conditional operator over its operands; a
 concatenation or a replication; a select of a name, of a concatenation or of
 a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
-of a system task or function by the name after the `$`, or of a function by
-name; a `min:typ:max` triple; or
+of a system task or function by the name after the `$`, or of a task or a
+function of the design by its index, with its actuals in the order the
+declaration lists its arguments; a `min:typ:max` triple; or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
@@ -59,8 +61,9 @@ the variable iterates; an `if` or a `case` statement carries the `unique`,
 `StmtKind::WaitFork` (IEEE 1800 clause 9); a `->>` with the delay or
 event control written before its event (§15.5.1); the `break` and
 `continue` of IEEE 1800 (§12.8), `StmtKind::Break` and
-`StmtKind::Continue`, statements of their own in the loop they control; or
-an unread statement.
+`StmtKind::Continue`, statements of their own in the loop they control;
+the `return` of IEEE 1800 (§13.4.1, §13.5.1), `StmtKind::Return`, with the
+value a function returns or none; or an unread statement.
 
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
@@ -493,8 +496,74 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1800 §13.4.3). A function executed by a constant expression,
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
-  the targets and values of the applied overrides. An unused function, a task, and a
-  call of either outside a constant expression are reported as unread.
+  the targets and values of the applied overrides.
+- **Tasks and functions.** A task or a function declared in a module, or in
+  a generate block, is a subroutine of each instance (IEEE 1364-2005
+  clause 10; IEEE 1800 clause 13). Its name shares the namespace of the
+  scope with every object, block label, instance and generate block of it,
+  and is no value: read as one, it is an error at the name. The
+  declaration is read whole before the processes are lowered: the
+  arguments of an ANSI-style header, each with the direction it writes or
+  that of the argument before it and `input` for the first, a bare name
+  inheriting the whole declaration before it, or the direction
+  declarations of the body, where `output [7:0] q; reg [7:0] q;` gives
+  the argument the type of either; the variable a function returns its
+  result through, of the type its header writes and a bit when it writes
+  none, with the name of the function, in the scope of the subroutine, so
+  inside the body the name is the variable and a call of it still names
+  the function; a function declared `void` has none. The default value
+  of an input argument (IEEE 1800 §13.5.4) is lowered once per
+  declaration, in the scope of the subroutine and as the body is, so it
+  names an argument, a variable of the body and the objects of the
+  instance as a statement of the body does; `Argument::default` holds it.
+  A default on an `output`, an `inout` or a `ref` argument is not read. A
+  variable or an event the body declares is an object of the scope of the
+  subroutine, `top.f.c` for a `c` declared in `f`; its block labels are
+  names of that scope, so a `disable` in the body finds them. The lifetime
+  written in the declaration is held, and the lifetime of an `automatic`
+  module is inherited. The body is lowered once a call the design lowers reaches
+  the subroutine, from a process or from another body, as a process is
+  lowered, in the scope of the subroutine: its statement, or a block
+  without a name over its statements. A subroutine no call reaches keeps
+  its body out of the design (`Subroutine::body` is `None`) and reports
+  nothing of what it declares: a function only a constant expression
+  calls is read by the constant evaluator alone. A call in an expression
+  or as a statement names the subroutine it declares, and the nearest
+  declaration supplies it; a task called without parentheses, `nop;`, is
+  a call with no arguments. A named argument binds to the argument of its
+  name, and the call holds its actuals in the order the declaration lists
+  its arguments. An argument a call leaves out takes the default of its
+  declaration (IEEE 1800 §13.5.4): by position, `f(5)`, by name,
+  `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument,
+  `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`, which both
+  references read as an argument left out; the call holds the default as
+  the actual of the argument. A call gives each argument once and in no
+  other number: an argument it does not have, one given twice or left out
+  with no default, a name after a named argument and a count the
+  declaration does not take, which a comma after a full list gives, are
+  errors at the call. Read as Verilog-2005, a default value is a syntax
+  error at the default, reported with the declaration whether or not a
+  call reaches the subroutine, as Icarus Verilog refuses it where Verilator
+  reads it. An actual of an output or an inout argument shall
+  be an lvalue, of a `ref` argument a variable, for a task and for a
+  function alike, where Icarus Verilog 13.0 refuses an output, an inout
+  or a `ref` argument of a function and Verilator 5.054 reads it. A task
+  and a function declared `void` cannot be called in an expression. A
+  `return` is held in the body it stands in, a function returning the
+  value written and a task and a `void` function none; outside a body, in
+  a fork-join block of one, or with a value the subroutine does not
+  return, it is an error at the keyword. Read as Verilog-2005, a function
+  cannot be called as a statement (A.6.3), as Icarus Verilog refuses it
+  where Verilator reads it, and `return` names a task nothing declares.
+  Whether a call copies its actuals back and what a `static` subroutine
+  keeps between calls is the kernel's. The regressions are
+  `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
+  and
+  `tests/elaboration_differential.rs::tasks_and_functions_run_as_the_references_run_them`;
+  a default value of an argument is checked by
+  `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`
+  and
+  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`.
   Constant calls require input ports. In `input integer a, b`, both
   formals are integers. In `input integer a, input b`, `b` is one bit.
   A timing control, parallel block, nonblocking assignment, hierarchical

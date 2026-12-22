@@ -301,7 +301,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
             SV_UNREAD(concat!(
                 "module top; int x; int a[4]; logic clk; event ev;\n",
                 "  initial begin\n",
-                "    do x++; while (x); foreach (a[i]) ; return;\n",
+                "    do x++; while (x); foreach (a[i]) ;\n",
                 "    while (x) begin break; continue; end\n",
                 "    wait_order(x, y); randcase 1: ; endcase\n",
                 "    randsequence(main) main : { x = 1; }; endsequence\n",
@@ -315,10 +315,12 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "tasks_functions",
             UNREAD(concat!(
+                "module child; function f; input a; f = a; endfunction endmodule\n",
                 "module top; reg r;\n",
                 "  function f; input a; f = a; endfunction\n",
                 "  task t; input a; $display(a); endtask\n",
-                "  initial begin r = f(1); t(2); end\n",
+                "  child u();\n",
+                "  initial begin r = f(1); t(2); r = u.f(1); end\n",
                 "endmodule\n",
             )),
         ),

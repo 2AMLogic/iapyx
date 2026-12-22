@@ -241,6 +241,15 @@ const PROGRAMS: &[&str] = &[
         "endmodule\n",
         "`resetall\n",
     ),
+    concat!("module m; wire \\module ; endmodule\n", "`resetall\n"),
+    concat!("module m; wire \\x.module ; endmodule\n", "`resetall\n"),
+    concat!("module m; wire \\a//b ; endmodule\n", "`resetall\n"),
+    concat!("module m; wire \\a\"module ; endmodule\n", "`resetall\n"),
+    concat!(
+        "`define FOO module\n",
+        "module m; wire \\a`FOO ; endmodule\n",
+        "`resetall\n",
+    ),
     // An include of a path that is not a regular file: `/dev/null`, a
     // character device, is the empty file to both references.
     #[cfg(unix)]
@@ -266,6 +275,24 @@ const REJECTED: &[&str] = &[
     ),
 ];
 
+/// Programs with a `resetall inside a design element, which an escaped
+/// identifier before it names the keyword that would end. Both references
+/// reject each one when they compile it, so this crate reports the
+/// directive inside the element.
+const REJECTED_INSIDE: &[&str] = &[
+    concat!(
+        "module m; wire \\endmodule ;\n",
+        "`resetall\n",
+        "endmodule\n"
+    ),
+    concat!(
+        "`define FOO endmodule\n",
+        "module m; wire \\`FOO ;\n",
+        "`resetall\n",
+        "endmodule\n",
+    ),
+];
+
 /// The file the programs that `include one name.
 const INCLUDED: &str = "`define INC 7\n";
 
@@ -281,6 +308,12 @@ const DISAGREEMENTS: &[(usize, &str, &str)] = &[
     ),
     (
         13,
+        "verilator",
+        "Verilator keeps a macro use inside an escaped identifier as written; Icarus Verilog
+         and iapyx expand it there",
+    ),
+    (
+        28,
         "verilator",
         "Verilator keeps a macro use inside an escaped identifier as written; Icarus Verilog
          and iapyx expand it there",
@@ -453,22 +486,20 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[test]
-fn the_references_reject_a_block_comment_that_never_closes() {
+/// Both references must refuse to compile each program, and this crate must
+/// report an error that names `message`.
+fn the_references_reject(programs: &[&str], tag: &str, message: &str) {
     let references = references();
-    let work = scratch_directory("rejected");
+    let work = scratch_directory(tag);
     let mut failures = Vec::new();
-    for (index, program) in REJECTED.iter().enumerate() {
+    for (index, program) in programs.iter().enumerate() {
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         let ours = preprocess(std::slice::from_ref(&source), &Options::default());
         assert!(
             ours.diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.is_error()
-                    && diagnostic
-                        .message
-                        .contains("a block comment that starts here is never closed")),
+                .any(|diagnostic| diagnostic.is_error() && diagnostic.message.contains(message)),
             "rejected case {index}: {:?}",
             ours.diagnostics
         );
@@ -479,4 +510,22 @@ fn the_references_reject_a_block_comment_that_never_closes() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_references_reject_a_block_comment_that_never_closes() {
+    the_references_reject(
+        REJECTED,
+        "rejected",
+        "a block comment that starts here is never closed",
+    );
+}
+
+#[test]
+fn the_references_reject_a_resetall_inside_a_design_element() {
+    the_references_reject(
+        REJECTED_INSIDE,
+        "rejected-inside",
+        "`resetall` is not allowed inside a design element",
+    );
 }

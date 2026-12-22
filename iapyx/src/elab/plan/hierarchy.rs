@@ -337,7 +337,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         })
         .collect();
     design.roots = builder.roots;
-    design.constant_functions = builder.ran;
     // Instances can evaluate the same literal. After the final defparam pass,
     // report each undefined escape once at its source location.
     let mut reported_escapes = HashSet::new();

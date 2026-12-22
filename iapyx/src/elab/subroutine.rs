@@ -1,0 +1,1030 @@
+//! Tasks and functions (IEEE 1364-2005 clause 10; IEEE 1800 clause 13):
+//! what a declaration elaborates to, how a call binds its arguments to the
+//! subroutine it names, and `return`.
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::SyntaxNode;
+
+use super::decl::inherits_port_type;
+use super::decl::View;
+use super::{direction_of, Ctx, Elaborator, JumpScope, NonValueName};
+use crate::design::{
+    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Loc, ObjKind, Object, Scope,
+    ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
+};
+use crate::typing::scope::identifier_key;
+
+/// A task or a function whose declaration elaboration read. Its body is
+/// lowered once every subroutine of the scope is declared, so that a body
+/// can call one written after it.
+#[derive(Clone, Copy)]
+pub(crate) struct Declared {
+    pub id: SubroutineId,
+    /// The scope of its arguments and of the variables its body declares.
+    pub own: ScopeId,
+}
+
+/// One formal argument as its declaration writes it.
+struct Formal {
+    name: String,
+    direction: Direction,
+    view: View,
+    /// The default value the header writes for an input (IEEE 1800
+    /// §13.5.4), read as IEEE 1800.
+    default: Option<SyntaxNode>,
+}
+
+/// One actual argument of a call.
+struct Actual {
+    /// The name of a named argument, `.b(x)`.
+    name: Option<String>,
+    /// The expression written, `None` for an argument the call leaves out:
+    /// an empty one, `,`, `.b()`, or the comma that ends the list, `(a,)`.
+    expr: Option<ExprId>,
+    loc: Loc,
+}
+
+/// Whether a declaration is a task, and what its header says.
+struct Header {
+    name: Option<String>,
+    /// The lifetime keyword written in the header.
+    lifetime: Option<&'static str>,
+    task: bool,
+    /// The arguments an ANSI-style header lists; `None` when the
+    /// arguments are declared in the body.
+    ports: Option<ast::ArgList>,
+}
+
+impl Header {
+    fn read(node: &SyntaxNode) -> Self {
+        let lifetime = node
+            .children_with_tokens()
+            .take_while(|element| element.kind() != NAME)
+            .find_map(|element| match element.kind() {
+                KW_automatic => Some("automatic"),
+                KW_static => Some("static"),
+                _ => None,
+            });
+        let ports = node.child_node(ARG_LIST).map(ast::ArgList::from_syntax);
+        if node.kind() == TASK_DECL {
+            let decl = ast::TaskDecl::from_syntax(node.clone());
+            Self {
+                name: decl.name().map(str::to_owned),
+                lifetime,
+                task: true,
+                ports,
+            }
+        } else {
+            let decl = ast::FunctionDecl::from_syntax(node.clone());
+            Self {
+                name: decl.name().map(str::to_owned),
+                lifetime,
+                task: false,
+                ports,
+            }
+        }
+    }
+}
+
+/// The later of two positions, then the earlier.
+fn later_of(a: Loc, b: Loc) -> (Loc, Loc) {
+    if (b.unit, b.start) < (a.unit, a.start) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+impl Elaborator<'_> {
+    /// Declares each task and function of the scope (IEEE 1364-2005
+    /// clause 10; IEEE 1800 clause 13): its name in the scope, and a scope
+    /// of its own holding the variable a function returns its result
+    /// through, its arguments and the variables its body declares. The
+    /// names in the body resolve as a process's do, inside that scope.
+    pub(crate) fn declare_subroutines(
+        &mut self,
+        ctx: Ctx,
+        items: &[ast::GenerateKind],
+    ) -> Vec<Declared> {
+        let nodes: Vec<SyntaxNode> = items
+            .iter()
+            .filter_map(|item| match item {
+                ast::GenerateKind::Item(ast::Item::Function(decl)) => Some(decl.syntax().clone()),
+                ast::GenerateKind::Item(ast::Item::Task(decl)) => Some(decl.syntax().clone()),
+                _ => None,
+            })
+            .collect();
+        nodes
+            .into_iter()
+            .filter_map(|node| self.declare_subroutine(ctx, &node))
+            .collect()
+    }
+
+    fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+        self.refuse_verilog_2005_defaults(node);
+        // A diagnostic of the declaration waits until a call reaches the
+        // subroutine; a declaration nothing declares is reported at once.
+        self.deferring = Some(Vec::new());
+        let declared = self.declare_subroutine_declaration(ctx, node);
+        let held = self.deferring.take().expect("deferring");
+        match declared {
+            Some(declared) => {
+                self.deferred.insert(declared.id, held);
+                Some(declared)
+            }
+            None => {
+                for diagnostic in held {
+                    self.report(diagnostic);
+                }
+                None
+            }
+        }
+    }
+
+    /// Read as Verilog-2005, a default value of an argument is a syntax
+    /// error at the default: the grammar of a port of a task or a function
+    /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
+    /// as Icarus Verilog refuses it where Verilator reads it. The parser
+    /// reads it as an expression after the name of the port. It is the
+    /// program's error and not the call's, so it is reported at once,
+    /// whether or not a call reaches the subroutine.
+    fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() {
+            return;
+        }
+        for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
+            if let Some(written) = ast::exprs(&port).last() {
+                let at = self.loc(&written);
+                self.error(
+                    Code::Syntax,
+                    at,
+                    "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                     A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// One task or function. Its name shares the namespace of the scope
+    /// with every object, block label, instance and generate block of it,
+    /// so a second declaration of it is reported at the later one. The
+    /// arguments are the ones the header lists, or the declarations of the
+    /// body; a function's return variable takes the type its header
+    /// writes, a bit when it writes none, and a function declared `void`
+    /// has none. The default value of an input is lowered in the scope of
+    /// the subroutine, as the body is.
+    fn declare_subroutine_declaration(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+        let header = Header::read(node);
+        let name_node = node.child_node(NAME);
+        let Some(name) = header.name else {
+            self.unsupported(
+                Section::TasksFunctions,
+                self.loc(node),
+                "a task or a function without a name",
+            );
+            return None;
+        };
+        let loc = self.loc(&name_node?);
+        let key = identifier_key(&name);
+        if let Some(previous) = self
+            .design()
+            .lookup(ctx.scope, &name)
+            .map(|id| self.design().object(id).loc)
+        {
+            let (later, first) = later_of(loc, previous);
+            self.duplicate_object(&name, later, first);
+            return None;
+        }
+        match self
+            .non_value_names
+            .get(&ctx.scope)
+            .and_then(|names| names.get(key))
+        {
+            Some(NonValueName::Subroutine(previous)) => {
+                let previous = self.design().subroutine(*previous).loc;
+                let (later, first) = later_of(loc, previous);
+                self.duplicate_object(&name, later, first);
+                return None;
+            }
+            // A block label reports the shared name itself.
+            Some(NonValueName::Block(_)) => return None,
+            Some(_) => {
+                let previous = self.hierarchy.scopes[ctx.plan_scope]
+                    .other_declaration(&name)
+                    .map(|declared| self.loc(&declared));
+                let (later, first) =
+                    previous.map_or((loc, loc), |previous| later_of(loc, previous));
+                self.duplicate_object(&name, later, first);
+                return None;
+            }
+            None => {}
+        }
+        let id = self.builder.reserve_subroutine();
+        self.non_value_names
+            .entry(ctx.scope)
+            .or_default()
+            .insert(key.to_owned(), NonValueName::Subroutine(id));
+        let own = self.builder.add_scope(Scope {
+            name: name.clone(),
+            parent: Some(ctx.scope),
+            instance: ctx.instance,
+            objects: Vec::new(),
+            loc,
+        });
+        let inner = Ctx {
+            scope: own,
+            in_process: true,
+            ..ctx
+        };
+        let mut formals = Vec::new();
+        match &header.ports {
+            Some(list) => self.header_arguments(inner, list, &mut formals),
+            None => self.body_arguments(inner, node, &mut formals),
+        }
+        let mut arguments = Vec::new();
+        let mut defaults = Vec::new();
+        for formal in formals {
+            let Formal {
+                name,
+                direction,
+                view,
+                default,
+            } = formal;
+            let loc = view.loc;
+            let object = self.declare(Object {
+                name: name.clone(),
+                scope: own,
+                kind: ObjKind::Var,
+                ty: view.ty,
+                port: Some(direction),
+                implicit: false,
+                net: None,
+                loc,
+            });
+            if let Some(object) = object {
+                if let Some(default) = default {
+                    defaults.push((arguments.len(), default));
+                }
+                arguments.push(Argument {
+                    name,
+                    direction,
+                    object,
+                    default: None,
+                    loc,
+                });
+            }
+        }
+        let kind = if header.task {
+            SubroutineKind::Task
+        } else {
+            let returns = self.return_view(inner, node).and_then(|view| {
+                self.declare(Object {
+                    name: name.clone(),
+                    scope: own,
+                    kind: ObjKind::Var,
+                    ty: view.ty,
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                })
+            });
+            SubroutineKind::Function { returns }
+        };
+        self.body_variables(inner, node);
+        // A default value is lowered once, in the scope of the subroutine
+        // and as the body is, so it names the arguments and the variables
+        // of the body as a statement of the body does (IEEE 1800
+        // §13.5.4); a call that leaves the argument out passes it.
+        for (index, default) in defaults {
+            arguments[index].default = Some(self.lower_expr(inner, &default));
+        }
+        self.builder.sort_scope(own);
+        let def = self.design().instance(ctx.instance).def;
+        let inherited = header.lifetime.is_none()
+            && self.modules[def.index()]
+                .as_ref()
+                .and_then(ast::ModuleDecl::header)
+                .is_some_and(|header| {
+                    header
+                        .syntax()
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_automatic)
+                });
+        self.subroutine_nodes.insert(id, node.clone());
+        self.builder.set_subroutine(
+            id,
+            Subroutine {
+                name,
+                scope: ctx.scope,
+                own,
+                instance: ctx.instance,
+                kind,
+                automatic: inherited || header.lifetime == Some("automatic"),
+                arguments,
+                body: None,
+                loc,
+            },
+        );
+        Some(Declared { id, own })
+    }
+
+    /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,
+    /// §10.3.1; IEEE 1800 §13.3): each with the direction it writes, or
+    /// that of the argument before it, and `input` for the first. A bare
+    /// name inherits the whole declaration before it. The default value of
+    /// an input is read (IEEE 1800 §13.5.4); one on an `output`, an
+    /// `inout` or a `ref` argument is reported where it stands. Read as
+    /// Verilog-2005, a default is refused with the declaration.
+    fn header_arguments(&mut self, ctx: Ctx, list: &ast::ArgList, formals: &mut Vec<Formal>) {
+        let mut previous: Option<(Direction, View)> = None;
+        for port in list.ports() {
+            let node = port.syntax();
+            // Read as Verilog-2005, a port of the header is a name alone.
+            let item = node.child_node(DECL_ITEM);
+            let loc = item
+                .as_ref()
+                .and_then(|item| item.child_node(NAME))
+                .or_else(|| node.child_node(NAME))
+                .map_or_else(|| self.loc(node), |name| self.loc(&name));
+            let mut default = port.default_value();
+            let Some(name) = port.name().map(str::to_owned) else {
+                self.unsupported(
+                    Section::TasksFunctions,
+                    self.loc(node),
+                    "an argument without a name",
+                );
+                continue;
+            };
+            let direction = port
+                .direction()
+                .and_then(direction_of)
+                .or(previous.as_ref().map(|(direction, _)| *direction))
+                .unwrap_or(Direction::Input);
+            if let Some(written) = &default {
+                if direction != Direction::Input {
+                    self.unsupported(
+                        Section::TasksFunctions,
+                        self.loc(written),
+                        "a default value of an `output`, an `inout` or a `ref` argument",
+                    );
+                    default = None;
+                }
+            }
+            let base = if inherits_port_type(node) {
+                previous.as_ref().map(|(_, view)| view.clone())
+            } else {
+                let scan = self.scan(node);
+                Some(self.view(ctx, node, &scan, None))
+            };
+            let item = item.unwrap_or_else(|| node.clone());
+            let Some(base) = base else {
+                self.unsupported(
+                    Section::TasksFunctions,
+                    loc,
+                    "an argument with no declaration before it to inherit",
+                );
+                continue;
+            };
+            let view = self.with_unpacked(ctx, &base, &item);
+            previous = Some((direction, base));
+            formals.push(Formal {
+                name,
+                direction,
+                view: View { loc, ..view },
+                default,
+            });
+        }
+    }
+
+    /// The arguments declared in the body (IEEE 1364-2005 §10.2.1,
+    /// §10.3.1): a direction declaration gives each name its direction
+    /// and, for an input, its type. An output or an inout takes the type
+    /// of the variable declaration of the body that names it, `output
+    /// [7:0] q; reg [7:0] q;`, and a bit when none does.
+    fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Vec<Formal>) {
+        let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
+        let mut variables = Vec::new();
+        for item in &items {
+            if let Some(decl) = item.child_node(VAR_DECL) {
+                variables.append(&mut self.declaration_views(ctx, &decl));
+            }
+        }
+        for item in &items {
+            let Some(port) = item.child_node(TF_PORT).map(ast::TfPort::from_syntax) else {
+                continue;
+            };
+            let direction = port
+                .direction()
+                .and_then(direction_of)
+                .unwrap_or(Direction::Input);
+            let scan = self.scan(port.syntax());
+            let base = self.view(ctx, port.syntax(), &scan, None);
+            // Read as Verilog-2005, a name of the declaration is a node
+            // of its own; read as IEEE 1800, it is inside a `DECL_ITEM`.
+            let names: Vec<(SyntaxNode, SyntaxNode)> = port
+                .syntax()
+                .child_nodes(DECL_ITEM)
+                .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
+                .collect();
+            let names = if names.is_empty() {
+                port.syntax()
+                    .child_nodes(NAME)
+                    .map(|name| (name.clone(), name))
+                    .collect()
+            } else {
+                names
+            };
+            for (decl, name_node) in names {
+                let name = name_node.first_token_text().unwrap_or_default().to_owned();
+                // The variable declaration of a body gives an output or an
+                // inout its type; `output [7:0] q; reg [7:0] q;` writes it
+                // twice, and either gives it.
+                let view = match (
+                    direction,
+                    variables
+                        .iter()
+                        .find(|(declared, _)| identifier_key(declared) == identifier_key(&name)),
+                ) {
+                    (Direction::Output | Direction::Inout, Some((_, view))) => view.clone(),
+                    _ => self.with_unpacked(ctx, &base, &decl),
+                };
+                let loc = self.loc(&name_node);
+                formals.push(Formal {
+                    name,
+                    direction,
+                    view: View { loc, ..view },
+                    default: None,
+                });
+            }
+        }
+    }
+
+    /// What each name of a variable declaration declares.
+    fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
+        let scan = self.scan(decl);
+        let view = self.view(ctx, decl, &scan, None);
+        decl.child_nodes(DECL_ITEM)
+            .filter_map(|item| {
+                let name = item.child_text(NAME)?.to_owned();
+                let loc = self.loc(&item.child_node(NAME)?);
+                let view = self.with_unpacked(ctx, &view, &item);
+                Some((name, View { loc, ..view }))
+            })
+            .collect()
+    }
+
+    /// The variables and events the body declares, other than its
+    /// arguments. An initializer of one is not read. Anything else a
+    /// block item may declare is reported where it stands.
+    fn body_variables(&mut self, ctx: Ctx, node: &SyntaxNode) {
+        for item in node.child_nodes(BLOCK_ITEM) {
+            let Some(decl) = item.children().next() else {
+                continue;
+            };
+            let loc = self.loc(&item);
+            match decl.kind() {
+                VAR_DECL => {
+                    // A declaration that names an argument gives it its
+                    // type, `output [7:0] q; reg [7:0] q;`, and declares
+                    // nothing more.
+                    for (name, view) in self.declaration_views(ctx, &decl) {
+                        if self.design().lookup(ctx.scope, &name).is_some() {
+                            continue;
+                        }
+                        if decl
+                            .child_nodes(DECL_ITEM)
+                            .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
+                            .is_some_and(|declared| ast::exprs(&declared).next().is_some())
+                        {
+                            self.unsupported(
+                                Section::TasksFunctions,
+                                view.loc,
+                                "an initializer of a variable a task or a function declares",
+                            );
+                        }
+                        self.declare(Object {
+                            name,
+                            scope: ctx.scope,
+                            kind: ObjKind::Var,
+                            ty: view.ty,
+                            port: None,
+                            implicit: false,
+                            net: None,
+                            loc: view.loc,
+                        });
+                    }
+                }
+                EVENT_DECL => self.declare_event(ctx, None, &decl),
+                PARAM_DECL => self.declare_block_parameters(ctx, &decl),
+                TYPEDEF_DECL => self.unsupported(
+                    Section::AggregateTypes,
+                    loc,
+                    "a typedef in a task or a function",
+                ),
+                IMPORT_DECL => {
+                    self.unsupported(Section::Packages, loc, "an import in a task or a function")
+                }
+                LET_DECL => self.unsupported(
+                    Section::SvExpressions,
+                    loc,
+                    "a `let` in a task or a function",
+                ),
+                TF_PORT => {}
+                _ => self.unsupported(
+                    Section::LocalDeclarations,
+                    loc,
+                    "a declaration inside a task or a function",
+                ),
+            }
+        }
+    }
+
+    /// Lowers the body of each task and function a call the design lowers
+    /// reaches, starting from the processes and following the calls inside
+    /// the bodies: its statement, or a block without a name holding its
+    /// statements (IEEE 1364-2005 §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
+    /// §13.5.1), in the scope of the subroutine. A `return` in it finds
+    /// the subroutine, and one in a fork-join block of it is refused. The
+    /// block labels of the body are names of its scope, so a `disable` in
+    /// the body finds them. What the declaration did not read is reported
+    /// with the body; a subroutine no call reaches reports nothing of what
+    /// it declares, since none of it runs. Returns how many bodies were
+    /// lowered.
+    pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
+        let mut pending = declared;
+        let mut lowered = Vec::new();
+        while let Some(position) = pending
+            .iter()
+            .position(|declared| self.called.contains(&declared.id))
+        {
+            let declared = pending.remove(position);
+            lowered.push(declared.id);
+            self.lower_subroutine_body(ctx, declared);
+        }
+        for id in &lowered {
+            for diagnostic in std::mem::take(self.deferred.entry(*id).or_default()) {
+                self.report(diagnostic);
+            }
+        }
+        for declared in &pending {
+            self.deferred.remove(&declared.id);
+        }
+        lowered.len()
+    }
+
+    /// The body of one subroutine, in its scope.
+    fn lower_subroutine_body(&mut self, ctx: Ctx, declared: Declared) {
+        let Declared { id, own } = declared;
+        let Some(node) = self.subroutine_node(id) else {
+            return;
+        };
+        let inner = Ctx {
+            scope: own,
+            in_process: true,
+            ..ctx
+        };
+        self.jumps.push(JumpScope::Subroutine);
+        self.bodies.push(id);
+        self.declare_block_names(own, &node);
+        let statements: Vec<ast::Stmt> = node.children().filter_map(ast::Stmt::cast).collect();
+        let loc = self.loc(&node);
+        let body = match statements.as_slice() {
+            [] => self.builder.add_stmt(Stmt {
+                kind: StmtKind::Null,
+                loc,
+            }),
+            [statement] => self.lower_stmt(inner, statement.syntax()),
+            statements => {
+                let stmts = statements
+                    .iter()
+                    .map(|statement| self.lower_stmt(inner, statement.syntax()))
+                    .collect::<Box<[_]>>();
+                self.builder.add_stmt(Stmt {
+                    kind: StmtKind::Block { name: None, stmts },
+                    loc,
+                })
+            }
+        };
+        self.bodies.pop();
+        self.jumps.pop();
+        self.subroutine_nodes.remove(&id);
+        let mut record = self.design().subroutine(id).clone();
+        record.body = Some(body);
+        self.builder.set_subroutine(id, record);
+    }
+
+    /// The syntax node a declared subroutine was read from.
+    fn subroutine_node(&self, id: SubroutineId) -> Option<SyntaxNode> {
+        self.subroutine_nodes.get(&id).cloned()
+    }
+
+    // ---- calls ----------------------------------------------------------
+
+    /// The subroutine a call names. The nearest declaration of the name
+    /// supplies it, through the scopes around the call and through the
+    /// scope of a subroutine the call stands in: the variable a function
+    /// returns its result through hides its own name in its body, and a
+    /// call of it there still names the function. A name that declares
+    /// something else, or nothing, is an error at the name.
+    fn callee(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<SubroutineId> {
+        let key = identifier_key(name);
+        let mut scope = Some(ctx.scope);
+        while let Some(id) = scope {
+            if let Some(NonValueName::Subroutine(subroutine)) = self
+                .non_value_names
+                .get(&id)
+                .and_then(|names| names.get(key))
+            {
+                return Some(*subroutine);
+            }
+            if let Some(object) = self.design().lookup(id, name) {
+                let returns = self.design().subroutines().iter().any(|subroutine| {
+                    subroutine.own == id
+                        && matches!(
+                            subroutine.kind,
+                            SubroutineKind::Function { returns: Some(returns) } if returns == object
+                        )
+                });
+                if !returns {
+                    let object = self.design().object(object);
+                    let message = match &object.kind {
+                        ObjKind::Net(_) => format!("`{name}` names a net and cannot be called"),
+                        ObjKind::Var => format!("`{name}` names a variable and cannot be called"),
+                        ObjKind::Param { local, .. } => format!(
+                            "`{name}` names a {} and cannot be called",
+                            if *local { "localparam" } else { "parameter" }
+                        ),
+                        ObjKind::Specparam { .. } => {
+                            format!("`{name}` names a specparam and cannot be called")
+                        }
+                        ObjKind::Event => format!("`{name}` names an event and cannot be called"),
+                    };
+                    self.error(Code::Undeclared, loc, message);
+                    return None;
+                }
+            } else if let Some(kind) = self
+                .non_value_names
+                .get(&id)
+                .and_then(|names| names.get(key))
+            {
+                let message = match kind {
+                    NonValueName::Block(_) => {
+                        format!("`{name}` names a block and cannot be called")
+                    }
+                    NonValueName::GenerateBlock => {
+                        format!("`{name}` names a generate block and cannot be called")
+                    }
+                    NonValueName::Instance => {
+                        format!("`{name}` names an instance and cannot be called")
+                    }
+                    NonValueName::Genvar => {
+                        format!("`{name}` names a genvar outside its generate loop and cannot be called")
+                    }
+                    NonValueName::Subroutine(_) => unreachable!(),
+                };
+                self.error(Code::Undeclared, loc, message);
+                return None;
+            }
+            scope = self.design().scope(id).parent;
+        }
+        self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+        None
+    }
+
+    /// A call of the task or the function `name` (IEEE 1364-2005 §10.2.2,
+    /// §10.3.3; IEEE 1800 §13.5.2): the call is held with its arguments
+    /// in the order the subroutine declares them, a named argument bound
+    /// to the argument of its name. A call gives each argument once; an
+    /// actual of an output, an inout or a `ref` argument shall be an
+    /// lvalue, a `ref` a variable. An argument a call leaves out (IEEE
+    /// 1800 §13.5.4), by position, with an empty one, `,`, an empty named
+    /// one, `.b()`, or a comma that ends the list, `(a,)`, takes the
+    /// default of its declaration, and is an error at the call when it
+    /// has none. A task or a function declared `void` cannot be called in
+    /// an expression. Read as Verilog-2005, a function cannot be called as
+    /// a statement.
+    pub(crate) fn user_call(
+        &mut self,
+        ctx: Ctx,
+        name: &str,
+        list: Option<ast::ArgList>,
+        loc: Loc,
+        statement: bool,
+        verilog_2005: bool,
+    ) -> ExprId {
+        let Some(id) = self.callee(ctx, name, loc) else {
+            return self.unread_expr(loc);
+        };
+        self.called.insert(id);
+        let mut actuals = Vec::new();
+        if let Some(list) = &list {
+            for arg in list.args() {
+                let at = self.loc(arg.syntax());
+                let named = arg.name().map(str::to_owned);
+                // A named argument written `.b()` gives no expression: the
+                // call leaves the argument out, as `,` does.
+                let empty_named = named.is_some()
+                    && matches!(
+                        arg.expr(),
+                        Some(ast::Expr::Node(ast::ExprKind::Paren(ref paren)))
+                            if paren.inner().is_none()
+                    );
+                if arg.is_empty() || empty_named {
+                    actuals.push(Actual {
+                        name: named,
+                        expr: None,
+                        loc: at,
+                    });
+                    continue;
+                }
+                let expr = match arg.expr() {
+                    Some(written) => Some(self.written(ctx, &written)),
+                    None => {
+                        self.unsupported(Section::SvExpressions, at, "an argument");
+                        Some(self.unread_expr(at))
+                    }
+                };
+                actuals.push(Actual {
+                    name: named,
+                    expr,
+                    loc: at,
+                });
+            }
+            // A comma that ends the list is an argument left out, as the
+            // optional item of the list of arguments makes it; both
+            // references read it so.
+            if list.has_trailing_comma() {
+                let comma = list
+                    .syntax()
+                    .children_with_tokens()
+                    .filter(|element| !element.is_trivia())
+                    .take_while(|element| element.kind() != RPAREN)
+                    .last()
+                    .and_then(|element| element.into_token())
+                    .map_or(loc, |token| self.token_loc(&token));
+                actuals.push(Actual {
+                    name: None,
+                    expr: None,
+                    loc: comma,
+                });
+            }
+        }
+        let subroutine = self.design().subroutine(id);
+        let (what, task, void) = match subroutine.kind {
+            SubroutineKind::Task => ("task", true, false),
+            SubroutineKind::Function { returns: None } => ("function declared `void`", false, true),
+            SubroutineKind::Function { .. } => ("function", false, false),
+        };
+        let called = subroutine.name.clone();
+        let statement_function = statement && !task;
+        if !statement && (task || void) {
+            self.error(
+                Code::Call,
+                loc,
+                format!("`{called}` is a {what} and cannot be called in an expression"),
+            );
+        }
+        if statement_function && verilog_2005 {
+            self.error(
+                Code::Syntax,
+                loc,
+                "a function called as a statement requires SystemVerilog (IEEE 1364-2005 \
+                 A.6.3; IEEE 1800 A.6.9)"
+                    .to_owned(),
+            );
+        }
+        let args = self.bind_arguments(id, &actuals, loc).unwrap_or_else(|| {
+            actuals
+                .iter()
+                .filter_map(|actual| actual.expr)
+                .collect::<Vec<_>>()
+        });
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Call {
+                callee: Callee::Function(id),
+                args: args.into_boxed_slice(),
+            },
+            loc,
+        })
+    }
+
+    /// The actuals of a call in the order of the formal arguments, or
+    /// `None` when the call does not fit the subroutine and was reported.
+    fn bind_arguments(
+        &mut self,
+        id: SubroutineId,
+        actuals: &[Actual],
+        loc: Loc,
+    ) -> Option<Vec<ExprId>> {
+        let subroutine = self.design().subroutine(id);
+        let (name, task) = (
+            subroutine.name.clone(),
+            subroutine.kind == SubroutineKind::Task,
+        );
+        let the = if task { "task" } else { "function" };
+        let count = subroutine.arguments.len();
+        let mut bound: Vec<Option<&Actual>> = vec![None; count];
+        let mut valid = true;
+        let mut named = false;
+        for (position, actual) in actuals.iter().enumerate() {
+            let index = match &actual.name {
+                Some(argument) => {
+                    named = true;
+                    let index = self
+                        .design()
+                        .subroutine(id)
+                        .arguments
+                        .iter()
+                        .position(|formal| {
+                            identifier_key(&formal.name) == identifier_key(argument)
+                        });
+                    let Some(index) = index else {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            actual.loc,
+                            format!("the {the} `{name}` has no argument `{argument}`"),
+                        );
+                        continue;
+                    };
+                    if bound[index].is_some() {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            actual.loc,
+                            format!(
+                                "the argument `{argument}` of the {the} `{name}` is given twice"
+                            ),
+                        );
+                        continue;
+                    }
+                    index
+                }
+                None if named => {
+                    valid = false;
+                    self.error(
+                        Code::Call,
+                        actual.loc,
+                        format!(
+                            "an argument with no name follows a named one in the call of the \
+                             {the} `{name}`"
+                        ),
+                    );
+                    continue;
+                }
+                None if position >= count => continue,
+                None => position,
+            };
+            bound[index] = Some(actual);
+        }
+        let positional = actuals
+            .iter()
+            .filter(|actual| actual.name.is_none())
+            .count();
+        if positional > count {
+            valid = false;
+            self.error(
+                Code::Call,
+                loc,
+                format!(
+                    "the {the} `{name}` takes {}, and the call gives {positional}",
+                    argument_count(count)
+                ),
+            );
+        }
+        let formals: Vec<(String, Direction, Option<ExprId>)> = self
+            .design()
+            .subroutine(id)
+            .arguments
+            .iter()
+            .map(|formal| (formal.name.clone(), formal.direction, formal.default))
+            .collect();
+        let mut ordered = Vec::with_capacity(count);
+        for ((formal, direction, default), actual) in formals.into_iter().zip(bound) {
+            // An argument the call leaves out takes the default of its
+            // declaration (IEEE 1800 §13.5.4), and is missing without one.
+            let supplied = actual.and_then(|actual| actual.expr);
+            let Some(expr) = supplied.or(default) else {
+                valid = false;
+                self.error(
+                    Code::Call,
+                    loc,
+                    format!(
+                        "the argument `{formal}` of the {the} `{name}` is not given by the call"
+                    ),
+                );
+                continue;
+            };
+            if let Some(at) = supplied.map(|expr| self.design().expr(expr).loc) {
+                let takes = match direction {
+                    Direction::Output => "an output argument",
+                    Direction::Inout => "an inout argument",
+                    Direction::Ref => "a `ref` argument",
+                    Direction::Input => "",
+                };
+                match direction {
+                    Direction::Output | Direction::Inout if !self.is_lvalue(expr) => {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            at,
+                            format!(
+                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be an \
+                                 lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
+                            ),
+                        );
+                    }
+                    Direction::Ref
+                        if !matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) =>
+                    {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            at,
+                            format!(
+                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
+                                 variable (IEEE 1800 §13.5.2)"
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            ordered.push(expr);
+        }
+        valid.then_some(ordered)
+    }
+
+    /// A `return` statement (IEEE 1800 §13.4.1, §13.5.1): it ends the
+    /// call of the task or the function it stands in. A function returns
+    /// the value written, a task and a function declared `void` return
+    /// none. It stands in the body of a subroutine and not in a fork-join
+    /// block of the body; elsewhere each is an error at the keyword.
+    pub(crate) fn return_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let loc = self.loc(node);
+        let in_body = self.jumps.contains(&JumpScope::Subroutine);
+        // A loop between the `fork` and the `return` does not hide the fork.
+        let enclosing = self
+            .jumps
+            .iter()
+            .rev()
+            .find(|scope| matches!(scope, JumpScope::Fork | JumpScope::Subroutine));
+        match enclosing {
+            Some(JumpScope::Fork) if in_body => self.error(
+                Code::Jump,
+                loc,
+                "`return` cannot be used inside a fork-join block of the body of a task or a \
+                 function (IEEE 1800 §9.2.3)"
+                    .to_owned(),
+            ),
+            _ if !in_body => self.error(
+                Code::Jump,
+                loc,
+                "`return` can only be used in the body of a task or a function (IEEE 1800 \
+                 §13.4.1, §13.5.1)"
+                    .to_owned(),
+            ),
+            _ => {}
+        }
+        let statement = ast::ReturnStmt::from_syntax(node.clone());
+        let value = statement.value().map(|value| self.lower_expr(ctx, &value));
+        if in_body {
+            let id = self.bodies.last().copied();
+            let kind = id.map(|id| self.design().subroutine(id).kind);
+            match (value, kind) {
+                (Some(_), Some(SubroutineKind::Task)) => self.error(
+                    Code::Jump,
+                    loc,
+                    "a task returns no value: `return;` stands alone in a task (IEEE 1800 \
+                     §13.5.1)"
+                        .to_owned(),
+                ),
+                (Some(_), Some(SubroutineKind::Function { returns: None })) => self.error(
+                    Code::Jump,
+                    loc,
+                    "a function declared `void` returns no value (IEEE 1800 §13.4)".to_owned(),
+                ),
+                (None, Some(SubroutineKind::Function { returns: Some(_) })) => self.error(
+                    Code::Jump,
+                    loc,
+                    "a function returns a value: `return expression;` (IEEE 1800 §13.4.1)"
+                        .to_owned(),
+                ),
+                _ => {}
+            }
+        }
+        StmtKind::Return(value)
+    }
+}
+
+/// How many arguments a subroutine takes, in words.
+fn argument_count(count: usize) -> String {
+    match count {
+        0 => "no arguments".to_owned(),
+        1 => "1 argument".to_owned(),
+        count => format!("{count} arguments"),
+    }
+}

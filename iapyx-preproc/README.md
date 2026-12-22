@@ -122,17 +122,20 @@ came from.
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
 the map and the diagnostics. Its filesystem tests also check which files an
-`` `include `` can read. `tests/differential.rs` compares token sequences
-for twenty-five programs accepted by this crate, `iverilog -E` and
-`verilator -E`. The last program includes `/dev/null` and runs only on
-Unix. Five more programs have a block comment that never closes on a
-directive line or in skipped conditional text. Both references refuse to
-compile them, and this crate reports each one. The original twenty-two
-programs were run on 2026-12-15 against Icarus Verilog 13.0 (stable) and
-Verilator 5.054 and match both references except where recorded below.
-The three programs added on 2026-12-21 cover a design-element keyword
-in a comment, one in a string literal, and the null-device include.
-The `pinned-oracles` CI job runs every program against the pinned versions.
+`` `include `` can read. `tests/differential.rs` preprocesses thirty
+programs this crate, `iverilog -E` and `verilator -E` all accept (twenty-nine
+on non-Unix hosts), and compares the token sequences. The last program
+includes `/dev/null` and runs only on Unix. Seven more both references
+refuse to compile, and this crate reports each one: five with a block
+comment that never closes, on a directive line or in skipped conditional
+text, and two with a `` `resetall `` inside a design element after an escaped
+identifier. The original twenty-two programs were run on 2026-12-15 against
+Icarus Verilog 13.0 (stable) and Verilator 5.054 and match both references
+except where recorded below. The two programs added on 2026-12-21 cover a
+design-element keyword in a comment and in a string literal; the five added
+after them cover an escaped identifier. The null-device include was also
+added on 2026-12-21. The `pinned-oracles` CI job runs every program against
+the pinned versions.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same

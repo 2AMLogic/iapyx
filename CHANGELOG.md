@@ -11,6 +11,57 @@ The entry format and the release steps are in
 
 ### Added
 
+- The default value of an input argument of a task or a function is read
+  (IEEE 1800 §13.5.4), where it was reported as not elaborated yet. The
+  default is lowered once per declaration, in the scope of the subroutine,
+  so it names an argument, a variable of the body and the objects of the
+  instance as a statement of the body does, and `Argument::default` holds
+  it. A call that leaves the argument out passes it: by position, `f(5)`,
+  by name, `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named
+  argument, `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`. An
+  argument with no default that a call leaves out is an error at the call,
+  and a comma after a full list gives one argument more than the
+  subroutine takes, as both references refuse it. Read as Verilog-2005, a
+  default value is a syntax error at the default, as Icarus Verilog
+  refuses it where Verilator reads it. A default on an `output`, an
+  `inout` or a `ref` argument is still reported as not elaborated yet.
+
+- The `iapyx` command runs the front end over the files of its command
+  line, read as one design: preprocessing, parsing and elaboration, with
+  `-I` and `-D` as `iapyx-preproc` takes them, `--top` for the module to
+  elaborate from, `--verilog` for Verilog-2005 and `--stop-after` for the
+  last stage to run, `parsing` or `elaboration`. A run asked to simulate is
+  refused, because the kernel is not built. Each diagnostic is printed with
+  its file, line and column, and the exit status is 0 for a design that is
+  accepted, 1 for one that is rejected and 3 when at least one error is a
+  construct iapyx does not read yet, whatever other errors come with it.
+
+- `tools/conformance/conformance run` takes `--unsupported-exit STATUS`: a
+  step that exits with that status is unsupported whatever it printed, so a
+  simulator that keeps an exit status for what it does not support yet needs
+  no `--unsupported-regex`. The results record the status under `options`.
+  With it the suite's `parsing` and `elaboration` tests run through the
+  `iapyx` command; `tools/conformance/README.md` has both invocations.
+
+- A task or a function declared in a module is held in the design (IEEE
+  1364-2005 clause 10; IEEE 1800 clause 13): its name in the scope of the
+  module, its arguments, the variable a function returns its result
+  through and the variables of its body in a scope of its own, and the
+  body a call reaches, lowered as a process is. A call in an expression or
+  as a statement names the subroutine, a named argument binds to the
+  argument of its name, and the actuals are held in the order the
+  declaration lists them. A call that does not fit is an error at the
+  call, `return` is held in the body it stands in and is an error
+  elsewhere, and read as Verilog-2005 a function called as a statement is
+  an error, as Icarus Verilog refuses it. A function only a constant
+  expression calls is read by the constant evaluator alone and keeps its
+  body out of the design.
+
+- `elaborate --tree` lists the generate blocks and the named blocks an
+  instance holds, each under its path with the objects and the tasks and
+  functions the block declares, where the listing printed the declarations
+  of the instance's own scope alone.
+
 - Associative array assignment patterns can give missing keys a default
   value. A scalar default fills the members of an unpacked struct or the
   elements of a fixed-size array. Writes to a new key count the stored
@@ -139,6 +190,31 @@ The entry format and the release steps are in
   Verilator 5.054 read it, where the preprocessor reported that it could not
   find the include file. The search passes over directories and reports an error
   at the directive for other special files such as named pipes.
+- A comma that ends the list of arguments of a call in a constant
+  expression is an argument the call leaves out, as a statement reads it
+  (IEEE 1800 A.6.10), where the typing layer counted none and accepted
+  `f(5, 6, 7,)` for a function of three arguments, in a parameter
+  initializer, in an arm that is not run and inside a constant function
+  alike. After the last argument the function takes, the comma is an error
+  at the call. Before it, the argument left out takes the default of its
+  port, as `f(5, 6,)` does in a statement, and is an error when the port
+  has none. After a named argument, the comma is an error at the comma.
+  Icarus Verilog and Verilator refuse and accept the same calls; on the
+  shorter named form, `f(.a(5), .b(6),)`, where they disagree, elaboration
+  refuses it as a statement does, and the disagreement is recorded in
+  `docs/elaboration-coverage.md`.
+- An escaped identifier is no longer read as the keyword it spells, so a
+  `` `resetall `` after the last module of a file is not reported as
+  `` `resetall` is not allowed inside a design element `` because that
+  module declares `wire \module ;`, `wire \x.module ;`, `wire \a//b ;` or
+  `wire \a"module ;`. An escaped identifier (IEEE 1800-2023 §5.6.1) runs
+  from its backslash to the next white space: what it spells is its name,
+  and a quote or the start of a comment inside it opens neither. The
+  preprocessor now reads it that way, so an `endmodule` inside one closes
+  nothing either, and a `` `resetall `` that stands inside a module is
+  still reported after `wire \endmodule ;`. A macro use inside an
+  identifier expands as before, and nothing separates its expansion from
+  the identifier: `` \x`EMPTY-module `` still gives `\x-module`.
 - A `` `resetall `` after the last design element of a file is no longer
   reported as `` `resetall` is not allowed inside a design element `` when a
   comment or a string literal earlier in the file names `module`,
@@ -179,3 +255,9 @@ The entry format and the release steps are in
   `Z` as specified by A.7.5.3's `z_or_x` production. Icarus Verilog 13.0
   rejects those upper-case spellings, and Verilator 5.054 accepts them with
   its warning that it ignores specify constructs.
+- `Vec2`, the two-state vector of `iapyx-value`, gives what `Vec4` gives for
+  `/`, `%` and `**` at a context narrower than an operand: the operand is no
+  longer narrowed to the context before the operator runs, so `9'd256 / 9'd2`
+  at 8 bits is `8'b10000000`, where it was `8'b00000000`. Both types now run
+  one signed-division kernel and one power kernel, `limbs::divmod_signed` and
+  `limbs::pow`.

@@ -10,8 +10,50 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **Issue #719** (closed): fix(typing): refuse a trailing comma that gives a constant function call too many arguments
+- **PR #724**: fix(typing): count a trailing comma in a constant function call
+- **Issue #721** (closed): Share the array-method and associative-iterator fixtures between typing_sv.rs and typing_differential.rs through typing_common
+- **PR #727**: refactor(tests): share array method and associative iterator fixtures
+- **Issue #723** (closed): Read foreach loop-variable slots through one ForeachStmt accessor instead of two identical copies
+- **PR #725**: refactor(syntax): read foreach loop-variable slots through ForeachStmt
+- **Issue #699** (closed): Route the remaining hand-written simulator calls in elaboration_differential.rs through its helpers
+- **PR #711**: refactor(elab): route simulator calls through the test's helpers
+- **PR #717**: refactor: drop ten SyntaxKind node variants the parser never builds
+- **PR #712**: feat(elab): read a default value of an input argument of a subroutine
+- **Issue #716** (closed): Remove the ten syntax node kinds the parser never builds
+
 ### 2026-12-21
 
+- **PR #709**: fix(names): report a super.new() that is not first in a constructor
+- **Issue #704** (closed): A super.new() call that is not the first statement of a constructor is accepted
+- **PR #705**: feat(elab): list generate and named blocks in elaborate --tree
+- **PR #708**: refactor(elab): drop three uncalled methods of the constant Value
+- **PR #697**: feat(names): report an object of an abstract class as constructed
+- **PR #703**: fix(elab): include a return value in the statement's expressions
+- **Issue #701** (closed): Record the uncalled-subroutine divergence, and list generate-block subroutines in `--tree`
+- **Issue #707** (closed): Remove three uncalled methods of the elaborator's constant Value, including the superseded to_f64
+- **Issue #702** (closed): Include return values in elaborated statement expression traversal
+- **PR #700**: fix(names): read super.new as the implicit new of a base without one
+- **PR #695**: feat(elab): hold tasks and functions in the design with their calls
+- **PR #698**: fix(preproc): count no keyword inside an escaped identifier
+- **Issue #696** (closed): super.new() is reported for a base class that declares no constructor
+- **Issue #691** (closed): preproc: an escaped identifier is read as a design-element keyword, refusing a later `resetall`
+- **PR #690**: feat: add the iapyx command and the runner's --unsupported-exit
+- **PR #693**: feat(names): report a member after a signing cast as one after a size cast
+- **PR #683**: fix(value): run Vec2 division and power on the kernels Vec4 runs
+- **PR #684**: feat(elab): read foreach into the design
+- **PR #676**: feat(names): read the interface class rules of section 8.26
+- **PR #688**: fix(preproc): count design-element keywords as source tokens only
+- **PR #682**: feat(typing): read the default entry of an associative array pattern
+- **PR #677**: docs: write the roadmap
+- **PR #675**: feat(typing): read bit-vector queries of a dynamically sized stream
+- **PR #672**: feat(elab): read break and continue into the design
+- **Issue #686** (closed): Add an `iapyx` command for the front end, so the suite's parsing and elaboration tests run against iapyx end to end
+- **Issue #681** (closed): Share one signed-division and one power kernel between Vec4 and Vec2
+- **Issue #685** (closed): preproc: a design-element keyword in a comment or a string makes a later `resetall` an error, stopping 12 corpus designs
+- **Issue #679** (closed): Associative-array key ordering is not a total order for a wildcard index with mixed signed and unsigned keys
 - **PR #668**: fix(syntax): read an edge control specifier in a timing check
 - **PR #671**: feat(names): resolve virtual interfaces and their modports
 - **PR #667**: feat(typing): read the bit-vector queries of an unpacked value

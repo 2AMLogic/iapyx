@@ -32,8 +32,9 @@ use iapyx::typing::{
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
-    ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS,
-    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
+    ARRAY_METHODS, ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_ITERATORS,
+    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS,
+    POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -2224,6 +2225,83 @@ fn cases_of(texts: &[&str]) -> Vec<Case> {
             text: text.to_owned(),
         })
         .collect()
+}
+
+/// Names that one scope of a constant function does not declare twice: a
+/// port the body declares without a type and the declaration that gives it
+/// its type (IEEE 1364-2005 §10.3.1), the name of the function as a local,
+/// a block, each arm of a branch, a loop variable and the variable of a
+/// `foreach` declaring their names afresh, and an argument beside a
+/// variable of the module. Both references read these forms alike.
+const NAMES_ANEW: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "function integer na_fact; input n; integer n; \
+        begin if (n <= 1) na_fact = 1; else na_fact = n * na_fact(n - 1); end endfunction \
+        function integer na_ports; input n, m; integer n; integer m; na_ports = n * 10 + m; \
+        endfunction \
+        function automatic integer na_range; input [7:0] a, n; reg [7:0] n; na_range = a + n; endfunction \
+        function automatic integer na_signed; input signed n; reg signed n; na_signed = n; endfunction \
+        function automatic integer na_integer; input signed n; integer n; na_integer = n; endfunction \
+        function automatic int na_own(); int na_own = 2; return na_own; endfunction \
+        function automatic int na_block(); int x = 1; begin int x = 2; x = x + 1; end return x; \
+        endfunction \
+        function automatic int na_arms(); int x; if (1) begin int x; x = 2; end else begin int x; \
+        x = 3; end return x; endfunction \
+        function automatic int na_loop(); int i = 5; for (int i = 0; i < 2; i++) i = 1; return i; \
+        endfunction \
+        function automatic int na_foreach(); int s = 3; int q[2]; q[0] = 1; q[1] = 2; \
+        foreach (q[s]) s += q[s]; return s; endfunction \
+        int x; function automatic int na_arg(input int x); return x + 1; endfunction \
+        localparam int na_scope = na_arg(4);",
+    functions: "",
+};
+
+#[test]
+fn names_declared_afresh_in_a_function_match_both_references() {
+    let needs_both = "the run compares names a scope of a constant function does not declare twice with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "na_fact(5)",
+        "na_fact(0)",
+        "na_ports(1, 2)",
+        "na_range(1, 7)",
+        "na_signed(1)",
+        "na_integer(7)",
+        "na_own()",
+        "na_block()",
+        "na_arms()",
+        "na_loop()",
+        "na_foreach()",
+        "na_scope",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "names-anew");
+    let source = module(&NAMES_ANEW, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "names_anew", &source)),
+        ("verilator", run_verilator(&dir, "names_anew", &source)),
+    ] {
+        let (found, count) = compare(name, &NAMES_ANEW, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of names a scope does not declare twice, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
 }
 
 /// The assignment patterns for a packed value that both references read
@@ -5008,247 +5086,14 @@ fn methods_that_write_an_array_match_verilator_at_runtime() {
     }
     let fixture = Fixture {
         language: Language::SystemVerilog,
-        declarations: "typedef struct { int x; int y; } rec_t; \
-                       typedef struct { int q[$]; int z; } holder_t; \
-                       typedef struct { holder_t s; } outer_t;",
-        functions: r#"function automatic int fold(input int q[$]);
-                        int n = 0;
-                        foreach (q[i]) n = n * 10 + q[i];
-                        return q.size() * 10000 + n;
-                      endfunction
-                      function automatic int push_back();
-                        int q[$] = '{1, 2};
-                        q.push_back(3); q.push_back(4);
-                        return fold(q);
-                      endfunction
-                      function automatic int push_front();
-                        int q[$] = '{1, 2};
-                        q.push_front(3);
-                        return fold(q);
-                      endfunction
-                      function automatic int pop_front_value();
-                        int q[$] = '{1, 2, 3};
-                        int x = q.pop_front();
-                        return x * 100000 + fold(q);
-                      endfunction
-                      function automatic int pop_back_value();
-                        int q[$] = '{1, 2, 3};
-                        int x = q.pop_back();
-                        return x * 100000 + fold(q);
-                      endfunction
-                      function automatic int pop_empty();
-                        int q[$];
-                        int x = q.pop_front();
-                        int y = q.pop_back();
-                        return fold(q) * 100 + x * 10 + y;
-                      endfunction
-                      function automatic int insert_middle();
-                        int q[$] = '{1, 2, 3};
-                        q.insert(1, 9);
-                        return fold(q);
-                      endfunction
-                      function automatic int insert_end();
-                        int q[$] = '{1, 2, 3};
-                        q.insert(3, 9);
-                        return fold(q);
-                      endfunction
-                      function automatic int insert_out_of_range();
-                        int q[$] = '{1, 2, 3};
-                        q.insert(7, 9);
-                        return fold(q);
-                      endfunction
-                      function automatic int insert_negative();
-                        int q[$] = '{1, 2, 3};
-                        q.insert(-1, 9);
-                        return fold(q);
-                      endfunction
-                      function automatic int pop_into_stale_append();
-                        int q[$] = '{1, 2};
-                        q[2] = q.pop_back();
-                        return fold(q);
-                      endfunction
-                      function automatic int pop_into_stale_member_append();
-                        holder_t s;
-                        s.q.push_back(1); s.q.push_back(2);
-                        s.q[2] = s.q.pop_back();
-                        return fold(s.q);
-                      endfunction
-                      function automatic int pop_into_stale_bounded_append();
-                        int q[$:3] = '{1, 2};
-                        q[2] = q.pop_back();
-                        return fold(q);
-                      endfunction
-                      function automatic int pop_into_stale_compound_append();
-                        int q[$] = '{1, 2};
-                        q[2] += q.pop_back();
-                        return fold(q);
-                      endfunction
-                      function automatic int pop_into_other_queue_append();
-                        int q[$] = '{1, 2};
-                        int other[$] = '{3};
-                        q[2] = other.pop_back();
-                        return fold(q) * 10 + other.size();
-                      endfunction
-                      function automatic int delete_all();
-                        int q[$] = '{1, 2};
-                        q.delete();
-                        return fold(q);
-                      endfunction
-                      function automatic int delete_index();
-                        int q[$] = '{1, 2, 3};
-                        q.delete(1);
-                        return fold(q);
-                      endfunction
-                      function automatic int delete_out_of_range();
-                        int q[$] = '{1, 2, 3};
-                        q.delete(9);
-                        return fold(q);
-                      endfunction
-                      function automatic int delete_negative();
-                        int q[$] = '{1, 2, 3};
-                        q.delete(-1);
-                        return fold(q);
-                      endfunction
-                      function automatic int dynamic_delete();
-                        int d[] = '{1, 2};
-                        d.delete();
-                        return d.size() * 10 + d[0];
-                      endfunction
-                      function automatic int bounded_push_back_full();
-                        int q[$:1] = '{1, 2};
-                        q.push_back(3);
-                        return fold(q);
-                      endfunction
-                      function automatic int bounded_push_front_full();
-                        int q[$:1] = '{1, 2};
-                        q.push_front(3);
-                        return fold(q);
-                      endfunction
-                      function automatic int bounded_insert_front_full();
-                        int q[$:1] = '{1, 2};
-                        q.insert(0, 3);
-                        return fold(q);
-                      endfunction
-                      function automatic int bounded_insert_middle_full();
-                        int q[$:1] = '{1, 2};
-                        q.insert(1, 3);
-                        return fold(q);
-                      endfunction
-                      function automatic int bounded_insert_end_full();
-                        int q[$:1] = '{1, 2};
-                        q.insert(2, 3);
-                        return fold(q);
-                      endfunction
-                      function automatic int bounded_pop_push();
-                        int q[$:1] = '{1, 2};
-                        int x = q.pop_front();
-                        q.push_back(3);
-                        return x * 100000 + fold(q);
-                      endfunction
-                      function automatic int conversions();
-                        byte q[$];
-                        q.push_back(300); q.push_back(-1);
-                        return q.size() * 10000 + q[0] * 100 + (q[1] + 100);
-                      endfunction
-                      function automatic int compound_pop();
-                        int q[$] = '{1, 2, 3};
-                        int s = 5;
-                        s += q.pop_back();
-                        return s * 100000 + fold(q);
-                      endfunction
-                      function automatic int string_pop();
-                        string q[$] = '{"a", "bc"};
-                        string s = q.pop_front();
-                        return s.len() * 100 + q.size() * 10 + q[0].len();
-                      endfunction
-                      function automatic int rec_pop();
-                        rec_t q[$];
-                        rec_t r;
-                        r = '{3, 4};
-                        q.push_back(r);
-                        r = '{1, 2};
-                        q.push_front(r);
-                        r = q.pop_front();
-                        return r.x * 1000 + r.y * 100 + q.size() * 10 + q[0].x;
-                      endfunction
-                      function automatic int foreach_after_push();
-                        int q[$];
-                        int n = 0;
-                        q.push_back(3); q.push_front(2); q.push_back(4);
-                        foreach (q[i]) n = n * 10 + q[i];
-                        return n;
-                      endfunction
-                      function automatic int insert_index_expr();
-                        int q[$] = '{1, 2, 3};
-                        int i = 1;
-                        q.insert(i + 1, 9);
-                        return q.size() * 10000 + q[0] * 1000 + q[1] * 100 + q[2] * 10 + q[3];
-                      endfunction
-                      function automatic int push_expr_arg();
-                        int q[$] = '{1, 2};
-                        q.push_back(q[0] + q[1]);
-                        return q.size() * 100 + q[0] * 10 + q[2];
-                      endfunction
-                      function automatic int push_self_element();
-                        int q[$] = '{1, 2};
-                        q.push_back(q[0]);
-                        return q.size() * 100 + q[2];
-                      endfunction
-                      function automatic int pop_statement();
-                        int q[$] = '{1, 2};
-                        q.pop_front();
-                        return q.size() * 10 + q[0];
-                      endfunction
-                      function automatic int void_cast();
-                        int q[$] = '{1, 2};
-                        void'(q.push_back(3));
-                        return q.size() * 100 + q[2];
-                      endfunction
-                      function automatic int sum_loop();
-                        int q[$] = '{1, 2, 3, 4};
-                        int s = 0;
-                        int x;
-                        while (q.size() > 0) begin x = q.pop_front(); s = s * 10 + x; end
-                        return s;
-                      endfunction
-                      function automatic int pop_condition();
-                        int q[$] = '{0, 5};
-                        int n = 0;
-                        int x;
-                        while (q.size() > 0) begin if (q.pop_front()) n++; end
-                        x = q.pop_front();
-                        return n * 10 + x;
-                      endfunction
-                      function automatic int pop_return(input int q[$]);
-                        return q.pop_back();
-                      endfunction
-                      function automatic int pop_last();
+        declarations: ARRAY_METHODS,
+        functions: r#"function automatic int pop_last();
                         int a[$] = '{4, 5, 6};
                         return pop_return(a);
-                      endfunction
-                      function automatic int arg_queue(input int q[$]);
-                        q.push_back(9);
-                        return q.size() * 10 + q[3];
                       endfunction
                       function automatic int arg_three();
                         int a[$] = '{5, 6, 7};
                         return arg_queue(a);
-                      endfunction
-                      function automatic int nested_member();
-                        outer_t o;
-                        int x;
-                        o.s.q.push_back(1); o.s.q.push_back(2);
-                        x = o.s.q.pop_front();
-                        return x * 100000 + fold(o.s.q);
-                      endfunction
-                      function automatic int nested_fixed();
-                        int a[2][$];
-                        int r = 0;
-                        a[0].push_back(4);
-                        a[1].push_back(5); a[1].push_front(6);
-                        r = a[0].size() * 1000 + a[0][0] * 100 + a[1].size() * 10 + a[1][0];
-                        a[1].delete(0);
-                        return r * 100 + a[1][0];
                       endfunction"#,
     };
     let cases = cases_of(&[
@@ -6633,164 +6478,18 @@ fn associative_arrays_match_verilator_at_runtime() {
 /// key and misorders an array that holds a negative key, and the variable
 /// the key is written into is a local, an argument or a member of a struct,
 /// since Verilator 5.050 does not write one into an element of an array.
-const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s; } holder_t;
-  typedef enum int { E0, E1, E2, E3 } e_t;
-  function automatic int first_last_strings();
-    int a[string]; string k = "zz"; int r;
-    r = a.first(k) * 10 + k.len();
-    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
-    r = r * 10 + a.first(k);
-    r = r * 100 + a[k] * 10 + k.len();
-    r = r * 10 + a.last(k);
-    r = r * 10 + a[k];
-    return r * 10 + k.len();
-  endfunction
-  function automatic int next_prev_strings();
-    int a[string]; string k; int r;
-    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
-    r = a.last(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + k.len();
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    r = r * 100 + a[k] * 10 + k.len();
-    r = r * 10 + a.prev(k);
-    return r * 100 + k.len() * 10 + a.num();
-  endfunction
-  function automatic int ints();
-    int a[int]; int k = 100; int r;
-    a[9] = 90; a[1] = 10; a[5] = 50;
-    r = a.first(k) * 10 + k;
-    r = r * 100 + a.next(k) * 10 + k;
-    r = r * 100 + a.next(k) * 10 + k;
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    return r * 10 + a.prev(k);
-  endfunction
-  function automatic int bytes();
-    int a[byte]; byte k; int r;
-    a[120] = 9; a[3] = 7;
-    r = a.first(k);
-    r = r * 100 + a[k] * 10 + k;
-    r = r * 10 + a.next(k);
-    r = r * 100 + a[k] * 10 + k;
-    r = r * 10 + a.last(k);
-    r = r * 10 + a.prev(k);
-    return r * 100 + a[k] * 10 + k;
-  endfunction
-  function automatic int enums();
-    int a[e_t]; e_t k; int r;
-    a[E3] = 3; a[E1] = 1;
-    r = a.first(k);
-    r = r * 10 + int'(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.last(k);
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    return r * 100 + int'(k) * 10 + a[k];
-  endfunction
-  function automatic int member();
-    holder_t h; int r;
-    h.a["y"] = 2; h.a["x"] = 1;
-    r = h.a.first(h.s);
-    r = r * 100 + h.a[h.s] * 10 + h.s.len();
-    r = r * 10 + h.a.next(h.s);
-    r = r * 100 + h.a[h.s] * 10 + h.s.len();
-    return r * 10 + h.s[0];
-  endfunction
-  function automatic int through(input int a[string], input string from);
-    string k = from; int r;
-    r = a.next(k);
-    return r * 10 + k.len();
-  endfunction
-  function automatic int through_call();
-    int a[string];
-    a["a"] = 1; a["b"] = 2;
-    return through(a, "a");
-  endfunction
-  function automatic int statement();
-    int a[int]; int k; int r;
-    a[4] = 4; a[8] = 8;
-    a.first(k);
-    r = k;
-    void'(a.last(k));
-    return r * 10 + k;
-  endfunction
-  function automatic int walked();
-    int a[string]; string k; int n = 0; string t = "";
-    a["c"] = 3; a["a"] = 1; a["b"] = 2;
-    if (a.first(k)) do begin n++; t = {t, k}; end while (a.next(k));
-    return n * 100 + t.len() * 10 + a.last(k);
-  endfunction
-  function automatic int fe_strings();
-    int a[string]; int n = 0; string t = "";
-    foreach (a[i]) n++;
-    a["b"] = 2; a["a"] = 1; a["c"] = 3;
-    foreach (a[i]) begin n = n * 10 + a[i]; t = {t, i}; end
-    foreach (a[i]) n = n * 10 + i.len();
-    return n * 10 + t.len();
-  endfunction
-  function automatic int fe_ints();
-    int a[int]; int n = 0;
-    a[30] = 3; a[3] = 1; a[100] = 2;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_assigned();
-    int a[int]; int n = 0;
-    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
-    foreach (a[i]) begin n = n * 10 + i; if (i == 2) i = 3; end
-    return n;
-  endfunction
-  function automatic int fe_break();
-    int a[int]; int n = 0;
-    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
-    foreach (a[i]) begin if (i == 3) break; n = n * 10 + i; end
-    foreach (a[i]) begin if (i == 2) continue; n = n * 10 + i; end
-    return n;
-  endfunction
-  function automatic int fe_nested();
-    int a[string][2]; int n = 0;
-    a["x"][0] = 1; a["x"][1] = 2; a["y"][0] = 3; a["y"][1] = 4;
-    foreach (a[i, j]) n = n * 10 + a[i][j];
-    return n;
-  endfunction
-  function automatic int fe_member();
-    holder_t h; int n = 0;
-    h.a["y"] = 2; h.a["x"] = 1;
-    foreach (h.a[i]) n = n * 10 + h.a[i];
-    return n;
-  endfunction
-  function automatic int fe_bytes();
-    int a[byte]; int n = 0;
-    a[100] = 5; a[7] = 7; a[2] = 2;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_enums();
-    int a[e_t]; int n = 0;
-    a[E3] = 3; a[E1] = 1;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_argument(input int a[string]);
-    int n = 0;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_call();
-    int a[string];
-    a["k"] = 7; a["j"] = 6;
-    return fe_argument(a) * 10 + a.num();
-  endfunction
-  function automatic int fe_shadow();
-    int a[string]; string i = "outer"; int n = 0;
-    a["k"] = 4;
-    foreach (a[i]) n = i.len();
-    return n * 10 + i.len();
-  endfunction"#;
+const VERILATOR_ASSOCIATIVE_ITERATORS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: ASSOCIATIVE_ITERATORS,
+    functions: r#"function automatic int statement();
+                    int a[int]; int k; int r;
+                    a[4] = 4; a[8] = 8;
+                    a.first(k);
+                    r = k;
+                    void'(a.last(k));
+                    return r * 10 + k;
+                  endfunction"#,
+};
 
 /// `first`, `last`, `next` and `prev` of an associative array in a constant
 /// function (IEEE 1800-2017 §7.8): the key each finds is written into the
@@ -6807,11 +6506,7 @@ fn associative_array_iterators_match_verilator_at_runtime() {
     if !have_reference("verilator", "compare associative array iterators") {
         return;
     }
-    let fixture = Fixture {
-        language: Language::SystemVerilog,
-        declarations: "",
-        functions: ASSOCIATIVE_ITERATORS,
-    };
+    let fixture = VERILATOR_ASSOCIATIVE_ITERATORS;
     let cases = cases_of(&[
         "first_last_strings()",
         "next_prev_strings()",
@@ -6932,11 +6627,7 @@ fn foreach_over_associative_arrays_match_verilator_at_runtime() {
     if !have_reference("verilator", "compare a foreach over an associative array") {
         return;
     }
-    let fixture = Fixture {
-        language: Language::SystemVerilog,
-        declarations: "",
-        functions: ASSOCIATIVE_ITERATORS,
-    };
+    let fixture = VERILATOR_ASSOCIATIVE_ITERATORS;
     let cases = cases_of(&[
         "fe_strings()",
         "fe_ints()",

@@ -15,7 +15,7 @@ use std::fmt;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
-pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
+pub(super) use specialization::{DependentMember, DependentNew, DependentScope, ScopedMember};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -279,8 +279,8 @@ struct CastValue {
     /// The cast as written, without white space.
     text: String,
     written: String,
-    /// `None` for a built-in type or a size, whose values have no member a
-    /// name reads.
+    /// `None` for a built-in type, a size or a signing, whose values have
+    /// no member a name reads.
     ty: Option<TypeRef>,
 }
 
@@ -1873,6 +1873,67 @@ fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
         .map(|token| token.text_range())
 }
 
+/// The `super.new` call a statement is, when the statement is that call,
+/// with an argument list or without one (A.6.1 `task_enable`): the node of
+/// the call, which without a list is the path alone.
+fn super_new_call(statement: SyntaxNode) -> Option<SyntaxNode> {
+    let enable = statement.child_node(TASK_ENABLE)?;
+    let call = match enable.child_node(CALL) {
+        Some(call) => call,
+        None => enable.child_node(PATH_EXPR)?,
+    };
+    let path_node = if call.kind() == PATH_EXPR {
+        call.clone()
+    } else {
+        call.child_node(PATH_EXPR)?
+    };
+    let path = path::parse(&path_node);
+    let constructor = path
+        .segments
+        .get(1)
+        .and_then(|new| new.node.first_token())
+        .is_some_and(|token| token.kind() == KW_new);
+    (path.segments.len() == 2
+        && path.links == [Link::Member]
+        && path.segments[0].keyword == Some("super")
+        && constructor)
+        .then_some(call)
+}
+
+/// The `super.new( ... )` calls of `statement` and of the statements within
+/// it.
+fn super_new_calls_in(statement: &SyntaxNode) -> Vec<SyntaxNode> {
+    std::iter::once(statement.clone())
+        .chain(statement.descendants().filter(|node| node.kind() == STMT))
+        .filter_map(super_new_call)
+        .collect()
+}
+
+/// The `super.new( ... )` calls of a constructor's `statements` that are
+/// not the first statement it executes (IEEE 1800 §8.15): the first
+/// statement is the call, or a sequential block, whose first statement is
+/// read the same way because a sequential block only executes its own
+/// statements in order. A call in any later statement is late, and so is
+/// one within a first statement that is neither the call nor a sequential
+/// block.
+fn late_super_new_calls(statements: &[SyntaxNode], calls: &mut Vec<SyntaxNode>) {
+    let Some((first, rest)) = statements.split_first() else {
+        return;
+    };
+    for statement in rest {
+        calls.extend(super_new_calls_in(statement));
+    }
+    let block = ast::Stmt::cast(first.clone()).and_then(|statement| match statement.kind() {
+        ast::StmtKind::Seq(block) => Some(block.syntax().child_nodes(STMT).collect::<Vec<_>>()),
+        _ => None,
+    });
+    if let Some(inner) = block {
+        late_super_new_calls(&inner, calls);
+    } else if super_new_call(first.clone()).is_none() {
+        calls.extend(super_new_calls_in(first));
+    }
+}
+
 /// Each set of classes that extend one another around a cycle: the
 /// strongly connected components of the resolved `extends` edges that have
 /// a cycle, a class that extends itself or two or more classes. `classes`
@@ -2086,6 +2147,7 @@ impl Builder {
         self.classify_binds();
         let parameterized = self.resolve_targets();
         self.check_method_lifetimes();
+        self.check_super_new_placement();
         // The tree of the design stands before the instances the `bind`
         // directives declare are placed in it: a directive may name, as
         // the instance it binds into, any instance of the design (§23.11).
@@ -4281,7 +4343,7 @@ impl Builder {
         }
         let in_bind = self.in_bind;
         self.in_bind = InBind::Instance;
-        let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
+        let resolved = self.resolve_hierarchical(scope, file, node, &parsed, PathUse::Value, None);
         self.in_bind = in_bind;
         let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
         let Resolved {
@@ -7096,6 +7158,13 @@ impl Builder {
                         self.system_type_operand(scope, file, &inner);
                     }
                     let written = callee.as_ref().map(compact);
+                    // A path held at a type parameter, `T::new(.y(1))`, has
+                    // its named arguments read in each specialization, after
+                    // the name it calls resolves there.
+                    let scoped = callee
+                        .as_ref()
+                        .map(|path| source_loc(file, path))
+                        .filter(|at| self.dependent_scopes.contains_key(at));
                     let held = match callee
                         .and_then(|path| path.child_nodes(PATH_NAME).last())
                         .map(|last| Use::at(file, &last))
@@ -7104,28 +7173,34 @@ impl Builder {
                         Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
                         None => None,
                     };
-                    match held.map(|(at, through)| (self.dependent_members.get_mut(&at), through)) {
-                        // A method called through a member held for the
-                        // specializations of a generic class has its named
-                        // arguments read in each of them.
-                        Some((
-                            Some(DependentMember {
-                                tail: Some(held), ..
-                            }),
-                            true,
-                        )) => {
-                            held.text = written.unwrap_or_default();
-                            if let Some(step) = held.steps.last_mut() {
-                                step.arguments = Some(inner.clone());
+                    match scoped.map(|at| self.dependent_scopes.get_mut(&at)) {
+                        Some(Some(held)) => held.arguments = Some(inner.clone()),
+                        Some(None) => {}
+                        None => match held
+                            .map(|(at, through)| (self.dependent_members.get_mut(&at), through))
+                        {
+                            // A method called through a member held for the
+                            // specializations of a generic class has its named
+                            // arguments read in each of them.
+                            Some((
+                                Some(DependentMember {
+                                    tail: Some(held), ..
+                                }),
+                                true,
+                            )) => {
+                                held.text = written.unwrap_or_default();
+                                if let Some(step) = held.steps.last_mut() {
+                                    step.arguments = Some(inner.clone());
+                                }
                             }
-                        }
-                        Some((Some(member), false)) => member.arguments = Some(inner.clone()),
-                        _ => self.named_arguments(
-                            scope,
-                            file,
-                            &inner,
-                            &Callees::from_receivers(&receivers),
-                        ),
+                            Some((Some(member), false)) => member.arguments = Some(inner.clone()),
+                            _ => self.named_arguments(
+                                scope,
+                                file,
+                                &inner,
+                                &Callees::from_receivers(&receivers),
+                            ),
+                        },
                     }
                 }
                 self.walk(scope, file, &inner);
@@ -7267,6 +7342,19 @@ impl Builder {
             path_node: None,
             dotted: 0,
         };
+        // A chain after a call held at a type parameter is read with it.
+        if let Some(at) = &deferred {
+            let held = self.dependent_scopes.values_mut().find(|held| {
+                held.node
+                    .child_nodes(PATH_NAME)
+                    .last()
+                    .is_some_and(|last| Use::at(held.file, &last) == *at)
+            });
+            if let Some(held) = held {
+                held.tail = Some(tail);
+                return;
+            }
+        }
         let held = match deferred {
             Some(at) if self.dependent_members.contains_key(&at) => Some((at, false)),
             Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
@@ -7453,9 +7541,13 @@ impl Builder {
     /// members. A built-in type and a size have none a name reads, which is
     /// reported at the member. The constant cast gives the operand its own
     /// type (§6.24.2), so a member after it is read as one after the
-    /// operand in parentheses is. A signing alone and `type ( ... )` give
-    /// the operand its own type too, which is not computed, and a member
-    /// after either is not read.
+    /// operand in parentheses is. A signing cast gives the value of its
+    /// operand the signedness written and keeps its size; the clause says
+    /// no more of the result than that (§6.24.1), so it is read as a cast
+    /// to a vector of the bits of the operand, and a member after it is
+    /// reported as one after a size is.
+    /// `type ( ... )` gives the operand its own type, which is not
+    /// computed, and a member after it is not read.
     fn cast_receiver(&mut self, scope: ScopeId, file: FileId, cast: &SyntaxNode) -> Receiver {
         let written = compact(cast);
         let before: Vec<SyntaxElement> = cast
@@ -7540,8 +7632,21 @@ impl Builder {
                     written: "a vector type".to_owned(),
                     ty: None,
                 }),
-                // A signing alone or `type ( ... )`: the type of the
-                // operand, which is not computed.
+                // A signing cast: the signedness written for the bits of
+                // the operand, as many as it holds (§6.24.1).
+                [SyntaxElement::Node(signing)] if signing.kind() == SIGNING => {
+                    let vector = cast.child_node(PAREN_EXPR).map(enclosed).map_or_else(
+                        || "a vector of the bits of its operand".to_owned(),
+                        |operand| format!("a vector of `$bits({})` bits", compact(&operand)),
+                    );
+                    Some(CastValue {
+                        text: written.clone(),
+                        written: vector,
+                        ty: None,
+                    })
+                }
+                // `type ( ... )`: the type of the operand, which is not
+                // computed.
                 _ => None,
             }
         };
@@ -8229,11 +8334,13 @@ impl Builder {
     /// §8.18). `new` and `new(...)` without a class name construct an object
     /// of the class its context names (§8.7): the variable whose declaration
     /// it initializes, or the value it is assigned to, through a handle's
-    /// member and an element of an array. A `new[...]` that allocates an
-    /// array and a shallow copy `new handle` (§8.12) call no constructor.
-    /// The check reads a `new` directly in the initializer or the assigned
-    /// expression. A context that names no class, the return type of a
-    /// function and an argument of a call, is not read.
+    /// member and an element of an array. An object of a class that is
+    /// abstract is not constructed, wherever the `new` is written (§8.21,
+    /// §8.26.5); its constructor's access is then not read. A `new[...]`
+    /// that allocates an array and a shallow copy `new handle` (§8.12) call
+    /// no constructor. The check reads a `new` directly in the initializer
+    /// or the assigned expression. A context that names no class, the
+    /// return type of a function and an argument of a call, is not read.
     fn check_new(&mut self, scope: ScopeId, file: FileId, context: &SyntaxNode) {
         if self.wildcard_uses.is_some() {
             return;
@@ -8278,6 +8385,21 @@ impl Builder {
                 .type_parameters_read(reference, &bindings, scope, 0)
                 .is_empty()
             {
+                // The class is known here, and an abstract one is not
+                // constructed.
+                if let Some(class) = self.abstract_class_denoted(reference, &bindings) {
+                    self.error(
+                        file,
+                        new.text_range(),
+                        self.constructed_abstract(
+                            class,
+                            "new",
+                            &Self::context_text(context),
+                            false,
+                        ),
+                    );
+                    continue;
+                }
                 let Some((class, qualifier, _)) = self.hidden_constructor_of(declared, &bindings)
                 else {
                     continue;
@@ -8397,6 +8519,55 @@ impl Builder {
         let constructor = *self.scopes[self.elements[class].scope].symbols.get("new")?;
         let qualifier = self.member_qualifiers.get(&constructor)?.visibility?;
         Some((class, qualifier, given))
+    }
+
+    /// The class `reference` denotes whose object shall not be constructed:
+    /// a `virtual` class, which is abstract (IEEE 1800 §8.21), or an
+    /// `interface class` (§8.26.5). `None` for any other type.
+    fn abstract_class_denoted(
+        &self,
+        reference: &TypeRef,
+        arguments: &ClassBindings,
+    ) -> Option<ElementId> {
+        let (members, _) = self.denoted(reference, arguments)?;
+        if self.scopes[members].kind != ScopeKind::Class {
+            return None;
+        }
+        self.scopes[members]
+            .element
+            .filter(|&class| self.is_abstract(class))
+    }
+
+    /// Whether an object of the class shall not be constructed: a `virtual`
+    /// class is abstract (IEEE 1800 §8.21), and so is an `interface class`
+    /// (§8.26.5).
+    fn is_abstract(&self, class: ElementId) -> bool {
+        self.elements[class].interface_class
+            || ClassDecl::cast(self.elements[class].node.clone())
+                .is_some_and(|class| class.is_virtual())
+    }
+
+    /// The diagnostic of `written`, written in `text`, that constructs an
+    /// object of the abstract `class` (IEEE 1800 §8.21, §8.26.5). A typed
+    /// constructor call cites §8.8.
+    fn constructed_abstract(
+        &self,
+        class: ElementId,
+        written: &str,
+        text: &str,
+        typed: bool,
+    ) -> String {
+        let name = &self.elements[class].name;
+        let call = if typed { ", §8.8" } else { "" };
+        if self.elements[class].interface_class {
+            format!(
+                "`{written}` constructs an object of the interface class `{name}`; an object of an interface class shall not be constructed (§8.26.5{call}) ({text})"
+            )
+        } else {
+            format!(
+                "`{written}` constructs an object of the virtual class `{name}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21{call}) ({text})"
+            )
+        }
     }
 
     /// The diagnostic of a `new` written outside the classes that may call
@@ -9400,6 +9571,15 @@ impl Builder {
         );
     }
 
+    fn named_formal(&self, formals: ScopeId, name: &str) -> Option<SymbolId> {
+        // Both header and body formals retain their TF_PORT declaration.
+        self.scopes[formals]
+            .symbols
+            .get(name)
+            .copied()
+            .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT)
+    }
+
     /// A named argument `.a(x)` of a call binds `a` to the formal of the
     /// called task or function (IEEE 1800 §13.5.1); an unknown name is
     /// reported where it is written.
@@ -9439,13 +9619,7 @@ impl Builder {
             let mut bound = None;
             let mut missing: Vec<(SymbolId, &Vec<InstanceId>)> = Vec::new();
             for &(callee, formals, instances) in &callees {
-                // Both header and body formals retain their TF_PORT declaration.
-                let formal = self.scopes[formals]
-                    .symbols
-                    .get(&text)
-                    .copied()
-                    .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
-                match formal {
+                match self.named_formal(formals, &text) {
                     Some(formal) => bound = bound.or(Some(formal)),
                     None => missing.push((callee, instances)),
                 }
@@ -9815,6 +9989,18 @@ impl Builder {
             .as_ref()
             .and_then(|data_type| data_type.child_node(CLASS_TYPE));
         let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
+        // Which type this names is known only per specialization, too late
+        // to give it to a parameter.
+        if let Some(held) = self.dependent_scopes.remove(&source_loc(file, &actual)) {
+            self.error(
+                file,
+                held.range,
+                format!(
+                    "a type read through a type parameter is not supported yet ({})",
+                    held.text
+                ),
+            );
+        }
         let reference = self.checked_type(reference);
         let target = reference.target;
         self.typed.push(actual.clone());
@@ -10465,6 +10651,65 @@ impl Builder {
         }
     }
 
+    /// A `super.new()` call is the first statement executed in a
+    /// constructor (IEEE 1800 §8.15), after its declarations. A call a
+    /// statement precedes is reported at the call, in a constructor declared
+    /// in its class and in one whose body is declared outside it (§8.24). A
+    /// method that is not a constructor has no first statement of a
+    /// constructor for the call to be, so every call in it is reported at
+    /// the call, a function as a task, in the class as outside it.
+    fn check_super_new_placement(&mut self) {
+        let mut reports = Vec::new();
+        for symbol in 0..self.symbols.len() {
+            let declared = &self.symbols[symbol];
+            if !matches!(declared.kind, SymbolKind::Function | SymbolKind::Task) {
+                continue;
+            }
+            let Some(class) = self.scopes[declared.scope]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                continue;
+            };
+            let class = &self.elements[class].name;
+            let method = &declared.name;
+            let constructor = self.is_constructor(symbol);
+            let mut bodies = vec![(declared.node.clone(), declared.file)];
+            if let Some((body, file, _)) = declared
+                .members
+                .and_then(|inner| self.out_of_block_bodies.get(&inner))
+            {
+                bodies.push((body.clone(), *file));
+            }
+            for (body, file) in bodies {
+                let statements: Vec<SyntaxNode> = body.child_nodes(STMT).collect();
+                let mut calls = Vec::new();
+                if constructor {
+                    late_super_new_calls(&statements, &mut calls);
+                } else {
+                    for statement in &statements {
+                        calls.extend(super_new_calls_in(statement));
+                    }
+                }
+                reports.extend(calls.into_iter().map(|call| {
+                    let report = if constructor {
+                        format!(
+                            "`super.new()` shall be the first statement executed in the constructor of the class `{class}`, after its declarations, and a statement is executed before this one (§8.15)"
+                        )
+                    } else {
+                        format!(
+                            "`super.new()` shall be the first statement executed in a constructor of the class `{class}`, and `{method}` is not a constructor (§8.15)"
+                        )
+                    };
+                    (file, call.text_range(), report)
+                }));
+            }
+        }
+        for (file, at, report) in reports {
+            self.error(file, at, report);
+        }
+    }
+
     /// What a name resolves to. A path of one name is an ordinary
     /// reference; a path of two names or more is hierarchical
     /// ([`Self::resolve_hierarchical`]).
@@ -10488,7 +10733,7 @@ impl Builder {
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
                     Ok(symbol) if self.bound.contains_key(&symbol) => {
                         let mut resolved =
-                            self.resolve_hierarchical(scope, file, parsed, usage, site);
+                            self.resolve_hierarchical(scope, file, node, parsed, usage, site);
                         // A simple expression names its declaration, including when
                         // a different bind supplies it in each enclosing instance.
                         let declaration =
@@ -10570,7 +10815,7 @@ impl Builder {
                 },
             };
         }
-        self.resolve_hierarchical(scope, file, parsed, usage, site)
+        self.resolve_hierarchical(scope, file, node, parsed, usage, site)
     }
 
     /// A path of two names or more: its first name is searched where the
@@ -10582,6 +10827,7 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
+        node: &SyntaxNode,
         parsed: &Path,
         usage: PathUse,
         site: Option<InstanceId>,
@@ -10640,7 +10886,7 @@ impl Builder {
                 return Resolved::single(None, None);
             }
             _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, &text, first))
+                Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
             }
             _ => self.head(scope, file, &text, first, site),
         };
@@ -10670,6 +10916,7 @@ impl Builder {
                 text,
                 usage,
                 ReadIn { sites, ..read_in },
+                Vec::new(),
             )
         };
         match head {
@@ -10713,6 +10960,7 @@ impl Builder {
     /// The names after the first, read from where the first name got to.
     /// `read_in` is where the name is written: an instance select is read
     /// there, in each instance that reads the name.
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         (head, upward_owner): PathStart,
@@ -10721,6 +10969,7 @@ impl Builder {
         text: &str,
         usage: PathUse,
         read_in: ReadIn<'_>,
+        mut scope_arguments: ClassBindings,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut array_receiver = None;
@@ -10728,7 +10977,6 @@ impl Builder {
         // read through denote (§8.25). A module value takes its initial
         // bindings from the instance that supplied its declaration.
         let mut bindings = Vec::new();
-        let mut scope_arguments = Vec::new();
         // Preserve the declarations along a handle path. A generic method's
         // lexical bindings are only known when its specialization is checked.
         let mut handles = Vec::new();
@@ -10885,10 +11133,13 @@ impl Builder {
             let stepped = match link {
                 Link::Scope => {
                     self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
+                    let parameter =
+                        self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
                     // A bare qualifier naming the receiver class denotes
                     // the current specialization, including its bases.
                     explicit_scope_assignment |= previous.assignment.is_some();
-                    let current_specialization = !explicit_scope_assignment
+                    let current_specialization = !parameter
+                        && !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
                             && self.scopes[scope].element.is_some_and(|class| self.written_in_class(read_in.scope, file, &previous.node, class)));
@@ -10914,7 +11165,9 @@ impl Builder {
                         (!current_specialization).then_some(scope_arguments.as_slice()),
                     );
                     if let Some(class) = class {
-                        if self.wildcard_uses.is_none() && !current_specialization {
+                        // A type parameter names a class in each
+                        // specialization, none in the one written.
+                        if self.wildcard_uses.is_none() && !current_specialization && !parameter {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
                                 self.class_type_uses.insert(
                                     source_loc(file, &previous.node),
@@ -13282,14 +13535,20 @@ impl Builder {
             .map(|(id, _)| id)
     }
 
-    /// What the name after `::` is read in.
+    /// What the name after `::` is read in. A type parameter of a generic
+    /// class, or of an element with a type parameter, is the class each
+    /// specialization or instantiation gives it (IEEE 1800 §8.25, §6.20.3):
+    /// the path is held until those are known and read in each of them.
     fn scope_link(
         &mut self,
         scope: ScopeId,
         file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
         text: &str,
-        first: &Segment,
     ) -> Option<Cursor> {
+        let first = &parsed.segments[0];
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(element)
@@ -13312,6 +13571,26 @@ impl Builder {
                 // `::` (§19.5, §19.6, §8.23).
                 SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
                     Some(Cursor::Symbol(symbol))
+                }
+                SymbolKind::TypeParam { .. }
+                    if self.wildcard_uses.is_none()
+                        && self.scopes[self.symbols[symbol].scope].element.is_some() =>
+                {
+                    self.dependent_scopes
+                        .entry(source_loc(file, node))
+                        .or_insert_with(|| DependentScope {
+                            range: first.node.text_range(),
+                            scope,
+                            file,
+                            node: node.clone(),
+                            parsed: parsed.clone(),
+                            usage,
+                            parameter: symbol,
+                            text: text.to_owned(),
+                            arguments: None,
+                            tail: None,
+                        });
+                    None
                 }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
@@ -13437,6 +13716,11 @@ impl Builder {
         let Cursor::Scope(scope, _) = cursor else {
             return;
         };
+        if self.type_parameter_qualifier == Some(Use::at(file, &qualifier.node)) {
+            // What a type parameter is given is a specialization, which
+            // `::` takes as it is (§8.25.1).
+            return;
+        }
         if self.scopes[*scope].kind != ScopeKind::Class || qualifier.keyword.is_some() {
             return;
         }
@@ -13816,6 +14100,19 @@ impl Builder {
             .is_some_and(|q| q.is_static)
     }
 
+    /// Whether `segment` reads the `new` of the class whose scope is
+    /// `scope` while that class declares none: an implicit new is provided
+    /// for it (IEEE 1800 §8.7), which names no declaration, read after
+    /// `::` as after `this` or `super`.
+    fn implicit_new(&self, scope: ScopeId, segment: &Segment) -> bool {
+        self.scopes[scope].kind == ScopeKind::Class
+            && segment
+                .node
+                .first_token()
+                .is_some_and(|t| t.kind() == KW_new)
+            && !self.scopes[scope].symbols.contains_key("new")
+    }
+
     fn scope_member(
         &mut self,
         scope: ScopeId,
@@ -13932,14 +14229,29 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
-                // A class with no declared constructor has an implicit new (§8.8).
                 if self.scopes[scope].kind == ScopeKind::Class
                     && segment
                         .node
                         .first_token()
                         .is_some_and(|t| t.kind() == KW_new)
-                    && !self.scopes[scope].symbols.contains_key("new")
                 {
+                    // A typed constructor call `C::new` constructs an object
+                    // of `C` (§8.8), which shall not be abstract (§8.21,
+                    // §8.26.5).
+                    if let Some(class) = self.scopes[scope]
+                        .element
+                        .filter(|&class| self.is_abstract(class))
+                    {
+                        let written = path.to_string();
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            self.constructed_abstract(class, &written, &written, true),
+                        );
+                        return Some(Cursor::Builtin);
+                    }
+                }
+                if self.implicit_new(scope, segment) {
                     return Some(Cursor::Builtin);
                 }
                 let symbol = self.scope_member(scope, segment, file, path)?;
@@ -14120,30 +14432,35 @@ impl Builder {
             // After `this` or `super`, a member of the class is read as
             // `::` reads it: a static method has no object of its class
             // (§8.10), and the class the name is written in holds the
-            // member's access qualifier or does not (§8.18).
-            Cursor::Scope(scope, instance) => self
-                .scope_member(scope, segment, file, text)
-                .and_then(|symbol| {
-                    if self.scopes[scope].kind == ScopeKind::Class
-                        && !self.check_static_method_member(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                        )
-                    {
-                        self.check_member_access(
-                            symbol,
-                            written_in,
-                            file,
-                            &segment.node,
-                            text,
-                            || None,
-                        );
-                    }
-                    self.config_member(symbol, instance, segment, file, text, entered.as_ref())
-                }),
+            // member's access qualifier or does not (§8.18). A `new` the
+            // class does not declare is its implicit one (§8.7).
+            Cursor::Scope(scope, instance) => {
+                if self.implicit_new(scope, segment) {
+                    return Some(Cursor::Builtin);
+                }
+                self.scope_member(scope, segment, file, text)
+                    .and_then(|symbol| {
+                        if self.scopes[scope].kind == ScopeKind::Class
+                            && !self.check_static_method_member(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                            )
+                        {
+                            self.check_member_access(
+                                symbol,
+                                written_in,
+                                file,
+                                &segment.node,
+                                text,
+                                || None,
+                            );
+                        }
+                        self.config_member(symbol, instance, segment, file, text, entered.as_ref())
+                    })
+            }
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {

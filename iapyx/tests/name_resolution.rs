@@ -14248,6 +14248,352 @@ fn scoped_constructor_creates_its_receiver() {
     assert_eq!(target(&design, "D::new"), Target::Builtin);
 }
 
+// A class that declares no constructor has an implicit one (§8.7), which
+// `super.new()` names in the base class of the constructor it is written
+// in, as `C::new()` names it after `::`: the implicit constructor of the
+// base, a parameterized one included, not a constructor a further
+// ancestor declares.
+#[test]
+fn super_new_names_the_implicit_constructor_of_a_base_that_declares_none() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class Box #(type T = int); T item; endclass\n",
+        "class Packed extends Box#(byte);\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "class A; int n; function new(); n = 1; endfunction endclass\n",
+        "class Middle extends A; endclass\n",
+        "class Leaf extends Middle;\n",
+        "  function new(); super.new(); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; Packed p = new; Leaf l = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..3 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 3), None);
+}
+
+#[test]
+fn super_new_resolves_to_the_constructor_the_base_declares() {
+    let design = resolve(concat!(
+        "class Base; int id; function new(int n); id = n; endfunction endclass\n",
+        "class Derived extends Base;\n",
+        "  function new(); super.new(3); endfunction\n",
+        "endclass\n",
+        "module top; Derived d = new; initial $display(d.id); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "super.new"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["new"])
+    );
+}
+
+#[test]
+fn a_member_the_base_lacks_is_reported_after_super() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base;\n",
+            "  function new(); super.new(); endfunction\n",
+            "  function int f(); return super.missing; endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+        4,
+        "missing",
+        &["`missing` is not declared in class `Base` (super.missing)"],
+    );
+}
+
+// A `super.new()` call is the first statement executed in a constructor
+// (§8.15), after its declarations. A call a statement precedes is reported
+// at the call, in the body of the constructor as in a block of it; a
+// statement that is neither the call nor a sequential block is executed
+// first, so a call within it is reported as well.
+#[test]
+fn a_super_new_after_a_statement_is_reported_at_the_call() {
+    let constructor = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  function new();\n",
+                "    int y;\n",
+                "{statements}",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    let reported = [
+        "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+    ];
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new();\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        8,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor("    if (x) super.new();\n"),
+        6,
+        "super.new",
+        &reported,
+    );
+    error_at(
+        &constructor(concat!("    x = 1;\n", "    super.new;\n",)),
+        7,
+        "super.new",
+        &reported,
+    );
+    clean(&resolve(&constructor(concat!(
+        "    super.new;\n",
+        "    x = y;\n",
+    ))));
+}
+
+// The first statement of a constructor is the call after its
+// declarations, and the first statement of a sequential block that is the
+// first statement: each is read, and the call names the constructor of the
+// base, an implicit one included.
+#[test]
+fn a_super_new_after_the_declarations_of_a_constructor_is_read() {
+    let design = resolve(concat!(
+        "class Base; int id; endclass\n",
+        "class D extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    int y = 0;\n",
+        "    super.new();\n",
+        "    x = y;\n",
+        "  endfunction\n",
+        "endclass\n",
+        "class E extends Base;\n",
+        "  int x;\n",
+        "  function new();\n",
+        "    begin\n",
+        "      super.new();\n",
+        "      x = 1;\n",
+        "    end\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module top; D d = new; E e = new; endmodule\n",
+    ));
+    clean(&design);
+    for index in 0..2 {
+        assert_eq!(
+            nth_reference(&design, "super.new", index),
+            Some(Target::Builtin),
+            "super.new #{index}"
+        );
+    }
+    assert_eq!(nth_reference(&design, "super.new", 2), None);
+}
+
+// A constructor whose body is declared outside its class (§8.24) is read
+// the same way: a call a statement precedes is reported at the call, and
+// one after the declarations is not.
+#[test]
+fn a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported() {
+    let outside = |statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  extern function new();\n",
+                "endclass\n",
+                "function D::new();\n",
+                "{statements}",
+                "endfunction\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            statements = statements,
+        )
+    };
+    error_at(
+        &outside(concat!("  x = 1;\n", "  super.new();\n",)),
+        8,
+        "super.new",
+        &[
+            "`super.new()` shall be the first statement executed in the constructor of the class `D`, after its declarations, and a statement is executed before this one (§8.15)",
+        ],
+    );
+    clean(&resolve(&outside(concat!(
+        "  int y;\n",
+        "  super.new();\n",
+        "  x = y;\n",
+    ))));
+}
+
+// A `super.new()` call is the call of the constructor of the base class,
+// which is the first statement executed in a constructor (§8.15). A method
+// that is not a constructor has no first statement of a constructor for the
+// call to be, so every call in it is reported at the call: with an
+// argument list and without one, first in the method as after a statement,
+// within a block and under a condition, in a function as in a task. The
+// constructor of the same class is read as before.
+#[test]
+fn a_super_new_in_a_method_that_is_not_a_constructor_is_reported_at_the_call() {
+    const IN_F: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)";
+    const IN_T: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)";
+    let method = |header: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {header};\n",
+                "{statements}",
+                "  {footer}\n",
+                "endclass\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            header = header,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| method("function void f()", "endfunction", statements);
+    let t = |statements: &str| method("task t()", "endtask", statements);
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(
+        &f(concat!("    x = 1;\n", "    super.new;\n")),
+        6,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(&f("    super.new;\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &f(concat!(
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+        )),
+        7,
+        "super.new",
+        &[IN_F],
+    );
+    error_at(&f("    if (x) super.new();\n"), 5, "super.new", &[IN_F]);
+    error_at(
+        &t(concat!("    x = 1;\n", "    super.new();\n")),
+        6,
+        "super.new",
+        &[IN_T],
+    );
+    error_at(&t("    super.new();\n"), 5, "super.new", &[IN_T]);
+}
+
+// A method whose body is declared outside its class (§8.24) is read the
+// same way: a `super.new()` call in it is reported at the call, in the
+// body outside the class, in a function as in a task.
+#[test]
+fn a_super_new_in_a_method_outside_its_class_that_is_not_a_constructor_is_reported() {
+    let outside = |prototype: &str, body: &str, footer: &str, statements: &str| {
+        format!(
+            concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base;\n",
+                "  int x;\n",
+                "  {prototype};\n",
+                "endclass\n",
+                "{body};\n",
+                "{statements}",
+                "{footer}\n",
+                "module top; D d = new; endmodule\n",
+            ),
+            prototype = prototype,
+            body = body,
+            footer = footer,
+            statements = statements,
+        )
+    };
+    let f = |statements: &str| {
+        outside(
+            "extern function void f()",
+            "function void D::f()",
+            "endfunction",
+            statements,
+        )
+    };
+    let t = |statements: &str| outside("extern task t()", "task D::t()", "endtask", statements);
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &f(concat!("  x = 1;\n", "  super.new;\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+    error_at(
+        &t(concat!("  x = 1;\n", "  super.new();\n")),
+        8,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor (§8.15)"],
+    );
+}
+
+// A constructor and a method of the same class: the call first in the
+// constructor is read, and the call first in the method is reported at
+// that call alone.
+#[test]
+fn a_super_new_in_a_method_is_reported_and_one_in_the_constructor_is_not() {
+    error_at(
+        concat!(
+            "class Base; int id; endclass\n",
+            "class D extends Base;\n",
+            "  int x;\n",
+            "  function new();\n",
+            "    super.new();\n",
+            "    x = 1;\n",
+            "  endfunction\n",
+            "  function void f();\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; D d = new; endmodule\n",
+        ),
+        9,
+        "super.new",
+        &["`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor (§8.15)"],
+    );
+}
+
 #[test]
 fn scoped_outer_method_needs_an_outer_object() {
     let program = |qualifier: &str| {
@@ -20824,6 +21170,11 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
             "a)",
             "`32'(y)` casts to a vector of `32` bits, which has no member `a` (32'(y).a)",
         ),
+        (
+            "s_t v; initial $display(unsigned'(v).a);",
+            "a)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (unsigned'(v).a)",
+        ),
     ] {
         one_error_at(
             &format!("{head}module top; {body} endmodule\n"),
@@ -20843,21 +21194,122 @@ fn a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name() {
 }
 
 #[test]
+fn a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector() {
+    // A signing cast gives the value of its operand the signedness written
+    // and keeps its size; IEEE 1800 §6.24.1 says no more of the result than
+    // that, so it is read as a cast to a vector of the bits of the operand,
+    // which has no member. A member after it is reported at the member as one
+    // after a cast to a size is, whether the type of the operand declares
+    // the member or the scope declares a name like it: by either signing,
+    // in parentheses, within a constant cast and around one, after an
+    // element of an array, as a call and with white space about the
+    // apostrophe. A member of a chain after the first is not read.
+    let head = "typedef struct packed {int a; int b;} s_t;\n";
+    for (body, member, expected) in [
+        (
+            "s_t v; int a; initial $display(signed'(v).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+        (
+            "s_t v; int b; initial $display(unsigned'(v).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "s_t v; initial $display((signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` ((signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(const'(signed'(v)).a);",
+            "a)",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (const'(signed'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display(signed'(const'(v)).a);",
+            "a)",
+            "`signed'(const'(v))` casts to a vector of `$bits(const'(v))` bits, which has no member `a` (signed'(const'(v)).a)",
+        ),
+        (
+            "s_t v; initial $display((const'(unsigned'(v))).b);",
+            "b)",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` ((const'(unsigned'(v))).b)",
+        ),
+        (
+            "s_t arr[2]; initial $display(signed'(arr[1]).b);",
+            "b)",
+            "`signed'(arr[1])` casts to a vector of `$bits(arr[1])` bits, which has no member `b` (signed'(arr[1]).b)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a());",
+            "a()",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a())",
+        ),
+        (
+            "s_t v; initial $display( unsigned ' ( v ) . b );",
+            "b )",
+            "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` (unsigned'(v).b)",
+        ),
+        (
+            "typedef enum { X, Y } e_t; e_t e; initial $display(signed'(e).nope);",
+            "nope)",
+            "`signed'(e)` casts to a vector of `$bits(e)` bits, which has no member `nope` (signed'(e).nope)",
+        ),
+        (
+            "s_t v; initial $display(signed'(v).a.b);",
+            "a.",
+            "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+        ),
+    ] {
+        one_error_at(
+            &format!("{head}module top; {body} endmodule\n"),
+            2,
+            member,
+            &[expected.to_owned()],
+        );
+    }
+    // The operand is read where it is written, whether a member follows the
+    // cast or none does.
+    for body in [
+        "s_t w; int a; initial $display(signed'(w).a);",
+        "s_t w; int r; initial begin r = signed'(w); r = unsigned'(w); end",
+    ] {
+        let program = format!("{head}module top; {body} endmodule\n");
+        let design = resolve(&program);
+        let w = symbol_of(&design, "top", "w");
+        let reads: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "w")
+            .map(|reference| reference.target)
+            .collect();
+        assert!(!reads.is_empty(), "{body}");
+        assert!(
+            reads
+                .iter()
+                .all(|target| *target == Some(Target::Symbol(w))),
+            "{body}: {reads:?}"
+        );
+    }
+}
+
+#[test]
 fn a_member_after_an_expression_whose_type_is_not_computed_is_not_read() {
     // The type of a parenthesized expression that is neither a name nor a
-    // call, of a cast that gives the operand its own type by a signing, and
-    // of a constant cast of an operand that is neither a name nor a call,
-    // is unknown.
+    // call, and of a constant cast of an operand that is neither a name nor
+    // a call, is unknown. A cast that gives the operand its own type by a
+    // signing is `a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`.
     let program = concat!(
         "typedef struct packed {int a; int b;} s_t;\n",
         "module top;\n",
         "  s_t v;\n",
-        "  initial $display((v + v).a, (signed'(v)).a, (const'(v + v)).a);\n",
+        "  initial $display((v + v).a, (const'(v + v)).a);\n",
         "endmodule\n",
     );
     let design = resolve(program);
     clean(&design);
-    for chain in ["(v + v).a", "(signed'(v)).a", "(const'(v + v)).a"] {
+    for chain in ["(v + v).a", "(const'(v + v)).a"] {
         assert_eq!(after_call(program, &design, chain), None, "{chain}");
     }
 }
@@ -23616,4 +24068,904 @@ fn an_interface_class_inherits_through_later_bases_at_each_level() {
         );
     }
     assert_eq!(target(&design, "c.b2"), Target::Member(members["b2"]));
+}
+
+// ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)
+
+/// The diagnostic of the `written` that constructs an object of the
+/// `virtual` class `class` in `text`: an object of an abstract class shall
+/// not be constructed directly (IEEE 1800 §8.21).
+fn abstract_construction(written: &str, class: &str, text: &str, clauses: &str) -> String {
+    format!(
+        "`{written}` constructs an object of the virtual class `{class}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual ({clauses}) ({text})"
+    )
+}
+
+/// The diagnostic of the `written` that constructs an object of the
+/// `interface class` `class` in `text`: an object of an interface class
+/// shall not be constructed (IEEE 1800 §8.26.5).
+fn interface_construction(written: &str, class: &str, text: &str, clauses: &str) -> String {
+    format!(
+        "`{written}` constructs an object of the interface class `{class}`; an object of an interface class shall not be constructed ({clauses}) ({text})"
+    )
+}
+
+#[test]
+fn an_object_of_a_virtual_class_or_of_an_interface_class_is_not_constructed() {
+    // An object of an abstract class shall not be constructed directly, and
+    // its constructor is called only through the constructor of a class
+    // derived from it (§8.21); an object of an interface class shall not be
+    // constructed (§8.26.5). A `new` and a `new(...)` without a class name
+    // construct an object of the class their context names (§8.7), and a
+    // typed constructor call `C::new` an object of the class its scope
+    // names (§8.8): each is reported at `new`, wherever the class is named
+    // and wherever the `new` is written. A constructor declared `local` is
+    // not also reported. Verilator 5.054 refuses the same forms written
+    // outside the abstract class and a class derived from it, which it
+    // reads, and reports a `local` constructor beside.
+    let virtual_class = "virtual class V; endclass\n";
+    let interface_class = "interface class I; endclass\n";
+    for (program, line, at, expected) in [
+        // In a declaration and in an assignment.
+        (
+            format!("{virtual_class}module top; V v = new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i = new; endmodule\n"),
+            2,
+            "new;",
+            interface_construction("new", "I", "i = new", "§8.26.5"),
+        ),
+        (
+            format!("{virtual_class}module top; V v; initial v = new (); endmodule\n"),
+            2,
+            "new ();",
+            abstract_construction("new", "V", "v = new ()", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i; initial i = new(); endmodule\n"),
+            2,
+            "new();",
+            interface_construction("new", "I", "i = new()", "§8.26.5"),
+        ),
+        // Through a typedef, a member of a handle, an element of an array,
+        // a package and a parameterized class.
+        (
+            format!("{virtual_class}typedef V T;\nmodule top; T t = new; endmodule\n"),
+            3,
+            "new;",
+            abstract_construction("new", "V", "t = new", "§8.21"),
+        ),
+        (
+            format!("{virtual_class}class H; V v; endclass\nmodule top; H h; initial h.v = new; endmodule\n"),
+            3,
+            "new;",
+            abstract_construction("new", "V", "h.v = new", "§8.21"),
+        ),
+        (
+            format!("{interface_class}module top; I i[2]; initial i[1] = new; endmodule\n"),
+            2,
+            "new;",
+            interface_construction("new", "I", "i[1] = new", "§8.26.5"),
+        ),
+        (
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // Where the `new` is written makes no difference: in the abstract
+        // class itself and in a class derived from it.
+        (
+            "virtual class V; function V make(); V v = new; return v; endfunction endclass\nmodule top; endmodule\n".to_string(),
+            1,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        (
+            format!("{virtual_class}class D extends V; function void f(); V v; v = new; endfunction endclass\nmodule top; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // A virtual class extending a virtual class is abstract.
+        (
+            "virtual class A; endclass\nvirtual class B extends A; endclass\nmodule top; B b = new; endmodule\n".to_string(),
+            3,
+            "new;",
+            abstract_construction("new", "B", "b = new", "§8.21"),
+        ),
+        // A nested virtual class, named through the class that declares it.
+        (
+            "class Outer; virtual class Inner; endclass endclass\nmodule top; Outer::Inner i = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "Inner", "i = new", "§8.21"),
+        ),
+        // A constructor declared `local` is not reported beside.
+        (
+            "virtual class V; local function new(); endfunction endclass\nmodule top; V v = new; endmodule\n".to_string(),
+            2,
+            "new;",
+            abstract_construction("new", "V", "v = new", "§8.21"),
+        ),
+        // A typed constructor call names the class it constructs (§8.8).
+        (
+            format!("{virtual_class}module top; V v; initial v = V::new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("V::new", "V", "V::new", "§8.21, §8.8"),
+        ),
+        (
+            format!("{interface_class}module top; I i; initial i = I::new(); endmodule\n"),
+            2,
+            "new();",
+            interface_construction("I::new", "I", "I::new", "§8.26.5, §8.8"),
+        ),
+        (
+            format!("{interface_class}typedef I T;\nmodule top; T t; initial t = T::new(); endmodule\n"),
+            3,
+            "new();",
+            interface_construction("T::new", "I", "T::new", "§8.26.5, §8.8"),
+        ),
+        (
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v; initial v = pk::V::new(); endmodule\n".to_string(),
+            2,
+            "new();",
+            abstract_construction("pk::V::new", "V", "pk::V::new", "§8.21, §8.8"),
+        ),
+        (
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v; initial v = V#(2)::new(); endmodule\n".to_string(),
+            2,
+            "new();",
+            abstract_construction("V#(2)::new", "V", "V#(2)::new", "§8.21, §8.8"),
+        ),
+        (
+            format!("{virtual_class}module top; V v; initial v = $unit::V::new; endmodule\n"),
+            2,
+            "new;",
+            abstract_construction("$unit::V::new", "V", "$unit::V::new", "§8.21, §8.8"),
+        ),
+        // A typed call in a class derived from the abstract class.
+        (
+            format!("{virtual_class}class D extends V; function void f(); V v; v = V::new(); endfunction endclass\nmodule top; endmodule\n"),
+            2,
+            "new();",
+            abstract_construction("V::new", "V", "V::new", "§8.21, §8.8"),
+        ),
+    ] {
+        error_at(&program, line, at, &[&expected]);
+    }
+    // A class derived from an abstract class is constructed, and its
+    // constructor calls that of the base (§8.21).
+    clean(&resolve(concat!(
+        "virtual class V; function new(); endfunction endclass\n",
+        "class D extends V; function new(); super.new(); endfunction endclass\n",
+        "module top; D d = new; V v; initial begin v = d; d = D::new(); end endmodule\n",
+    )));
+    // With implicit constructors.
+    clean(&resolve(concat!(
+        "virtual class V; endclass\n",
+        "class D extends V; endclass\n",
+        "module top; D d = new; initial $display(d); endmodule\n",
+    )));
+    // An abstract handle holds a derived object.
+    clean(&resolve(concat!(
+        "virtual class A; endclass\n",
+        "class D extends A; endclass\n",
+        "module top; D d = new; A a; initial a = d; endmodule\n",
+    )));
+    // `new[3]` allocates an array of handles and a shallow copy calls no
+    // constructor (§8.12).
+    clean(&resolve(concat!(
+        "virtual class V; endclass\ninterface class I; endclass\n",
+        "module top; V v[]; V a; V b = new a; I i[]; initial begin v = new[3]; a = new b; i = new[2]; end endmodule\n",
+    )));
+    // A typed constructor call of a class that is not abstract.
+    clean(&resolve(concat!(
+        "class C; function new(); endfunction endclass\n",
+        "module top; C c = C::new; initial c = C::new(); endmodule\n",
+    )));
+}
+
+/// A `new` written in a generic class constructs the class each
+/// specialization of it that the design uses gives the type parameter
+/// (IEEE 1800 §8.21, §8.25, §8.26.5): an abstract class is reported where
+/// a specialization gives one, and a class no specialization of which is
+/// used is not read.
+#[test]
+fn a_new_in_a_generic_class_constructs_an_abstract_class_in_each_specialization_that_gives_one() {
+    let classes = "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\n";
+    let class = |default: &str, top: &str| {
+        format!("{classes}class Box #(type T={default});\n  T item = new;\nendclass\nmodule top; {top} endmodule\n")
+    };
+    // The default is abstract; the specialization used is not.
+    clean(&resolve(&class("V", "Box#(C) b = new;")));
+    // A specialization that gives a virtual class.
+    error_at(
+        &class("C", "Box#(V) b = new;"),
+        5,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // The default specialization, used by the name of the class, gives an
+    // interface class.
+    error_at(
+        &class("I", "Box b = new;"),
+        5,
+        "new;",
+        &[&interface_construction("new", "I", "item = new", "§8.26.5")],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = format!("{classes}class Box #(type T=C);\n  T item = new;\nendclass\nmodule top; Box#(V) a = new; Box#(I) b = new; endmodule\n");
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    for expected in [
+        format!(
+            "t.sv:5:12: error: {}",
+            abstract_construction("new", "V", "item = new", "§8.21")
+        ),
+        format!(
+            "t.sv:5:12: error: {}",
+            interface_construction("new", "I", "item = new", "§8.26.5")
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &class("C", "Box#(C) a = new; Box#(V) b = new;"),
+        5,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // Assigned in a method of the class.
+    error_at(
+        &format!("{classes}class Box #(type T=C);\n  T item;\n  function void f(); item = new; endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n"),
+        6,
+        "new;",
+        &[&abstract_construction("new", "V", "item = new", "§8.21")],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&class("V", "initial $display(1);")));
+}
+
+/// The diagnostic of the typed constructor call `written`, in `text`, that
+/// constructs an object of the abstract `class` (IEEE 1800 §8.21, §8.26.5,
+/// §8.8).
+fn typed_construction(written: &str, class: &str, text: &str, interface: bool) -> String {
+    if interface {
+        format!(
+            "`{written}` constructs an object of the interface class `{class}`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({text})"
+        )
+    } else {
+        format!(
+            "`{written}` constructs an object of the virtual class `{class}`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({text})"
+        )
+    }
+}
+
+/// A generic class whose method reads `T::...`, and the module that uses
+/// one specialization of it: `body` replaces the statement of the method,
+/// at line 7.
+fn through_type_parameter(default: &str, body: &str, top: &str) -> String {
+    format!(
+        "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\nclass Box #(type T={default});\n  T item;\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+    )
+}
+
+#[test]
+fn a_typed_constructor_call_through_a_type_parameter_is_read_in_each_specialization() {
+    // A typed constructor call `C::new` constructs an object of the class
+    // its scope names (§8.8). Where the scope is a type parameter of a
+    // generic class, the class is the one each specialization the design
+    // uses gives the parameter (§8.25), so an abstract class is reported
+    // where a specialization gives one (§8.21, §8.26.5) and nowhere else.
+    // Before, the parameter was reported as no scope.
+    let make = |default: &str, body: &str, top: &str| through_type_parameter(default, body, top);
+    // A class that may be constructed, with and without an argument list.
+    clean(&resolve(&make(
+        "C",
+        "item = T::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "C",
+        "item = T::new;",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    // The default specialization.
+    clean(&resolve(&make(
+        "C",
+        "item = T::new();",
+        "Box b = new; initial b.make();",
+    )));
+    // A specialization that gives a virtual class.
+    error_at(
+        &make(
+            "C",
+            "item = T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // The default specialization gives an interface class.
+    error_at(
+        &make("I", "item = T::new();", "Box b = new; initial b.make();"),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "I", "T::new", true)],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "C",
+        "item = T::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(6).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("T::new", "V", "T::new", false)
+        ),
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("T::new", "I", "T::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &make(
+            "C",
+            "item = T::new();",
+            "Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end",
+        ),
+        7,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "V",
+        "item = T::new();",
+        "initial $display(1);",
+    )));
+    // In the initializer of a property of the class.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  T item = T::new;\n  function void make(); endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n",
+        4,
+        "new;",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // The name of the call is the path, written without white space.
+    error_at(
+        &make("V", "item = T::new ();", "Box b = new; initial b.make();"),
+        7,
+        "new ()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // Through a typedef of the abstract class.
+    error_at(
+        "virtual class V; endclass\ntypedef V W;\nclass Box #(type T = W);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A constructor declared `local` or `protected` in the class the
+    // parameter gives is called under §8.18: written outside that class,
+    // it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (T::new)"
+            )],
+        );
+    }
+    // A type that is no class is reported at the parameter.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)"],
+    );
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+}
+
+#[test]
+fn a_member_is_reached_after_a_type_parameter_in_each_specialization() {
+    // After the name of a class, `::` reaches a class parameter, a typedef,
+    // a nested class and a static member; a member that is not static is
+    // reported outside the class (§8.10), and one that is `local` too
+    // (§8.18). Where the name is a type parameter of a generic class, the
+    // class is the one each specialization used gives the parameter
+    // (§8.25.1), so a member is read in each and one a class lacks is
+    // reported naming that class. Before, the parameter was reported as no
+    // scope.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  typedef int TD; class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+        "class D; endclass\n",
+    );
+    let make = |prefix: &str, body: &str, top: &str| {
+        format!(
+            "{classes}{prefix}class Box #(type T = C);\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let plain = |body: &str, top: &str| make("", body, top);
+    let used = "Box#(C) b = new; initial b.make();";
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, a typedef used as a type, and a static
+    // member inherited from a base class.
+    clean(&resolve(&plain(
+        "T::TD d; int a; a = T::P; a = T::S; a = T::f(1); a = T::N::q; a = T::s; d = 1;",
+        used,
+    )));
+    // The default specialization, a typedef of the class and an enum, whose
+    // names are read after `::` as the type's are (§6.19).
+    clean(&resolve(&plain(
+        "int a; a = T::P;",
+        "Box b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "typedef C CD;\n",
+        "int a; a = T::S;",
+        "Box#(CD) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "typedef enum { RED, BLUE } E;\n",
+        "int a; a = T::RED;",
+        "Box#(E) b = new; initial b.make();",
+    )));
+    // A parameterized class given as a specialization and as the default:
+    // what the parameter gives is the specialization, so its name needs
+    // none (§8.25.1).
+    for (given, top) in [
+        ("PC", "Box#(PC#(2)) b = new; initial b.make();"),
+        ("PC", "Box b = new; initial b.make();"),
+    ] {
+        clean(&resolve(&format!(
+            "class PC #(int P = 1); static int s; endclass\nclass Box #(type T = {given});\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )));
+    }
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &plain("int a; a = T::x;", used),
+        11,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)"],
+    );
+    error_at(
+        &plain("int a; a = T::g();", used),
+        11,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)"],
+    );
+    // A member the class does not declare.
+    error_at(
+        &plain("int a; a = T::zzz;", used),
+        11,
+        "zzz",
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &plain("int a; a = T::l;", used),
+        11,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &plain("int a; a = T::f(.zzz(1));", used),
+        11,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // Two specializations: the member is read in each, and the class that
+    // lacks it is named.
+    let two = plain(
+        "int a; a = T::P;",
+        "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 1, "{}", design.render());
+    assert!(
+        reported[0].contains("`P` is not declared in class `D` (T::P)"),
+        "{reported:?}"
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&plain(
+        "int a; a = T::zzz;",
+        "initial $display(1);",
+    )));
+}
+
+#[test]
+fn a_type_parameter_of_a_module_qualifies_the_names_after_it_in_each_instance() {
+    // The body of a module with a type parameter is elaborated in each of
+    // its instantiations, with the arguments its own instantiation gives
+    // (§6.20.3): what `T::` reaches is read in each instance the name is
+    // read in, as a member of the body is.
+    clean(&resolve(concat!(
+        "class C; parameter P = 3; endclass\n",
+        "module m #(type T = C); int a; initial a = T::P; endmodule\n",
+        "module top; m#(C) u(); endmodule\n",
+    )));
+    // The specialization written at the instantiation.
+    clean(&resolve(concat!(
+        "class C #(int P = 1); endclass\n",
+        "module m #(type T = C#(1)); int a; initial a = T::P; endmodule\n",
+        "module top; m#(C#(2)) u(); endmodule\n",
+    )));
+    // A member the class given in one instance lacks is reported there.
+    error_at(
+        concat!(
+            "class C; endclass\n",
+            "module m #(type T = C); int a; initial a = T::P; endmodule\n",
+            "module top; m#(C) u(); endmodule\n",
+        ),
+        2,
+        "P;",
+        &["`P` is not declared in class `C` (T::P)"],
+    );
+    // A typed constructor call in each instance: the instance that gives
+    // an abstract class is reported, and the one that does not is read.
+    error_at(
+        concat!(
+            "virtual class V; endclass\nclass C; endclass\n",
+            "module m #(type T = C); T item; initial item = T::new(); endmodule\n",
+            "module top; m#(C) a(); m#(V) b(); endmodule\n",
+        ),
+        3,
+        "new()",
+        &[&typed_construction("T::new", "V", "T::new", false)],
+    );
+    // A typedef of a built-in type is no scope, as before.
+    error_at(
+        "module top; typedef int T; int a; initial a = T::new(); endmodule\n",
+        1,
+        "T::new",
+        &["`T` is a type; `::` needs a package, a type or a class (T::new)"],
+    );
+}
+
+#[test]
+fn a_deferred_scope_updates_the_path_in_its_own_file() {
+    let qualified = concat!(
+        "class C; static int P; endclass\n",
+        "module m #(type T = C); int value; initial value = T::P; endmodule\n",
+        "module top; m#(C) u(); endmodule\n",
+    );
+    let prefix = "module other; int x, value; initial value = ";
+    let offset = qualified.find("T::P").unwrap();
+    let bare = format!(
+        "{prefix}{}x; endmodule\n",
+        " ".repeat(offset - prefix.len())
+    );
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", &bare),
+        SourceFile::systemverilog("b.sv", qualified),
+    ]);
+    clean(&design);
+    let x = reference(&design, "x");
+    let qualified = reference(&design, "T::P");
+    assert_eq!(x.node.text_range().start, qualified.node.text_range().start);
+    assert_eq!(design.file_name(x.file), "a.sv");
+    assert_eq!(design.file_name(qualified.file), "b.sv");
+    assert_eq!(
+        x.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "other"), "x").unwrap()
+        ))
+    );
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "C"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_carries_class_arguments_through_a_static_property() {
+    let program = concat!(
+        "class A; int a; endclass\n",
+        "class B; int b; endclass\n",
+        "class C #(type U = A); static U obj; endclass\n",
+        "class Box #(type T = C#(B));\n",
+        "  function int read(); return T::obj.b; endfunction\n",
+        "endclass\n",
+        "module top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let b = design.lookup(body(&design, "B"), "b").unwrap();
+    assert_eq!(target(&design, "T::obj.b"), Target::Member(b));
+
+    let design = resolve(&program.replace("T::obj.b", "T::obj.a"));
+    one_error(&design, &["has no member `a`", "(T::obj.a)"]);
+    assert_eq!(reference(&design, "T::obj.a").target, None);
+}
+
+#[test]
+fn a_deferred_scope_rejects_an_array_of_class_handles() {
+    let program = concat!(
+        "class C; endclass\n",
+        "typedef C A[2];\n",
+        "class Box #(type T = C);\n",
+        "  function void make(); C x; x = T::new(); endfunction\n",
+        "endclass\n",
+        "module top; Box#(A) box = new; initial box.make(); endmodule\n",
+    );
+    error_at(
+        program,
+        4,
+        "T::new",
+        &["`T` is an array type, which is not a scope"],
+    );
+    assert_eq!(reference(&resolve(program), "T::new").target, None);
+}
+
+#[test]
+fn a_deferred_scope_keeps_the_targets_of_module_instances_in_order() {
+    let classes = "class C; static int P; endclass\nclass D; static int P; endclass\n";
+    let module = "module m #(type T = C); int value; initial value = T::P; endmodule\n";
+    for (first, second) in [("D", "C"), ("C", "C")] {
+        let design = resolve(&format!(
+            "{classes}{module}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        clean(&design);
+        let class_target = |class| {
+            Some(Target::Symbol(
+                design.lookup(body(&design, class), "P").unwrap(),
+            ))
+        };
+        let qualified = reference(&design, "T::P");
+        assert_eq!(qualified.target, class_target(first));
+        assert_eq!(qualified.instance, None);
+        if first == second {
+            assert!(qualified.sites.is_empty());
+        } else {
+            assert_eq!(
+                qualified.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: class_target(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: class_target(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    let design = resolve(&format!(
+        "{classes}class Missing; endclass\n{module}module top; m#(Missing) u(); m#(D) v(); endmodule"
+    ));
+    one_error(&design, &["`P` is not declared in class `Missing`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(qualified.target, None);
+    assert_eq!(qualified.sites.len(), 2);
+    assert_eq!(qualified.sites[0].instance, instance_at(&design, "top.u"));
+    assert_eq!(qualified.sites[0].target, None);
+    assert_eq!(qualified.sites[1].instance, instance_at(&design, "top.v"));
+    assert_eq!(
+        qualified.sites[1].target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_uses_the_first_successful_class_specialization() {
+    let design = resolve(concat!(
+        "class C; endclass\n",
+        "class D; static int P; endclass\n",
+        "class Box #(type T = C); function int read(); return T::P; endfunction endclass\n",
+        "module top; Box#(C) c = new; Box#(D) d = new; endmodule\n",
+    ));
+    one_error(&design, &["`P` is not declared in class `C`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+    assert!(qualified.sites.is_empty());
+}
+
+#[test]
+fn a_member_selected_through_a_type_parameter_is_checked_against_the_specialization() {
+    let program = |given: &str| {
+        resolve(&format!(
+            "class B #(int N=0);\n\
+             protected function new(); endfunction\n\
+             int field;\n\
+             endclass\n\
+             class D #(type T=B#(2)) extends B#(1);\n\
+             function B#(2) make(); return T::new(); endfunction\n\
+             function int get(); return T::field; endfunction\n\
+             endclass\n\
+             module top; D#({given}) d; endmodule\n"
+        ))
+    };
+    let messages = rendered(&program("B#(2)"));
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[0].contains("`new` is `protected` in the class `B`"));
+    assert!(messages[1].contains("the implicit object belongs to a different specialization"));
+    clean(&program("B#(1)"));
+}
+
+#[test]
+fn a_package_type_parameter_qualifies_a_path() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class C; static int P; endclass\n\
+             package p; parameter type T=C;\n\
+             function int f(); return T::{member}; endfunction\n\
+             endpackage\n\
+             module top; initial $display(p::f()); endmodule\n"
+        ))
+    };
+    let design = program("P");
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    one_error(
+        &program("missing"),
+        &["`missing` is not declared in class `C`"],
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_reported() {
+    for actual in ["T::P", "T::TD"] {
+        let design = resolve(&format!(
+            "class R; static int P; endclass\n\
+             class C; static int P; typedef R TD; endclass\n\
+             module child #(type U=R); endmodule\n\
+             module m #(type T=C); child #(.U({actual})) u(); endmodule\n\
+             module top; m a(); endmodule\n"
+        ));
+        one_error(
+            &design,
+            &["a type read through a type parameter is not supported yet"],
+        );
+    }
+}
+
+#[test]
+fn a_member_after_a_call_held_at_a_type_parameter_is_read() {
+    let program = |member: &str| {
+        resolve(&format!(
+            "class R; int good; endclass\n\
+             class C; static function R make(); return null; endfunction endclass\n\
+             module m #(type T=C); function int f(); return T::make().{member}; endfunction endmodule\n\
+             module top; m a(); m b(); endmodule\n"
+        ))
+    };
+    let design = program("good");
+    clean(&design);
+    reference(&design, "good");
+    one_error(&program("missing"), &["has no member `missing`"]);
+}
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_is_one_reference() {
+    let design = resolve(concat!(
+        "class C; static function int f(int y); return y; endfunction endclass\n",
+        "class D; static function int f(int y); return y; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+        "module top; m#(C) u(); m#(D) v(); endmodule\n",
+    ));
+    clean(&design);
+    let formals: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "y" && !reference.sites.is_empty())
+        .collect();
+    assert_eq!(formals.len(), 1, "{formals:?}");
+    assert_eq!(formals[0].sites.len(), 2);
+    assert_ne!(formals[0].sites[0].target, formals[0].sites[1].target);
+}
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_never_binds_to_a_local() {
+    let source = concat!(
+        "class C; static function int f(int y); return 1; endfunction endclass\n",
+        "class D; static function int f(int q); int y; return q; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+    );
+    for (first, second) in [("C", "D"), ("D", "C"), ("D", "D")] {
+        let design = resolve(&format!(
+            "{source}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        one_error(&design, &["argument `y` is not declared by `f`"]);
+        let method = design.symbols_of(body(&design, "C"))["f"];
+        let formals = design.symbol(method).members.unwrap();
+        let formal = Some(Target::Symbol(design.symbols_of(formals)["y"]));
+        let expected = |class| if class == "C" { formal } else { None };
+        let arguments: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "y")
+            .collect();
+        assert_eq!(arguments.len(), 1, "{arguments:?}");
+        let argument = arguments[0];
+        assert_eq!(argument.target, expected(first));
+        if first == second {
+            assert!(argument.sites.is_empty());
+        } else {
+            assert_eq!(
+                argument.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: expected(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: expected(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
 }

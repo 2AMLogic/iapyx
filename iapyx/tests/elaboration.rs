@@ -9,7 +9,8 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Qualifier, Section,
-    Select, Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp, VectorKind,
+    Select, Severity, SourceUnit, StmtId, StmtKind, Strength, SubroutineKind, TimeUnit, UnaryOp,
+    VectorKind,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1242,6 +1243,14 @@ fn real_string_and_time_literals_take_their_values() {
             unit: TimeUnit::Ms
         })
     ));
+}
+
+/// The left side of an assignment statement.
+fn lhs_of(found: &Elaborated, id: StmtId) -> ExprId {
+    match &stmt(found, id).kind {
+        StmtKind::Assign { lhs, .. } => *lhs,
+        kind => panic!("{kind:?}"),
+    }
 }
 
 fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
@@ -7217,7 +7226,9 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         errors
             .iter()
             .all(|error| error.contains("is not elaborated yet")
-                || error.contains("nothing declares")),
+                || error.contains("nothing declares")
+                // A `return` outside the body of a task or a function.
+                || error.contains("`return` can only be used")),
         "{errors:#?}"
     );
     let mut sections: Vec<&str> = found.unsupported().map(Section::id).collect();
@@ -7244,7 +7255,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
             "specify",
             "sv_expressions",
             "sv_statements",
-            "tasks_functions",
             "typing",
             "udps",
         ]
@@ -9442,7 +9452,7 @@ fn a_constant_function_cannot_be_declared_inside_a_generate_block() {
             found.render()
         );
     }
-    assert!(!found.design.is_complete());
+    assert!(found.has_errors());
 }
 
 #[test]
@@ -9856,12 +9866,10 @@ fn parameter_overrides_agree_on_functions_used_in_the_final_hierarchy() {
 endmodule
 module top; {instance} endmodule"
         ));
-        assert_eq!(
-            problems(&found, Severity::Error),
-            [format!(
-                "top.sv:2:3: a function declaration ({}) is not elaborated yet",
-                Section::TasksFunctions.citation()
-            )],
+        // The function the branch declares is read by the constant
+        // evaluator alone, and an unselected branch is not lowered.
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
             "{instance}: {}",
             found.render()
         );
@@ -9887,12 +9895,8 @@ module top #(parameter ORIGINAL = seed());
   defparam ORIGINAL = 0;
 endmodule",
     );
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!(
-            "top.sv:8:3: a function declaration ({}) is not elaborated yet",
-            Section::TasksFunctions.citation()
-        )],
+    assert!(
+        problems(&found, Severity::Error).is_empty(),
         "{}",
         found.render()
     );
@@ -10313,14 +10317,10 @@ fn a_hierarchical_name_in_a_constant_expression_is_rejected_where_it_stands() {
                     )),
                     Some(Section::Names),
                 ),
-                After::Uncalled => (
-                    Code::Parameter,
-                    Some(format!(
-                        "{file}:2:3: a function declaration (IEEE 1364-2005 clause 10; IEEE 1800 \
-                         clause 13) is not elaborated yet"
-                    )),
-                    Some(Section::TasksFunctions),
-                ),
+                // The function the constant expression called is read by
+                // the constant evaluator alone; a call through a hierarchy
+                // is what stands unread.
+                After::Uncalled => (Code::Parameter, None, None),
             };
             let mut expected = vec![format!("{file}:{at}: `{name}` {RULE}")];
             expected.extend(next);
@@ -11160,19 +11160,16 @@ fn a_function_is_read_where_a_constant_expression_calls_it() {
         "  endfunction\n",
         "endmodule\n",
     ));
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!(
-            "top.sv:12:3: a function declaration ({}) is not elaborated yet",
-            Section::TasksFunctions.citation()
-        )],
-        "{}",
-        found.render()
-    );
-    assert_eq!(
-        found.unsupported().collect::<Vec<_>>(),
-        [Section::TasksFunctions]
-    );
+    // A function no constant expression calls is declared, and nothing of
+    // it is unread: its body is not lowered, since no call reaches it.
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.unsupported().next().is_none());
+    assert!(found
+        .design
+        .subroutines()
+        .iter()
+        .all(|subroutine| subroutine.body.is_none()));
+    assert_eq!(found.design.subroutines().len(), 4);
     assert!(matches!(
         &found.design.object(object(&found, "top.a")).kind,
         ObjKind::Param { value: Some(value), .. } if value == &Const::int(4, 32, true)
@@ -11400,38 +11397,32 @@ fn an_attribute_instance_after_an_operator_is_dropped_in_a_constant_expression()
 #[test]
 fn an_attribute_instance_before_the_arguments_of_a_call_is_dropped() {
     // `f (* k *) (b)`: the instance stands between the name and the
-    // argument list. A function call is reported as not elaborated yet
-    // under its own section, and the instance adds nothing to that report.
+    // argument list. The call names the function with its argument, and
+    // the instance adds nothing to the design.
     let call = |attribute: &str| {
         format!(
             "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = f {attribute}(b);\n  function [3:0] f(input a); f = a; endfunction\nendmodule\n"
         )
     };
-    let report = |found: &Elaborated| {
-        found
-            .diagnostics
-            .iter()
-            .map(|diagnostic| {
-                (
-                    diagnostic.code,
-                    diagnostic.section,
-                    diagnostic.message.clone(),
-                )
-            })
-            .collect::<Vec<_>>()
+    let lowered = |found: &Elaborated| {
+        let (_, body) = procedural(found, "top", 0);
+        let ExprKind::Call { callee, args } = &expr(found, rhs_of(found, body)).kind else {
+            panic!("the call is lowered, {}", found.render());
+        };
+        let iapyx::design::Callee::Function(id) = callee else {
+            panic!("the call names the function");
+        };
+        assert_eq!(found.design.subroutine(*id).name, "f");
+        assert_eq!(args.len(), 1);
+        assert_eq!(refers(found, args[0]), "b");
+        found.design.stmt_text(body)
     };
     for read in [plain, systemverilog] {
         let attributed = read(&call("(* k *) "));
         let bare = read(&call(""));
-        assert_eq!(report(&attributed), report(&bare));
-        assert!(
-            attributed
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.section == Some(Section::TasksFunctions)),
-            "{}",
-            attributed.render()
-        );
+        assert!(attributed.diagnostics.is_empty(), "{}", attributed.render());
+        assert!(attributed.design.is_complete());
+        assert_eq!(lowered(&attributed), lowered(&bare));
     }
 }
 
@@ -18890,17 +18881,16 @@ fn a_for_step_call_uses_function_call_lowering() {
         initial for (;; $unit::other()) ;
     endmodule"#,
     );
-    let calls: Vec<_> = found
-        .diagnostics
-        .iter()
-        .filter(|d| d.message.contains("a call of a function `step`"))
-        .map(|d| found.design.sources().text(d.loc.unwrap()).unwrap())
-        .collect();
-    assert_eq!(calls, ["step(i)", "step"], "{}", found.render());
+    // The default of `x` is read: the call without parentheses passes it,
+    // and nothing reports a default value of an argument.
     assert!(found
         .diagnostics
         .iter()
-        .any(|d| d.message.contains("a call of a function `$unit.other`")));
+        .all(|d| !d.message.contains("a default value of an argument")));
+    assert!(found
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("`$unit.other`")));
     assert!(!found.design.is_complete());
     let StmtKind::For {
         step: Some(step), ..
@@ -18912,22 +18902,20 @@ fn a_for_step_call_uses_function_call_lowering() {
         panic!("missing step list")
     };
     assert_eq!(stmts.len(), 3);
-    for (index, arity) in [(0, 1), (2, 0)] {
+    for (index, actual) in [(0, "i"), (2, "0")] {
         let StmtKind::Call { call } = stmt(&found, stmts[index]).kind else {
             panic!("missing call")
         };
         let Call {
-            callee: iapyx::design::Callee::Function(name),
+            callee: iapyx::design::Callee::Function(id),
             args,
         } = &expr(&found, call).kind
         else {
             panic!("missing function")
         };
-        assert_eq!(name, "step");
-        assert_eq!(args.len(), arity);
-        if let Some(arg) = args.first() {
-            assert_eq!(refers(&found, *arg), "i");
-        }
+        assert_eq!(found.design.subroutine(*id).name, "step");
+        assert_eq!(args.len(), 1);
+        assert_eq!(found.design.expr_text(args[0]), actual);
     }
 }
 
@@ -25936,8 +25924,8 @@ fn a_break_or_a_continue_outside_a_loop_is_an_error_where_it_stands() {
 
 /// `break` and `continue` are of IEEE 1800 (§12.8): read as Verilog-2005,
 /// each is an identifier, and `break;` and `continue;` are calls of tasks
-/// nothing declares, reported as a call of a task is. What the references
-/// make of the two read as 1364-2005 is in the differential test.
+/// nothing declares, an error at the name. What the references make of the
+/// two read as 1364-2005 is in the differential test.
 #[test]
 fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
     let found = plain(concat!(
@@ -25955,13 +25943,13 @@ fn a_break_and_a_continue_read_as_verilog_2005_are_calls_of_a_task() {
     assert_eq!(
         errors,
         [
-            "top.v:5:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
-            "top.v:6:7: a call of a task (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet".to_owned(),
+            "top.v:5:7: nothing declares `break`".to_owned(),
+            "top.v:6:7: nothing declares `continue`".to_owned(),
         ],
         "{}",
         found.render()
     );
-    assert!(!found.design.is_complete());
+    assert!(found.design.is_complete());
 }
 
 /// The loop variables of a `foreach` held in the design, one entry for each
@@ -26570,10 +26558,939 @@ fn a_foreach_read_as_verilog_2005_is_a_call_of_a_task() {
         problems(&found, Severity::Error),
         [
             "top.v:6:20: expected `;`, found `c`",
-            "top.v:6:5: a call of a task `foreach` (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet",
+            "top.v:6:5: nothing declares `foreach`",
         ],
         "{}",
         found.render()
     );
-    assert!(!found.design.is_complete());
+    assert!(found.has_errors());
+}
+
+/// The task or the function `name` declares, with its scope.
+fn subroutine<'a>(
+    found: &'a Elaborated,
+    name: &str,
+) -> (&'a iapyx::design::Subroutine, iapyx::design::SubroutineId) {
+    let found_design = &found.design;
+    let (index, subroutine) = found_design
+        .subroutines()
+        .iter()
+        .enumerate()
+        .find(|(_, subroutine)| subroutine.name == name)
+        .unwrap_or_else(|| panic!("nothing declares the subroutine `{name}`"));
+    (subroutine, iapyx::design::SubroutineId::from(index as u32))
+}
+
+/// What each formal argument of a subroutine declares, in order: its
+/// direction, its type and its path.
+fn arguments(found: &Elaborated, id: iapyx::design::SubroutineId) -> Vec<String> {
+    found
+        .design
+        .subroutine(id)
+        .arguments
+        .iter()
+        .map(|argument| {
+            format!(
+                "{} {} {}",
+                argument.direction,
+                found.design.r#type(found.design.object(argument.object).ty),
+                found.design.object_path(argument.object)
+            )
+        })
+        .collect()
+}
+
+/// The objects of the scope of a subroutine that are not its arguments,
+/// with their paths and types: the variable a function returns through,
+/// and the variables its body declares.
+fn locals(found: &Elaborated, id: iapyx::design::SubroutineId) -> Vec<String> {
+    let subroutine = found.design.subroutine(id);
+    found
+        .design
+        .scope(subroutine.own)
+        .objects
+        .iter()
+        .filter(|object| {
+            !subroutine
+                .arguments
+                .iter()
+                .any(|argument| argument.object == **object)
+        })
+        .map(|object| {
+            format!(
+                "{} {}",
+                found.design.object_path(*object),
+                found.design.r#type(found.design.object(*object).ty)
+            )
+        })
+        .collect()
+}
+
+/// The task or the function a call names, with its arguments.
+fn callee_of(found: &Elaborated, id: ExprId) -> (iapyx::design::SubroutineId, Vec<ExprId>) {
+    match &expr(found, id).kind {
+        ExprKind::Call {
+            callee: iapyx::design::Callee::Function(id),
+            args,
+        } => (*id, args.to_vec()),
+        kind => panic!("`{kind:?}` is no call of a subroutine"),
+    }
+}
+
+/// A task and a function declared in a module are held in the design: the
+/// name in the scope of the module, the arguments and the variables of
+/// the body in a scope of the subroutine, and the body lowered when a
+/// call reaches it (IEEE 1364-2005 clause 10; IEEE 1800 clause 13). A
+/// call in an expression names the function, and a call as a statement
+/// names the task.
+#[test]
+fn a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [7:0] r;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] a;\n",
+        "    input b;\n",
+        "    reg [3:0] c;\n",
+        "    begin c = a[3:0]; f = a + b + c; end\n",
+        "  endfunction\n",
+        "  task t;\n",
+        "    input [3:0] p;\n",
+        "    output [7:0] q;\n",
+        "    reg [7:0] q;\n",
+        "    integer i;\n",
+        "    begin q = p; for (i = 0; i < 2; i = i + 1) ; end\n",
+        "  endtask\n",
+        "  initial begin r = f(1, 2); t(4'd3, r); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let (function, f) = subroutine(&found, "f");
+    let (task, t) = subroutine(&found, "t");
+    assert!(matches!(
+        function.kind,
+        SubroutineKind::Function { returns: Some(_) }
+    ));
+    assert_eq!(task.kind, SubroutineKind::Task);
+    assert!(!function.automatic && !task.automatic);
+    let scope = design.instance(design.roots()[0]).scope.unwrap();
+    assert_eq!(
+        design
+            .subroutines_of(scope)
+            .map(|id| design.subroutine(id).name.as_str())
+            .collect::<Vec<_>>(),
+        ["f", "t"]
+    );
+    // The name of a subroutine is a name of its scope, and no value.
+    assert_eq!(design.scope(function.own).name, "f");
+    assert_eq!(design.scope(function.own).parent, Some(scope));
+    assert_eq!(design.scope_path(function.own), "top.f");
+    assert!(matches!(
+        design.find("top.f"),
+        Some(iapyx::design::Found::Scope(_))
+    ));
+    assert_eq!(
+        arguments(&found, f),
+        ["input logic [7:0] top.f.a", "input logic top.f.b"]
+    );
+    assert_eq!(
+        locals(&found, f),
+        ["top.f.f logic [7:0]", "top.f.c logic [3:0]"]
+    );
+    assert_eq!(
+        arguments(&found, t),
+        ["input logic [3:0] top.t.p", "output logic [7:0] top.t.q"]
+    );
+    assert_eq!(locals(&found, t), ["top.t.i integer"]);
+    // The body of the function assigns its result to the variable of its
+    // own name, and the body of the task is lowered as a process's is.
+    assert_eq!(
+        design.stmt_text(function.body.unwrap()),
+        "begin c = a[3:0]; f = a + b + c; end"
+    );
+    assert_eq!(
+        design.stmt_text(task.body.unwrap()),
+        "begin q = p; for (i = 0; i < 2; i = i + 1) ; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, function.body.unwrap()).kind else {
+        panic!("the body is a block");
+    };
+    assert_eq!(refers(&found, lhs_of(&found, stmts[1])), "f");
+    assert_eq!(
+        design.object_path(match &expr(&found, lhs_of(&found, stmts[1])).kind {
+            Ref(object) => *object,
+            kind => panic!("{kind:?}"),
+        }),
+        "top.f.f"
+    );
+    // The calls of the process name them, with the actuals in order.
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[0]));
+    assert_eq!(called, f);
+    assert_eq!(
+        actuals
+            .iter()
+            .map(|actual| design.expr_text(*actual))
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    let StmtKind::Call { call } = stmt(&found, stmts[1]).kind else {
+        panic!("the statement is a call");
+    };
+    let (called, actuals) = callee_of(&found, call);
+    assert_eq!(called, t);
+    assert_eq!(
+        actuals
+            .iter()
+            .map(|actual| design.expr_text(*actual))
+            .collect::<Vec<_>>(),
+        ["4'd3", "r"]
+    );
+    assert_eq!(design.stmt_text(stmts[1]), "t(4'd3, r);");
+    assert_eq!(design.expr_text(rhs_of(&found, stmts[0])), "f(1, 2)");
+}
+
+#[test]
+fn a_call_binds_its_named_arguments_and_a_return_ends_the_body() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int r;\n",
+        "  function automatic int add(input int x, input int y);\n",
+        "    return x + y;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q, input int a);\n",
+        "    q = a * 2;\n",
+        "    return;\n",
+        "  endtask\n",
+        "  function void v(int n); $display(\"v %0d\", n); endfunction\n",
+        "  initial begin r = add(.y(2), .x(1)); t(r, 3); v(1); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let (add, add_id) = subroutine(&found, "add");
+    let (task, task_id) = subroutine(&found, "t");
+    let (void, void_id) = subroutine(&found, "v");
+    assert!(add.automatic && task.automatic);
+    assert_eq!(void.kind, SubroutineKind::Function { returns: None });
+    assert_eq!(
+        arguments(&found, add_id),
+        ["input int top.add.x", "input int top.add.y"]
+    );
+    assert_eq!(locals(&found, add_id), ["top.add.add int"]);
+    assert!(locals(&found, void_id).is_empty());
+    // A function returns the value `return` writes, a task returns none.
+    assert_eq!(design.stmt_text(add.body.unwrap()), "return x + y;");
+    let StmtKind::Return(value) = stmt(&found, add.body.unwrap()).kind else {
+        panic!("the body returns a value");
+    };
+    assert_eq!(design.expr_text(value.unwrap()), "x + y");
+    assert_eq!(stmt(&found, add.body.unwrap()).exprs(), [value.unwrap()]);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, task.body.unwrap()).kind else {
+        panic!("the body is a block");
+    };
+    assert_eq!(stmt(&found, stmts[1]).kind, StmtKind::Return(None));
+    assert_eq!(design.stmt_text(stmts[1]), "return;");
+    assert!(stmt(&found, stmts[1]).exprs().is_empty());
+    // A named argument binds to the argument of its name, and the call
+    // holds its actuals in the order the subroutine declares them.
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[0]));
+    assert_eq!(called, add_id);
+    assert_eq!(
+        actuals
+            .iter()
+            .map(|actual| design.expr_text(*actual))
+            .collect::<Vec<_>>(),
+        ["1", "2"]
+    );
+    for (statement, wanted) in [(stmts[1], task_id), (stmts[2], void_id)] {
+        let StmtKind::Call { call } = stmt(&found, statement).kind else {
+            panic!("the statement is a call: {}", design.stmt_text(statement));
+        };
+        let (called, actuals) = callee_of(&found, call);
+        assert_eq!(called, wanted);
+        assert_eq!(actuals.len(), if called == task_id { 2 } else { 1 });
+    }
+    assert_eq!(design.stmt_text(stmts[1]), "t(r, 3);");
+    assert_eq!(design.stmt_text(stmts[2]), "v(1);");
+}
+
+#[test]
+fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  reg r;\n",
+        "  function [7:0] f(input a, input b); f = a + b; endfunction\n",
+        "  task t(input a, output q); q = a; endtask\n",
+        "  task nop; begin end endtask\n",
+        "  function void v(); ; endfunction\n",
+        "  initial begin\n",
+        "    r = missing(1);\n",
+        "    r = f(1);\n",
+        "    r = f(1, 2, 3);\n",
+        "    r = f(.a(1), .c(2));\n",
+        "    r = f(.a(1), .a(2));\n",
+        "    r = f(.a(1), 2);\n",
+        "    r = f + 1;\n",
+        "    r = t(1, r) + 1;\n",
+        "    r = v() + 1;\n",
+        "    t(1, 2);\n",
+        "    t(1, r, 3);\n",
+        "    nop(1);\n",
+        "    r = r(1);\n",
+        "    return;\n",
+        "  end\n",
+        "  function int with_value(); fork return 1; join_none endfunction\n",
+        "  function int no_value(); begin return; end endfunction\n",
+        "  task with_a_value(); return 1; endtask\n",
+        "  initial begin r = with_value(); r = no_value(); with_a_value(); end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:8:9: nothing declares `missing`",
+            "top.sv:9:9: the argument `b` of the function `f` is not given by the call",
+            "top.sv:10:9: the function `f` takes 2 arguments, and the call gives 3",
+            "top.sv:11:18: the function `f` has no argument `c`",
+            "top.sv:11:9: the argument `b` of the function `f` is not given by the call",
+            "top.sv:12:18: the argument `a` of the function `f` is given twice",
+            "top.sv:12:9: the argument `b` of the function `f` is not given by the call",
+            "top.sv:13:18: an argument with no name follows a named one in the call of the function `f`",
+            "top.sv:13:9: the argument `b` of the function `f` is not given by the call",
+            "top.sv:14:9: `f` names a function and cannot be used as a value",
+            "top.sv:15:9: `t` is a task and cannot be called in an expression",
+            "top.sv:16:9: `v` is a function declared `void` and cannot be called in an expression",
+            "top.sv:17:10: the actual of an output argument `q` of the task `t` shall be an lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)",
+            "top.sv:18:5: the task `t` takes 2 arguments, and the call gives 3",
+            "top.sv:19:5: the task `nop` takes no arguments, and the call gives 1",
+            "top.sv:20:9: `r` names a variable and cannot be called",
+            "top.sv:21:5: `return` can only be used in the body of a task or a function (IEEE 1800 §13.4.1, §13.5.1)",
+            "top.sv:23:35: `return` cannot be used inside a fork-join block of the body of a task or a function (IEEE 1800 §9.2.3)",
+            "top.sv:24:34: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)",
+            "top.sv:25:24: a task returns no value: `return;` stands alone in a task (IEEE 1800 §13.5.1)",
+        ],
+        "{}",
+        found.render()
+    );
+    assert!(found.design.is_complete());
+}
+
+/// What each call of a block of statements names, with the text of each
+/// actual, in the order the declaration lists its arguments.
+fn calls_in(found: &Elaborated, body: StmtId) -> Vec<(String, Vec<String>)> {
+    let StmtKind::Block { stmts, .. } = &stmt(found, body).kind else {
+        panic!("the process is a block");
+    };
+    stmts
+        .iter()
+        .map(|statement| {
+            let call = match &stmt(found, *statement).kind {
+                StmtKind::Assign { rhs, .. } => *rhs,
+                StmtKind::Call { call } => *call,
+                kind => panic!("{kind:?} is no call"),
+            };
+            let (callee, actuals) = callee_of(found, call);
+            (
+                found.design.subroutine(callee).name.clone(),
+                actuals
+                    .iter()
+                    .map(|actual| found.design.expr_text(*actual))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// The path of the object an expression names.
+fn path_of(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object_path(*object),
+        kind => panic!("{kind:?} names no object"),
+    }
+}
+
+/// A default value of an input argument (IEEE 1800 §13.5.4) is lowered
+/// once per declaration, in the scope of the subroutine, and a call that
+/// omits the argument passes it: by position, `f(5)`, by name, `f(.c(7))`,
+/// with an empty argument, `f(, 6)`, an empty named argument, `f(1, .b())`,
+/// or a trailing comma, `f(5, 6,)`. The call holds its actuals in the order
+/// the declaration lists its arguments, each omitted one the default the
+/// declaration holds. A default names an argument, a parameter or a
+/// variable as a statement of the body does.
+#[test]
+fn a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it(
+) {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  int m, r1, r2, r3, r4, r5, r6, r7, r8, r9;\n",
+        "  function automatic int f(input int a = 1, input int b = W - 6, input int c = 3);\n",
+        "    return a * 100 + b * 10 + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a = m);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  function automatic int h(input int a = 1, input int b = a + 1);\n",
+        "    return a * 10 + b;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    r1 = f();\n",
+        "    r2 = f(5);\n",
+        "    r3 = f(.c(7));\n",
+        "    r4 = f(4, .b(6));\n",
+        "    r5 = f(, 6);\n",
+        "    r6 = f(5, , 7);\n",
+        "    r7 = f(1, .b());\n",
+        "    r8 = f(5, 6,);\n",
+        "    r9 = g();\n",
+        "    r1 = h();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let (f, f_id) = subroutine(&found, "f");
+    let defaults: Vec<String> = f
+        .arguments
+        .iter()
+        .map(|argument| {
+            argument
+                .default
+                .map_or_else(String::new, |default| design.expr_text(default))
+        })
+        .collect();
+    assert_eq!(defaults, ["1", "W - 6", "3"], "{}", found.render());
+    // A default is lowered in the scope of the subroutine, and names the
+    // objects of the instance as a statement of the body does.
+    let b = f.arguments[1].default.unwrap();
+    let ExprKind::Binary { lhs, .. } = &expr(&found, b).kind else {
+        panic!("`W - 6` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.W");
+    let (g, _) = subroutine(&found, "g");
+    assert_eq!(path_of(&found, g.arguments[0].default.unwrap()), "top.m");
+    // A default names an argument of the subroutine declared before it.
+    let (h, _) = subroutine(&found, "h");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, h.arguments[1].default.unwrap()).kind else {
+        panic!("`a + 1` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.h.a");
+    let (_, body) = procedural(&found, "top", 0);
+    let calls = calls_in(&found, body);
+    let wanted: Vec<(&str, Vec<&str>)> = [
+        ("f", vec!["1", "W - 6", "3"]),
+        ("f", vec!["5", "W - 6", "3"]),
+        ("f", vec!["1", "W - 6", "7"]),
+        ("f", vec!["4", "6", "3"]),
+        ("f", vec!["1", "6", "3"]),
+        ("f", vec!["5", "W - 6", "7"]),
+        ("f", vec!["1", "W - 6", "3"]),
+        ("f", vec!["5", "6", "3"]),
+        ("g", vec!["m"]),
+        ("h", vec!["1", "a + 1"]),
+    ]
+    .into_iter()
+    .collect();
+    let calls: Vec<(&str, Vec<&str>)> = calls
+        .iter()
+        .map(|(name, actuals)| (name.as_str(), actuals.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(calls, wanted);
+    // Each call that omits an argument passes the default the declaration
+    // holds, and the text of the call prints it.
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the process is a block");
+    };
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[0]));
+    assert_eq!(called, f_id);
+    assert_eq!(
+        actuals,
+        f.arguments
+            .iter()
+            .map(|argument| argument.default.unwrap())
+            .collect::<Vec<_>>()
+    );
+    let (called, actuals) = callee_of(&found, rhs_of(&found, stmts[4]));
+    assert_eq!(called, f_id);
+    assert_eq!(actuals[0], f.arguments[0].default.unwrap());
+    assert_eq!(design.expr_text(actuals[1]), "6");
+    assert_eq!(design.stmt_text(stmts[4]), "r5 = f(1, 6, 3);");
+    assert_eq!(design.stmt_text(stmts[7]), "r8 = f(5, 6, 3);");
+}
+
+/// A default is a subroutine's, and a subroutine is declared in each
+/// instance: the default of an instance names the parameters and the
+/// variables of that instance.
+#[test]
+fn a_default_value_of_an_argument_names_the_objects_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf(input int x, output int y);\n",
+        "  parameter W = 4;\n",
+        "  function automatic int f(input int a = W + x);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  initial y = f();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  int y1, y2;\n",
+        "  leaf u(.x(1), .y(y1));\n",
+        "  leaf #(.W(9)) v(.x(2), .y(y2));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let mut defaults: Vec<(String, Vec<String>)> = Vec::new();
+    for subroutine in found.design.subroutines() {
+        if subroutine.name != "f" {
+            continue;
+        }
+        let default = subroutine.arguments[0].default.unwrap();
+        let ExprKind::Binary { lhs, rhs, .. } = &expr(&found, default).kind else {
+            panic!("`W + x` is a binary expression");
+        };
+        defaults.push((
+            found.design.instance_path(subroutine.instance),
+            vec![path_of(&found, *lhs), path_of(&found, *rhs)],
+        ));
+    }
+    defaults.sort();
+    let defaults: Vec<(&str, Vec<&str>)> = defaults
+        .iter()
+        .map(|(instance, operands)| {
+            (
+                instance.as_str(),
+                operands.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        defaults,
+        [
+            ("top.u", vec!["top.u.W", "top.u.x"]),
+            ("top.v", vec!["top.v.W", "top.v.x"]),
+        ]
+    );
+}
+
+/// A call that omits an argument with no default is an error at the call,
+/// as it was before a default was read: by position, with an empty
+/// argument, with an empty named argument, or with a task. A trailing
+/// comma is an argument the call omits, so one after a full list gives
+/// more arguments than the subroutine takes.
+#[test]
+fn a_call_that_omits_an_argument_with_no_default_is_an_error_at_the_call() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int r, q;\n",
+        "  function automatic int f(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a = 1, input int b, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q, input int n);\n",
+        "    q = n;\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    r = f();\n",
+        "    r = f(.b(5));\n",
+        "    r = f(1, 2, 3,);\n",
+        "    r = f(1, .b(2), );\n",
+        "    r = g(1, , 3);\n",
+        "    r = g(1, .b());\n",
+        "    t(q);\n",
+        "    t(q, 4, );\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:13:9: the argument `a` of the function `f` is not given by the call",
+            "top.sv:14:9: the argument `a` of the function `f` is not given by the call",
+            "top.sv:15:9: the function `f` takes 3 arguments, and the call gives 4",
+            "top.sv:16:19: an argument with no name follows a named one in the call of the function `f`",
+            "top.sv:17:9: the argument `b` of the function `g` is not given by the call",
+            "top.sv:18:9: the argument `b` of the function `g` is not given by the call",
+            "top.sv:19:5: the argument `n` of the task `t` is not given by the call",
+            "top.sv:20:5: the task `t` takes 2 arguments, and the call gives 3",
+        ],
+        "{}",
+        found.render()
+    );
+    for diagnostic in &found.diagnostics {
+        assert_eq!(diagnostic.code, Code::Call, "{}", found.render());
+    }
+}
+
+/// A comma that ends the list of arguments of a call in a constant
+/// expression is an argument the call leaves out, as a statement reads it
+/// (IEEE 1800-2017 A.6.10), where the typing layer counted no argument
+/// there. After the last argument the function takes, it is one argument
+/// too many, an error at the call; the argument left out takes the default
+/// of its port, and is an error when the port has none. After a named
+/// argument it is refused as a positional argument after a named one is,
+/// at the comma. The same holds for a call in an arm that is not run and
+/// for a call inside a constant function, whether the statement runs or
+/// not. Both references refuse and accept the same calls.
+#[test]
+fn a_trailing_comma_in_a_constant_function_call_is_an_argument_the_call_leaves_out() {
+    const FUNCTIONS: &str = concat!(
+        "  function automatic int f(input int a, input int b, input int c);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int d(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+    );
+    let value = |found: &Elaborated| match &found.design.object(object(found, "top.P")).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`top.P` is {other:?}"),
+    };
+    // In a parameter initializer: the call runs, or stands in an arm that
+    // does not.
+    for (expr, column, message) in [
+        ("f(5, 6, 7,)", 17, "`f` takes at most 3 arguments"),
+        (
+            "f(5, 6,)",
+            17,
+            "the argument `c` of `f` has no default value",
+        ),
+        ("1 ? 42 : f(5, 6, 7,)", 26, "`f` takes at most 3 arguments"),
+        (
+            "1 ? 42 : f(5, 6,)",
+            26,
+            "the argument `c` of `f` has no default value",
+        ),
+        (
+            "d(.a(5), .b(6), .c(7),)",
+            17,
+            "`d` takes at most 3 arguments",
+        ),
+        (
+            "d(.a(5), .b(6),)",
+            31,
+            "a positional argument cannot follow a named argument",
+        ),
+        (
+            "1 ? 42 : d(.a(5), .b(6),)",
+            40,
+            "a positional argument cannot follow a named argument",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}  parameter P = {expr};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:8:{column}: {message}")],
+            "{expr}: {}",
+            found.render()
+        );
+        assert!(value(&found).is_none(), "{expr}: {}", found.render());
+    }
+    // The argument a trailing comma leaves out takes the default of its
+    // port, at the site of the call and inside a constant function. An
+    // empty argument and a trailing comma each leave one out, as both
+    // references read them.
+    const ALL_DEFAULTS: &str = concat!(
+        "  function automatic int e(input int a = 1, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+    );
+    for (body, parameter, wanted) in [
+        ("", "  parameter P = d(5, 6,);", 14),
+        (ALL_DEFAULTS, "  parameter P = e(5,,);", 10),
+        (ALL_DEFAULTS, "  parameter P = e(,5,);", 9),
+        (ALL_DEFAULTS, "  parameter P = e(,);", 6),
+        (
+            concat!(
+                "  function automatic int g(input int a);\n",
+                "    return d(5, 6,);\n",
+                "  endfunction\n",
+            ),
+            "  parameter P = g(1);",
+            14,
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}{body}{parameter}\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        assert_eq!(
+            value(&found),
+            Some(Const::int(wanted, 32, true)),
+            "{parameter}"
+        );
+    }
+    // Inside a constant function: the statement runs, or does not.
+    const CALLER: &str = concat!(
+        "  function automatic int g(input int a);\n",
+        "    {statement}\n",
+        "  endfunction\n",
+        "  parameter P = g(1);\n",
+    );
+    for (statement, column, message) in [
+        ("return f(5, 6, 7,);", 12, "`f` takes at most 3 arguments"),
+        (
+            "if (a == 0) return f(5, 6, 7,);",
+            24,
+            "`f` takes at most 3 arguments",
+        ),
+        (
+            "return a == 0 ? f(5, 6, 7,) : a;",
+            21,
+            "`f` takes at most 3 arguments",
+        ),
+        (
+            "return f(5, 6,);",
+            12,
+            "the argument `c` of `f` has no default value",
+        ),
+        (
+            "if (a == 0) return d(.a(5), .b(6),);",
+            38,
+            "a positional argument cannot follow a named argument",
+        ),
+        (
+            "return a == 0 ? d(.a(5), .b(6),) : a;",
+            35,
+            "a positional argument cannot follow a named argument",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{FUNCTIONS}{}endmodule\n",
+            CALLER.replace("{statement}", statement)
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:9:{column}: {message}")],
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(value(&found).is_none(), "{statement}: {}", found.render());
+    }
+}
+
+/// A default value of an `output`, an `inout` or a `ref` argument is
+/// reported where it is written as not elaborated yet, and the argument is
+/// declared. Read as Verilog-2005, a default value is a syntax error at
+/// the default, as Icarus Verilog 13.0 refuses it. A default that names
+/// nothing is an error at the name when a call reaches the subroutine, and
+/// is not reported when none does; one that names a variable declared
+/// after it is an error at the name, as a statement of the body is.
+#[test]
+fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_written() {
+    for declaration in [
+        "task automatic t(output int q = 5, input int n); q = n; endtask",
+        "task automatic t(inout int q = 5); q = q + 1; endtask",
+        "task automatic t(ref int q = 5); q = q + 1; endtask",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int q;\n  {declaration}\n  initial t(q);\nendmodule\n"
+        ));
+        let reported: Vec<Section> = found.unsupported().collect();
+        assert_eq!(
+            reported,
+            [Section::TasksFunctions],
+            "{declaration}\n{}",
+            found.render()
+        );
+        assert!(
+            found
+                .render()
+                .contains("a default value of an `output`, an `inout` or a `ref` argument"),
+            "{declaration}\n{}",
+            found.render()
+        );
+        assert!(!found.design.is_complete());
+    }
+    let requires = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                    A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
+    // A function a call reaches, a task none reaches and a port of a body.
+    for (items, wanted) in [
+        (
+            concat!(
+                "  function [7:0] f(input [7:0] a = 8'd1, input [7:0] b = 8'd2);\n",
+                "    f = a + b;\n",
+                "  endfunction\n",
+                "  initial r = f();\n",
+            ),
+            vec![(3, 36, "8'd1"), (3, 58, "8'd2")],
+        ),
+        (
+            concat!(
+                "  task t;\n",
+                "    input a = 1;\n",
+                "    r = a;\n",
+                "  endtask\n",
+            ),
+            vec![(4, 15, "1")],
+        ),
+    ] {
+        let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
+        let syntax: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|(line, column, text)| format!("top.v:{line}:{column} `{text}`: {requires}"))
+            .collect();
+        assert_eq!(syntax, wanted, "{}", found.render());
+        assert!(found.has_errors(), "{}", found.render());
+    }
+    let declarations = "module top; int r; function automatic int k(input int a = nosuch); \
+                        return a; endfunction ";
+    let called = systemverilog(&format!("{declarations}initial r = k(); endmodule\n"));
+    assert_eq!(
+        problems(&called, Severity::Error),
+        ["top.sv:1:59: nothing declares `nosuch`"],
+        "{}",
+        called.render()
+    );
+    let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
+    assert!(uncalled.diagnostics.is_empty(), "{}", uncalled.render());
+    assert!(uncalled.design.is_complete());
+    // A default names nothing before its declaration, as a statement of
+    // the body does: a variable of the body and one of the module declared
+    // after the default are errors at the name.
+    for (declarations, at) in [
+        (
+            "  function automatic int f(input int a = c);\n    int c;\n    return a;\n  endfunction\n",
+            (3, 42),
+        ),
+        (
+            "  function automatic int f(input int a = c);\n    return a;\n  endfunction\n  int c = 5;\n",
+            (3, 42),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n{declarations}  initial r = f();\nendmodule\n"
+        ));
+        let (line, column) = at;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:{line}:{column}: `c` is used before its declaration"
+            )],
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
+    for (statement, path) in [
+        ("u.t;", "u.t"),
+        ("u.t();", "u.t"),
+        ("top.u.t;", "top.u.t"),
+        ("top.u.t();", "top.u.t"),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf;\n  task t; begin end endtask\nendmodule\n\
+             module top;\n  leaf u();\n  initial begin\n    {statement}\n  end\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error).len(),
+            1,
+            "{statement}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            found.unsupported().collect::<Vec<_>>(),
+            [Section::TasksFunctions],
+            "{statement}\n{}",
+            found.render()
+        );
+        assert!(
+            found
+                .render()
+                .contains(&format!("through a scope or a hierarchy, `{path}`")),
+            "{statement}\n{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn a_return_under_a_loop_inside_a_fork_join_block_is_an_error() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    fork\n",
+        "      for (int i = 0; i < 2; i++) return;\n",
+        "      repeat (2) begin : b return; end\n",
+        "    join\n",
+        "  endtask\n",
+        "  task automatic looped;\n",
+        "    for (int i = 0; i < 2; i++) return;\n",
+        "  endtask\n",
+        "  initial begin t; looped; end\n",
+        "endmodule\n",
+    ));
+    let refused = "`return` cannot be used inside a fork-join block of the body of a task or a \
+                   function (IEEE 1800 §9.2.3)";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:4:35: {refused}"),
+            format!("top.sv:5:28: {refused}"),
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// Read as Verilog-2005, a function cannot be called as a statement, as
+/// Icarus Verilog refuses it, and `return` names a task nothing declares.
+#[test]
+fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg r;\n",
+        "  function f(input a); f = a; endfunction\n",
+        "  initial begin f(r); end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:4:17: a function called as a statement requires SystemVerilog (IEEE 1364-2005 A.6.3; IEEE 1800 A.6.9)".to_owned()],
+        "{}",
+        found.render()
+    );
+    let read = |statement: &str| {
+        let found = plain(&format!(
+            "module top;\n  initial begin {statement} end\nendmodule\n"
+        ));
+        problems(&found, Severity::Error)
+    };
+    assert_eq!(
+        read("return;"),
+        ["top.v:2:17: nothing declares `return`".to_owned()]
+    );
 }

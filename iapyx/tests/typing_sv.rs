@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    typed_diags, typed_sv, typed_sv_diags,
+    typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -17216,6 +17216,350 @@ fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
+/// Builds the scope of a module body with what it reports.
+fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m;\n{declarations}\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (scope, diagnostics, source)
+}
+
+/// That `diagnostics` reports `name` declared twice, once, at the name as
+/// it is written the second time in `source`.
+fn declared_twice_at_second(diagnostics: &Diagnostics, source: &str, name: &str) {
+    let first = source.find(name).expect("the first declaration");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].message,
+        format!("`{name}` is declared twice in this scope")
+    );
+    let (start, end) = (
+        errors[0].range.start.as_usize(),
+        errors[0].range.end.as_usize(),
+    );
+    assert_eq!(&source[start..end], name, "{source}");
+    assert!(start > first, "{source}: the first declaration is reported");
+}
+
+/// A flat scope reports a name it declares twice, at the second
+/// declaration, and the first declaration stands, as elaboration and name
+/// resolution report it: two variables, two nets, a parameter and a
+/// localparam, a specparam and a parameter, a typedef and a net, the names
+/// of two enums and of a variable and an enum, a function and a variable,
+/// two genvars and two events. An escaped identifier is the simple
+/// identifier it spells (IEEE 1364-2005 §2.7.1). The name of a function's
+/// argument is the function's own, and a port is no item of a flat scope.
+#[test]
+fn a_scope_reports_a_name_declared_twice_and_keeps_the_first() {
+    for (declarations, name) in [
+        ("int a; int a;", "a"),
+        ("wire a; wire a;", "a"),
+        ("wire a; int a;", "a"),
+        ("wire \\a ; int a;", "a"),
+        ("parameter T = 1; localparam T = 2;", "T"),
+        ("localparam int U = 1; parameter U = 2;", "U"),
+        ("specparam S = 1; parameter S = 2;", "S"),
+        ("typedef int T; wire T = 1;", "T"),
+        ("wire W; typedef logic W;", "W"),
+        ("int A; enum { A, B } e;", "A"),
+        ("enum { A, B } e; int A;", "A"),
+        (
+            "function automatic int f(); return 1; endfunction int f;",
+            "f",
+        ),
+        (
+            "int g; function automatic int g(); return 1; endfunction",
+            "g",
+        ),
+        ("genvar i; genvar i;", "i"),
+        ("event e; event e;", "e"),
+        ("const int c = 1; int c;", "c"),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declarations);
+        declared_twice_at_second(&diagnostics, &source, name);
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}"
+        );
+        match declarations {
+            "parameter T = 1; localparam T = 2;" => {
+                assert_eq!(eval_sv(&scope, "T").to_i128(), Some(1))
+            }
+            "localparam int U = 1; parameter U = 2;" => {
+                assert_eq!(eval_sv(&scope, "U").to_i128(), Some(1))
+            }
+            "wire W; typedef logic W;" => {
+                assert_eq!(scope.get("W"), Some(&Binding::variable(DataType::logic())))
+            }
+            "enum { A, B } e; int A;" => assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0)),
+            "int A; enum { A, B } e;" => {
+                assert_eq!(scope.get("A"), Some(&Binding::variable(DataType::int())))
+            }
+            _ => {}
+        }
+    }
+    // The names of the second of two enums are each reported.
+    let (_, diagnostics, source) = scope_reporting("enum { A, B } e1; enum { A, B } e2;");
+    assert_eq!(
+        diagnostics
+            .errors()
+            .iter()
+            .map(|error| (error.message.as_str(), error.range.start.as_usize()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "`A` is declared twice in this scope",
+                source.rfind("A").unwrap()
+            ),
+            (
+                "`B` is declared twice in this scope",
+                source.rfind("B").unwrap()
+            ),
+        ]
+    );
+    // A name the scope does not declare twice is one of another scope, a
+    // port completed by a net, or the name a forward typedef defines.
+    for (declarations, read, value) in [
+        (
+            "int x; function automatic int f(int x); return x + 1; endfunction \
+             localparam int R = f(1);",
+            "R",
+            Some(2),
+        ),
+        (
+            "typedef t; typedef int t; t v; localparam int B = $bits(v);",
+            "B",
+            Some(32),
+        ),
+    ] {
+        let (scope, diagnostics, _) = scope_reporting(declarations);
+        assert!(
+            diagnostics.is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, read).to_i128(), value, "{declarations}");
+    }
+    let (_, diagnostics, _) = scope_reporting("input a; wire a;");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+}
+
+/// Expanded enum members point to their written identifier. A declarator
+/// following an inline enum has its own range even when it repeats a member.
+#[test]
+fn duplicate_enum_bindings_point_to_the_second_identifier() {
+    for (declaration, name, site) in [
+        ("int A0; typedef enum { A[2] } e;", "A0", "A[2]"),
+        ("int A1; enum { B, A[2:1] } e;", "A1", "A[2:1]"),
+        ("int A0; wire enum { A[2] } e;", "A0", "A[2]"),
+        ("int A0; parameter enum { A[2] } P = A1;", "A0", "A[2]"),
+        (
+            "int A0; function automatic enum { A[2] } f(); return A1; endfunction",
+            "A0",
+            "A[2]",
+        ),
+        ("typedef enum { T } T;", "T", "T;"),
+        (
+            "function automatic enum { X } X(); return X; endfunction",
+            "X",
+            "X()",
+        ),
+    ] {
+        let (scope, diagnostics, source) = scope_reporting(declaration);
+        let [error] = diagnostics.errors() else {
+            panic!("{declaration}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(
+            error.message,
+            format!("`{name}` is declared twice in this scope")
+        );
+        let start = source.find(site).unwrap();
+        let written = site.split(['[', ';', '(']).next().unwrap();
+        assert_eq!(
+            error.range.as_usize(),
+            (start, start + written.len()),
+            "{declaration}"
+        );
+        if name == "T" || name == "X" {
+            assert_eq!(eval_sv(&scope, name).to_i128(), Some(0), "{declaration}");
+        }
+    }
+}
+
+/// The body of a constant function reports a name declared twice in one
+/// scope, where it is written, when the function is first read, and in a
+/// call no value is read from alike: two locals, a local parameter and a
+/// local, a typedef and a local, two typedefs, the names of two enums and
+/// of a variable and an enum, an argument and a local, two arguments, and a
+/// declaration that gives a type to an argument the header declares. A
+/// block of its own declares its names afresh, as each arm of a branch, a
+/// loop variable and the variable of a `foreach` do; the name of the
+/// function is no declaration for a local; and a port the body declares
+/// without a type takes its type from a declaration of the same name (IEEE
+/// 1364-2005 §10.3.1).
+#[test]
+fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
+    for (body, name) in [
+        ("int x; int x; return x;", "x"),
+        ("localparam P = 1; int P = 2; return P;", "P"),
+        ("typedef int t; int t = 4; return t;", "t"),
+        ("typedef int t; typedef byte t; return 1;", "t"),
+        ("enum { A, B } e1; enum { A, B } e2; return int'(e1);", "A"),
+        ("int A; enum { A, B } e; return A;", "A"),
+        ("enum { A, B } e1; int A; return A;", "A"),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "function automatic int f(); {body} endfunction localparam int R = f();"
+        ));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    for (function, call, name) in [
+        (
+            "function automatic int f(input int x); int x; return x; endfunction",
+            "f(1)",
+            "x",
+        ),
+        (
+            "function automatic int f(input int x, input int x); return x; endfunction",
+            "f(1, 2)",
+            "x",
+        ),
+        (
+            "function automatic int f(input n); integer n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+        (
+            "function automatic int f(); input [7:0] n; int n; return n; endfunction",
+            "f(1)",
+            "n",
+        ),
+    ] {
+        let (_, diagnostics, source) =
+            scope_reporting(&format!("{function} localparam int R = {call};"));
+        declared_twice_at_second(&diagnostics, &source, name);
+    }
+    for (ports, declarations, call, site) in [
+        ("", "input integer a, b; integer b;", "f(1, 2)", "b; return"),
+        ("", "input reg [7:0] n; reg [7:0] n;", "f(1)", "n; return"),
+        ("", "input [7:0] a, b; reg [0:7] b;", "f(1, 2)", "b; return"),
+        ("", "input n; enum { n } e;", "f(1)", "n }"),
+        ("", "input n; typedef int n;", "f(1)", "n; return"),
+        ("", "input n; integer n; integer n;", "f(1)", "n; return"),
+        ("(input int f)", "int f;", "f(1)", "f; return"),
+        ("()", "int x; begin : x end", "f()", "x end"),
+        ("()", "begin : L end begin : L end", "f()", "L end return"),
+    ] {
+        for value in [call.to_owned(), format!("0 ? {call} : 1")] {
+            let (_, diagnostics, source) = scope_reporting(&format!(
+                "function automatic int f{ports}; {declarations} return 1; endfunction localparam int R = {value};"
+            ));
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.messages());
+            };
+            let at = source.find(site).unwrap();
+            assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+            assert_eq!(
+                error.message,
+                format!("`{}` is declared twice in this scope", &site[..1])
+            );
+        }
+    }
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); enum { A, A } e; return 1; endfunction localparam R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.messages())
+    };
+    assert_eq!(error.message, "enum name `A` is declared twice");
+    assert_eq!(error.range.as_usize().0, source.find("A }").unwrap());
+    let (_, diagnostics, _) = scope_reporting(
+        "function automatic int f(); begin : L end disable L; return 0; endfunction localparam R = f();"
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["`disable` in a constant function must target an enclosing named block"]
+    );
+    // The untaken arm of a conditional reads no value, and the body is
+    // checked as where one is read.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int f(); int x; int x; return x; endfunction \
+         localparam int R = 0 ? f() : 1;",
+    );
+    declared_twice_at_second(&diagnostics, &source, "x");
+    // What one scope does not declare twice.
+    for (declarations, value) in [
+        (
+            "function automatic int f(); begin : outer begin : sibling end begin : inner \
+             disable outer.inner; return 0; end end return 1; endfunction localparam R = f();",
+            1,
+        ),
+        (
+            "function automatic integer f; input [7:0] n; reg [7:0] n; f = n; endfunction localparam R = f(7);",
+            7,
+        ),
+        (
+            "function automatic integer f; input signed n; reg signed n; f = n; endfunction localparam R = f(1);",
+            -1,
+        ),
+        (
+            "function automatic int f; input [2+5:0] a, b; reg [7:0] b; return b; endfunction localparam R = f(1, 7);",
+            7,
+        ),
+        (
+            "function automatic int f; input signed n; integer n; return n; endfunction localparam R = f(7);",
+            7,
+        ),
+        (
+            "function automatic int f(); int x = 1; begin int x = 2; x = x + 1; end return x; \
+             endfunction localparam int R = f();",
+            1,
+        ),
+        (
+            "function automatic int f(); int x; if (1) begin int x; x = 2; end else begin int x; \
+             x = 3; end return x; endfunction localparam int R = f();",
+            0,
+        ),
+        (
+            "function automatic int f(); int i = 5; for (int i = 0; i < 2; i++) i = 1; return i; \
+             endfunction localparam int R = f();",
+            5,
+        ),
+        (
+            "function automatic int f(); int s = 3; int q[$] = '{1, 2}; foreach (q[s]) s += q[s]; \
+             return s; endfunction localparam int R = f();",
+            3,
+        ),
+        (
+            "function automatic int f(); int f = 2; return f; endfunction localparam int R = f();",
+            2,
+        ),
+        (
+            "function automatic int f(); input n, m; integer n; integer m; return n + m; \
+             endfunction localparam int R = f(1, 2);",
+            3,
+        ),
+        (
+            "function automatic int f(); input n; integer n; return n; endfunction \
+             localparam int R = f(1);",
+            1,
+        ),
+    ] {
+        let scope = scope_of_sv(declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
 #[test]
 fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
     let scope = MapScope::new();
@@ -19697,69 +20041,12 @@ fn a_pop_read_as_a_condition_is_checked_in_its_element_type() {
 
 // ---- the methods that write a dynamic array and a queue (IEEE 1800-2017 §7.5, §7.10.2, §7.10.3) ----
 
-/// The functions whose bodies call a method that writes a dynamic array or
-/// a queue. `fold` folds what a queue holds into one number, its size
-/// first: 41234 is four elements 1, 2, 3 and 4.
-const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
-           typedef struct { int x; int y; } rec_t;
-           typedef struct { int q[$]; int z; } holder_t;
-           typedef struct { holder_t s; } outer_t;
-           function automatic int fold(input int q[$]);
-             int n = 0;
-             foreach (q[i]) n = n * 10 + q[i];
-             return q.size() * 10000 + n;
-           endfunction
-           function automatic int push_back();
-             int q[$] = '{1, 2};
-             q.push_back(3); q.push_back(4);
-             return fold(q);
-           endfunction
-           function automatic int push_front();
-             int q[$] = '{1, 2};
-             q.push_front(3);
-             return fold(q);
-           endfunction
-           function automatic int pop_front_value();
-             int q[$] = '{1, 2, 3};
-             int x = q.pop_front();
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int pop_back_value();
-             int q[$] = '{1, 2, 3};
-             int x = q.pop_back();
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int pop_empty();
-             int q[$];
-             int x = q.pop_front();
-             int y = q.pop_back();
-             return fold(q) * 100 + x * 10 + y;
-           endfunction
+const ARRAY_METHODS_RULE_ONLY: &str = r#"localparam int THREE[$] = '{4, 5, 6};
            function automatic int pop_empty_four_state();
              logic [7:0] q[$];
              logic [7:0] x = q.pop_front();
              logic [7:0] y = q.pop_back();
              return q.size() * 100 + $isunknown(x) * 10 + $isunknown(y);
-           endfunction
-           function automatic int insert_middle();
-             int q[$] = '{1, 2, 3};
-             q.insert(1, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_end();
-             int q[$] = '{1, 2, 3};
-             q.insert(3, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_out_of_range();
-             int q[$] = '{1, 2, 3};
-             q.insert(7, 9);
-             return fold(q);
-           endfunction
-           function automatic int insert_negative();
-             int q[$] = '{1, 2, 3};
-             q.insert(-1, 9);
-             return fold(q);
            endfunction
            function automatic int insert_unknown();
              int q[$] = '{1, 2, 3};
@@ -19796,186 +20083,6 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
              int q[$] = '{10, 20, 30};
              q[2] = q.pop_front();
              return fold(q);
-           endfunction
-           function automatic int pop_into_stale_append();
-             int q[$] = '{1, 2};
-             q[2] = q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_stale_member_append();
-             holder_t s;
-             s.q.push_back(1); s.q.push_back(2);
-             s.q[2] = s.q.pop_back();
-             return fold(s.q);
-           endfunction
-           function automatic int pop_into_stale_bounded_append();
-             int q[$:3] = '{1, 2};
-             q[2] = q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_stale_compound_append();
-             int q[$] = '{1, 2};
-             q[2] += q.pop_back();
-             return fold(q);
-           endfunction
-           function automatic int pop_into_other_queue_append();
-             int q[$] = '{1, 2};
-             int other[$] = '{3};
-             q[2] = other.pop_back();
-             return fold(q) * 10 + other.size();
-           endfunction
-           function automatic int delete_all();
-             int q[$] = '{1, 2};
-             q.delete();
-             return fold(q);
-           endfunction
-           function automatic int delete_index();
-             int q[$] = '{1, 2, 3};
-             q.delete(1);
-             return fold(q);
-           endfunction
-           function automatic int delete_out_of_range();
-             int q[$] = '{1, 2, 3};
-             q.delete(9);
-             return fold(q);
-           endfunction
-           function automatic int delete_negative();
-             int q[$] = '{1, 2, 3};
-             q.delete(-1);
-             return fold(q);
-           endfunction
-           function automatic int dynamic_delete();
-             int d[] = '{1, 2};
-             d.delete();
-             return d.size() * 10 + d[0];
-           endfunction
-           function automatic int bounded_push_back_full();
-             int q[$:1] = '{1, 2};
-             q.push_back(3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_push_front_full();
-             int q[$:1] = '{1, 2};
-             q.push_front(3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_front_full();
-             int q[$:1] = '{1, 2};
-             q.insert(0, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_middle_full();
-             int q[$:1] = '{1, 2};
-             q.insert(1, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_insert_end_full();
-             int q[$:1] = '{1, 2};
-             q.insert(2, 3);
-             return fold(q);
-           endfunction
-           function automatic int bounded_pop_push();
-             int q[$:1] = '{1, 2};
-             int x = q.pop_front();
-             q.push_back(3);
-             return x * 100000 + fold(q);
-           endfunction
-           function automatic int conversions();
-             byte q[$];
-             q.push_back(300); q.push_back(-1);
-             return q.size() * 10000 + q[0] * 100 + (q[1] + 100);
-           endfunction
-           function automatic int compound_pop();
-             int q[$] = '{1, 2, 3};
-             int s = 5;
-             s += q.pop_back();
-             return s * 100000 + fold(q);
-           endfunction
-           function automatic int string_pop();
-             string q[$] = '{"a", "bc"};
-             string s = q.pop_front();
-             return s.len() * 100 + q.size() * 10 + q[0].len();
-           endfunction
-           function automatic int rec_pop();
-             rec_t q[$];
-             rec_t r;
-             r = '{3, 4};
-             q.push_back(r);
-             r = '{1, 2};
-             q.push_front(r);
-             r = q.pop_front();
-             return r.x * 1000 + r.y * 100 + q.size() * 10 + q[0].x;
-           endfunction
-           function automatic int foreach_after_push();
-             int q[$];
-             int n = 0;
-             q.push_back(3); q.push_front(2); q.push_back(4);
-             foreach (q[i]) n = n * 10 + q[i];
-             return n;
-           endfunction
-           function automatic int insert_index_expr();
-             int q[$] = '{1, 2, 3};
-             int i = 1;
-             q.insert(i + 1, 9);
-             return q.size() * 10000 + q[0] * 1000 + q[1] * 100 + q[2] * 10 + q[3];
-           endfunction
-           function automatic int push_expr_arg();
-             int q[$] = '{1, 2};
-             q.push_back(q[0] + q[1]);
-             return q.size() * 100 + q[0] * 10 + q[2];
-           endfunction
-           function automatic int push_self_element();
-             int q[$] = '{1, 2};
-             q.push_back(q[0]);
-             return q.size() * 100 + q[2];
-           endfunction
-           function automatic int pop_statement();
-             int q[$] = '{1, 2};
-             q.pop_front();
-             return q.size() * 10 + q[0];
-           endfunction
-           function automatic int void_cast();
-             int q[$] = '{1, 2};
-             void'(q.push_back(3));
-             return q.size() * 100 + q[2];
-           endfunction
-           function automatic int sum_loop();
-             int q[$] = '{1, 2, 3, 4};
-             int s = 0;
-             int x;
-             while (q.size() > 0) begin x = q.pop_front(); s = s * 10 + x; end
-             return s;
-           endfunction
-           function automatic int pop_condition();
-             int q[$] = '{0, 5};
-             int n = 0;
-             int x;
-             while (q.size() > 0) begin if (q.pop_front()) n++; end
-             x = q.pop_front();
-             return n * 10 + x;
-           endfunction
-           function automatic int pop_return(input int q[$]);
-             return q.pop_back();
-           endfunction
-           function automatic int arg_queue(input int q[$]);
-             q.push_back(9);
-             return q.size() * 10 + q[3];
-           endfunction
-           function automatic int nested_member();
-             outer_t o;
-             int x;
-             o.s.q.push_back(1); o.s.q.push_back(2);
-             x = o.s.q.pop_front();
-             return x * 100000 + fold(o.s.q);
-           endfunction
-           function automatic int nested_fixed();
-             int a[2][$];
-             int r = 0;
-             a[0].push_back(4);
-             a[1].push_back(5); a[1].push_front(6);
-             r = a[0].size() * 1000 + a[0][0] * 100 + a[1].size() * 10 + a[1][0];
-             a[1].delete(0);
-             return r * 100 + a[1][0];
            endfunction"#;
 
 /// The methods that write a queue add and remove its elements in a
@@ -19993,7 +20100,7 @@ const ARRAY_METHODS: &str = r#"localparam int THREE[$] = '{4, 5, 6};
 /// an element of an array of the function.
 #[test]
 fn methods_write_a_queue_and_a_dynamic_array_in_a_constant_function() {
-    let scope = scope_of_sv(ARRAY_METHODS);
+    let scope = scope_of_sv(&format!("{ARRAY_METHODS}\n{ARRAY_METHODS_RULE_ONLY}"));
     for (text, expected) in [
         ("push_back()", 41234),
         ("push_front()", 30312),
@@ -20245,13 +20352,13 @@ fn methods_that_write_an_array_report_what_is_not_read() {
             false,
         ),
         (
-            "string s = \"a\"; q.push_back(s);",
+            "string t = \"a\"; q.push_back(t);",
             "the argument of `push_back` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
         ),
         (
-            "string s = \"a\"; q.insert(0, s);",
+            "string t = \"a\"; q.insert(0, t);",
             "the argument of `insert` is a value of type `string`, and the method takes an \
              element of its type `int`",
             false,
@@ -22960,45 +23067,7 @@ fn num_exists_and_delete_read_and_write_an_associative_array() {
     }
 }
 
-/// The functions that find a key of an associative array with `first`,
-/// `last`, `next` and `prev`, and iterate one with `foreach` (IEEE 1800-2017
-/// §7.8, §12.7.5).
-const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s; } holder_t;
-  typedef enum int { E0, E1, E2, E3 } e_t;
-  function automatic int first_last_strings();
-    int a[string]; string k = "zz"; int r;
-    r = a.first(k) * 10 + k.len();
-    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
-    r = r * 10 + a.first(k);
-    r = r * 100 + a[k] * 10 + k.len();
-    r = r * 10 + a.last(k);
-    r = r * 10 + a[k];
-    return r * 10 + k.len();
-  endfunction
-  function automatic int next_prev_strings();
-    int a[string]; string k; int r;
-    a["y"] = 2; a["x"] = 1; a["ab"] = 3;
-    r = a.last(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + k.len();
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    r = r * 100 + a[k] * 10 + k.len();
-    r = r * 10 + a.prev(k);
-    return r * 100 + k.len() * 10 + a.num();
-  endfunction
-  function automatic int ints();
-    int a[int]; int k = 100; int r;
-    a[9] = 90; a[1] = 10; a[5] = 50;
-    r = a.first(k) * 10 + k;
-    r = r * 100 + a.next(k) * 10 + k;
-    r = r * 100 + a.next(k) * 10 + k;
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    return r * 10 + a.prev(k);
-  endfunction
-  function automatic int from_an_index_that_is_no_key();
+const ASSOCIATIVE_ITERATORS_RULE_ONLY: &str = r#"function automatic int from_an_index_that_is_no_key();
     int a[int]; int k = 100; int r;
     a[9] = 90; a[1] = 10; a[5] = 50;
     r = a.next(k);
@@ -23012,17 +23081,6 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
     k = 0;
     return r * 10 + a.prev(k);
   endfunction
-  function automatic int bytes();
-    int a[byte]; byte k; int r;
-    a[120] = 9; a[3] = 7;
-    r = a.first(k);
-    r = r * 100 + a[k] * 10 + k;
-    r = r * 10 + a.next(k);
-    r = r * 100 + a[k] * 10 + k;
-    r = r * 10 + a.last(k);
-    r = r * 10 + a.prev(k);
-    return r * 100 + a[k] * 10 + k;
-  endfunction
   function automatic int negative_bytes();
     int a[byte]; byte k; int r;
     a[-56] = 5; a[3] = 7; a[100] = 1;
@@ -23030,27 +23088,6 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
     void'(a.next(k)); r = r * 100 + k;
     a.last(k); r = r * 100 + k;
     return r * 100 + a.prev(k) * 10 + k;
-  endfunction
-  function automatic int enums();
-    int a[e_t]; e_t k; int r;
-    a[E3] = 3; a[E1] = 1;
-    r = a.first(k);
-    r = r * 10 + int'(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.next(k);
-    r = r * 10 + a.last(k);
-    r = r * 10 + a.prev(k);
-    r = r * 10 + a.prev(k);
-    return r * 100 + int'(k) * 10 + a[k];
-  endfunction
-  function automatic int member();
-    holder_t h; int r;
-    h.a["y"] = 2; h.a["x"] = 1;
-    r = h.a.first(h.s);
-    r = r * 100 + h.a[h.s] * 10 + h.s.len();
-    r = r * 10 + h.a.next(h.s);
-    r = r * 100 + h.a[h.s] * 10 + h.s.len();
-    return r * 10 + h.s[0];
   endfunction
   function automatic int element();
     int a[2][string]; string k; int r;
@@ -23095,52 +23132,16 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
     r = r * 10 + a.prev(k);
     return r * 10 + a.exists(k);
   endfunction
-  function automatic int through(input int a[string], input string from);
-    string k = from; int r;
-    r = a.next(k);
-    return r * 10 + k.len();
-  endfunction
-  function automatic int through_call();
-    int a[string];
-    a["a"] = 1; a["b"] = 2;
-    return through(a, "a");
-  endfunction
-  function automatic int walked();
-    int a[string]; string k; int n = 0; string t = "";
-    a["c"] = 3; a["a"] = 1; a["b"] = 2;
-    if (a.first(k)) do begin n++; t = {t, k}; end while (a.next(k));
-    return n * 100 + t.len() * 10 + a.last(k);
-  endfunction
   function automatic int typed_only(input int run);
     int a[string]; string s; int r = 0;
     a["k"] = 1;
     if (run) r = a.first(s) * 10 + s.len();
     return r;
   endfunction
-  function automatic int fe_strings();
-    int a[string]; int n = 0; string t = "";
-    foreach (a[i]) n++;
-    a["b"] = 2; a["a"] = 1; a["c"] = 3;
-    foreach (a[i]) begin n = n * 10 + a[i]; t = {t, i}; end
-    foreach (a[i]) n = n * 10 + i.len();
-    return n * 10 + t.len();
-  endfunction
-  function automatic int fe_ints();
-    int a[int]; int n = 0;
-    a[30] = 3; a[3] = 1; a[100] = 2;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
   function automatic int fe_unsigned_128();
     int a[logic [127:0]]; int n = 0;
     a[128'd1 << 127] = 3; a[1] = 2; a[0] = 1;
     foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_assigned();
-    int a[int]; int n = 0;
-    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
-    foreach (a[i]) begin n = n * 10 + i; if (i == 2) i = 3; end
     return n;
   endfunction
   function automatic int fe_deleted();
@@ -23149,58 +23150,11 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
     foreach (a[i]) begin if (i == 2) a.delete(3); n = n * 100 + i * 10 + a[i]; end
     return n;
   endfunction
-  function automatic int fe_break();
-    int a[int]; int n = 0;
-    a[1] = 1; a[2] = 2; a[3] = 3; a[4] = 4;
-    foreach (a[i]) begin if (i == 3) break; n = n * 10 + i; end
-    foreach (a[i]) begin if (i == 2) continue; n = n * 10 + i; end
-    return n;
-  endfunction
-  function automatic int fe_nested();
-    int a[string][2]; int n = 0;
-    a["x"][0] = 1; a["x"][1] = 2; a["y"][0] = 3; a["y"][1] = 4;
-    foreach (a[i, j]) n = n * 10 + a[i][j];
-    return n;
-  endfunction
-  function automatic int fe_member();
-    holder_t h; int n = 0;
-    h.a["y"] = 2; h.a["x"] = 1;
-    foreach (h.a[i]) n = n * 10 + h.a[i];
-    return n;
-  endfunction
-  function automatic int fe_bytes();
-    int a[byte]; int n = 0;
-    a[100] = 5; a[7] = 7; a[2] = 2;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
   function automatic int fe_negative_bytes();
     int a[byte]; int n = 0;
     a[-56] = 5; a[7] = 7; a[2] = 2;
     foreach (a[i]) n = n * 10 + a[i];
     return n;
-  endfunction
-  function automatic int fe_enums();
-    int a[e_t]; int n = 0;
-    a[E3] = 3; a[E1] = 1;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_argument(input int a[string]);
-    int n = 0;
-    foreach (a[i]) n = n * 10 + a[i];
-    return n;
-  endfunction
-  function automatic int fe_call();
-    int a[string];
-    a["k"] = 7; a["j"] = 6;
-    return fe_argument(a) * 10 + a.num();
-  endfunction
-  function automatic int fe_shadow();
-    int a[string]; string i = "outer"; int n = 0;
-    a["k"] = 4;
-    foreach (a[i]) n = i.len();
-    return n * 10 + i.len();
   endfunction"#;
 
 /// `first`, `last`, `next` and `prev` of an associative array find a key
@@ -23219,7 +23173,9 @@ const ASSOCIATIVE_ITERATORS: &str = r#"typedef struct { int a[string]; string s;
 /// none.
 #[test]
 fn first_last_next_and_prev_find_the_keys_of_an_associative_array() {
-    let scope = scope_of_sv(&format!("{ASSOCIATIVE_ITERATORS} int v[string]; string s;"));
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_ITERATORS}\n{ASSOCIATIVE_ITERATORS_RULE_ONLY}\nint v[string]; string s;"
+    ));
     for (text, expected) in [
         ("first_last_strings()", 2_132_121),
         ("next_prev_strings()", 1_011_132_023),
@@ -23540,7 +23496,9 @@ fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializ
 /// deletes is still visited, where Verilator ends the loop.
 #[test]
 fn foreach_over_an_associative_array_takes_its_keys_in_order() {
-    let scope = scope_of_sv(ASSOCIATIVE_ITERATORS);
+    let scope = scope_of_sv(&format!(
+        "{ASSOCIATIVE_ITERATORS}\n{ASSOCIATIVE_ITERATORS_RULE_ONLY}"
+    ));
     for (text, expected) in [
         ("fe_strings()", 1_231_113),
         ("fe_ints()", 132),
@@ -23793,48 +23751,48 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; return b.exists(s);",
+            "string s = \"a\"; return b.exists(s);",
             "s",
             "the argument of `exists` is a value of type `string`, and the method takes an \
              index of type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; int x; x = b[s];",
+            "string s = \"a\"; int x; x = b[s];",
             "s",
             "`s` is a value of type `string`, and the target has type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int b[int]; b.delete(s);",
+            "string s = \"a\"; b.delete(s);",
             "s",
             "the argument of `delete` is a value of type `string`, and the method takes an \
              index of type `int`",
             false,
         ),
         (
-            "string s = \"a\"; int w[*]; return w.exists(s);",
+            "string s = \"a\"; return w.exists(s);",
             "s",
             "the argument of `exists` is a value of type `string`, and the method takes an \
              integral index",
             false,
         ),
         (
-            "int w[*]; return w.exists(1.5);",
+            "return w.exists(1.5);",
             "1.5",
             "the argument of `exists` is a value of type `real`, and the method takes an \
              integral index",
             false,
         ),
         (
-            "string s = \"a\"; int w[*]; return w[s];",
+            "string s = \"a\"; return w[s];",
             "s",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `string`",
             false,
         ),
         (
-            "int w[*]; w[2.5] = 1;",
+            "w[2.5] = 1;",
             "2.5",
             "the index of an associative array with the index type `*` shall be an integral \
              value, not a `real`",
@@ -23929,7 +23887,7 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
-            "int b[int]; string s; a.prev(s); b.next(s);",
+            "string s; a.prev(s); b.next(s);",
             "s",
             "the argument of `next` is a value of type `string`, and the method takes an \
              index of type `int`",

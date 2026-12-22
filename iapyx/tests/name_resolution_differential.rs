@@ -195,6 +195,42 @@
 //! `parameterized_classes_agree_with_verilator`, Icarus Verilog 13.0
 //! reading no parameterized class.
 //!
+//! The programs with `super.new()` in the constructor of a class derived
+//! from a class that declares no constructor (IEEE 1800 §8.7) are among
+//! `ACCEPTED` and `REJECTED`: an implicit constructor is provided for the
+//! base, so both references accept the call, as they do when the base
+//! declares the constructor and when only a further ancestor declares one,
+//! and both refuse a member the base lacks after `super`. A parameterized
+//! base has Verilator 5.054 for its one reference, Icarus Verilog 13.0
+//! reading no parameterized class, which
+//! `super_new_after_a_parameterized_base_agrees_with_verilator` holds to
+//! accepting the call.
+//!
+//! A `super.new()` call is the first statement executed in a constructor
+//! (IEEE 1800 §8.15), after its declarations. Both references refuse a
+//! call a statement precedes, in the body of the constructor as in a
+//! block of it, and accept one after the declarations; those programs are
+//! among `REJECTED` and `ACCEPTED`. Icarus Verilog 13.0 reads no
+//! constructor declared outside its class, so Verilator 5.054 is the one
+//! reference of those. Where the references disagree, in
+//! `super_new_placement_disagreements_follow_the_standard`, the resolver
+//! follows the standard: a sequential block holds the first statement
+//! executed, which Verilator 5.054 refuses as a statement before the
+//! call, and a call under a condition is not executed first, which Icarus
+//! Verilog 13.0 accepts.
+//!
+//! The same clause scopes the call to the constructor: a method that is
+//! not a constructor has no first statement of a constructor for the call
+//! to be, so the resolver reports every call in one, at the call. Both
+//! references refuse a call a statement precedes, in a function as in a
+//! task and in a block of the method; those programs are among `REJECTED`
+//! too. They accept the call first in such a method, with an argument list
+//! and without one, and Icarus Verilog 13.0 accepts one under a condition
+//! in it, which is the disagreement
+//! `super_new_placement_disagreements_follow_the_standard` holds to the
+//! standard; a method declared outside the class has Verilator 5.054 for
+//! its one reference, Icarus Verilog 13.0 reading none.
+//!
 //! The programs with a class that extends itself (IEEE 1800 §8.13) have
 //! Verilator 5.054 as their one reference as well. It refuses the class at
 //! the name in its `extends` clause, as the resolver does, and both accept
@@ -624,6 +660,67 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; X v; initial $display(v.f()); endmodule\n",
         ),
     ),
+    // A class that declares no constructor has an implicit one (§8.7),
+    // which `super.new()` calls from a constructor of a class derived from
+    // it, and which it names when only a further ancestor declares one; a
+    // constructor the base declares is what it calls then.
+    (
+        "super_new_after_a_base_without_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_after_a_base_that_declares_a_constructor",
+        concat!(
+            "class Base; int id; function new(); id = 3; endfunction\n",
+            "  function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_names_the_implicit_constructor_of_the_immediate_base",
+        concat!(
+            "class A; int id; function new(); id = 4; endfunction endclass\n",
+            "class Base extends A; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; function new(); super.new(); endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    // A `super.new()` call is the first statement executed in a
+    // constructor (§8.15), after its declarations: one that follows them is
+    // accepted, with a constructor the base declares and without one.
+    (
+        "super_new_after_the_declarations_of_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y; super.new(); x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_without_a_list_after_the_declarations_of_a_constructor",
+        concat!(
+            "class Base; int id; function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y; super.new; x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
+    (
+        "super_new_after_the_declarations_of_a_constructor_the_base_declares",
+        concat!(
+            "class Base; int id; function new(); id = 3; endfunction\n",
+            "  function int get(); return id; endfunction endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new(); int y = 0; super.new(); x = y; endfunction endclass\n",
+            "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+        ),
+    ),
     // A member is read through `.` after an instance or a value (IEEE 1800
     // §23.6, §7.2): through a value of a typedef of a typedef, and through
     // an instance named as its module and as the top-level instance, which
@@ -915,6 +1012,138 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; initial $display(1); endmodule\n",
         ),
         &["`B` is not a class and cannot be extended"],
+    ),
+    // A class that declares no constructor has an implicit `new` alone
+    // (§8.7): another member the base lacks is reported after `super`.
+    (
+        "a_member_the_base_lacks_after_super",
+        concat!(
+            "class Base; endclass\n",
+            "class Derived extends Base;\n",
+            "  function new(); super.new(); endfunction\n",
+            "  function int f(); return super.missing; endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.f()); endmodule\n",
+        ),
+        &["`missing` is not declared in class `Base`"],
+    ),
+    // A `super.new()` call is the first statement executed in a
+    // constructor (§8.15): a call a statement precedes is reported at the
+    // call, in the body of the constructor as in a block of it.
+    (
+        "a_super_new_after_a_statement_in_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
+    ),
+    (
+        "a_super_new_without_a_list_after_a_statement_in_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    x = 1;\n",
+            "    super.new;\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_block_of_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function new();\n",
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial $display(d.x); endmodule\n",
+        ),
+        &["`super.new()` shall be the first statement executed"],
+    ),
+    // A `super.new()` call in a method that is not a constructor (§8.15):
+    // both references refuse a call a statement precedes, in a function as
+    // in a task, with an argument list and without one, and in a block of
+    // the method. The call first in such a method, which both references
+    // accept, is among the disagreements below.
+    (
+        "a_super_new_after_a_statement_in_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_without_a_list_after_a_statement_in_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    x = 1;\n",
+            "    super.new;\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_task_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  task t();\n",
+            "    x = 1;\n",
+            "    super.new();\n",
+            "  endtask\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.t(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `t` is not a constructor",
+        ],
+    ),
+    (
+        "a_super_new_after_a_statement_in_a_block_of_a_method_that_is_not_a_constructor",
+        concat!(
+            "class Base; int id; endclass\n",
+            "class Derived extends Base; int x;\n",
+            "  function void f();\n",
+            "    begin\n",
+            "      x = 1;\n",
+            "      super.new();\n",
+            "    end\n",
+            "  endfunction\n",
+            "endclass\n",
+            "module top; Derived d = new; initial d.f(); endmodule\n",
+        ),
+        &[
+            "`super.new()` shall be the first statement executed in a constructor of the class `Derived`, and `f` is not a constructor",
+        ],
     ),
     // A hierarchical name starts with an instance (IEEE 1800 §23.6, §23.8):
     // the name of an interface, of a module or of a program names its
@@ -4012,6 +4241,232 @@ fn parameterized_classes_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A parameterized base that declares no constructor has an implicit one
+/// as well (IEEE 1800 §8.7, §8.25): `super.new()` in a constructor of a
+/// class extending a specialization of it calls it, and a constructor the
+/// base declares is what it calls then. Icarus Verilog 13.0 reads no
+/// parameterized class, so Verilator 5.054 is the one reference; the
+/// programs with a base that is not parameterized are among `ACCEPTED` and
+/// `REJECTED`.
+#[test]
+fn super_new_after_a_parameterized_base_agrees_with_verilator() {
+    check_with_verilator(
+        "super-new",
+        &[
+            (
+                "super_new_after_a_parameterized_base_without_a_constructor",
+                concat!(
+                    "class Base #(type T = int); T x;\n",
+                    "  function T get(); return x; endfunction endclass\n",
+                    "class Derived extends Base#(byte); function new(); super.new(); endfunction endclass\n",
+                    "module top; Derived d = new; initial $display(d.get()); endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "super_new_after_a_parameterized_base_that_declares_a_constructor",
+                concat!(
+                    "class Base #(type T = int); T x; function new(); x = T'(0); endfunction endclass\n",
+                    "class Derived extends Base#(byte); function new(); super.new(); endfunction endclass\n",
+                    "module top; Derived d = new; initial $display(d.x); endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+        ],
+    );
+}
+
+/// A `super.new()` call is the first statement executed in a constructor
+/// (IEEE 1800 §8.15), after its declarations. Icarus Verilog 13.0 reads no
+/// constructor declared outside its class, so Verilator 5.054 is the one
+/// reference of those programs: it refuses a call a statement precedes and
+/// accepts one after the declarations. Where the references disagree, the
+/// resolver follows the standard: a sequential block holds the first
+/// statement executed, so the call first in a block that is the first
+/// statement is the first statement executed, which Verilator 5.054
+/// refuses; and a call under a condition is not executed first, which
+/// Icarus Verilog 13.0 accepts.
+///
+/// A method that is not a constructor has no first statement of a
+/// constructor for the call to be, so the resolver reports every call in
+/// it, which is where the references disagree most: both accept the call
+/// first in such a method, with an argument list and without one, and in a
+/// method declared outside the class, and Icarus Verilog 13.0 accepts one
+/// under a condition in it. A call a statement precedes, both refuse; the
+/// programs with both references are among `REJECTED`, and Icarus Verilog
+/// 13.0 reads no method declared outside its class, so those have Verilator
+/// 5.054 for their one reference.
+#[test]
+fn super_new_placement_disagreements_follow_the_standard() {
+    const PLACEMENT: &str = "`super.new()` shall be the first statement executed";
+    const NOT_FIRST: &str = "'super.new' not first statement";
+    const OUTSIDE: &str = "External constructors are not yet supported";
+    const OUTSIDE_METHOD: &str = "External methods are not yet supported";
+    const IN_F: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `f` is not a constructor";
+    const IN_T: &str = "`super.new()` shall be the first statement executed in a constructor of the class `D`, and `t` is not a constructor";
+    let programs = [
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_constructor_outside_its_class",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function new(); endclass\n",
+                "function D::new();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endfunction\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE,
+            ours: &[PLACEMENT],
+        },
+        Typed {
+            name: "a_super_new_after_the_declarations_of_a_constructor_outside_its_class",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function new(); endclass\n",
+                "function D::new();\n",
+                "  int y;\n",
+                "  super.new();\n",
+                "  x = y;\n",
+                "endfunction\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: OUTSIDE,
+            ours: &[],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_block_that_is_the_first_statement",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function new();\n",
+                "    begin\n",
+                "      super.new();\n",
+                "      x = 1;\n",
+                "    end\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_super_new_under_a_condition",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function new();\n",
+                "    if (x) super.new();\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[PLACEMENT],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    super.new();\n",
+                "    x = 1;\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_without_a_list_first_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    super.new;\n",
+                "    x = 1;\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial $display(d.x); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_under_a_condition_in_a_method_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x;\n",
+                "  function void f();\n",
+                "    if (x) super.new();\n",
+                "  endfunction\n",
+                "endclass\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: "",
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_method_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function void f(); endclass\n",
+                "function void D::f();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endfunction\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_F],
+        },
+        Typed {
+            name: "a_super_new_after_a_statement_in_a_task_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern task t(); endclass\n",
+                "task D::t();\n",
+                "  x = 1;\n",
+                "  super.new();\n",
+                "endtask\n",
+                "module top; D d = new; initial d.t(); endmodule\n",
+            ),
+            verilator: NOT_FIRST,
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_T],
+        },
+        Typed {
+            name: "a_super_new_first_in_a_method_outside_its_class_that_is_not_a_constructor",
+            program: concat!(
+                "class Base; int id; endclass\n",
+                "class D extends Base; int x; extern function void f(); endclass\n",
+                "function void D::f();\n",
+                "  super.new();\n",
+                "  x = 1;\n",
+                "endfunction\n",
+                "module top; D d = new; initial d.f(); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: OUTSIDE_METHOD,
+            ours: &[IN_F],
+        },
+    ];
+    check_typed("super-new-placement", &programs);
 }
 
 /// Any type can be supplied as a type parameter (IEEE 1800 §8.25), an
@@ -9603,6 +10058,62 @@ fn members_of_a_dotted_path_a_generic_class_holds_agree_with_verilator() {
     check_with_verilator("members-of-a-held-dotted-path", programs);
 }
 
+/// A signing cast gives the value of its operand the signedness written and
+/// keeps its size; IEEE 1800 §6.24.1 says no more of the result than that, so
+/// it is read as a cast to a vector of the bits of the operand, and a member
+/// after it is reported. Neither reference reads the form: Verilator 5.054
+/// refuses a signing cast written before a dot at parsing, and Icarus
+/// Verilog 13.0 at syntax, so each is held to its refusal and the resolver to
+/// its report. The shape Verilator 5.054 gives the cast is what it prints for
+/// `$dimensions(signed'(V))`, `$size(signed'(V))` and `$left(signed'(V))`
+/// with `V` an array of two 4-bit packed structs: 1, 8 and 7, a vector,
+/// where it prints 2, 2 and 3 for the array. Icarus Verilog 13.0 misreads the
+/// array itself, `$size` 8 and `$dimensions` 0, so it does not say.
+#[test]
+fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() {
+    let (signed_form, unsigned_form) = (
+        "Not expecting SIGNED under a DOT in dotted expression",
+        "Not expecting UNSIGNED under a DOT in dotted expression",
+    );
+    let programs = [
+        Typed {
+            name: "a_member_the_operand_type_declares",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display(signed'(v).a); endmodule\n",
+            ),
+            verilator: signed_form,
+            iverilog: "syntax error",
+            ours: &[
+                "`signed'(v)` casts to a vector of `$bits(v)` bits, which has no member `a` (signed'(v).a)",
+            ],
+        },
+        Typed {
+            name: "the_other_signing_in_parentheses",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; initial $display((unsigned'(v)).b); endmodule\n",
+            ),
+            verilator: unsigned_form,
+            iverilog: "syntax error",
+            ours: &[
+                "`unsigned'(v)` casts to a vector of `$bits(v)` bits, which has no member `b` ((unsigned'(v)).b)",
+            ],
+        },
+        Typed {
+            name: "a_signing_cast_no_member_follows",
+            program: concat!(
+                "typedef struct packed {int a; int b;} s_t;\n",
+                "module top; s_t v; int r; initial r = unsigned'(v); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+    ];
+    check_typed("member-after-signing-cast", &programs);
+}
+
 /// Runs each program through name resolution and Verilator and collects
 /// what is not as expected of them: name resolution reports one diagnostic
 /// per fragment expected of it, and Verilator elaborates a program nothing
@@ -11177,4 +11688,456 @@ fn interface_class_disagreements_with_verilator_follow_the_standard() {
         ),
     ];
     check_with_verilator("interface-class-disagreements", programs);
+}
+
+/// An object of an abstract class shall not be constructed directly
+/// (IEEE 1800 §8.21), and an object of an interface class neither
+/// (§8.26.5): by a `new` and a `new(...)` without a class name, which
+/// construct an object of the class their context names (§8.7), and by a
+/// typed constructor call `C::new`, which constructs an object of the
+/// class its scope names (§8.8). Verilator 5.054 refuses the same forms
+/// wherever the abstract class is named, in a generic class for each
+/// specialization that gives one, and reads a class derived from an
+/// abstract class constructed, its constructor calling `super.new()`, an
+/// array allocation, a shallow copy and a typed call of a class that is
+/// not abstract. Icarus Verilog 13.0 reads no class.
+#[test]
+fn objects_of_abstract_classes_are_not_constructed_as_verilator_refuses_them() {
+    let virtual_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) ({text})"
+        )
+    };
+    let interface_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5) ({text})"
+        )
+    };
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_virtual_class_in_a_declaration",
+            "virtual class V; endclass\nmodule top; V v = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "an_interface_class_in_an_assignment",
+            "interface class I; endclass\nmodule top; I i; initial i = new(); endmodule\n",
+            &[refused],
+            &[&interface_problem("i = new()")],
+        ),
+        (
+            "a_virtual_class_through_a_typedef",
+            "virtual class V; endclass\ntypedef V T;\nmodule top; T t = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("t = new")],
+        ),
+        (
+            "an_interface_class_through_a_member_of_a_handle",
+            "interface class I; endclass\nclass H; I i; endclass\nmodule top; H h; initial h.i = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("h.i = new")],
+        ),
+        (
+            "a_virtual_class_through_an_element_of_an_array",
+            "virtual class V; endclass\nmodule top; V v[2]; initial v[1] = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v[1] = new")],
+        ),
+        (
+            "an_interface_class_through_its_package",
+            "package pk; interface class I; endclass endpackage\nmodule top; pk::I i = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("i = new")],
+        ),
+        (
+            "a_parameterized_virtual_class",
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_virtual_class_extending_a_virtual_class",
+            "virtual class A; endclass\nvirtual class B extends A; endclass\nmodule top; B b = new; endmodule\n",
+            &[refused],
+            &[
+                "`new` constructs an object of the virtual class `B`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) (b = new)",
+            ],
+        ),
+        (
+            "a_nested_virtual_class",
+            "class Outer; virtual class Inner; endclass endclass\nmodule top; Outer::Inner i = new; endmodule\n",
+            &[refused],
+            &[
+                "`new` constructs an object of the virtual class `Inner`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) (i = new)",
+            ],
+        ),
+        (
+            "a_virtual_class_with_a_local_constructor",
+            "virtual class V; local function new(); endfunction endclass\nmodule top; V v = new; endmodule\n",
+            &["'new' is hidden as 'local' within this context", refused],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_typed_constructor_call_of_a_virtual_class",
+            "virtual class V; endclass\nmodule top; V v; initial v = V::new; endmodule\n",
+            &[refused],
+            &[&typed_virtual("V::new")],
+        ),
+        (
+            "a_typed_constructor_call_of_an_interface_class",
+            "interface class I; endclass\nmodule top; I i; initial i = I::new(); endmodule\n",
+            &[refused],
+            &[&typed_interface("I::new")],
+        ),
+        (
+            "a_typed_constructor_call_through_a_typedef",
+            "package pk; interface class I; endclass endpackage\ntypedef pk::I T;\nmodule top; T t; initial t = T::new(); endmodule\n",
+            &[refused],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "a_typed_constructor_call_through_its_package",
+            "package pk; virtual class V; endclass endpackage\nmodule top; pk::V v; initial v = pk::V::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("pk::V::new")],
+        ),
+        (
+            "a_typed_constructor_call_of_a_parameterized_virtual_class",
+            "virtual class V #(int P = 1); endclass\nmodule top; V#(2) v; initial v = V#(2)::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("V#(2)::new")],
+        ),
+        (
+            "a_virtual_class_given_to_a_type_parameter",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); T item = new; endclass\nmodule top; Box#(V) b = new; endmodule\n",
+            &[refused],
+            &[&virtual_problem("item = new")],
+        ),
+        (
+            "an_interface_class_given_to_a_type_parameter_by_default",
+            "interface class I; endclass\nclass Box #(type T = I); T item = new; endclass\nmodule top; Box b = new; endmodule\n",
+            &[refused],
+            &[&interface_problem("item = new")],
+        ),
+        (
+            "a_class_derived_from_a_virtual_class",
+            "virtual class V; function new(); endfunction endclass\nclass D extends V; function new(); super.new(); endfunction endclass\nmodule top; D d = new; V v; initial begin v = d; d = D::new(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_a_virtual_class_with_implicit_constructors",
+            "virtual class V; endclass\nclass D extends V; endclass\nmodule top; D d = new; initial $display(d); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_array_allocation_and_a_shallow_copy",
+            "virtual class V; endclass\ninterface class I; endclass\nmodule top; V v[]; V a; V b = new a; I i[]; initial begin v = new[3]; a = new b; i = new[2]; end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_of_a_class_that_is_not_abstract",
+            "class C; function new(); endfunction endclass\nmodule top; C c = C::new; initial c = C::new(); endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("abstract-class-construction", programs);
+}
+
+#[test]
+fn an_abstract_class_constructed_in_its_class_follows_the_standard() {
+    // An object of an abstract class shall not be constructed directly
+    // (IEEE 1800 §8.21): also by a `new` written in the abstract class
+    // itself and in a class derived from it, which Verilator 5.054 reads.
+    let virtual_problem = |text: &str| {
+        format!(
+            "`new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21) ({text})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_new_in_the_abstract_class",
+            "virtual class V; function V make(); V v = new; return v; endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_new_in_a_class_derived_from_the_abstract_class",
+            "virtual class V; endclass\nclass D extends V; function void f(); V v; v = new; endfunction endclass\nmodule top; endmodule\n",
+            &[],
+            &[&virtual_problem("v = new")],
+        ),
+        (
+            "a_typed_constructor_call_in_a_class_derived_from_the_abstract_class",
+            "virtual class V; endclass\nclass D extends V; function void f(); V v; v = V::new(); endfunction endclass\nmodule top; D d = new; endmodule\n",
+            &[],
+            &[
+                "`V::new` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) (V::new)",
+            ],
+        ),
+    ];
+    check_with_verilator("abstract-class-construction-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_agree_with_verilator() {
+    // The names written after `::` after a type parameter of a generic
+    // class, or of a module, are read from the class each specialization or
+    // instantiation used gives the parameter (IEEE 1800 §8.25, §6.20.3), as
+    // they are after the name of a class: `T::new` constructs an object of
+    // that class (§8.8), which shall not be abstract (§8.21, §8.26.5) and
+    // whose constructor is called under §8.18; a class parameter, a static
+    // member, a nested class and a member inherited from a base are reached
+    // (§8.25.1), a member that is not static is reported (§8.10), and one
+    // the class lacks. Verilator 5.054 reads and refuses the same programs.
+    // Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_type_parameter",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_without_an_argument_list",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new; endfunction endclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_in_the_default_specialization",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_with_a_named_argument",
+            "class C; int x; function new(int y); x = y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.y(2)); $display(item.x); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_type_parameter",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(V) b = new; initial b.make(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "an_interface_class_given_to_the_type_parameter",
+            "interface class I; endclass\nclass C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(I) b = new; initial b.make(); endmodule\n",
+            &[refused],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "two_specializations_one_of_which_gives_a_virtual_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_protected_in_the_class_given",
+            "class C; protected function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'protected' within this context"],
+            &[
+                "`new` is `protected` in the class `C`, so it is read in that class and in a class derived from it, and this name is written in the class `Box` (T::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_type_parameter",
+            "class Box #(type T = int);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)",
+            ],
+        ),
+        (
+            "a_class_parameter_after_the_type_parameter",
+            "class C; parameter P = 3; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_type_parameter",
+            "class C; static int S = 1; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::S; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_type_of_a_static_property_uses_the_actual_class_arguments",
+            "class A; int a; endclass\nclass B; int b; endclass\nclass C #(type U = A); static U obj; endclass\nclass Box #(type T = C#(B));\n  function int read(); return T::obj.b; endfunction\nendclass\nmodule top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_array_of_class_handles_cannot_qualify_a_constructor",
+            "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = T::new(); endfunction\nendclass\nmodule top; Box#(A) box = new; initial box.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "a_static_method_after_the_type_parameter",
+            "class C; static function int f(); return 4; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::f(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            "class C; class N; static int q = 2; endclass endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::N::q; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            "class Base; static int s = 1; endclass\nclass C extends Base; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::s; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass\ntypedef C D;\nclass Box #(type T = C);\n  function void make(); int a; a = T::S; endfunction\nendclass\nmodule top; Box#(D) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterized_class_given_as_a_specialization",
+            "class C #(int P = 1); static int s; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; Box#(C#(2)) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_default_specialization_of_a_parameterized_class",
+            "class C #(int P = 1); static int s; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_type_parameter",
+            "class C; function int g(); return 5; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::g(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)",
+            ],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            "class C; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::zzz; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            "class C; parameter P = 3; endclass\nclass D; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; endfunction\nendclass\nmodule top; Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end endmodule\n",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (T::P)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            "class C; local static int l = 1; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::l; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            "class C; static function int f(int y); return y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::f(.zzz(1)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_typed_constructor_call_through_a_type_parameter_of_a_module",
+            "virtual class V; endclass\nclass C; endclass\nmodule m #(type T = C); T item; initial item = T::new(); endmodule\nmodule top; m#(C) a(); m#(V) b(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "a_type_parameter_of_a_module",
+            "class C; parameter P = 3; endclass\nmodule m #(type T = C); int a; initial a = T::P; endmodule\nmodule top; m#(C) u(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            "class C; endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::zzz(); endfunction\nendclass\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-scope", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
+    // After the name of a class, `::` reaches a member that is not static
+    // only through an implicit object of the class (IEEE 1800 §8.10), and
+    // the names of an enum are read through the type after `::` (§6.19):
+    // as the class is the one each specialization gives the type parameter
+    // (§8.25). Verilator 5.054 reads a property that is not static after a
+    // type parameter and refuses the name of an enum, `dotted expressions
+    // in parameters`.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static",
+            "class C; int x; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::x; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)",
+            ],
+        ),
+        (
+            "a_nested_class_property_that_is_not_static",
+            "class C; class N; int q = 2; endclass endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::N::q; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`q` is a property of the class `N` that is not static, so it is read through an object, not after `::` outside the class (T::N::q)",
+            ],
+        ),
+        (
+            "an_enum_given_to_the_type_parameter",
+            "typedef enum { RED, BLUE } E;\nclass Box #(type T = E);\n  function void make(); int a; a = T::RED; endfunction\nendclass\nmodule top; Box#(E) b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-scope-disagreements", programs);
 }

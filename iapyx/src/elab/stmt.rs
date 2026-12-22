@@ -106,6 +106,7 @@ impl Elaborator<'_> {
             WrittenKind::Break => self.jump(true, loc),
             WrittenKind::Continue => self.jump(false, loc),
             WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
+            WrittenKind::Return(statement) => self.return_stmt(ctx, statement.syntax()),
             WrittenKind::Null => StmtKind::Null,
             WrittenKind::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded");
@@ -213,7 +214,7 @@ impl Elaborator<'_> {
         let array_name = path.name().map(identifier_key);
         let int = self.scalar(Element::Int);
         let mut vars = Vec::new();
-        for (index, slot) in loop_variable_slots(node).into_iter().enumerate() {
+        for (index, slot) in statement.loop_variable_slots().into_iter().enumerate() {
             let Some(written) = slot else {
                 vars.push(None);
                 continue;
@@ -1004,41 +1005,68 @@ impl Elaborator<'_> {
         })
     }
 
-    /// A task call as a statement: a system task by name; a task of the
-    /// design is reported until tasks are elaborated.
+    /// A subroutine called as a statement (IEEE 1364-2005 §10.2.2;
+    /// IEEE 1800 A.6.9): a system task by name, or the task or the
+    /// function of the design a name declares, with or without its
+    /// parentheses when it takes no arguments, `nop;`.
     fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let loc = self.loc(node);
         let statement = ast::TaskEnable::from_syntax(node.clone());
-        let Some(call) = statement.call() else {
-            return match node.descendant_text(PATH_NAME) {
-                Some(name) if name.starts_with('$') => StmtKind::Call {
-                    call: self.builder.add_expr(Expr {
-                        kind: ExprKind::Call {
-                            callee: Callee::System(name.trim_start_matches('$').to_owned()),
-                            args: Box::from([]),
-                        },
-                        loc,
-                    }),
-                },
-                _ => {
-                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
-                    StmtKind::Unsupported
+        let verilog_2005 = !node.language().is_systemverilog();
+        let call = match statement.call() {
+            Some(call) => {
+                let system = call.callee().is_some_and(|path| path.is_system());
+                match system {
+                    true => self.lower_expr(ctx, call.syntax()),
+                    false => {
+                        let name = call
+                            .callee()
+                            .map(|path| path.segments().collect::<Vec<String>>().join("."))
+                            .unwrap_or_default();
+                        if through_scope(&name) {
+                            return self.scoped_call(loc, &name);
+                        }
+                        self.user_call(ctx, &name, call.args(), loc, true, verilog_2005)
+                    }
                 }
-            };
+            }
+            // Without parentheses the whole path is read, not its first name.
+            None => match node
+                .descendant(PATH_EXPR)
+                .map(|path| {
+                    let path = ast::PathExpr::from_syntax(path);
+                    path.segments().collect::<Vec<String>>().join(".")
+                })
+                .filter(|name| !name.is_empty())
+                .as_deref()
+            {
+                Some(name) if through_scope(name) => return self.scoped_call(loc, name),
+                Some(name) if name.starts_with('$') => self.builder.add_expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: Callee::System(name.trim_start_matches('$').to_owned()),
+                        args: Box::from([]),
+                    },
+                    loc,
+                }),
+                Some(name) => {
+                    let name = name.to_owned();
+                    self.user_call(ctx, &name, None, loc, true, verilog_2005)
+                }
+                None => {
+                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
+                    return StmtKind::Unsupported;
+                }
+            },
         };
-        if call.callee().is_some_and(|path| path.is_system()) {
-            return StmtKind::Call {
-                call: self.lower_expr(ctx, call.syntax()),
-            };
-        }
-        let name = call
-            .callee()
-            .and_then(|path| path.name().map(str::to_owned))
-            .unwrap_or_default();
+        StmtKind::Call { call }
+    }
+
+    /// A call statement through a scope or a hierarchy, `u.t`, is not read.
+    fn scoped_call(&mut self, loc: Loc, path: &str) -> StmtKind {
         self.unsupported(
             Section::TasksFunctions,
             loc,
-            &format!("a call of a task `{name}`"),
+            &format!("a call of a task or a function through a scope or a hierarchy, `{path}`"),
         );
         StmtKind::Unsupported
     }
@@ -1249,35 +1277,6 @@ impl Elaborator<'_> {
     }
 }
 
-/// The slots between the brackets of the header of a `foreach`, in order:
-/// the name written in each, or `None` for an empty one, which skips its
-/// dimension (IEEE 1800 §12.7.3). The brackets of a select of the array
-/// are inside the node of the array, not among the children of the loop.
-fn loop_variable_slots(node: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
-    let mut slots = Vec::new();
-    // Whether the next name opens a slot of its own.
-    let mut open = true;
-    let mut header = false;
-    for element in node.children_with_tokens() {
-        match element.kind() {
-            LBRACKET if !header => header = true,
-            RBRACKET if header => break,
-            NAME if header => {
-                slots.push(element.into_node());
-                open = false;
-            }
-            COMMA if header => {
-                if open {
-                    slots.push(None);
-                }
-                open = true;
-            }
-            _ => {}
-        }
-    }
-    slots
-}
-
 /// The dimensions a `foreach` over a value of the type `ty` iterates,
 /// outermost first: its unpacked dimensions, then its packed dimensions,
 /// where an integer atom type has the implicit range of its width (IEEE
@@ -1317,7 +1316,6 @@ fn qualifier(written: Option<&str>) -> Option<Qualifier> {
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
         WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
-        WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
         WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
@@ -1351,4 +1349,10 @@ fn assignment_operator(node: &SyntaxNode) -> Option<SyntaxToken> {
                     }
                 })
         })
+}
+
+/// Whether a called name is qualified by a scope or reaches through the
+/// hierarchy, so that no declaration of the calling scope gives it.
+fn through_scope(path: &str) -> bool {
+    path.starts_with("$unit") || path.starts_with("$root") || path.contains('.')
 }

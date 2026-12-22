@@ -243,6 +243,11 @@ struct Engine<'a> {
     /// How many design elements are open around the text being read.
     design_depth: u32,
     last_word: String,
+    /// Whether the text being read continues an escaped identifier (IEEE
+    /// 1800-2023 §5.6.1), which runs to the next white space: no keyword is
+    /// read inside one, and no comment or string literal starts in one. White
+    /// space written to the output ends it.
+    escaped: bool,
     diags: Diagnostics,
     halted: bool,
 }
@@ -268,6 +273,7 @@ impl<'a> Engine<'a> {
             squash: false,
             design_depth: 0,
             last_word: String::new(),
+            escaped: false,
             diags: Diagnostics::new(),
             halted: false,
         }
@@ -350,6 +356,7 @@ impl<'a> Engine<'a> {
         }
         self.pending = None;
         self.design_depth = 0;
+        self.escaped = false;
         if !self.out.is_empty() && !self.out.ends_with('\n') {
             if let Some((_, origin)) = self.segments.last().copied() {
                 self.push_raw("\n", origin);
@@ -472,6 +479,9 @@ impl<'a> Engine<'a> {
             );
             return;
         }
+        if self.string_depth == 0 && text.bytes().any(scan::is_space_or_newline) {
+            self.escaped = false;
+        }
         let start = self.out.len();
         self.out.push_str(text);
         if self.segments.last().is_none_or(|(_, last)| *last != origin) {
@@ -498,7 +508,11 @@ impl<'a> Engine<'a> {
 
     fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
-            if text.bytes().any(|byte| byte == b'\n') || text.bytes().all(scan::is_space_or_newline)
+            // White space would end the escaped identifier the text
+            // continues.
+            if self.escaped
+                || text.bytes().any(|byte| byte == b'\n')
+                || text.bytes().all(scan::is_space_or_newline)
             {
                 self.pending = None;
             } else if let Some(origin) = self.pending.take() {
@@ -561,19 +575,22 @@ impl<'a> Engine<'a> {
         }
         // A design-element keyword opens or closes one only as a token of the
         // source. The text of a string literal, of a comment and of a macro
-        // string is copied without being read for one.
+        // string is copied without being read for one, and so is an escaped
+        // identifier, which runs to the next white space whatever it holds
+        // (IEEE 1800-2023 §5.6.1).
+        let escaped = self.escaped && self.string_depth == 0;
         let (length, source) = match byte {
-            b'"' => (scan::string_len(rest).0, false),
-            b'/' => match scan::comment_len(rest) {
+            b'"' if !escaped => (scan::string_len(rest).0, false),
+            b'/' if !escaped => match scan::comment_len(rest) {
                 Some((length, _)) => (length, false),
-                None => (scan::plain_len(rest), true),
+                None => (scan::source_len(rest, false), true),
             },
             _ if scan::is_space_or_newline(byte) => (scan::blank_len(rest), true),
-            _ => (scan::plain_len(rest), true),
+            _ => (scan::source_len(rest, escaped), true),
         };
         self.copy(start, start + length);
         if source && self.string_depth == 0 && !self.squash {
-            self.note_words(&rest[..length]);
+            self.escaped = self.note_words(&rest[..length], escaped);
         }
     }
 
@@ -629,10 +646,23 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn note_words(&mut self, text: &str) {
+    /// Reads source text for the keywords that open and close a design
+    /// element. An escaped identifier (IEEE 1800-2023 §5.6.1) is one word
+    /// that is no keyword, whatever it spells; `escaped` says one is open
+    /// where `text` starts. Returns whether one is open where `text` ends.
+    fn note_words(&mut self, text: &str, mut escaped: bool) -> bool {
         let bytes = text.as_bytes();
         let mut index = 0;
         while index < bytes.len() {
+            if escaped || bytes[index] == b'\\' {
+                self.last_word.clear();
+                index += scan::escaped_len(&text[index..]);
+                if index == bytes.len() {
+                    return true;
+                }
+                escaped = false;
+                continue;
+            }
             if scan::is_ident_start(bytes[index]) {
                 let length = scan::identifier_len(&text[index..]);
                 let word = &text[index..index + length];
@@ -650,6 +680,7 @@ impl<'a> Engine<'a> {
                 index += 1;
             }
         }
+        false
     }
 
     fn tick(&mut self) {
@@ -1283,8 +1314,10 @@ impl<'a> Engine<'a> {
         let saved_squash = self.squash;
         let saved_words = std::mem::take(&mut self.last_word);
         let saved_design = self.design_depth;
+        let saved_escaped = self.escaped;
         self.squash = squash;
         self.string_depth = 0;
+        self.escaped = false;
         let saved_conds = std::mem::take(&mut self.conds);
         let depth = self.stack.len();
         self.stack.push(level);
@@ -1307,6 +1340,7 @@ impl<'a> Engine<'a> {
         self.squash = saved_squash;
         self.last_word = saved_words;
         self.design_depth = saved_design;
+        self.escaped = saved_escaped;
         let mut traced = Traced::default();
         for (index, (start, origin)) in segments.iter().enumerate() {
             let end = segments
