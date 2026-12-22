@@ -400,10 +400,12 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 Ok(false) => break Self::poison(),
-                Err(error) => {
-                    let (validate::BodyError::Invalid(range, _)
-                    | validate::BodyError::VariableRead(range, _)) = &error;
-                    if !reads.borrow_mut().retry(*range) {
+                Err(validate::BodyError::Reported) => break Self::poison(),
+                Err(
+                    error @ (validate::BodyError::Invalid(range, _)
+                    | validate::BodyError::VariableRead(range, _)),
+                ) => {
+                    if !reads.borrow_mut().retry(range) {
                         break self.invalid_function_body(error);
                     }
                 }
@@ -418,14 +420,14 @@ impl<'a> Evaluator<'a> {
         node: &SyntaxNode,
         reads: &RefCell<super::evaluator::SkippedReads>,
     ) -> Result<bool, validate::BodyError> {
-        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
+        let bodies = validate::skipped_operand(node, self, &reads.borrow())?;
         if !reads.borrow().fold_predicates {
             // Type each declaration once before trying any call-specific
             // predicates. This also keeps skipped recursion unevaluated.
             if !self.check_call_bodies(Ok(bodies)) {
                 return Ok(false);
             }
-            validate::skipped_operand(node, self.scope, &reads.borrow())?;
+            validate::skipped_operand(node, self, &reads.borrow())?;
             return Ok(true);
         }
         // Recursive references and type-only calls can have no call-specific
@@ -469,7 +471,8 @@ impl<'a> Evaluator<'a> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
+        let bodies = validate::typed_call_tree(node, self, None);
+        self.check_call_bodies(bodies)
     }
 
     /// Read a query operand for its type. Elaboration also needs to know
@@ -479,11 +482,11 @@ impl<'a> Evaluator<'a> {
         let initializer_calls = self.initializer_calls.take();
         let operand = self.eval(node, SELF, false);
         self.initializer_calls = initializer_calls;
-        if self.in_elaboration_constant
-            && operand.ty != DataType::Error
-            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
-        {
-            return Self::poison();
+        if self.in_elaboration_constant && operand.ty != DataType::Error {
+            let bodies = validate::typed_call_tree(node, self, None);
+            if !self.check_call_bodies(bodies) {
+                return Self::poison();
+            }
         }
         operand
     }
@@ -636,6 +639,7 @@ impl<'a> Evaluator<'a> {
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
         match error {
+            validate::BodyError::Reported => Self::poison(),
             validate::BodyError::Invalid(range, message) => self.error(range, message),
             validate::BodyError::VariableRead(range, message) => {
                 self.diags.runtime_value_error(range, message);
@@ -2003,7 +2007,7 @@ impl Frame<'_> {
                 if let Some(skipped) = skipped {
                     let node = skipped.syntax();
                     let bodies = self.read_declarations(evaluator, |inner| {
-                        validate::typed_call_tree(node, inner.scope, Some(&self.name))
+                        validate::typed_call_tree(node, inner, Some(&self.name))
                     });
                     if !evaluator.check_call_bodies(bodies) {
                         return Err(());

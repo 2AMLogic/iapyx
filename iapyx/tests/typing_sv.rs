@@ -19618,6 +19618,62 @@ fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
 }
 
 #[test]
+fn enum_queries_in_a_default_use_the_type_of_the_earlier_argument() {
+    for outer in ["int a;", "e_t a[2];"] {
+        for (method, result) in [
+            ("first", 2),
+            ("first()", 2),
+            ("last", 7),
+            ("last()", 7),
+            ("num", 3),
+            ("num()", 3),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef enum {{ A=2, B=4, C=7 }} e_t; int i; {outer} \
+                 localparam e_t aa[2] = '{{A, B}}; \
+                 function automatic int f(input e_t a[2], input int b=a[i].{method}, c=b); \
+                   return c; endfunction"
+            ));
+            for (call, expected) in [("f(aa)", result), ("0 && f(aa)", 0)] {
+                let mut diagnostics = Diagnostics::new();
+                let value = eval_sv_diags(&scope, call, &mut diagnostics);
+                assert!(
+                    diagnostics.is_empty(),
+                    "{outer} {method} {call}: {diagnostics:?}"
+                );
+                assert_eq!(value.and_then(|v| v.to_i128()), Some(expected), "{call}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argument() {
+    for outer in ["s_t a[2];", "e_t a[2];"] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B }} e_t; typedef struct packed {{ int num; }} s_t; \
+             int i; {outer} localparam s_t aa[2] = '{{32'd1, 32'd2}}; \
+             function automatic int f(input s_t a[2], input int b=a[i].num, input int i=0); \
+               return b; endfunction"
+        ));
+        for call in ["f(aa)", "0 && f(aa)"] {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+                "{outer} {call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains("`i` is a variable")),
+                "{outer} {call}: {diagnostics:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(
         "function automatic logic b(); bit y; return y; endfunction \
