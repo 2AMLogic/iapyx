@@ -20,6 +20,20 @@ pub struct Argument {
     pub loc: Loc,
 }
 
+/// The initializer of a variable a task or a function declares, `int c = 0`
+/// (IEEE 1800 clause 6, clause 13): the blocking assignment the
+/// declaration stands for, with its value lowered in the scope of the
+/// subroutine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Initializer {
+    /// The variable the declaration declares.
+    pub object: ObjectId,
+    /// The value written.
+    pub value: ExprId,
+    /// From the `=` to the end of the value.
+    pub loc: Loc,
+}
+
 /// Whether a subroutine is a task or a function, and what a function
 /// returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +66,11 @@ pub struct Subroutine {
     pub automatic: bool,
     /// The formal arguments, in the order they are declared.
     pub arguments: Vec<Argument>,
+    /// The initializers of the variables the body declares, in the order
+    /// of their declarations. A `static` subroutine applies each once,
+    /// before the processes start, as a variable of the module does; an
+    /// `automatic` one applies them at each call.
+    pub initializers: Vec<Initializer>,
     /// The statement(s) of the body, a block without a name when there are
     /// several; `None` when no call the design lowers reaches the
     /// subroutine, so its body is not part of what runs: a function only a
