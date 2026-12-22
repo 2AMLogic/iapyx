@@ -11914,6 +11914,203 @@ fn default_argument_values_run_as_the_references_run_them() {
     }
 }
 
+/// A comma that ends the list of arguments of a call in a constant
+/// expression is an argument the call leaves out, as both references read
+/// it, where the typing layer counted none. Before the last argument the
+/// function takes, it takes the default of its port, and a parameter it
+/// initializes has one value in elaboration, in Icarus Verilog and in
+/// Verilator. After the last argument, both references refuse the call, in
+/// a parameter initializer, in an arm that is not run and inside a constant
+/// function, and so does elaboration, at the call; each refuses as well an
+/// argument left out whose port has no default. After a named argument,
+/// Icarus Verilog refuses a full list as too many arguments and reads a
+/// shorter one as the argument left out, and Verilator refuses each with a
+/// syntax error; elaboration refuses each, as a statement does. The
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "constant-trailing-comma");
+    let source = concat!(
+        "module top;\n",
+        "  function automatic int f(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a);\n",
+        "    return f(5, 6,);\n",
+        "  endfunction\n",
+        "  parameter P1 = f(5, 6,);\n",
+        "  parameter P2 = 1 ? 42 : f(5, 6,);\n",
+        "  parameter P3 = g(1);\n",
+        "  initial $display(\"%m %0d %0d %0d\", P1, P2, P3);\n",
+        "endmodule\n",
+    );
+    let expected = ["top 14 42 14"];
+    assert_eq!(ours(source, Language::SystemVerilog).unwrap(), expected);
+    let path = work.path().join("program.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("the program, {simulator}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            expected,
+            "{simulator} {version} runs a trailing comma in a constant expression otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed:?}"
+        );
+    }
+    // A comma after the last argument the function takes, and an argument
+    // left out whose port has no default: both references refuse each,
+    // wherever the call stands, and elaboration refuses each at the call.
+    const DECLARATIONS: &str = concat!(
+        "  function automatic int f(input int a, input int b, input int c);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+        "  function automatic int g(input int a);\n",
+        "    return f(5, 6, 7,);\n",
+        "  endfunction\n",
+    );
+    let cases: [(&str, &str, &str, &str); 4] = [
+        (
+            "  parameter P = f(5, 6, 7,);\n",
+            "top.sv:8:17: error: `f` takes at most 3 arguments",
+            "Too many arguments (4, expecting 3)",
+            "Too many arguments in call to function 'f'",
+        ),
+        (
+            "  parameter P = 1 ? 42 : f(5, 6, 7,);\n",
+            "top.sv:8:26: error: `f` takes at most 3 arguments",
+            "Too many arguments (4, expecting 3)",
+            "Too many arguments in call to function 'f'",
+        ),
+        (
+            "  parameter P = g(1);\n",
+            "top.sv:6:12: error: `f` takes at most 3 arguments",
+            "Too many arguments (4, expecting 3)",
+            "Too many arguments in call to function 'f'",
+        ),
+        (
+            "  parameter P = f(5, 6,);\n",
+            "top.sv:8:17: error: the argument `c` of `f` has no default value",
+            "has been called with missing/empty parameters",
+            "Missing argument on non-defaulted argument 'c'",
+        ),
+    ];
+    for (index, (parameter, error, icarus, verilator)) in cases.iter().enumerate() {
+        let source = format!("module top;\n{DECLARATIONS}{parameter}endmodule\n");
+        let Err(reported) = ours(&source, Language::SystemVerilog) else {
+            panic!("case {index}: iapyx accepts `{parameter}`");
+        };
+        assert!(
+            reported.contains(error),
+            "case {index}: iapyx reports {reported:?}, wanted `{error}`"
+        );
+        let path = work.path().join(format!("case{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        let model = work.path().join(format!("case{index}.vvp"));
+        for (simulator, _, version) in &references {
+            let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
+                (&["-g2012", "-s", "top"], *icarus)
+            } else {
+                (
+                    &[
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ],
+                    *verilator,
+                )
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+            assert!(
+                !accepted && printed.contains(refusal),
+                "{simulator} {version}, case {index} reads `{parameter}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
+    // A comma that ends a list of named arguments: Icarus Verilog refuses
+    // a full list and reads a shorter one as the argument left out, and
+    // Verilator refuses each with a syntax error. Elaboration refuses the
+    // full list at the call and the shorter one at the comma, as a
+    // statement does.
+    const DEFAULTS: &str = concat!(
+        "  function automatic int f(input int a, input int b = 2, input int c = 3);\n",
+        "    return a + b + c;\n",
+        "  endfunction\n",
+    );
+    let full =
+        format!("module top;\n{DEFAULTS}  parameter P = f(.a(5), .b(6), .c(7),);\nendmodule\n");
+    let Err(reported) = ours(&full, Language::SystemVerilog) else {
+        panic!("iapyx reads `f(.a(5), .b(6), .c(7),)` in a constant expression");
+    };
+    assert!(
+        reported.contains("top.sv:5:17: error: `f` takes at most 3 arguments"),
+        "{reported}"
+    );
+    let path = work.path().join("named-full.sv");
+    fs::write(&path, &full).expect("the source");
+    let model = work.path().join("named.vvp");
+    for (simulator, _, version) in &references {
+        let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
+            (
+                &["-g2012", "-s", "top"],
+                "Too many arguments (4, expecting 3)",
+            )
+        } else {
+            (
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+                "syntax error, unexpected ')', expecting '.'",
+            )
+        };
+        let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+        assert!(
+            !accepted && printed.contains(refusal),
+            "{simulator} {version} reads `f(.a(5), .b(6), .c(7),)` otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    let shorter = format!(
+        "module top;\n{DEFAULTS}  parameter P = f(.a(5), .b(6),);\n  initial $display(\"%m %0d\", P);\nendmodule\n"
+    );
+    let Err(reported) = ours(&shorter, Language::SystemVerilog) else {
+        panic!("iapyx reads `f(.a(5), .b(6),)` in a constant expression");
+    };
+    assert!(
+        reported
+            .contains("top.sv:5:31: error: a positional argument cannot follow a named argument"),
+        "{reported}"
+    );
+    let path = work.path().join("named-shorter.sv");
+    fs::write(&path, &shorter).expect("the source");
+    for (simulator, _, version) in &references {
+        // `lint` is `Ok` when Verilator refuses the program.
+        let read = match *simulator {
+            "iverilog" => match run_iverilog(&path, work.path(), 9) {
+                Ok(printed) => lines(&printed) == ["top 14"],
+                Err(error) => panic!("{simulator} {version} refuses `f(.a(5), .b(6),)`: {error}"),
+            },
+            _ => lint(simulator, &path).is_err(),
+        };
+        assert!(
+            read == (*simulator == "iverilog"),
+            "{simulator} {version} reads `f(.a(5), .b(6),)` otherwise than docs/elaboration-coverage.md \
+             records; make the record again"
+        );
+    }
+}
+
 /// A call that does not fit the task or the function it names: the wrong
 /// number of arguments, an argument it does not have, an actual of an
 /// output argument that is no lvalue, a task or a function declared `void`
