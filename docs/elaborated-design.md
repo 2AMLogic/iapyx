@@ -506,7 +506,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   argument name. A named generate or procedural block can hide a function
   in an enclosing scope. Time literals use the module's effective time scale.
   A call to a function declared in a generate block is an error
-  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  (IEEE 1800 §13.4.3). A type query of one, `$bits(f())` in a range, is
+  not: it calls nothing and reads the type the function returns (§20.6.2),
+  wherever it stands in the expression, and the function is checked without
+  being run. A function executed by a constant expression,
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
   the targets and values of the applied overrides.
