@@ -400,12 +400,10 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 Ok(false) => break Self::poison(),
-                Err(validate::BodyError::Reported) => break Self::poison(),
-                Err(
-                    error @ (validate::BodyError::Invalid(range, _)
-                    | validate::BodyError::VariableRead(range, _)),
-                ) => {
-                    if !reads.borrow_mut().retry(range) {
+                Err(error) => {
+                    let (validate::BodyError::Invalid(range, _)
+                    | validate::BodyError::VariableRead(range, _)) = &error;
+                    if !reads.borrow_mut().retry(*range) {
                         break self.invalid_function_body(error);
                     }
                 }
@@ -420,14 +418,14 @@ impl<'a> Evaluator<'a> {
         node: &SyntaxNode,
         reads: &RefCell<super::evaluator::SkippedReads>,
     ) -> Result<bool, validate::BodyError> {
-        let bodies = validate::skipped_operand(node, self, &reads.borrow())?;
+        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
         if !reads.borrow().fold_predicates {
             // Type each declaration once before trying any call-specific
             // predicates. This also keeps skipped recursion unevaluated.
             if !self.check_call_bodies(Ok(bodies)) {
                 return Ok(false);
             }
-            validate::skipped_operand(node, self, &reads.borrow())?;
+            validate::skipped_operand(node, self.scope, &reads.borrow())?;
             return Ok(true);
         }
         // Recursive references and type-only calls can have no call-specific
@@ -471,8 +469,7 @@ impl<'a> Evaluator<'a> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        let bodies = validate::typed_call_tree(node, self, None);
-        self.check_call_bodies(bodies)
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
     }
 
     /// Read a query operand for its type. Elaboration also needs to know
@@ -482,11 +479,11 @@ impl<'a> Evaluator<'a> {
         let initializer_calls = self.initializer_calls.take();
         let operand = self.eval(node, SELF, false);
         self.initializer_calls = initializer_calls;
-        if self.in_elaboration_constant && operand.ty != DataType::Error {
-            let bodies = validate::typed_call_tree(node, self, None);
-            if !self.check_call_bodies(bodies) {
-                return Self::poison();
-            }
+        if self.in_elaboration_constant
+            && operand.ty != DataType::Error
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
+        {
+            return Self::poison();
         }
         operand
     }
@@ -639,7 +636,6 @@ impl<'a> Evaluator<'a> {
 
     fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
         match error {
-            validate::BodyError::Reported => Self::poison(),
             validate::BodyError::Invalid(range, message) => self.error(range, message),
             validate::BodyError::VariableRead(range, message) => {
                 self.diags.runtime_value_error(range, message);
@@ -682,7 +678,7 @@ impl<'a> Evaluator<'a> {
         let Some(name) = function.name() else {
             return self.error(range, "the function has no name");
         };
-        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
+        let Some(variables) = self.bind_arguments(function, name, args, node, want) else {
             return Self::poison();
         };
         if !want {
@@ -914,9 +910,10 @@ impl<'a> Evaluator<'a> {
         function: &ast::FunctionDecl,
         name: &str,
         args: Option<&ast::ArgList>,
-        range: TextRange,
+        node: &SyntaxNode,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
+        let range = node.text_range();
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let actuals = validate::match_arguments(name, &ports, args, range)
             .map_err(|(range, message)| self.diags.error(range, message))
@@ -924,6 +921,13 @@ impl<'a> Evaluator<'a> {
         let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
         let port_types = self.port_types(function, &ports, declaring_scope)?;
+        if let Some(reads) = &self.skipped_reads {
+            if let Some(last_default) = actuals.iter().rposition(Option::is_none) {
+                reads
+                    .borrow_mut()
+                    .record_default_formals(node, &port_types[..last_default]);
+            }
+        }
         let mut variables = BTreeMap::new();
         for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
@@ -1989,7 +1993,7 @@ impl Frame<'_> {
                 if let Some(skipped) = skipped {
                     let node = skipped.syntax();
                     let bodies = self.read_declarations(evaluator, |inner| {
-                        validate::typed_call_tree(node, inner, Some(&self.name))
+                        validate::typed_call_tree(node, inner.scope, Some(&self.name))
                     });
                     if !evaluator.check_call_bodies(bodies) {
                         return Err(());

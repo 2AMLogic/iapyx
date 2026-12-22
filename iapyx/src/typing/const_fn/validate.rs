@@ -6,7 +6,6 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind::*, SyntaxNode};
 
-use super::{BoundArguments, Evaluator};
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::evaluator::SkippedReads;
@@ -14,8 +13,6 @@ use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, En
 use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
 pub(super) enum BodyError {
-    /// Signature typing has already emitted its diagnostic.
-    Reported,
     Invalid(TextRange, String),
     VariableRead(TextRange, String),
 }
@@ -161,25 +158,25 @@ pub(super) fn constant_expression(
 /// caller can check their bodies.
 pub(super) fn skipped_operand(
     node: &SyntaxNode,
-    evaluator: &mut Evaluator<'_>,
+    site: &dyn Resolver,
     reads: &SkippedReads,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
         vec![Visit::Node(node.clone(), Access::Constant)],
         Vec::new(),
-        evaluator.scope,
+        site,
         WalkSite::Expression(Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, evaluator, Some(reads))
+    referenced_bodies(calls, site, Some(reads))
 }
 
 /// The expression checker has already typed this operand's arguments in
 /// their own contexts (including type queries). Start at its user functions.
 pub(super) fn typed_call_tree(
     node: &SyntaxNode,
-    evaluator: &mut Evaluator<'_>,
+    site: &dyn Resolver,
     active: Option<&str>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
@@ -192,14 +189,13 @@ pub(super) fn typed_call_tree(
                 };
                 let segments: Vec<_> = callee.segments().collect();
                 let names: Vec<_> = segments.iter().map(String::as_str).collect();
-                let Some(function) = evaluator.scope.function(&names) else {
+                let Some(function) = site.function(&names) else {
                     continue;
                 };
                 (function, call.args(), call.syntax().clone())
             }
             TASK_ENABLE => {
-                let Some((function, path)) = function_called_by_name(&node, &[], evaluator.scope)
-                else {
+                let Some((function, path)) = function_called_by_name(&node, &[], site) else {
                     continue;
                 };
                 (function, None, path)
@@ -217,15 +213,14 @@ pub(super) fn typed_call_tree(
             )?;
         }
     }
-    referenced_bodies(calls, evaluator, None)
+    referenced_bodies(calls, site, None)
 }
 
 fn referenced_bodies(
     calls: Vec<ReferencedCall>,
-    evaluator: &mut Evaluator<'_>,
+    site: &dyn Resolver,
     reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    let site = evaluator.scope;
     let declaring_scope = site.declaring_scope().unwrap_or(site);
     let mut pending: Vec<_> = calls
         .into_iter()
@@ -288,64 +283,49 @@ fn referenced_bodies(
                 .drain(..)
                 .map(|callee| (callee, declaring_scope, body.clone())),
         );
-        let mut defaults = call.defaults;
-        defaults.retain(|(_, default)| {
+        let formals = caller
+            .as_ref()
+            .and_then(|(reads, path)| reads.default_formals(path, &call.node))
+            .unwrap_or_default();
+        for (index, default) in call.defaults {
             let key = (
                 default.clone(),
                 call.access,
                 caller.as_ref().map(|(_, path)| path.clone()),
             );
-            if checked_defaults.contains(&key) {
-                return false;
-            }
-            checked_defaults.push(key);
-            true
-        });
-        let Some(&(last, _)) = defaults.last() else {
-            continue;
-        };
-        let ports: Vec<_> = call.function.ports().take(last).collect();
-        // Signature expressions run in the declaration scope. Their reads
-        // do not belong to the skipped operand under validation.
-        let lowered = evaluator.lowered_formals;
-        let mut signature = evaluator.in_scope(lexical.resolver());
-        signature.lowered_formals = lowered;
-        signature.skipped_reads = None;
-        let types = signature
-            .port_types(&call.function, &ports, lexical.resolver())
-            .ok_or(BodyError::Reported)?;
-        for (index, default) in defaults {
-            // A default sees the declared types of the preceding arguments
-            // (§23.9), including their unpacked dimensions.
-            let bound: BTreeMap<_, _> = ports
-                .iter()
-                .zip(&types)
-                .take(index)
-                .filter_map(|(port, ty)| {
-                    Some((
-                        identifier_key(port.name()?).to_owned(),
-                        Binding::variable(ty.clone()?),
-                    ))
-                })
-                .collect();
-            let earlier = bound
-                .keys()
-                .map(|name| (name.clone(), Local::Port))
-                .collect();
-            walk(
-                vec![Visit::Node(default, call.access)],
-                earlier,
-                &BoundArguments {
+            if !checked_defaults.contains(&key) {
+                checked_defaults.push(key);
+                // Earlier arguments are local to a default (§23.9). A
+                // skipped constant operand also needs their resolved types
+                // to distinguish an enum query from a struct member read.
+                let mut earlier = Vec::new();
+                let mut bound = BTreeMap::new();
+                for (position, port) in call.function.ports().take(index).enumerate() {
+                    let Some(name) = port.name() else { continue };
+                    earlier.push((name.to_owned(), Local::Port));
+                    if let Some(Some(ty)) = formals.get(position) {
+                        bound.insert(
+                            identifier_key(name).to_owned(),
+                            Binding::variable(ty.clone()),
+                        );
+                    }
+                }
+                let default_scope = super::BoundArguments {
                     parent: lexical.resolver(),
                     bound: &bound,
-                },
-                WalkSite::FunctionBody(
-                    caller
-                        .as_ref()
-                        .map(|(reads, path)| (*reads, Some(path.as_slice()))),
-                ),
-                Some(&mut callees),
-            )?;
+                };
+                walk(
+                    vec![Visit::Node(default, call.access)],
+                    earlier,
+                    &default_scope,
+                    WalkSite::FunctionBody(
+                        caller
+                            .as_ref()
+                            .map(|(reads, path)| (*reads, Some(path.as_slice()))),
+                    ),
+                    Some(&mut callees),
+                )?;
+            }
         }
         pending.extend(
             callees

@@ -19736,6 +19736,28 @@ fn a_struct_member_in_a_default_requires_a_constant_index_of_the_earlier_argumen
 }
 
 #[test]
+fn validating_a_default_reuses_the_resolved_argument_type() {
+    let scope = scope_of_sv(
+        "function automatic int size(); return 2; endfunction \
+         function automatic int f(input int a[size()], input int b=1); return b; endfunction \
+         localparam int aa[2] = '{1, 2};",
+    );
+    // The supplied call resolves its signature within three statements.
+    // Checking a literal default must fit the same budget.
+    for call in ["0 && f(aa, 1)", "0 && f(aa)"] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 3,
+            ..Options::default()
+        };
+        let value = Evaluator::with_options(&scope, &mut diagnostics, options)
+            .evaluate(&expr_sv(call), None);
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+    }
+}
+
+#[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(
         "function automatic logic b(); bit y; return y; endfunction \

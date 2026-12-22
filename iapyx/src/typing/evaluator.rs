@@ -289,6 +289,10 @@ pub(super) struct SkippedReads {
 
 #[derive(Default)]
 pub(super) struct SkippedSite {
+    /// The declared types preceding the last omitted argument, by port
+    /// position. Reuse them when checking reads so a function in a port
+    /// dimension runs only when resolving the signature.
+    default_formals: Vec<(SyntaxNode, Vec<Option<DataType>>)>,
     pub value_query_args: Vec<SyntaxNode>,
     /// Queries whose selector decides whether the first argument needs a value.
     pub deferred_query_args: Vec<SyntaxNode>,
@@ -321,6 +325,25 @@ impl SkippedReads {
             .iter()
             .find(|(at, _)| at == path)
             .map(|(_, site)| site)
+    }
+
+    pub fn record_default_formals(&mut self, call: &SyntaxNode, types: &[Option<DataType>]) {
+        let formals = &mut self.site().default_formals;
+        if !formals.iter().any(|(node, _)| node == call) {
+            formals.push((call.clone(), types.to_vec()));
+        }
+    }
+
+    pub fn default_formals(
+        &self,
+        path: &[SyntaxNode],
+        call: &SyntaxNode,
+    ) -> Option<&[Option<DataType>]> {
+        self.at(path)?
+            .default_formals
+            .iter()
+            .find(|(node, _)| node == call)
+            .map(|(_, types)| types.as_slice())
     }
 
     pub fn has_site(&self, path: &[SyntaxNode]) -> bool {
