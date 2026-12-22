@@ -17204,6 +17204,28 @@ fn a_type_named_through_a_specialization_is_read_in_that_specialization() {
 }
 
 #[test]
+fn a_type_a_class_is_specialized_with_in_an_override_is_not_given_to_the_instance() {
+    // `t_t` and `s_t` in `.U(C#(t_t, s_t)::TD)` are the values of `X` and
+    // `Y` of the class (§8.25) and no override of `child` (§23.10): `W`
+    // takes the override written for it, or its default.
+    let declared = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C #(type X = int, type Y = int); typedef X TD; endclass\n",
+        "module child #(type U = int, type W = int); U v; W w; endmodule\n",
+    );
+    clean(&resolve(&format!(
+        "{declared}module top; child #(.U(C#(t_t, s_t)::TD), .W(s_t)) u(); int y; initial y = u.v.c + u.w.a; endmodule\n"
+    )));
+    one_error(
+        &resolve(&format!(
+            "{declared}module top; child #(.U(C#(t_t, s_t)::TD)) u(); int y; initial y = u.w.c; endmodule\n"
+        )),
+        &["`w` is a variable and has no member `c`"],
+    );
+}
+
+#[test]
 fn a_type_parameter_and_a_static_member_are_read_in_the_specialization_written() {
     // `C#(D)::T` and `CD::s` with `typedef C#(D) CD` read `T` as `D`, not as
     // the default `E` (§8.25.1).
