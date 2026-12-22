@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #761**: fix(names): keep packed dimensions given to a type parameter
+- **PR #774**: fix(names): resolve inline aggregate fields in each bind target
+- **PR #776**: fix(names): name a package before `::` in a bind directive
+- **Issue #759** (closed): names: a member read through an element of a type parameter given packed dimensions is not resolved
+- **Issue #763** (closed): names: an inline aggregate in a bind override is read in one definition the directive reaches
+- **Issue #771** (closed): names: a name read through a package in a bind directive is reported as a compilation-unit declaration
 - **PR #766**: fix(elab): record what a named override holds in its parentheses
 - **PR #762**: feat(typing): read associative `size`, refuse wildcard key iteration
 - **PR #756**: fix(syntax): reject a comma before the close of a parameter port list

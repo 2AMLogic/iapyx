@@ -208,10 +208,36 @@ pub(super) enum TypeActual {
     /// A path held at a type parameter of the element the override is
     /// written in, `T::TD`, with the dimensions written around it. Keep
     /// the path available to the plan while deferred references are checked.
+    /// `assignments` holds what each name of the path that writes a
+    /// parameter assignment gives, `T::Inner#(X)::TD`, by the segment of
+    /// the name.
     Held {
         path: Box<resolve::DependentScope>,
         shape: ArrayShape,
+        assignments: HeldAssignments,
     },
+}
+
+/// The parameter assignments the names of a held path write, each by the
+/// segment of its name.
+pub(super) type HeldAssignments = BTreeMap<usize, Vec<HeldArgument>>;
+
+/// One argument of a parameter assignment written on a name of a path held
+/// at a type parameter, `#(X)` in `T::Inner#(X)::TD` (IEEE 1800 §8.25).
+/// Which class the name denotes, and so which parameter takes the argument,
+/// is known only in each instantiation that gives the type parameter its
+/// type; what the argument itself names is read once, where it is written.
+#[derive(Clone)]
+pub(super) struct HeldArgument {
+    /// The parameter the argument names, `.X(...)`; one given by position
+    /// names none.
+    pub name: Option<String>,
+    /// The argument, absent in the empty `.X()`, which leaves the parameter
+    /// its default.
+    pub argument: Option<SyntaxNode>,
+    /// The type the argument names where it is written, for a type
+    /// parameter; `None` when it names no type.
+    pub ty: Option<TypeRef>,
 }
 
 /// The external name and local declaration at one position in an element header.
@@ -363,11 +389,18 @@ pub(crate) struct Builder {
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
+    /// The package name space, which unifies the packages of every
+    /// compilation unit and is apart from the name space of the
+    /// compilation-unit scope (IEEE 1800 §3.13): the search of a simple
+    /// name does not read it, and a declaration of `$unit` can share the
+    /// name of a package.
+    pub(super) packages: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
     /// Instantiated design elements whose callers can override a type.
     pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
-    /// Parameter lists resolved before walking function bodies.
-    pub(super) checked_parameters: BTreeSet<resolve::Use>,
+    /// Parameter lists resolved before walking function bodies. That of a
+    /// `bind` directive is one entry for each scope it is read in (§23.11).
+    pub(super) checked_parameters: BTreeSet<(resolve::Use, Option<ScopeId>)>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
     /// The source node elaboration uses for each generated scope. A loop body
@@ -563,7 +596,7 @@ fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
 
 impl Builder {
     /// Collect the declarations and index their scopes before name resolution.
-    fn collect(sources: Vec<SourceFile>) -> Self {
+    pub(super) fn collect(sources: Vec<SourceFile>) -> Self {
         let files: Vec<File> = sources
             .into_iter()
             .map(|source| File {
@@ -587,6 +620,7 @@ impl Builder {
             base_reported: HashMap::new(),
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
+            packages: BTreeMap::new(),
             targets: Vec::new(),
             modules_with_type_parameters: BTreeSet::new(),
             checked_parameters: BTreeSet::new(),
@@ -772,8 +806,13 @@ impl Builder {
         let definition = scope == self.unit
             && matches!(kind, SymbolKind::Element(id)
             if self.elements[id].kind.is_instantiated() || self.elements[id].kind == ElementKind::Primitive);
+        let package = scope == self.unit
+            && matches!(kind, SymbolKind::Element(id)
+            if self.elements[id].kind == ElementKind::Package);
         let names = if definition {
             &mut self.definitions
+        } else if package {
+            &mut self.packages
         } else if kind == SymbolKind::PortAlias {
             let element = self.scopes[scope]
                 .element
@@ -2325,8 +2364,7 @@ impl Builder {
             let Some(package) = item.package().map(str::to_owned) else {
                 continue;
             };
-            let package = resolve::element_named(self, &package)
-                .filter(|&element| self.elements[element].kind == ElementKind::Package);
+            let package = self.package_named(&package);
             if item.is_wildcard() {
                 let node = item.syntax().clone();
                 self.scopes[scope].wildcard_imports.push(WildcardImport {
@@ -3232,7 +3270,11 @@ mod tests {
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
         // Exercise member lookup even if base binding rejects cycles at declaration time.
-        let reader = resolve::element_named(&builder, "Reader").unwrap();
+        let reader = builder
+            .elements
+            .iter()
+            .position(|element| element.name == "Reader")
+            .unwrap();
         builder.elements[reader].base = Some(reader);
         builder.resolve();
 
