@@ -25,8 +25,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed, TypeActual,
-    TypeName, TypeRef,
+    Declared, HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed,
+    TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -6789,7 +6789,9 @@ impl Builder {
     /// parameters of the class. `enclosing` is what a specialization written
     /// before the last `::` gives the type parameters the typedef is
     /// declared against (§8.25.1). A typedef of any other type names no
-    /// class.
+    /// class, and neither does a typedef of an array of a class type: the
+    /// clause takes a class type (§8.13, §8.26.2, A.1.2), which an array of
+    /// class handles is not (§7.4).
     fn base_named(
         &mut self,
         symbol: SymbolId,
@@ -6802,6 +6804,12 @@ impl Builder {
             SymbolKind::Typedef { .. } => {
                 let reference = self.typedef_reference(symbol)?;
                 let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
+                // A typedef on the way to the class that declares a
+                // dimension makes the type an array of the class (§6.18).
+                // Each of them is read by now, which `defined_as` follows.
+                if self.defined_as(symbol) == Some(Declared::Array) {
+                    return None;
+                }
                 Some(Base::Typedef(symbol, base, arguments))
             }
             _ => None,
