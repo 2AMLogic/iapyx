@@ -25,6 +25,24 @@ const COLUMNS: [&str; 6] = [
 ];
 const TEST_FILE: &str = "tests/name_resolution.rs";
 
+/// What is wrong with an entry of a `Tests` cell, when something is. An
+/// entry is written `file::function`, the file is the test file of name
+/// resolution, and the function is looked for in that file alone: a test of
+/// the same name in a sibling file is not a test of name resolution, and a
+/// test that moved out of the file leaves its entry stale.
+fn citation_problem(test: &str) -> Option<String> {
+    let Some((file, function)) = test.split_once("::") else {
+        return Some(format!("a test is written `{test}`, not `file::function`"));
+    };
+    if file != TEST_FILE {
+        return Some(format!("test `{test}` is not in `{TEST_FILE}`"));
+    }
+    if !defines_function(&crate_dir().join(TEST_FILE), function) {
+        return Some(format!("test `{test}` does not exist"));
+    }
+    None
+}
+
 /// Whether a function of this name is defined in the files of a directory.
 fn function_defined(directory: &str, function: &str) -> bool {
     rust_files_under(&crate_dir().join(directory), ScanDepth::Direct)
@@ -47,6 +65,32 @@ fn names(cell: &str) -> Vec<String> {
 fn a_nested_helper_cannot_satisfy_a_name_resolution_row() {
     assert!(function_defined("tests/typing_common", "scope_of_sv"));
     assert!(!function_defined("tests", "scope_of_sv"));
+    let cited = format!("{TEST_FILE}::scope_of_sv");
+    assert_eq!(
+        citation_problem(&cited),
+        Some(format!("test `{cited}` does not exist"))
+    );
+}
+
+#[test]
+fn a_test_of_a_sibling_file_cannot_satisfy_a_name_resolution_row() {
+    const SIBLING: &str = "tests/elaboration_coverage.rs";
+    let function = "the_totals_agree_with_the_table";
+    assert!(
+        defines_function(&crate_dir().join(SIBLING), function),
+        "`{function}` is no longer a test of `{SIBLING}`: name another test of a sibling file here"
+    );
+
+    let cited = format!("{TEST_FILE}::{function}");
+    assert_eq!(
+        citation_problem(&cited),
+        Some(format!("test `{cited}` does not exist"))
+    );
+    let cited = format!("{SIBLING}::{function}");
+    assert_eq!(
+        citation_problem(&cited),
+        Some(format!("test `{cited}` is not in `{TEST_FILE}`"))
+    );
 }
 
 #[test]
@@ -200,20 +244,9 @@ fn problems_of(table: &Table) -> (Vec<String>, [usize; 3]) {
                 problems.push(format!("section {section}: `Read by` names `{reader}`, which is not a function of `src/names`"));
             }
         }
-        for test in names(tests) {
-            let Some((file, function)) = test.split_once("::") else {
-                problems.push(format!(
-                    "section {section}: a test is written `{test}`, not `file::function`"
-                ));
-                continue;
-            };
-            if file != TEST_FILE {
-                problems.push(format!(
-                    "section {section}: test `{test}` is not in `{TEST_FILE}`"
-                ));
-            }
-            if !function_defined("tests", function) {
-                problems.push(format!("section {section}: test `{test}` does not exist"));
+        for test in &names(tests) {
+            if let Some(problem) = citation_problem(test) {
+                problems.push(format!("section {section}: {problem}"));
             }
         }
     }

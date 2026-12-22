@@ -1128,6 +1128,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A type parameter of a package, or of the compilation unit (A.1.1, A.1.2), is read from its default type: neither is instantiated, so nothing gives the parameter another type (§6.20.1), and the path is read once where the scope it is written in has no instantiation or specialization of its own.
 - A typedef of such a parameter is another name of the type the specialization gives it (§6.18), so a path held at the parameter is held at the parameter the typedef names: `TD::P` and `TD::new` for `typedef T TD;`, through a typedef of the typedef, are read as the first name of the path is when it is the parameter itself, in each specialization or instantiation and from the default of a parameter of a package or of the unit, and a type that is no scope is reported at the typedef, naming the parameter and the type given there.
 - A typedef with a dimension of its own names an array, whose element is no scope for `::`.
+- A typedef of an array of a class is no scope either, nor is a typedef of that typedef: `Via` in `C::Via::TD` for `typedef Box#(B) Via[2];`, a fixed-size array, a queue, a dynamic array or an associative array, is reported at the typedef as an array type, the class scope resolution operator taking a class type (§8.23).
+- It is reported wherever the path is written, as the type of a declaration, as the type an override gives a type parameter or in an expression, and whether the typedef is the first name of the path or is read after a package, a class or a type parameter;
+- a value declared with such a path has no member of the class of an element.
 - The members read after the value a called method returns, `T::make().x`, are read in the class it returns.
 - A type parameter reached after another scope qualifier is read the same way: `Box#(V)::T` is the type the specialization written gives it, whichever specialization the design uses, through a package, a typedef of a specialization, a class derived from the one that declares the parameter and the class that declares a nested class, and `Box::T` written in `Box` names the current specialization, so the names after it are read in each specialization the design uses, as a type written through it is;
 - a type that is no scope is reported at the parameter naming the type, and the unadorned name outside the class keeps its one report at the class name.
@@ -1295,6 +1298,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `check_type_value`
 - `held_assignments`
 - `assigned_parameter`
+- `is_array_typedef`
 
 **Tests**
 
@@ -1442,6 +1446,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 - `tests/name_resolution.rs::an_interface_class_is_declared_before_it_is_implemented_or_extended`
+- `tests/name_resolution.rs::a_typedef_of_an_array_of_a_class_is_no_scope`
+- `tests/name_resolution.rs::a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier`
 
 ### §17.2, §17.3
 
@@ -3670,6 +3676,41 @@ a parameter assignment, whatever the path names, so no reference reads
 the first four rows; written through the class it reads them, and gives
 each instance the type the resolver gives it through either spelling.
 
+## Array typedef scope probes against the pinned simulators
+
+The class scope resolution operator takes a class type before `::`
+(§8.23). A typedef that declares a dimension names an array of class
+handles, which is no class type, and a typedef of that typedef names the
+same array (§6.18). A path written through either names nothing: it is
+reported at the typedef as an array type that is no scope, and a value
+declared with the path has no member of the class of an element. Before,
+the resolver read the name after `::` in the class of an element and
+accepted each form. Each probe has the one top `top`, with
+`class B; int b; endclass` and
+`class Box #(type X = int); typedef X TD; endclass`, and was run with
+Verilator 5.054 (`--lint-only --timing -Wno-fatal --top-module top`) and
+Icarus Verilog 13.0 (`-g2012 -s top`). Each form but the second was run
+with `Via` declared as `Via[2]`, `Via[$]`, `Via[]` and `Via[int]`, with
+one verdict for the four, and each form with the scalar typedef, which the
+resolver and Verilator 5.054 accept.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `class C; typedef Box#(B) Via[2]; endclass` with `child #(.U(C::Via::TD)) u();` for `module child #(type U = byte); U v; endmodule`, and `a.u.v.b` read from the top | The type an override gives a type parameter is read through the typedef (§6.20.3): reported at `Via`, and the child is given no type, so `v` has no member `b`. | Refuse, `Package/class for ':: reference' not found: 'Via'` |
+| The same with `typedef Box#(B) Arr[2]; typedef Arr Via;` | A typedef of the array typedef names the array (§6.18): reported at `Via`, as the first is. | Refuse, `Parameter type pin value isn't a type` at the override, then `Internal Error`; neither names `Via` |
+| `C::Via::TD v;` with `int value = v.b;` | The path is the type of a declaration: reported at `Via`, and `v` has no member `b`. | Refuse, `Package/class for 'class/package reference' not found: 'Via'` |
+| `typedef Box#(B) Via[2]; Via::TD v;` in the module | The typedef is the first name of the path. | Refuse, with both messages |
+| `package p; typedef Box#(B) Via[2]; endpackage` with `p::Via::TD v;` | The typedef is read after a package. | Refuse, `Package/class for 'class/package reference' not found: 'Via'` |
+| `class K; static int s; endclass` and `class C; typedef K Via[2]; endclass` with `int value = C::Via::s;` | A static member is read after a class type (§8.23). | Refuse, `Package/class for ':: reference' not found: 'Via'` |
+| `class K; typedef B TD; endclass` and `class C; typedef K Via[2]; endclass`, with the override of the first probe | The class of an element has no parameters. | Refuse, `Package/class for ':: reference' not found: 'Via'` |
+
+Where Verilator 5.054 names `Via`, it reports it at the line and column the
+resolver does. Icarus Verilog 13.0 stops with a syntax error on every
+probe, the scalar ones included, at the parameterized class or at the
+path, so it gives no verdict on the name before `::`.
+`a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`
+holds the resolver and both references to these verdicts.
+
 ## How the table is kept true
 
 - A rule that becomes done adds its test to the `Tests` of its block
@@ -3747,4 +3788,7 @@ each instance the type the resolver gives it through either spelling.
   a class and the programs of an interface class implemented or extended
   before its declaration against Verilator alone,
   `interface_classes_declared_after_their_use_follow_the_standard`; the
-  other rules rest on the standard and on the probes.
+  array typedef scope probes are checked against both, Icarus Verilog 13.0
+  stopping at syntax on each,
+  `a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard`;
+  the other rules rest on the standard and on the probes.
