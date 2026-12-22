@@ -201,7 +201,7 @@
 //! the function for a value is pinned beside them: Icarus Verilog 13.0
 //! reads it, Verilator 5.054 refuses it, and it is an error here at the
 //! call.
-//! A thirty-ninth pins a decimal number with a second `x` or `z` digit,
+//! Another pins a decimal number with a second `x` or `z` digit,
 //! `8'dzz` (IEEE 1364-2005 A.8.7; IEEE 1800-2017 A.8.7): Icarus Verilog 13.0
 //! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
 //! reports it at the literal, where all three read the one digit the
