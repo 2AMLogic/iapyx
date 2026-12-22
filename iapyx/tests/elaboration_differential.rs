@@ -13089,6 +13089,7 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
         (argument, "f(.a(4), .b(9))", None, Some("q=9")),
         (later, "f(4, 5, 6)", None, Some("q=6")),
         (nested, "f(4)", None, None),
+        (nested, "0 && f(4)", None, Some("q=0")),
         (module_variable, "0 && f(4, 9)", None, Some("q=0")),
         (module_variable, "0 && f(4)", None, None),
         (argument, "0 && f(4, 9)", None, Some("q=0")),

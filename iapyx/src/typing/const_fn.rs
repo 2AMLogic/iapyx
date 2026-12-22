@@ -404,14 +404,26 @@ impl<'a> Evaluator<'a> {
         let SyntaxElement::Node(node) = operand else {
             return self.eval_element(operand, SELF, false);
         };
+        self.skipped_expression(node, None, &mut Vec::new())
+    }
+
+    fn skipped_expression(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
+    ) -> Evaluated {
         let reads = std::rc::Rc::default();
         let outer_reads = self.skipped_reads.replace(std::rc::Rc::clone(&reads));
         let result = loop {
-            let typed = self.eval(node, SELF, false);
+            let typed = match target {
+                Some(target) => self.port_default(node, target, false),
+                None => self.eval(node, SELF, false),
+            };
             if typed.ty == DataType::Error {
                 break Self::poison();
             }
-            match self.check_skipped_reads(node, &reads) {
+            match self.check_skipped_reads(node, &reads, active_defaults) {
                 Ok(true) => {
                     if !reads.borrow_mut().fold_deferred_dimensions() {
                         break typed;
@@ -435,15 +447,33 @@ impl<'a> Evaluator<'a> {
         &mut self,
         node: &SyntaxNode,
         reads: &RefCell<super::evaluator::SkippedReads>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
     ) -> Result<bool, validate::BodyError> {
-        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
+        // The two walks can discover different calls after the bodies have
+        // been typed. A default is independent of the call's actuals.
+        let mut checked_defaults = Vec::new();
+        let mut check = |evaluator: &mut Self| {
+            validate::skipped_operand(
+                node,
+                evaluator.scope,
+                &reads.borrow(),
+                &mut |function, scope| {
+                    if !checked_defaults.contains(function) {
+                        evaluator.check_skipped_defaults(function, scope, active_defaults)?;
+                        checked_defaults.push(function.clone());
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let bodies = check(self)?;
         if !reads.borrow().fold_predicates {
             // Type each declaration once before trying any call-specific
             // predicates. This also keeps skipped recursion unevaluated.
             if !self.check_call_bodies(Ok(bodies)) {
                 return Ok(false);
             }
-            validate::skipped_operand(node, self.scope, &reads.borrow())?;
+            check(self)?;
             return Ok(true);
         }
         // Recursive references and type-only calls can have no call-specific
@@ -452,6 +482,78 @@ impl<'a> Evaluator<'a> {
         let valid = self.check_call_bodies(Ok(bodies));
         self.skipped_reads = saved;
         Ok(valid)
+    }
+
+    /// Check defaults as skipped constant expressions in their declared port
+    /// types (§13.4.3). A recursive call can refer back to a declaration that
+    /// is already being checked. Its defaults do not depend on the actuals.
+    fn check_skipped_defaults(
+        &mut self,
+        function: &ast::FunctionDecl,
+        scope: &dyn Resolver,
+        active: &mut Vec<ast::FunctionDecl>,
+    ) -> Result<(), validate::BodyError> {
+        if active.contains(function) || !function.ports().any(|port| port.default_value().is_some())
+        {
+            return Ok(());
+        }
+        if active.len() >= self.options.max_call_depth as usize {
+            return Err(validate::BodyError::Invalid(
+                function.syntax().text_range(),
+                format!(
+                    "constant functions call one another deeper than {} levels",
+                    self.options.max_call_depth
+                ),
+            ));
+        }
+        // A surrounding conditional can still discard this read on a retry.
+        let mut diagnostics = Diagnostics::new();
+        let lowered_formals = self.lowered_formals;
+        let mut inner = self.in_scope(scope);
+        inner.lowered_formals = lowered_formals;
+        inner.diags = &mut diagnostics;
+        inner.skipped_reads = None;
+        let ports: Vec<_> = function.ports().collect();
+        active.push(function.clone());
+        if let Some(types) = inner.port_types(function, &ports, scope) {
+            let mut arguments = BTreeMap::new();
+            for (port, ty) in ports.iter().zip(types) {
+                let (Some(name), Some(ty)) = (port.name(), ty) else {
+                    continue;
+                };
+                if let Some(default) = port.default_value() {
+                    let bound = BoundArguments {
+                        parent: scope,
+                        bound: &arguments,
+                        constant_call: true,
+                    };
+                    let typed =
+                        inner
+                            .in_scope(&bound)
+                            .skipped_expression(&default, Some(&ty), active);
+                    if typed.ty == DataType::Void {
+                        inner.nonconstant_default(
+                            default.text_range(),
+                            function.name().unwrap_or_default(),
+                            name,
+                        );
+                    }
+                    if inner.diags.has_errors() {
+                        break;
+                    }
+                }
+                arguments.insert(identifier_key(name).to_owned(), Binding::variable(ty));
+            }
+        }
+        active.pop();
+        if let Some(error) = diagnostics.all().first() {
+            return Err(if diagnostics.failed_constant_probe() {
+                validate::BodyError::Invalid(error.range, error.message.clone())
+            } else {
+                validate::BodyError::VariableRead(error.range, error.message.clone())
+            });
+        }
+        Ok(())
     }
 
     /// Fold a value needed to decide which reads a skipped call requires.
@@ -946,7 +1048,6 @@ impl<'a> Evaluator<'a> {
                 continue;
             };
             let key = identifier_key(port_name);
-            let ctx = Context::of_target(&port_type);
             let supplied = supplied.as_ref();
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             // The default of a port is read where the function was declared,
@@ -964,11 +1065,7 @@ impl<'a> Evaluator<'a> {
                 let probing_constant = evaluator.probing_constant;
                 let mut default_in = evaluator.in_scope(&default_scope);
                 default_in.probing_constant = probing_constant;
-                Some(
-                    default_in
-                        .assignment_pattern(&default, Some(&port_type), want)
-                        .unwrap_or_else(|| default_in.value_of_node(&default, ctx, want)),
-                )
+                Some(default_in.port_default(&default, &port_type, want))
             };
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
@@ -1013,10 +1110,7 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.in_scope(&default_scope).skipped_value(|probe| {
                         let default = port.default_value()?;
-                        probe
-                            .assignment_pattern(&default, Some(&port_type), true)
-                            .unwrap_or_else(|| probe.value_of_node(&default, ctx, true))
-                            .value
+                        probe.port_default(&default, &port_type, true).value
                     })
                 }
             } else {
@@ -1057,13 +1151,22 @@ impl<'a> Evaluator<'a> {
         if default.value.is_some() {
             return Some(());
         }
+        self.nonconstant_default(at, name, port_name);
+        None
+    }
+
+    fn nonconstant_default(&mut self, at: TextRange, name: &str, port_name: &str) {
         self.diags.error(
             at,
             format!(
                 "the default value of the argument `{port_name}` of `{name}` is not a constant"
             ),
         );
-        None
+    }
+
+    fn port_default(&mut self, node: &SyntaxNode, ty: &DataType, want: bool) -> Evaluated {
+        self.assignment_pattern(node, Some(ty), want)
+            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want))
     }
 
     fn folding_skipped_predicates(&self) -> bool {

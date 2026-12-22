@@ -29535,6 +29535,80 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
     );
 }
 
+/// A short-circuit operand checks constant-function defaults in the same
+/// declaration scope and value context as a direct call (§13.4.3).
+#[test]
+fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
+    let read = |declarations: &str, prefix: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n{declarations}\nlocalparam int Q = {prefix}{call};\nendmodule"
+        ))
+    };
+    let nested = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                  function automatic int f(input int a); return g(a); endfunction";
+    let void = "function automatic void g(); endfunction\n\
+                function automatic int f(input int a, input int b=g()); return b; endfunction";
+    let shadow = "localparam int a=7;\n\
+                      function automatic int f(input int a, input int b=a+1); return b; endfunction";
+    let conditional = "int v; localparam int P=0;\n\
+                           function automatic int f(input int b=P ? v : 3); return b; endfunction";
+    let chosen_variable = "int v;\n\
+                           function automatic int f(input int b=1 ? v : 3); return b; endfunction";
+    for (prefix, skipped_value) in [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ] {
+        for (declarations, call, diagnostic) in [
+            (chosen_variable, "f(9)", "top.sv:3:42: `v` is a variable"),
+            (nested, "f(4)", "top.sv:3:38: `v` is a variable"),
+            (
+                void,
+                "f(4,9)",
+                "top.sv:3:51: the default value of the argument `b` of `f` is not a constant",
+            ),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                has(&problems(&found, Severity::Error), diagnostic),
+                "{prefix}{call}: {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "Q"), None);
+        }
+        for (declarations, call, direct_value) in [
+            (shadow, "f(4,9)", 9),
+            (shadow, "f(4)", 8),
+            (conditional, "f(9)", 9),
+            (conditional, "f()", 3),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value)))
+            );
+        }
+        if let Some(value) = skipped_value {
+            // Checking the default's reads does not run a recursive helper.
+            let recursive = "function automatic int g(); return g(); endfunction\n\
+                             function automatic int f(input int b=g()); return b; endfunction";
+            let found = read(recursive, prefix, "f(9)");
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}f(9): {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "Q"), Some(int_const(value)));
+        }
+    }
+}
+
 /// A call in an initializer reads the default and the return type of its
 /// function where the function was declared (IEEE 1800-2017 §13.4.1,
 /// §13.5.3): one a generate block declares names a parameter of the block

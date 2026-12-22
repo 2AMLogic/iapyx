@@ -180,6 +180,7 @@ pub(super) fn skipped_operand(
     node: &SyntaxNode,
     site: &dyn Resolver,
     reads: &SkippedReads,
+    check_defaults: &mut DefaultCheck<'_>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
@@ -189,7 +190,7 @@ pub(super) fn skipped_operand(
         WalkSite::Expression(Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, site, Some(reads))
+    referenced_bodies(calls, site, Some(reads), Some(check_defaults))
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -247,13 +248,16 @@ pub(super) fn typed_call_tree(
             )?;
         }
     }
-    referenced_bodies(calls, site, None)
+    referenced_bodies(calls, site, None, None)
 }
+
+type DefaultCheck<'a> = dyn FnMut(&ast::FunctionDecl, &dyn Resolver) -> Result<(), BodyError> + 'a;
 
 fn referenced_bodies(
     calls: Vec<ReferencedCall>,
     site: &dyn Resolver,
     reads: Option<&SkippedReads>,
+    mut check_defaults: Option<&mut DefaultCheck<'_>>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
     // A function that a call for a value reaches is a constant function,
@@ -261,16 +265,33 @@ fn referenced_bodies(
     // entered first, so a type query records only what nothing else did.
     let (mut queried, mut pending): (Vec<_>, Vec<_>) = calls
         .into_iter()
-        .map(|call| (call, site, reads.map(|reads| (reads, Vec::new()))))
+        .map(|call| {
+            (
+                call,
+                site,
+                reads.map(|reads| (reads, Vec::new())),
+                reads.is_some(),
+            )
+        })
         .partition(|(call, ..)| call.queried);
     let mut checked = Vec::new();
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
-    while let Some((call, scope, caller)) = pending.pop().or_else(|| queried.pop()) {
+    while let Some((call, scope, caller, constant_context)) =
+        pending.pop().or_else(|| queried.pop())
+    {
         let in_query = call.queried;
         let lexical = FunctionScope::new(scope, &call.function);
         let mut callees = Vec::new();
         let needs_body_values = call.access.reads_value() && call.access != Access::UntakenRead;
+        // Reading a nested call for its value makes its callee a constant
+        // function too. Its actuals can still read the calling frame's locals.
+        let constant_call = constant_context && !in_query && needs_body_values;
+        if constant_call {
+            if let Some(check) = &mut check_defaults {
+                check(&call.function, lexical.resolver())?;
+            }
+        }
         let body = caller.as_ref().and_then(|(reads, path)| {
             if !reads.fold_predicates || !needs_body_values {
                 return None;
@@ -290,7 +311,7 @@ fn referenced_bodies(
                 }
             }
         }
-        if body.is_some() || !checked.contains(call.function.syntax()) {
+        if body.is_some() || !checked.contains(&(call.function.syntax().clone(), constant_call)) {
             if in_query {
                 scope.enter_queried_function(&call.function);
             } else {
@@ -301,7 +322,7 @@ fn referenced_bodies(
                     })?;
             }
             if body.is_none() {
-                checked.push(call.function.syntax().clone());
+                checked.push((call.function.syntax().clone(), constant_call));
                 functions.push(call.function.clone());
             }
             ports(&call.function)?;
@@ -331,10 +352,14 @@ fn referenced_bodies(
             } else {
                 &mut pending
             };
-            calls.push((callee, declaring_scope, caller));
+            calls.push((callee, declaring_scope, caller, constant_call));
         };
         for callee in callees.drain(..) {
             reach(callee, body.clone());
+        }
+        // Constant defaults were checked together in their declaration scope.
+        if constant_call {
+            continue;
         }
         for default in call.defaults {
             let key = (
@@ -344,19 +369,9 @@ fn referenced_bodies(
             );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
-                // Where the call shall give a constant, an argument the
-                // default names is a variable, as it is to a constant call
-                // (IEEE 1800-2017 §13.4.3, §11.2.1). The default is read
-                // among the arguments declared before it, as a statement of
-                // the body is.
-                let declared = if call.access.requires_constant() {
-                    arguments_before(&call.function, &default)
-                } else {
-                    Vec::new()
-                };
                 walk(
                     vec![Visit::Node(default, call.access)],
-                    declared,
+                    Vec::new(),
                     lexical.resolver(),
                     WalkSite::FunctionBody(
                         caller
@@ -408,17 +423,6 @@ fn function_body(
         .collect();
     pending.reverse();
     walk(pending, locals, scope, WalkSite::FunctionBody(reads), calls)
-}
-
-/// The arguments a default value of `function` has in scope: those
-/// declared before the port whose default it is (IEEE 1800-2017 §13.5.3),
-/// as variables of the body.
-fn arguments_before(function: &ast::FunctionDecl, default: &SyntaxNode) -> Vec<(String, Local)> {
-    function
-        .ports()
-        .take_while(|port| port.default_value().as_ref() != Some(default))
-        .filter_map(|port| port.name().map(|name| (name.to_owned(), Local::Port)))
-        .collect()
 }
 
 fn walk(
@@ -960,14 +964,10 @@ fn record_call(
         node.text_range(),
     )?;
     if let Some(calls) = calls {
-        // A call that shall give a constant holds every default of its
-        // function to the rule, the one it does not use included (IEEE
-        // 1800-2017 §13.4.3); any other call reads a default only in place
-        // of an argument it leaves out.
         let defaults = ports
             .iter()
             .zip(actuals)
-            .filter(|(_, actual)| actual.is_none() || access.requires_constant())
+            .filter(|(_, actual)| actual.is_none())
             .filter_map(|(port, _)| port.default_value())
             .collect();
         calls.push(ReferencedCall {
@@ -1045,14 +1045,6 @@ fn check_path(
         }
     } else if matches!(local, Some(Local::Block(_))) {
         format!("`{name}` names a block, not a value")
-    } else if local == Some(Local::Port) && access.requires_constant() {
-        // An argument is a variable of the function, and a constant
-        // expression reads none of them (IEEE 1800-2017 §11.2.1), whatever
-        // constant the call bound to it.
-        return Err(BodyError::VariableRead(
-            node.text_range(),
-            crate::typing::expr::variable_read(name),
-        ));
     } else if local.is_some() {
         return Ok(());
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
