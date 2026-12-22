@@ -426,6 +426,21 @@
 //! `interface_classes_declared_after_their_use_follow_the_standard` holds
 //! the resolver to the standard.
 //!
+//! The programs about the package name space (IEEE 1800 §3.13, §23.7.1)
+//! have a package `p` and another use of its name. Icarus Verilog 13.0
+//! reads `p::N` where nothing else is named `p`, which is in `ACCEPTED`,
+//! and answers `syntax error` to every other one, so Verilator 5.054 is
+//! their one reference. It finds no package by a simple name, as a value,
+//! as a type, after `$unit::` or as an actual of a `bind` directive, lets
+//! a declaration of the compilation unit share the name of a package, and
+//! reads a class of that name before `::`; the resolver agrees on each,
+//! which `package_names_agree_with_verilator` holds both to. It reads the
+//! package before `::` where the scope rules resolve the name to a
+//! variable or a parameter, which §23.7.1 makes the class scope
+//! resolution operator; the resolver reports the name, and
+//! `package_names_hidden_before_the_scope_operator_follow_the_standard`
+//! holds each to its own verdict.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -531,6 +546,15 @@ const ACCEPTED: &[(&str, &str)] = &[
             "package p; int v = 1; endpackage\n",
             "module m; import p::*; int v = 2; wire a = v; endmodule\n",
             "module top; m u(); endmodule\n",
+        ),
+    ),
+    // A package is named before `::` where nothing else has its name
+    // (§23.7.1, §26.3).
+    (
+        "a_package_named_before_the_scope_operator",
+        concat!(
+            "package p; parameter int N = 3; endpackage\n",
+            "module top; int x = p::N; initial $display(x); endmodule\n",
         ),
     ),
     (
@@ -14208,4 +14232,133 @@ module top; endmodule
         ),
     ];
     check_with_verilator("interface-class-declared", programs);
+}
+
+/// The package name space is apart from the name spaces the search of a
+/// simple name reads (IEEE 1800 §3.13): a package is found by no simple
+/// name, a declaration of the compilation unit can share its name, and the
+/// name before `::` is the package where the scope rules do not resolve it
+/// (§23.7.1). Icarus Verilog 13.0 answers `syntax error` to each of these
+/// programs, so Verilator 5.054 is their one reference, and it agrees.
+#[test]
+fn package_names_agree_with_verilator() {
+    let simple = "`p` is a package, which a simple name does not refer to";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_package_name_as_a_value",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p; endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[&format!("top.sv:2:21: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_a_value_in_a_procedural_block",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x; initial begin x = p; $display(p); end endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[
+                &format!("top.sv:2:38: error: {simple}"),
+                &format!("top.sv:2:50: error: {simple}"),
+            ],
+        ),
+        (
+            "a_package_name_as_a_type",
+            "package p; parameter int N = 3; endpackage\nmodule top; p v; endmodule\n",
+            &["Can't find typedef/interface: 'p'"],
+            &[&format!("top.sv:2:13: error: {simple}")],
+        ),
+        (
+            "a_package_name_after_the_unit_scope",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = $unit::p::N; endmodule\n",
+            &["Package/class for ':: reference' not found: 'p'"],
+            &[&format!("top.sv:2:28: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_an_actual_of_a_bind",
+            concat!(
+                "package p; parameter int N = 3; endpackage\n",
+                "module child #(int W = 1); endmodule\n",
+                "module m; endmodule\n",
+                "module top; m a(); endmodule\n",
+                "bind m child #(.W(p)) u();\n",
+            ),
+            &["Expecting expression to be constant, but variable isn't const: 'p'"],
+            &[&format!("top.sv:5:19: error: {simple}")],
+        ),
+        (
+            "a_package_name_before_a_dot",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p.N; initial $display(x); endmodule\n",
+            &["Can't find definition of scope/variable: 'p'"],
+            &["`p` is a package; its names are read with `::` (p.N)"],
+        ),
+        (
+            "a_variable_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nclass p; static int M = 7; endclass\nmodule top; int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; class p; static int M = 7; endclass int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_import_after_a_variable_with_the_name_of_the_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p; import p::*; int y = N; initial $display(x, y); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_package_is_named",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p::N; int p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule p; endmodule\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("package-names-agree", programs);
+}
+
+/// "If the prefix name can be resolved using the normal scope resolution
+/// rules, the `::` shall denote the class scope resolution operator.
+/// Otherwise the `::` shall denote the package scope resolution operator"
+/// (IEEE 1800 §23.7.1), and the left operand of the class scope resolution
+/// operator is a class, a covergroup, a coverpoint, a cross, a typedef or
+/// a type parameter (§8.23): a variable or a parameter the scope rules
+/// find is none of them, though a package has its name. Verilator 5.054
+/// reads the package; the resolver reports the name before `::`.
+#[test]
+fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
+    let hidden = "`::` needs a package, a type or a class, and this declaration hides package `p`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1) (p::N)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_variable_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:28: error: `p` is a variable; {hidden}")],
+        ),
+        (
+            "a_parameter_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; parameter int p = 5; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:42: error: `p` is a parameter; {hidden}")],
+        ),
+        (
+            "a_variable_of_the_unit",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:3:21: error: `p` is a variable; {hidden}")],
+        ),
+    ];
+    check_with_verilator("package-names-hidden", programs);
 }

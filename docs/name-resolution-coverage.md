@@ -40,6 +40,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §6.18, §8.27 | done |
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
+| §3.13, §23.7.1, §8.23 | done |
 | §23.8 | done |
 | §23.8 | done |
 | §23.6 | done |
@@ -275,6 +276,39 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class`
 - `tests/name_resolution.rs::a_later_class_declaration_conflicts_with_an_activated_wildcard_class`
 - `tests/name_resolution.rs::a_named_export_keeps_its_binding_across_a_later_declaration`
+
+### §3.13, §23.7.1, §8.23
+
+**Rules**
+
+- The package name space is apart from the name spaces the search of a simple name reads, that of the compilation-unit scope included (§3.13).
+- A package is found by no simple name, as a value, as a type, as a base class, after `$unit::` or as an actual of a `bind` directive, and the name is reported as a package where it is read;
+- the first name of a dotted name is no package either, and is reported as one that is read with `::`.
+- A declaration of the compilation unit that shares the name of a package is no redeclaration, and a second package of the name is one.
+- The name before `::` is read by the scope rules first: "If the prefix name can be resolved using the normal scope resolution rules, the `::` shall denote the class scope resolution operator.
+- Otherwise the `::` shall denote the package scope resolution operator" (§23.7.1).
+- A class, a typedef or a type parameter those rules find is what `::` reads;
+- a variable, a parameter or another declaration they find is none of the left operands of the class scope resolution operator (§8.23) and is reported at the name, with the package it hides when one has the name;
+- a name they do not resolve, one declared after its use included (§6.5), is the package of that name.
+- An import and an export name a package by their grammar (A.2.1.3), whatever the scope declares with the name.
+- See the pinned simulator results below.
+
+**Read by**
+
+- `declare`
+- `package_named`
+- `lookup_prefix`
+- `scope_link`
+- `miss`
+- `upward`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_simple_name_does_not_find_a_package`
+- `tests/name_resolution.rs::a_bind_reports_a_package_name_as_a_package`
+- `tests/name_resolution.rs::a_declaration_of_the_unit_can_share_the_name_of_a_package`
+- `tests/name_resolution.rs::a_name_the_scope_rules_resolve_is_not_a_package_before_the_scope_operator`
+- `tests/name_resolution.rs::a_package_is_named_before_the_scope_operator_and_in_an_import`
 
 ### §23.8
 
@@ -1728,7 +1762,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-29 rows: 14 done, 14 partial, 1 not started.
+30 rows: 15 done, 14 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -1780,6 +1814,44 @@ the export before the import, Icarus reports an error at the export and
 Verilator still accepts. The resolver permits either import/export order
 (§26.6), reports the later parameter (§26.3), and binds a consumer's
 qualified reference to the exported symbol.
+
+## Package name space probes against the pinned simulators
+
+Each probe follows the line `package p; parameter int N = 3; endpackage`
+and has a module named `top`, which the probe is written in unless it says
+otherwise. Verilator 5.054 ran with
+`--lint-only --timing -Wno-fatal --top-module top` and Icarus Verilog 13.0
+with `-g2012 -tnull -s top`. Icarus Verilog reads `int x = p::N;` where
+nothing else is named `p`, and answers `syntax error` to every other probe
+of this section, so it is a reference for that one alone.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `int x = p;`, and `x = p; $display(p);` in a procedural block | The package name space is apart from the name spaces a simple name is searched in (§3.13): each name is reported as a package. | Reject, `Can't find definition of variable: 'p'` |
+| `p v;` | A package is no type either (§3.13). | Reject, `Can't find typedef/interface: 'p'` |
+| `int x = $unit::p::N;` | A package is none of the declarations of `$unit` (§3.13). | Reject, `Package/class for ':: reference' not found: 'p'` |
+| `bind m child #(.W(p)) u();` in the compilation unit | The actual is reported as a package, and not as a declaration of `$unit` the directive does not see (§3.13, §23.11). | Reject, `Expecting expression to be constant, but variable isn't const: 'p'` |
+| `int x = p.N;` | The names of a package are read with `::` (§26.3). | Reject, `Can't find definition of scope/variable: 'p'` |
+| `int p;` in the compilation unit, then `int x = p;` | A declaration of the compilation unit is in another name space than the package (§3.13): it is no redeclaration, and `p` is the variable. | Accept |
+| `class p; static int M = 7; endclass` in the compilation unit, or in `top`, then `int x = p::M;` | The scope rules resolve `p` to the class, which `::` then reads (§23.7.1, §8.23). | Accept |
+| `int p; int x = p; import p::*; int y = N;` | An import names a package by its grammar (A.2.1.3), whatever the scope declares with the name. | Accept |
+| `int x = p::N; int p;` | A declaration that follows the name is not visible to it (§6.5), so the scope rules do not resolve the name and it is the package (§23.7.1). | Accept |
+| `module p; endmodule`, then `int x = p::N;` | The definitions name space is apart from the package name space (§3.13). | Accept |
+| `int x = p::N;` | The scope rules do not resolve `p`, so `::` is the package scope resolution operator (§23.7.1, §26.3). | Accept, as Icarus Verilog 13.0 does |
+
+Verilator 5.054 disagrees on these, and the resolver follows the standard:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `int p; int x = p::N;` | "If the prefix name can be resolved using the normal scope resolution rules, the `::` shall denote the class scope resolution operator. Otherwise the `::` shall denote the package scope resolution operator" (§23.7.1). The scope rules resolve `p` to the variable, which is none of the left operands of the class scope resolution operator, "a class type name, package name (see 26.2), covergroup type name, coverpoint name, cross name (see 19.5, 19.6), typedef name, or type parameter name" (§8.23): the name before `::` is reported, with the package it hides. | Accept |
+| `parameter int p = 5; int x = p::N;` | The same rule, for the parameter. | Accept |
+| `int p;` in the compilation unit, then `int x = p::N;` | The same rule: the search of a name ends at the compilation unit, "the compilation unit scope being the final scope searched" (§26.3), which declares the variable. | Accept |
+
+The name resolution differential suite holds each reference to these
+verdicts, in `package_names_agree_with_verilator` and
+`package_names_hidden_before_the_scope_operator_follow_the_standard`.
 
 ## Modport and aggregate probes
 
