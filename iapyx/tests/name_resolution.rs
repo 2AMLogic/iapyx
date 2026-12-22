@@ -17353,6 +17353,139 @@ fn an_aggregate_given_to_a_type_parameter_declares_its_members_once() {
     one_error(&design, &["`Q` is not declared"]);
 }
 
+// The clause that binds the base makes the first reading of an aggregate
+// the typedef gives a type parameter, the reading that declares its members
+// (§7.2, §6.19). What declaring them reports is reported once, where it is
+// declared, as when no class extends the typedef, however many do.
+#[test]
+fn an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once() {
+    let program = |argument: &str, read: &str, derived: &[&str]| {
+        let mut program =
+            format!("class C #(type X = int); X f; endclass\ntypedef C#({argument}) td_t;\n");
+        for class in derived {
+            program.push_str(&format!("class {class} extends td_t; endclass\n"));
+        }
+        let handle = derived.first().copied().unwrap_or("td_t");
+        program.push_str(&format!(
+            "module top; {handle} d; int y; initial y = {read}; endmodule\n"
+        ));
+        program
+    };
+    // No class extends the typedef, one does, and two do.
+    let readers: [&[&str]; 3] = [&[], &["D"], &["D", "E"]];
+    for (argument, read, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:38: error: `z` is already declared in this scope as a variable; the first declaration is at 2:31",
+        ),
+        (
+            "union packed {int z; int z;}",
+            "d.f.z",
+            "t.sv:2:37: error: `z` is already declared in this scope as a variable; the first declaration is at 2:30",
+        ),
+        (
+            "enum {Z, Z}",
+            "d.f",
+            "t.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18",
+        ),
+        // The range of an enum name is not expanded, which is reported once.
+        (
+            "enum {Z[2]}",
+            "d.f",
+            "t.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation",
+        ),
+        // A struct written as the type of a field declares its own members.
+        (
+            "struct packed {struct packed {int z; int z;} n;}",
+            "d.f.n.z",
+            "t.sv:2:53: error: `z` is already declared in this scope as a variable; the first declaration is at 2:46",
+        ),
+    ] {
+        for derived in readers {
+            let program = program(argument, read, derived);
+            assert_eq!(rendered(&resolve(&program)), [expected], "{program}");
+        }
+    }
+    for derived in readers {
+        let design = resolve(&program("struct packed {int z; int w;}", "d.f.z", derived));
+        clean(&design);
+        let Target::Member(member) = target(&design, "d.f.z") else {
+            panic!("d.f.z must resolve to a member: {}", design.render());
+        };
+        assert_eq!(design.symbol(member).name, "z");
+    }
+    // The base is the class the last typedef of a chain names, an interface
+    // class is implemented through a typedef, and the typedef and the class
+    // extending it are declared in a module or in a class.
+    let duplicate = "`z` is already declared in this scope as a variable";
+    for (program, line, at) in [
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "typedef C#(struct packed {int z; int z;}) a_t;\n",
+                "typedef a_t b_t;\n",
+                "class D extends b_t; endclass\n",
+                "module top; D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "interface class I #(type X = int); pure virtual function X g(); endclass\n",
+                "typedef I#(struct packed {int z; int z;}) i_t;\n",
+                "class D implements i_t; virtual function int g(); endfunction endclass\n",
+                "module top; D d; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "module top; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "  D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+        (
+            concat!(
+                "class C #(type X = int); X f; endclass\n",
+                "class O; typedef C#(struct packed {int z; int z;}) td_t;\n",
+                "  class D extends td_t; endclass\n",
+                "endclass\n",
+                "module top; O::D d; int y; initial y = d.f.z; endmodule\n",
+            ),
+            2,
+            "z;})",
+        ),
+    ] {
+        error_at(program, line, at, &[duplicate]);
+    }
+    // A base named through the specialization itself is read by the clause,
+    // which reports what the aggregate declares once as well.
+    let qualified = |fields: &str| {
+        format!(
+            "class Outer #(type X = int); class Base; X f; endclass endclass\n\
+             class D extends Outer#(struct packed {{{fields}}})::Base; endclass\n\
+             module top; D d; int y; initial y = d.f.z; endmodule\n"
+        )
+    };
+    assert_eq!(
+        rendered(&resolve(&qualified("int z; int z;"))),
+        ["t.sv:2:50: error: `z` is already declared in this scope as a variable; the first declaration is at 2:43"],
+    );
+    let design = resolve(&qualified("int z;"));
+    clean(&design);
+    let Target::Member(member) = target(&design, "d.f.z") else {
+        panic!("d.f.z must resolve to a member: {}", design.render());
+    };
+    assert_eq!(design.symbol(member).name, "z");
+}
+
 // A type argument of a module instantiation is read with the names of the
 // instantiation, once the instance tree stands: the names inside the
 // aggregate are read where it is written, once. A member of a value of that

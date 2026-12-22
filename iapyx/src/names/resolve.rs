@@ -6811,7 +6811,11 @@ impl Builder {
     /// reads the types of its scope, so the declaration of a typedef the
     /// clause names is read here when the pass has not reached it; what
     /// that reading would record, its references and its diagnostics, is
-    /// left to the pass.
+    /// left to the pass. A struct, a union or an enum the declaration gives
+    /// a type parameter in place declares its members in the first reading
+    /// of it (§7.2, §6.19), this one: the pass takes the members as they
+    /// are declared and reports nothing of the declarations, so what
+    /// declaring them reports stays reported here.
     fn typedef_reference(&mut self, symbol: SymbolId) -> Option<TypeRef> {
         if let Some(reference) = self.named_types.get(&symbol) {
             return Some(reference.clone());
@@ -6824,10 +6828,13 @@ impl Builder {
         let typed = self.typed.len();
         let references = self.references.len();
         let reported = self.diagnostics.len();
+        let declared = self.inline_reported.len();
         self.resolve_declared_type(scope, pending);
         self.typed.truncate(typed);
         self.references.truncate(references);
         self.diagnostics.truncate(reported);
+        self.diagnostics
+            .extend_from_slice(&self.inline_reported[declared..]);
         self.named_types.get(&symbol).cloned()
     }
 
@@ -10395,9 +10402,14 @@ impl Builder {
             None => {
                 let scopes = self.scopes.len();
                 let types = self.types[scope].len();
+                let reported = self.diagnostics.len();
                 let members = DataType::cast(node.clone())
                     .and_then(|data_type| self.inline_members(scope, file, None, &data_type));
                 self.inline_aggregates.insert(at, members);
+                // No later reading declares the members again, so none
+                // repeats what declaring them reported.
+                self.inline_reported
+                    .extend_from_slice(&self.diagnostics[reported..]);
                 for created in scopes..self.scopes.len() {
                     self.index_scope(created);
                     // `sites_of` has one list per scope.
