@@ -26806,6 +26806,63 @@ fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_in
 }
 
 #[test]
+fn a_dependent_class_override_binds_the_final_class_in_each_instance() {
+    let program = nested_type_actual::class_override(
+        "type X = s_t",
+        "child #(.U(T::Inner#(.X(A)))) u(); child #(.U(T::Inner#())) v();",
+        "m a(); m #(Outer, d_t) b();",
+        "a.u.h.f.c + b.u.h.f.d + a.v.h.f.a",
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, ty, field) in [
+        ("a.u.h.f.c", "t_t", "c"),
+        ("b.u.h.f.d", "d_t", "d"),
+        ("a.v.h.f.a", "s_t", "a"),
+    ] {
+        let symbol = design.symbols_of(design.unit())[ty];
+        let fields = design.symbol(symbol).members.unwrap();
+        assert_eq!(
+            target(&design, read),
+            Target::Member(design.symbols_of(fields)[field])
+        );
+    }
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "A")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_dependent_class_override_checks_the_final_class_arguments() {
+    let program = |actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U(T::Inner#({actual}))) u();"),
+            "m a();",
+            read,
+        )
+    };
+    clean(&resolve(&program("t_t", "a.u.h.f.c")));
+    one_error(
+        &resolve(&program("Missing", "0")),
+        &["`Missing` is not declared"],
+    );
+    one_error(
+        &resolve(&program("", "0")),
+        &["`Inner` has no default specialization", "(Inner#())"],
+    );
+    one_error(
+        &resolve(&program("t_t, byte", "0")),
+        &["`Inner` has 1 overridable parameter and its assignment gives more"],
+    );
+}
+
+#[test]
 fn an_override_through_a_specialized_class_of_a_type_parameter_names_a_type() {
     // The example of the form (IEEE 1800 §6.20.3, §8.25.1): the override
     // resolves to the typedef of the nested class, as one written without a

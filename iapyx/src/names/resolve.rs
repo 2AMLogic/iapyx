@@ -10329,9 +10329,10 @@ impl Builder {
         }
         let shape = ArrayShape::of_packed(scope, dimensions);
         let Some(target) = target else {
-            let path = self.dependent_scopes.get(&location)?;
-            // What the parameter assignments on the names of the path give
-            // is read by `module_type_actual`, which alone keeps it held.
+            let path = self.dependent_scopes.get_mut(&location)?;
+            // CLASS_TYPE can carry the final assignment beside PATH_EXPR.
+            // Keep it on the selected name for both binding and validation.
+            path.parsed.segments.last_mut()?.assignment = assignment;
             return Some(TypeActual::Held {
                 path: Box::new(path.clone()),
                 shape,
