@@ -2181,6 +2181,7 @@ impl Builder {
         for (scope, file, element, inst) in parameterized {
             self.check_instance_parameters(scope, file, element, &inst);
         }
+        self.check_bind_parameters();
         self.check_nested_binds();
         self.check_recursion();
         for scope in other {
@@ -9247,10 +9248,7 @@ impl Builder {
         }) else {
             return;
         };
-        let (form, placed) = (
-            self.binds[bind].form.clone(),
-            self.binds[bind].placed.clone(),
-        );
+        let form = self.binds[bind].form.clone();
         if matches!(form, BindForm::Unread | BindForm::Rejected) {
             return;
         }
@@ -9279,15 +9277,34 @@ impl Builder {
             self.references
                 .extend(targets.iter().filter_map(|target| target.reference.clone()));
         }
-        // Where the names of the instantiation are read: the scope of the
-        // target, and, for a directive that names target instances, the
-        // instances of the element it is bound into. Nothing is bound for
-        // a directive that no instance reads or that names no instance it
-        // can bind into, so nothing is read.
-        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &form {
-            BindForm::Scope(element) if placed.is_empty() => return,
+        let Some(instantiation) = node.child_node(INSTANTIATION) else {
+            return;
+        };
+        self.read_bind(bind, |this, target| {
+            this.check_connections(target, file, &instantiation);
+            for item in instantiation
+                .children()
+                .filter(|item| item.kind() != PATH_EXPR)
+            {
+                this.walk(target, file, &item);
+            }
+        });
+    }
+
+    /// Reads the instantiation of the directive `bind` with `read`, once in
+    /// each scope its names are read in: the scope of the target, and, for
+    /// a directive that names target instances, the scope of each element
+    /// it is bound into, in the instances of that element alone. Nothing
+    /// is bound for a directive that no instance reads or that names no
+    /// instance it can bind into, so nothing is read. What reading it in
+    /// several scopes reports the same way is reported once.
+    fn read_bind(&mut self, bind: usize, mut read: impl FnMut(&mut Self, ScopeId)) {
+        let placed = &self.binds[bind].placed;
+        let reading: Vec<(ScopeId, Option<BoundInstances>)> = match &self.binds[bind].form {
+            BindForm::Unread | BindForm::Rejected => return,
+            BindForm::Scope(_) if placed.is_empty() => return,
             BindForm::Scope(element) => vec![(self.elements[*element].scope, None)],
-            _ => placed
+            BindForm::Instances { .. } => placed
                 .iter()
                 .map(|(element, parents)| {
                     (
@@ -9297,24 +9314,12 @@ impl Builder {
                 })
                 .collect(),
         };
-        if reading.is_empty() {
-            return;
-        }
-        let Some(instantiation) = node.child_node(INSTANTIATION) else {
-            return;
-        };
         let before = self.diagnostics.len();
         self.in_bind = InBind::Target;
-        self.checker_scope = Some(scope);
+        self.checker_scope = Some(self.binds[bind].scope);
         for (target, sites) in reading {
             self.bind_sites = sites;
-            self.check_connections(target, file, &instantiation);
-            for item in instantiation
-                .children()
-                .filter(|item| item.kind() != PATH_EXPR)
-            {
-                self.walk(target, file, &item);
-            }
+            read(self, target);
         }
         self.bind_sites = None;
         self.checker_scope = None;
@@ -9326,6 +9331,31 @@ impl Builder {
             }
         }
         self.diagnostics.extend(reported);
+    }
+
+    /// Reads what each `bind` directive gives the parameters of the element
+    /// it instantiates, before the names of the design are read. The
+    /// instance a directive binds is in its target wherever the directive is
+    /// written (IEEE 1800 §23.11), and a hierarchical name reaches it
+    /// through the instance tree, not in source order (§23.6): a name
+    /// written before the directive reads a variable of the bound instance
+    /// with the type the directive gives its type parameter. The walk
+    /// reaches the directive later and does not read the overrides again.
+    fn check_bind_parameters(&mut self) {
+        for bind in 0..self.binds.len() {
+            let file = self.binds[bind].file;
+            let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) else {
+                continue;
+            };
+            let Some(type_node) = instantiation.child_node(PATH_EXPR) else {
+                continue;
+            };
+            self.read_bind(bind, |this, target| {
+                if let Some(element) = this.instantiated(target, &type_node) {
+                    this.check_instance_parameters(target, file, element, &instantiation);
+                }
+            });
+        }
     }
 
     /// A module header. The name of a non-ANSI port and the expression of
@@ -9383,8 +9413,12 @@ impl Builder {
         else {
             return;
         };
-        // A single bind can supply arguments in several distinct target scopes.
-        if self.in_bind != InBind::Target && !self.checked_parameters.insert(Use::at(file, &params))
+        // A single bind can supply arguments in several distinct target
+        // scopes, and reads them once in each.
+        let target = (self.in_bind == InBind::Target).then_some(scope);
+        if !self
+            .checked_parameters
+            .insert((Use::at(file, &params), target))
         {
             return;
         }
@@ -9494,6 +9528,24 @@ impl Builder {
         symbol
     }
 
+    /// The element the instantiation written in `scope` instantiates, which
+    /// `type_node` names: a module is named in the definitions namespace; a
+    /// checker where the instance is written (IEEE 1800 §17.3).
+    fn instantiated(&self, scope: ScopeId, type_node: &SyntaxNode) -> Option<ElementId> {
+        let element = |symbol: SymbolId| match self.symbols[symbol].kind {
+            SymbolKind::Element(element) => element,
+            _ => unreachable!("a definition or a checker is a design element"),
+        };
+        path::identifier(type_node)
+            .and_then(|name| self.definitions.get(&name).copied())
+            .map(element)
+            .filter(|&element| self.elements[element].kind.is_instantiated())
+            .or_else(|| {
+                self.checker_named(self.checker_scope.unwrap_or(scope), type_node)
+                    .map(element)
+            })
+    }
+
     /// Checks the connections of an instantiation against the element it
     /// instantiates (IEEE 1800 §23.3.2, §23.10), a checker instance against
     /// the formals of its checker (§17.3): a named port or parameter the
@@ -9509,24 +9561,8 @@ impl Builder {
             return;
         };
         let type_name = path::parse(&type_node).text();
-        // A module is named in the definitions namespace; a checker where
-        // the instance is written (§17.3).
-        let element = match path::identifier(&type_node)
-            .and_then(|name| self.definitions.get(&name).copied())
-            .map(|symbol| match self.symbols[symbol].kind {
-                SymbolKind::Element(element) => element,
-                _ => unreachable!("a definition is a design element"),
-            })
-            .filter(|&element| self.elements[element].kind.is_instantiated())
-        {
-            Some(element) => element,
-            None => match self.checker_named(self.checker_scope.unwrap_or(scope), &type_node) {
-                Some(declared) => match self.symbols[declared].kind {
-                    SymbolKind::Element(element) => element,
-                    _ => unreachable!("checker_named returns a design element"),
-                },
-                None => return,
-            },
+        let Some(element) = self.instantiated(scope, &type_node) else {
+            return;
         };
         if let Some(uses) = &mut self.wildcard_uses {
             for instance in inst.child_nodes(INSTANCE) {

@@ -7564,9 +7564,11 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
 /// directive is written in is not seen and a hierarchical name is read
 /// from the target; a package is named before `::` there, as the package
 /// name space is apart from that of the compilation unit (§3.13), and a
-/// value, a type and a port connection are read through it (§26.3); the
-/// connections are checked as those of any instantiation; and an instance
-/// name that clashes with a name of the target is refused.
+/// value, a type and a port connection are read through it (§26.3); a
+/// hierarchical name reads the type the directive gives a type parameter
+/// of the instance it binds, written before the directive as after it
+/// (§23.6); the connections are checked as those of any instantiation; and
+/// an instance name that clashes with a name of the target is refused.
 #[test]
 fn bind_directives_agree_with_verilator() {
     check_ports(
@@ -7671,6 +7673,30 @@ fn bind_directives_agree_with_verilator() {
                     "module m; endmodule\n",
                     "module top; m a(); endmodule\n",
                     "bind m child u(.i(p::sig));\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_before_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c);\n",
+                    "bind m child #(.U(p::t_t)) u(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_after_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); bind m child #(.U(p::t_t)) u();\n",
+                    "initial $display(a.u.v.c); endmodule\n",
                 ),
                 verilator: "",
                 ours: &[],
