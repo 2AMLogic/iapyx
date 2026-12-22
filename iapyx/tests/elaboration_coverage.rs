@@ -2,10 +2,10 @@
 //! elaboration reads as done, partial or not started. The table is
 //! written by hand, so this test keeps it honest: its rows are the
 //! sections the code reports, each with the label and the clauses the code
-//! gives it; a status is one of the three, and says whether anything is
-//! left unread; every row names tests that exist; the totals under the
-//! table agree with its rows; and a probe of each section elaborates the
-//! way its status says.
+//! gives it; a status is one of the three, and the block under the table
+//! says whether anything is left unread; every row names tests that exist,
+//! a test a line of its block; the totals under the table agree with its
+//! rows; and a probe of each section elaborates the way its status says.
 
 mod common;
 
@@ -602,14 +602,10 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
         assert_eq!(
             row[3].is_empty(),
             row[2] == "done",
-            "{} is {}, so its cell of what is not elaborated is {}",
+            "{} is {}, so what is not elaborated of it is {}",
             section.id(),
             row[2],
-            if row[3].is_empty() {
-                "empty"
-            } else {
-                "not empty"
-            }
+            if row[3].is_empty() { "nothing" } else { "said" }
         );
     }
     for section in Section::ALL {
@@ -617,9 +613,10 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
     }
 }
 
+/// The lines of a row's `Tests`: a test a line, as `tests/file.rs::name`.
 fn check_tests_cell(section: &str, cell: &str) {
     let mut here = false;
-    for test in cell.replace('`', "").split(',').map(str::trim) {
+    for test in cell.replace('`', "").lines().map(str::trim) {
         let (file, name) = test
             .split_once("::")
             .filter(|(file, _)| file.starts_with("tests/"))
@@ -646,7 +643,7 @@ fn every_row_names_tests_that_exist() {
 fn a_repeated_separator_keeps_the_test_path_relative_to_the_crate() {
     check_tests_cell(
         "literals",
-        "tests/elaboration_coverage.rs::literals, \
+        "tests/elaboration_coverage.rs::literals\n\
          tests//elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give",
     );
 }

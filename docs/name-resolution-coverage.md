@@ -16,46 +16,1651 @@ is the first stage of elaboration: it reads the syntax tree of
 
 A status is a claim about names only. What a name's type is and what a
 constant evaluates to is the work of the type system and of elaboration,
-and a row that is done here says nothing about them. The `Tests` column
-names the tests for the rules of each row, as `file::function`.
+and a row that is done here says nothing about them. The `Tests` of a
+row's block under the table names the tests for its rules, as
+`file::function`, a test a line.
 [`iapyx/tests/name_resolution_coverage.rs`](../iapyx/tests/name_resolution_coverage.rs)
 fails when a status is not one of the three, a named test does not exist,
-a `Read by` cell names no function of the module, a row that is done names
+a `Read by` line names no function of the module, a row that is done names
 no test or says something is not resolved, a row that is not done says
 nothing, or the totals below disagree with the table.
 
 ## The table
 
-| Section | Rules | Status | What is not resolved | Read by | Tests |
-|---|---|---|---|---|---|
-| §23.8 | A simple name is searched a scope at a time: what the scope declares, then its wildcard imports, then the enclosing scope; an explicit import is a symbol of its scope; a name declared twice in a scope is reported | done | | `lookup`, `declare` | `tests/name_resolution.rs::a_name_is_found_in_its_own_scope_before_an_enclosing_one`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_with_its_position`, `tests/name_resolution.rs::a_declaration_is_found_whatever_the_file_it_is_declared_in`, `tests/name_resolution.rs::an_escaped_identifier_is_the_identifier_it_escapes`, `tests/name_resolution.rs::a_name_declared_twice_in_a_scope_is_reported`, `tests/name_resolution.rs::a_local_declaration_hides_a_wildcard_import`, `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`, `tests/name_resolution.rs::an_explicit_import_hides_a_wildcard_import`, `tests/name_resolution.rs::the_same_explicit_import_twice_is_one`, `tests/name_resolution.rs::an_explicit_import_and_a_declaration_of_the_same_name_are_reported` |
-| §3.12.1, §23.9 | A compilation-unit declaration retains its source file. An explicit `$unit::name` starts in the unit scope even when a local declaration shadows it. `$unit ::` is also the scope of a type, `$unit::T x;`, and of the base of an `extends` clause, `class D extends $unit::G`, each read in the compilation unit as a package's name is read in the package (§3.12.1, §8.13, A.1.9, A.2.1.1). A type parameter may be declared in the unit, `parameter type T = C;`, and the names after `::` are read in the class its default names, as they are after a type parameter of a package (A.1.1, A.1.2, §6.20.1). | done |  | `declare_unit`, `lookup` | `tests/name_resolution.rs::a_name_is_found_in_each_enclosing_scope_up_to_the_unit`, `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`, `tests/name_resolution.rs::unit_qualification_bypasses_a_shadowing_declaration`, `tests/name_resolution.rs::unit_declarations_keep_their_source_file_and_range`, `tests/name_resolution.rs::a_type_and_a_base_class_are_named_through_the_unit`, `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path` |
-| §6.5, §13.7, §23.8.1, §23.3.2 | A net or a variable, a port included, is declared before it is used, in the scope of the use or in one that encloses it. A declaration that follows the use is not visible to it: the name binds to the next declaration an enclosing scope or an import makes visible, and when none does, the use is reported at its file, line and column with where the declaration is. The name of a non-ANSI port and the expression of an explicit port bind to the declarations of the body wherever those are written (§23.2.2.1); the default value of an ANSI port is read as written (§23.2.2.4). A task and a function may be referenced before their declaration. An instantiated element may be declared after its instantiation. A hierarchical name whose first name is declared later is searched in the enclosing instances (§23.8). An implicit `.name` connection reads its name only after its declaration, and `.*` as an implicit `.name` connection does the same. See the declaration-order probes below. | done |  | `lookup`, `declared_before`, `used_before`, `walk_header` | `tests/name_resolution.rs::a_net_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_variable_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_port_used_before_its_declaration_is_reported_at_the_use`, `tests/name_resolution.rs::a_name_is_used_after_its_declaration_only_from_a_nested_scope`, `tests/name_resolution.rs::a_use_after_the_declaration_resolves`, `tests/name_resolution.rs::a_declaration_after_the_use_does_not_hide_one_an_enclosing_scope_declares`, `tests/name_resolution.rs::a_first_name_declared_later_is_searched_in_the_enclosing_instances`, `tests/name_resolution.rs::a_task_or_a_function_may_be_referenced_before_its_declaration`, `tests/name_resolution.rs::an_instantiated_element_may_be_declared_after_the_instantiation`, `tests/name_resolution.rs::an_instance_declared_after_a_hierarchical_name_is_reached`, `tests/name_resolution.rs::a_hierarchical_name_whose_first_name_is_declared_later_is_reported`, `tests/name_resolution.rs::the_names_of_a_module_header_bind_to_the_declarations_of_its_body`, `tests/name_resolution.rs::the_default_value_of_a_port_declaration_is_read_as_written`, `tests/name_resolution.rs::an_implicit_port_connection_reads_its_signal_after_its_declaration_only` |
-| §3.12.1 | Other than a task or a function, a reference reaches only a name the compilation unit defined before it, in the file of the reference or in a file before it; `$unit::` gives no forward referencing | done |  | `lookup`, `declared_before`, `used_before` | `tests/name_resolution.rs::a_function_of_the_compilation_unit_may_be_declared_after_its_call`, `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_its_definition`, `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`, `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`, `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it` |
-| §23.7, §6.20.5 | For the other names an element declares, a declaration that follows a name is not yet visible to it; a specify parameter declared outside a specify block is declared before it is referenced | not started | A parameter, a type, an event, a genvar or a specify parameter used before its declaration in an element is not reported. Icarus Verilog 13.0 refuses the parameter, the type and the event and accepts the genvar and the specify parameter; Verilator 5.054 accepts all of them. No clause states the rule for a parameter, a type or an event inside an element. |  |  |
-| §26.3–§26.6 | Explicit imports bind the original declaration. Distinct declarations with the same imported name conflict. A named export can import a wildcard candidate. The exported name keeps that binding if a later declaration conflicts, including when the export precedes the import. Wildcard exports expose actual imports, and an explicit import stays private until exported. Package names require `::` qualification. Only imports that precede the reference are candidates for its binding. A unique wildcard binding becomes locally visible at the first reference and remains visible after subsequent wildcard imports. A port that binds to an interface in the definitions namespace leaves a same-named wildcard candidate inactive. The resolver reports a later declaration of that name or a later explicit import of a different symbol at its source location (§26.3). This includes a later module parameter. A declaration before the reference hides the import, and a call searches the identifiers of the scope to its end, so that it makes no import visible. See the pinned simulator results below. | done |  | `resolve_imports`, `resolve_exports`, `exported`, `resolve_bases_and_wildcards`, `check_wildcard_conflicts` | `tests/name_resolution.rs::an_explicit_import_brings_one_name_into_its_scope_only`, `tests/name_resolution.rs::a_wildcard_import_brings_the_exported_names_in`, `tests/name_resolution.rs::a_name_two_wildcard_imports_export_is_ambiguous`, `tests/name_resolution.rs::the_same_name_through_two_wildcard_imports_is_not_ambiguous`, `tests/name_resolution.rs::an_explicit_import_of_a_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_qualified_name_is_read_in_the_package`, `tests/name_resolution.rs::a_qualified_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_name_that_is_not_a_package_is_reported`, `tests/name_resolution.rs::a_package_exports_what_it_declares_and_what_it_exports`, `tests/name_resolution.rs::explicit_imports_retain_the_original_declaration`, `tests/name_resolution.rs::distinct_explicit_imports_collide`, `tests/name_resolution.rs::an_explicit_import_is_private_until_exported`, `tests/name_resolution.rs::a_named_export_imports_its_candidate_and_retains_its_origin`, `tests/name_resolution.rs::dotted_package_paths_cannot_expose_private_imports`, `tests/name_resolution.rs::a_declaration_after_a_wildcard_import_was_made_visible_is_reported`, `tests/name_resolution.rs::a_wildcard_import_only_participates_after_its_declaration`, `tests/name_resolution.rs::a_wildcard_name_stays_visible_after_a_second_wildcard_import`, `tests/name_resolution.rs::a_later_explicit_import_conflicts_with_an_activated_wildcard`, `tests/name_resolution.rs::a_later_module_parameter_conflicts_with_a_wildcard_use`, `tests/name_resolution.rs::an_interface_port_type_does_not_activate_an_unrelated_wildcard_import`, `tests/name_resolution.rs::an_inherited_member_does_not_activate_a_wildcard_import`, `tests/name_resolution.rs::an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class`, `tests/name_resolution.rs::a_later_class_declaration_conflicts_with_an_activated_wildcard_class`, `tests/name_resolution.rs::a_named_export_keeps_its_binding_across_a_later_declaration` |
-| §23.8 | Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance. A value found there has the type supplied by that instance (§6.20.3); a simple name does not leave its element | done |  | `upward`, `head` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::a_name_no_enclosing_instance_declares_is_reported_once`, `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`, `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance`, `tests/name_resolution.rs::an_upward_value_uses_the_type_of_each_enclosing_instance` |
-| §23.8 | Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration. Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each; a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once. When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3). Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites. An instance array and a declaration repeated by a generate loop each have one static site. See the upward reference probes below. | done |  | `upward`, `search_upward`, `follow_each` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`, `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`, `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`, `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`, `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`, `tests/name_resolution.rs::an_upward_name_is_reported_once_for_each_way_it_fails`, `tests/name_resolution.rs::an_upward_name_no_instance_finds_is_reported_once`, `tests/name_resolution.rs::every_instance_of_an_element_is_a_site_wherever_it_is_instantiated`, `tests/name_resolution.rs::a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site`, `tests/name_resolution.rs::an_element_instantiated_once_is_searched_through_that_instance`, `tests/name_resolution.rs::a_generate_case_uses_case_equality_to_choose_lookup_sites`, `tests/name_resolution.rs::inactive_generated_children_do_not_contribute_lookup_sites`, `tests/name_resolution.rs::a_parameter_override_selects_the_child_lookup_sites`, `tests/name_resolution.rs::upward_lookup_uses_only_instances_with_an_active_reference`, `tests/name_resolution.rs::a_declared_interface_instance_uses_its_active_generate_scopes`, `tests/name_resolution.rs::an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites`, `tests/name_resolution.rs::an_unnamed_generate_block_identifies_the_failing_instance`, `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance` |
-| §23.6 | `$root` names the top of the instance tree; every element nothing instantiates is a top-level instance under it | done |  | `resolve_path`, `build_instances`, `children_of_root` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance` |
-| §23.6, §23.7 | Downward names follow module instances, generate blocks, and named blocks. Descending through an instance array requires one single-element index per dimension; the index shall select one of the elements (the §23.6, §27.4 row). A member of a gate instance or an instance with an unknown module type reports an error at the member. `defparam` follows the same hierarchy. | done |  | `step_member`, `step_scope`, `indexed` | `tests/name_resolution.rs::a_hierarchical_name_reads_downward_through_an_instance`, `tests/name_resolution.rs::a_downward_name_is_searched_in_the_scope_it_reaches_only`, `tests/name_resolution.rs::an_instance_array_is_indexed_and_a_scalar_instance_is_not`, `tests/name_resolution.rs::a_defparam_names_a_parameter_through_the_hierarchy`, `tests/name_resolution.rs::select_expressions_resolve_in_the_referencing_scope`, `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`, `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`, `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
-| §27.4, §27.5 | A loop generate label requires an index on descent. The genvar in the loop header is visible in the header and body, including single-item bodies. Conditional alternatives may share a label, including directly nested conditional branches. Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`. A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5). | partial | A reference from outside alternatives with the same label reports that choosing the active branch requires generate elaboration. Implicit generate block names such as `genblk1` appear in diagnostic paths. Downward lookup by an implicit name is not implemented. A generate control whose constant expression cannot be evaluated reports its source location. | `declare_generate`, `declare_generate_item`, `loop_scope` | `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`, `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`, `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`, `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`, `tests/name_resolution.rs::the_genvar_of_a_loop_header_belongs_to_the_loop`, `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`, `tests/name_resolution.rs::descending_through_a_loop_generate_requires_its_index`, `tests/name_resolution.rs::shared_labels_resolve_inside_each_conditional_branch`, `tests/name_resolution.rs::an_unevaluable_generate_control_reports_its_location`, `tests/name_resolution.rs::a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides`, `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
-| §23.3.2, §23.10 | Named connections bind to the external ports in the header, including renamed ports. Their backing expressions resolve in the child. When an external port names a single local interface port, both ordered and named connections are checked against that local port. A repeated connection is diagnosed at its second name. An ordered connection reaches the port at its position in the header (§23.3.2.1), and one past the last position of the header, an expression or a blank, has no port and is reported at the connection; an empty slot of the header holds its position. Positional and named connections are not mixed in one instantiation; the first connection written in the other form is reported. For each remaining named port, `.*` looks up its external name in the caller. Named parameter overrides bind to the declared parameter. A named override of a type parameter checks the type name and resolves its dimension expressions in the caller. A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration. A parameter port list makes body parameters local (§6.20.4). | partial | A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked; the expression connected to an interface port is, by position as by name (the §25.3 rows). A `.*` reference is recorded at the `.*` token. Three probes differ between the references: a `.*` that finds no match for a defaulted input, a repeated `.*` and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054. The resolver rejects the first and accepts the other two; the standard's rules on them are not yet settled here. A header name with no port declaration in the body is not a port. | `index_ports`, `check_connections`, `no_port`, `module_type_actual`, `implicit_connection`, `finalize_ports` | `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`, `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`, `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`, `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`, `tests/name_resolution.rs::renamed_ports_expose_the_header_name_and_bind_the_backing_expression`, `tests/name_resolution.rs::named_connections_bind_formals_and_actuals_in_their_respective_scopes`, `tests/name_resolution.rs::body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list`, `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`, `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`, `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`, `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`, `tests/name_resolution.rs::names_in_type_parameter_dimensions_are_value_references`, `tests/name_resolution.rs::qualified_type_parameter_actuals_must_name_types`, `tests/name_resolution.rs::a_non_ansi_typedef_variable_needs_a_port_direction`, `tests/name_resolution.rs::positional_and_named_port_connections_are_not_mixed_in_one_instantiation`, `tests/name_resolution.rs::attributed_named_connections_bind_to_the_named_interface_ports`, `tests/name_resolution.rs::empty_non_ansi_header_ports_keep_their_positions`, `tests/name_resolution.rs::renamed_interface_ports_check_their_external_connections`, `tests/name_resolution.rs::an_ordered_connection_with_no_port_at_its_position_is_reported` |
-| §23.6, §27.4 | An instance select of an instance array, of an array of interface ports or of a loop generate block is a constant expression that shall evaluate to one of the legal index values of the array: each index of an instance array or of an array of interface ports is compared with the dimension it selects, `[size]` counting from zero and `[left:right]` from either bound, the dimensions of a port array being those its declaration writes in each instance that reads the name, whether the port is generic or declares its interface; and an index of a loop generate block with the values its genvar assumed, which need not be contiguous and are none when the loop ran no iteration. An index that selects nothing is reported at the index, naming the legal values; of several indices, the first that selects nothing is reported, and only it. An index is read where the hierarchical name is written, so each instance that reads the name is compared on its own, and each iteration of a generate loop the name is written in, which the diagnostic names. A reference keeps the target of each instance that resolves it. Indices that select a subarray are checked when the subarray supplies an interface port, including through a modport. Each dimension with known bounds is checked independently. For a loop reached through another instance, the plan gives the legal values from the instance the path reaches. An index of a loop generate block names one iteration of it, and what the path reads after it is what that iteration declares: an array the loop repeats with another extent in each iteration is the one the selected iteration declares, wherever the name is written, from outside the loop, from inside another iteration, and through an instance the loop repeats; a parameter that the iteration's instantiation overrides gives an array of the instantiated element its extent there. See the instance select probes below. | partial | An index whose constant expression the elaboration plan cannot read is not compared: one that is not constant, which Icarus Verilog 13.0 and Verilator 5.054 refuse, and one naming a parameter of a package or of `$unit`. An index of a loop generate block that the plan cannot read selects no iteration, so an array the loop repeats with another extent in each iteration is not compared after it. | `outside`, `declared_in`, `in_iterations`, `legal_values`, `plan_scopes_in`, `follow_each` | `tests/name_resolution.rs::an_instance_select_out_of_range_is_reported_at_the_index`, `tests/name_resolution.rs::an_instance_select_is_compared_wherever_the_hierarchy_is_entered`, `tests/name_resolution.rs::an_instance_select_is_compared_in_each_instance`, `tests/name_resolution.rs::an_instance_select_inside_a_generate_loop_is_compared_in_each_iteration`, `tests/name_resolution.rs::an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_through_another_instance`, `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration`, `tests/name_resolution.rs::an_index_the_elaboration_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_with_its_dimension`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_wherever_the_hierarchy_is_entered`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iteration`, `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_array_port_actual_checks_the_indices_that_select_a_subarray`, `tests/name_resolution.rs::an_interface_port_array_reference_keeps_the_target_in_each_valid_instance`, `tests/name_resolution.rs::an_interface_port_array_checks_known_bounds_in_each_dimension`, `tests/name_resolution.rs::an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects`, `tests/name_resolution.rs::a_loop_block_in_a_loop_is_compared_in_the_iteration_the_path_selects`, `tests/name_resolution.rs::an_interface_port_array_is_compared_in_the_iteration_the_path_selects` |
-| §3.13, §23.3 | An instantiation names an element. Unconditional recursive instantiation is reported at the declaration that closes the cycle, even if the element appears under multiple instances or has no top. | partial | A cycle through a conditional or loop generate reports that determining recursion requires elaborating the generate construct. | `resolve_targets`, `check_recursion`, `instantiate` | `tests/name_resolution.rs::an_unknown_module_type_is_reported`, `tests/name_resolution.rs::a_recursive_instantiation_is_reported`, `tests/name_resolution.rs::a_recursive_instantiation_reachable_from_a_top_is_reported_once`, `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance`, `tests/name_resolution.rs::a_module_definition_and_its_instance_may_share_a_name`, `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`, `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit` |
-| §9.3 | Named blocks are scopes and names; the label of a statement is a name; the header of a `for` and a `foreach` declare their variables for the body | done | | `walk_statements` | `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`, `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`, `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body` |
-| §13 | Subprogram locals and ports are lexically scoped. Named arguments bind only to formal ports declared in the header or body. Hierarchical names can enter a static task or function. A hierarchical path to an automatic local reports its lifetime restriction. | done |  | `declare_subprogram`, `named_arguments`, `step_member`, `automatic_subprogram` | `tests/name_resolution.rs::a_function_declares_its_ports_and_its_locals`, `tests/name_resolution.rs::static_subprogram_locals_are_reachable_only_through_their_scopes`, `tests/name_resolution.rs::an_automatic_subprogram_local_cannot_be_reached_hierarchically`, `tests/name_resolution.rs::a_subprogram_local_can_override_the_default_lifetime`, `tests/name_resolution.rs::named_subprogram_arguments_exclude_locals` |
-| §23.2.2.3, §25.3, §25.5, §25.7 | An interface port declares its interface and its modport, in a header (`bus.slave b`) or in a body (`bus.slave p;`); a member behind a modport is declared in the modport, a subprogram imported in it, a parameter reachable; an unknown modport and an unknown interface are reported. Explicit modport aliases have their own declarations, with backing expressions bound in the interface scope. An interface type and its port may share a name. Modport signal, imported subprogram and clocking names bind to interface declarations. A repeated port identifier is diagnosed at its second occurrence. See the modport probes below. | partial | Resolving a subprogram supplied by a connected module and checking its prototype require connection elaboration. | `declare_port`, `define_modport`, `resolve_types`, `step_member` | `tests/name_resolution.rs::an_interface_port_declares_its_interface_and_its_modport`, `tests/name_resolution.rs::a_member_behind_a_modport_is_declared_in_the_modport`, `tests/name_resolution.rs::a_subprogram_behind_a_modport_is_imported_in_the_modport`, `tests/name_resolution.rs::a_parameter_of_an_interface_is_reachable_through_a_modport`, `tests/name_resolution.rs::a_member_of_an_interface_port_without_a_modport_is_declared_in_the_interface`, `tests/name_resolution.rs::an_unknown_modport_is_reported`, `tests/name_resolution.rs::an_unknown_interface_type_is_reported`, `tests/name_resolution.rs::an_interface_port_declared_in_a_body_names_its_interface`, `tests/name_resolution.rs::a_modport_of_an_interface_is_a_name_of_its_scope`, `tests/name_resolution.rs::a_bad_modport_allows_resolution_to_continue`, `tests/name_resolution.rs::ansi_data_ports_inherit_the_direction_and_type`, `tests/name_resolution.rs::continuation_ports_inherit_the_interface_and_modport`, `tests/name_resolution.rs::modport_aliases_bind_in_the_modport_and_the_backing_expression_binds_in_the_interface`, `tests/name_resolution.rs::an_interface_type_and_its_port_can_share_a_name`, `tests/name_resolution.rs::modport_items_bind_to_the_interface_declarations`, `tests/name_resolution.rs::modport_diagnoses_duplicate_and_unresolved_items_at_the_name` |
-| §25.8, Clause 27 | Hierarchical paths reach interface instances through generate blocks and through a module instance’s interface port. Unpacked interface instance arrays and interface port arrays require one single-element index per unpacked dimension before member lookup. | done |  | `declare_var`, `resolve_types`, `step_member` | `tests/name_resolution.rs::an_interface_instance_declared_in_a_module_is_an_instance`, `tests/name_resolution.rs::a_type_that_is_not_an_interface_declares_a_variable`, `tests/name_resolution.rs::an_interface_instantiated_in_a_generate_block_is_reached_through_the_block`, `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
-| §25.3.3, §25.5.3 | A generic `interface` port has, in each instance of the element that declares it, the interface its connection gives it there, named or at the position of the port (§23.3.2.1): an instance of an interface, a modport of one, or an interface port of the instantiating element, which is followed to its own connection in the enclosing instance. A member is read in the interface each instance connects, so one name may be declared in some instances and not in others, and one an instance lacks is reported in that instance. A modport the port declares, or one the connection names, restricts the members, and an interface without a modport the port declares is reported at the connection. An implicit `.name` or `.*` connection is reported at the connection, and a port nothing is connected to, a blank positional connection included, is reported where its member is read, naming the instances. A hierarchical actual through a local instance reads its port in each enclosing instance. A forwarded typed port carries the modport selected at its connection, including its aliases and member restrictions. A connection that names a modport names the one the port declares, and another is reported at the connection, a port forwarded through a port included (§25.5). Forwarding a port of the connected interface follows the binding on that interface instance. A cycle with no supplying interface is reported once at a connection in the cycle. An upward name reaches a generic port of an enclosing instance. See the interface port probes below. | done |  | `connection`, `port_binding`, `generic_port`, `classify`, `follow_each`, `step_member` | `tests/name_resolution.rs::a_generic_interface_port_has_the_interface_its_connection_names_in_each_instance`, `tests/name_resolution.rs::a_member_a_connected_interface_lacks_is_reported_in_that_instance`, `tests/name_resolution.rs::a_generic_interface_port_passes_its_interface_down_through_ports`, `tests/name_resolution.rs::a_generic_interface_port_connected_on_to_an_open_port_is_reported_at_its_use`, `tests/name_resolution.rs::a_modport_a_generic_interface_port_names_is_read_in_the_connected_interface`, `tests/name_resolution.rs::a_modport_the_connection_names_restricts_a_generic_interface_port`, `tests/name_resolution.rs::a_generic_interface_port_takes_no_implicit_connection`, `tests/name_resolution.rs::a_generic_interface_port_no_connection_gives_an_interface_is_reported_at_its_use`, `tests/name_resolution.rs::an_instance_in_a_generate_block_connects_a_generic_interface_port`, `tests/name_resolution.rs::an_upward_name_reaches_a_generic_interface_port_of_an_enclosing_instance`, `tests/name_resolution.rs::a_generic_interface_port_connected_by_position_has_the_interface_at_its_position`, `tests/name_resolution.rs::the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position`, `tests/name_resolution.rs::a_hierarchical_actual_reports_a_missing_modport_in_its_enclosing_instance`, `tests/name_resolution.rs::a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection`, `tests/name_resolution.rs::a_forwarded_interface_member_uses_its_connected_instance`, `tests/name_resolution.rs::circular_interface_connections_report_once_at_the_actual`, `tests/name_resolution.rs::a_connection_names_the_modport_the_port_names` |
-| §25.3, §23.3.2.1, §23.3.3.5 | The expression connected to an interface port, generic or not, by name or at the position of the port, is an instance of an interface, a modport of one, or an interface port of the instantiating element; anything else is reported at the expression. A port that declares an interface takes that interface only (§23.3.3.4), in each instance of the instantiation. A scalar port takes one element of an instance array, selected by one index per dimension. An array port can take a whole array or a subarray selected by leading indices, with as many dimensions as the port declares: a single index consumes a dimension and a range select keeps it, by position as by name, for an implicit `.name` connection and for an array port forwarded through a port; an actual with another number of dimensions is reported at its last name, naming the instances unless all of them are connected so. Each dimension of an array port has the size of the dimension of the actual it corresponds to (§23.3.3.5): the size of a dimension is the value of its constant expression in the instance, a parameter overridden there included, and that of a range select is the size the range selects; each iteration of a loop that repeats the instantiation is compared with its own sizes, and one that differs is reported at the last name, naming the instances unless all of them are connected so. An array of instances takes one element or subarray of an interface array to each of its instances, or the whole actual to each where it has the dimensions of the port (§23.3.3.5): the leading dimensions it takes are as many as the instance array has and have the sizes of its own, read as an array port's are, and another number or size is reported at the actual, naming what the instance array and the port take. A range select on the actual names every element of its dimension from the lowest index to the highest, and each shall be a legal index of that dimension (§23.6): a select that reaches past its dimension is reported at the select, with the legal indices and the offending endpoint. This holds for a constant range `[left:right]` and for an indexed range `[base+:width]` or `[base-:width]` (§11.5.1), including when the endpoint exceeds the integer limits of the elaboration plan. The width of an indexed range must be positive (§11.5.1). A known zero or negative width is reported at the width expression independently of whether its base or the declared dimension can be evaluated. These checks run in each instance that reads the name and report the first iteration of a generate loop that fails. A range select before a modport is refused, and a loop generate block takes none. Each index requires a dimension on the actual. The connection can specify a modport of the selected element or array (§25.5). Any select written on the modport name is reported at the select. A hierarchical reference to an interface shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block: such an actual is reported at the name it resolves through, whichever index selects the element of the array, by position as by name, for a generic port as for one that declares its interface. A reference through what is neither is accepted, and one to what is not an interface keeps its own diagnostic. A modport of an interface instance array selects a view of the array; the reference does not resolve through it. Each dimension of an array of interface ports is an unpacked dimension, a constant range or a constant expression (A.2.5): unsized, associative-array and queue dimensions are reported at the bracketed text, so that each dimension has a size to compare. A class name, including a package-qualified class name, denotes an associative-array index type (§7.8). See the interface port probes below. | partial | A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read. The sizes of a multidimensional array of instances are not compared either, as the plan reads none; its count is. | `connection`, `classify`, `suits`, `through`, `array_at`, `arrayed`, `check_interface_connection`, `different_sizes`, `check_port_dimensions`, `range_ends` | `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_to_an_interface_port`, `tests/name_resolution.rs::a_typed_interface_port_takes_its_own_interface_only`, `tests/name_resolution.rs::a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface`, `tests/name_resolution.rs::an_interface_instance_array_is_connected_to_an_interface_port_by_its_index`, `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_by_position`, `tests/name_resolution.rs::an_attributed_positional_connection_reports_the_invalid_expression`, `tests/name_resolution.rs::parentheses_preserve_the_interface_actual`, `tests/name_resolution.rs::a_select_on_a_modport_is_reported_at_the_select`, `tests/name_resolution.rs::an_interface_array_can_connect_through_its_modport`, `tests/name_resolution.rs::an_array_port_reports_the_first_excess_index_on_an_interface_actual`, `tests/name_resolution.rs::an_array_port_can_select_the_modport_of_an_interface_array_row`, `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_an_arrayed_instance_is_refused`, `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_a_generate_block_is_refused`, `tests/name_resolution.rs::a_hierarchical_actual_through_what_is_neither_is_accepted`, `tests/name_resolution.rs::what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance`, `tests/name_resolution.rs::an_interface_port_array_takes_an_actual_with_as_many_dimensions`, `tests/name_resolution.rs::the_dimensions_of_an_array_port_are_compared_for_every_connection`, `tests/name_resolution.rs::each_dimension_of_an_array_port_has_the_size_of_the_actual`, `tests/name_resolution.rs::the_size_of_an_array_port_dimension_is_compared_in_each_instance`, `tests/name_resolution.rs::a_dimension_the_elaboration_plan_cannot_read_is_not_compared`, `tests/name_resolution.rs::an_interface_port_array_declares_the_size_of_each_dimension`, `tests/name_resolution.rs::an_interface_port_array_rejects_associative_and_queue_dimensions`, `tests/name_resolution.rs::an_interface_port_dimension_is_classified_by_the_name_it_resolves_to`, `tests/name_resolution.rs::an_interface_array_is_distributed_over_an_array_of_instances`, `tests/name_resolution.rs::a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported`, `tests/name_resolution.rs::a_range_select_on_an_interface_actual_is_compared_with_its_dimension`, `tests/name_resolution.rs::a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration`, `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits`, `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_requires_a_positive_width`, `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_checks_width_without_known_bounds`, `tests/name_resolution.rs::a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint` |
-| §25.9, §25.5 | A virtual interface is a variable that represents an interface instance, declared `virtual [interface] bus [. m] name`: the declaration makes no instance of the interface, and the components of the interface are reached through it by name, a parameter included, as they are through an instance; a name the interface does not declare is reported at the member, naming the interface. It is read the same way in a module, in a package, in a class property, as an argument of a subprogram, as the result of a function, through a typedef (§6.18) and as an element of an array. The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface; one outside it is reported at the member, naming the modport. A modport the interface does not declare is reported at the modport. The name a virtual interface type writes shall be an interface's (A.2.2.1): a module, a program, a class, a typedef or a type parameter is reported at the name. A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration; a member of a struct is allowed. A virtual interface is not connected to an interface port, being a variable (§25.3). An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it. | partial | Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3). A member of a virtual interface in a continuous assignment or in a sensitivity list is not reported, and Verilator 5.054 accepts it; which pass reads the rule is to be decided. An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree. A member of a clocking block is not read through a virtual interface, as it is not through an interface port. A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration. | `declare_virtual_interfaces`, `virtual_interface_of`, `virtual_member`, `value_member`, `modport_reaches` | `tests/name_resolution.rs::a_virtual_interface_is_a_variable_with_the_components_of_its_interface`, `tests/name_resolution.rs::a_modport_a_virtual_interface_selects_is_part_of_its_type`, `tests/name_resolution.rs::a_modport_the_interface_does_not_declare_is_reported_at_its_name`, `tests/name_resolution.rs::a_virtual_interface_is_read_through_a_typedef`, `tests/name_resolution.rs::a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument`, `tests/name_resolution.rs::a_virtual_interface_is_not_a_port_an_interface_item_or_a_union_member`, `tests/name_resolution.rs::a_virtual_interface_names_an_interface`, `tests/name_resolution.rs::an_instance_the_interface_declares_is_read_through_a_virtual_interface`, `tests/name_resolution.rs::a_virtual_interface_is_not_connected_to_an_interface_port` |
-| §6.19, §6.20, §7 | Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases. Type parameters bind in type positions. Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members. Enum literals are declared in the scope of the enum type declaration, so selecting a literal through a value of an enum type declared outside a class produces a diagnostic at the literal. The diagnostic suggests a visible bare literal, identifies its declaring scope when qualification is needed, or reports that the enum lacks the literal (§6.19). A class lets an instance of it qualify the names of an enum the class declares (§8.5). A typedef names a type and no object (§6.18), so a member is not read through `.` after the name of a type, of a struct, of a union or of an enum, at `$unit`, through an import, in a method of a class, after a chain of typedefs or after a scope qualifier that names the type; a value of the type reads its members. The resolver recognizes named built-ins and diagnoses unrecognized array methods. All six enum methods resolve on an enum value with or without parentheses, even when a literal has the same name (§6.19.5). A member, a method or a select may follow the argument list of a call (A.8.1), and the result of a function has the type its header declares (§13.4.1): `make().x`, `u.f(1).g()` and `make().x.y` read the member in that type as the member of a value is read, each member of a chain in the type of the one before it. A member the type lacks is reported naming what the call returns; a task and a function declared `void` return no value, which a member after the call is reported against; a member that is `local` or `protected` follows §8.18; a named argument of a method called on a result names its formal (§13.5.2.1); and a result whose type a type parameter of a generic class enclosing the function gives is read in each specialization the design uses (§8.25). A module function’s result uses the type arguments of the instance in which the function is called (§6.20.3, §13.4.1). A parenthesized expression is the expression it encloses, so a member after it is read where the same member after that expression is: after `(v)`, `((v))`, `(arr[0])` or `(u1.v)` in the type of the name, and after `(make())` in the type the call returns. Enclosing a dotted name, a result member or a selected result in parentheses preserves its specialization and selects, as in `(b.value).x`, `(make().p).x` and `(rows()[0]).x`. The dotted receiver uses the type parameter bindings of the module instance where it is declared, including through a hierarchical path. A plain dotted name is read in each instance of the module that reads it the same way (§6.20.3): a member the name reaches through a value whose type a type parameter of the module gives, `b.value.x` where `b` is `Box#(T)` in `leaf #(type T)`, is read in the type the instantiation gives the parameter in that instance, in a function of the module as in an initial block, so a member the type lacks is reported in the instances whose type lacks it alone, as for a parenthesized or called receiver; a hierarchical name names the instance within the parentheses that quote the name, a chain of members after them. A method of a class declared in the module reads `this.v.x` and `super.v.x` with the type arguments of its enclosing module instance. Verilator names the same instance: it passes the read where the instantiation gives a typedef of a struct, and where the type parameter stays a reference it reports the read unsupported, `Unsupported: Member call on object`, so the standard alone decides that the member is read. A type name in parentheses still names no object. A member after a cast is read in the type the cast names (§6.24), `s_t'(y).a` and `(s_t'(y)).n.b`, as the member of a value of that type is. The constant cast gives the operand its own type (§6.24.2), so a member after it, `const'(v).a`, is read as one after the operand in parentheses is: after a name, a call or another cast, and a chain in it, `const'(make().p).x`, as the chain in parentheses is. The parentheses and the constant casts around a chain change only its spelling, in either order and any number, `(const'(make().p)).x`, `const'((make().p)).x` and `(const'(const'(make().p))).x`, which a diagnostic quotes as written. A class name and a type parameter also supply the cast type. A built-in type, `int'(y)`, and a literal or named size, `32'(y)` or `N'(y)`, have no member a name reads, which is reported at the member naming the cast and its type. A signing cast, `signed'(y)` and `unsigned'(y)`, gives the value of its operand the signedness written and keeps its size, and the clause says no more of the result than its size and its signedness (§6.24.1), so it is read as a cast to a vector of `$bits(y)` bits: a member after it, `signed'(y).a` and `(unsigned'(y)).a`, is reported as one after a size is, naming the cast and the bits of its operand. Verilator 5.054 gives the result that shape: for `V` an array of two 4-bit packed structs it reports `$dimensions(signed'(V))` 1, `$size` 8 and `$left` 7, where it reports the array 2, 2 and 3. Neither reference reads a member after the cast, Icarus Verilog 13.0 refusing the form at syntax and Verilator 5.054 at parsing, and Icarus Verilog 13.0 misreads the array itself, `$size` 8 and `$dimensions` 0, so it does not say. Properties and methods of a returned module-local class keep those type arguments through a chain of selections, including when a class type parameter carries the returned type. Each method call uses its receiver’s type arguments, and a parameterless method in a call-result chain reads the members of its return type with or without parentheses (A.8.1). While an unpacked dimension remains, lookup recognizes array methods and reports a missing member at any other name. An element index consumes one dimension, including dimensions supplied through typedefs and specialized type parameters. A field of a packed array of structs also requires an index for each outer packed dimension; a further bit-select has no fields. Local member access compares packed and unpacked dimensions of the class type arguments, including the declared key types of associative arrays (§7, §8.18, §8.25). Parameterless array methods, array methods written with a `with` clause, and the default covergroup sampling method are recognized with or without parentheses (A.8.2, §19.7). On an array variable whose element type has members, a class or a packed struct, the unpacked dimensions the declaration or a typedef writes are read before a member of an element: a parameterless array method resolves with or without parentheses on a queue, a dynamic array, an associative array and a fixed array, the array answers it before an element member named like it, and a name that is neither is reported at the member. See the array method probes below. In a locator predicate on a call result, the optional iterator identifier or the default `item` names the current element, and its dotted members are read in the element type (§7.12). Each nested array predicate binds its own iterator to its receiver’s element type. The iterator shadows wildcard import candidates in its predicate (§26.3). Its `index` selects fields in a named or inline associative key type (§7.12.4). Parentheses preserve the iterator element and associative key types, including their selects and specializations, as in `(item).x`, `(item.index).x`, `(item.index()).x` and `(item).index.x`. A locator on an array cast reads the index in the associative key type of the cast array. Returned class objects expose `get_randstate`, `set_randstate`, `randomize`, `rand_mode` and `constraint_mode`. Random properties and named constraints expose their respective mode methods (§18.8, §18.9). A predicate can refer to a package or class through `::` even when the iterator has the same name. Built-in string methods that take no arguments are recognized with or without parentheses (§6.16). An enum written as a return type declares its literals in the scope enclosing the function (§6.19). An upward call checks the member in every instance that resolves the callee (§23.8). Selections through `option` and `type_option` follow the coverage level (§19.7). A range select written after every unpacked and packed dimension of a receiver is indexed selects bits of its element and leaves a vector, which has no member (§11.5.1): a member or a method read after it is reported at the member, naming the receiver as written and the type it takes bits of, for a variable, an element of an array, a member, the result of a call, an iterator and a name read through an instance, and once for a value whose type a type parameter of a generic class gives. The selects of a name in parentheses keep their effect, as do those of members in a chain starting with a parenthesized expression or a cast. A range select of a packed dimension selects a subarray and keeps the dimension, so an index after it selects an element of it; a range select that no member follows is read. A hierarchical name that enters an instance of a module, an interface or a program having a type parameter reads a member of a value of the instance in the type the instantiation gives the parameter (§6.20.3, §23.3.2.1, §23.6): by position as by name, through a typedef and through an import, through a type parameter of the element that instantiates it, an element of an instance array, an instance a loop generate block repeats, a generate block of the instance and from `$root`; a generic interface port reads the member in the interface instance its connection gives it in that instance (§25.3.3). A class declared in the element captures the parameters of the element and is read with the arguments of the instance, the results of its methods included. Each instance is read with the arguments of its own instantiation, so a member the type lacks is reported in the instances whose type lacks it and read in the others. What a loop index gives a value parameter in each iteration is not kept, as the static instance stands for every iteration and that denotes no one thing there (§27.4). A member read in the body of an element with a type parameter, in a function, a task or a procedure of the body and in a method of a class declared in the element, is read in each instantiation of the element with the arguments its own instantiation gives (§6.20.3, §23.3.2.1), in a module, an interface, a program, an instance array, an instance a loop generate block repeats and the top of the design; a member the type lacks is reported once for each type the parameter is given, naming the type, and a read that resolves in one instantiation resolves to that member. A dotted path continues from the selected member using the type of that member in the enclosing instance. | partial | Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type. Checking whether a known built-in applies to a specific receiver needs type analysis. Enum literal ranges report that expansion requires constant evaluation. | `member_of_value`, `member_after_type`, `resolve_type_members`, `inline_members`, `result_member`, `returned_member`, `return_type`, `parenthesized_receiver`, `named_receiver`, `cast_receiver`, `constant_cast_receiver`, `enclosed_chain`, `cast_member`, `bits_selected`, `follow` | `tests/name_resolution.rs::a_member_of_a_value_is_read_through_the_type_its_declaration_names`, `tests/name_resolution.rs::a_member_is_not_read_after_the_name_of_a_type`, `tests/name_resolution.rs::a_value_of_an_enum_type_declared_outside_a_class_has_no_member`, `tests/name_resolution.rs::enum_methods_with_and_without_parentheses_resolve_to_builtins`, `tests/name_resolution.rs::enum_diagnostics_only_suggest_visible_literals`, `tests/name_resolution.rs::a_member_a_value_does_not_have_is_reported`, `tests/name_resolution.rs::a_call_of_a_builtin_method_is_not_a_name`, `tests/name_resolution.rs::qualified_types_and_alias_chains_keep_the_original_members`, `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`, `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`, `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`, `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`, `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`, `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name`, `tests/name_resolution.rs::a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns`, `tests/name_resolution.rs::a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name`, `tests/name_resolution.rs::a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported`, `tests/name_resolution.rs::a_member_of_the_result_follows_the_access_rules_of_its_class`, `tests/name_resolution.rs::a_named_argument_of_a_method_called_on_a_result_names_its_formal`, `tests/name_resolution.rs::a_member_of_a_result_whose_type_a_type_parameter_gives_is_read_in_each_specialization`, `tests/name_resolution.rs::the_coverage_members_of_a_result_of_a_covergroup_type_are_read`, `tests/name_resolution.rs::a_member_after_a_call_of_no_function_is_not_read`, `tests/name_resolution.rs::a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack`, `tests/name_resolution.rs::call_result_uses_the_receivers_type_arguments`, `tests/name_resolution.rs::call_result_uses_the_module_instances_type_argument`, `tests/name_resolution.rs::call_result_reports_only_the_module_instance_missing_the_field`, `tests/name_resolution.rs::call_result_chain_uses_the_enclosing_module_instances_type_argument`, `tests/name_resolution.rs::call_result_chain_continues_in_each_used_specialization`, `tests/name_resolution.rs::call_result_of_a_chained_method_uses_its_return_type`, `tests/name_resolution.rs::call_result_visibility_compares_the_returned_specialization`, `tests/name_resolution.rs::call_result_coverage_options_check_names_and_levels`, `tests/name_resolution.rs::call_result_of_a_parameterized_static_call_keeps_the_callee`, `tests/name_resolution.rs::call_result_keeps_each_upward_callees_members`, `tests/name_resolution.rs::call_result_parameterless_methods_use_their_return_type`, `tests/name_resolution.rs::call_result_string_methods_resolve_to_builtins`, `tests/name_resolution.rs::call_result_parameterless_builtin_methods_may_omit_parentheses`, `tests/name_resolution.rs::array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays`, `tests/name_resolution.rs::array_methods_of_a_variable_take_precedence_over_element_members`, `tests/name_resolution.rs::call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements`, `tests/name_resolution.rs::call_result_array_fields_require_a_fully_indexed_element`, `tests/name_resolution.rs::call_result_packed_array_fields_require_an_element_index`, `tests/name_resolution.rs::call_result_packed_struct_bit_select_has_no_fields`, `tests/name_resolution.rs::call_result_local_access_compares_array_type_arguments`, `tests/name_resolution.rs::call_result_local_access_compares_packed_type_arguments`, `tests/name_resolution.rs::call_result_local_access_compares_associative_key_types`, `tests/name_resolution.rs::call_result_locator_predicate_binds_its_iterator`, `tests/name_resolution.rs::call_result_locator_predicate_reads_the_iterator_index`, `tests/name_resolution.rs::call_result_locator_iterator_shadows_wildcard_candidates`, `tests/name_resolution.rs::call_result_locator_index_members_use_the_associative_key`, `tests/name_resolution.rs::call_result_locator_index_uses_the_specialized_key`, `tests/name_resolution.rs::call_result_class_random_state_methods_resolve_to_builtins`, `tests/name_resolution.rs::nested_array_predicates_bind_each_receivers_element`, `tests/name_resolution.rs::inline_associative_index_fields_bind_to_their_declaration`, `tests/name_resolution.rs::returned_class_randomization_methods_check_the_receiver`, `tests/name_resolution.rs::call_result_locator_predicate_distinguishes_scopes_from_the_iterator`, `tests/name_resolution.rs::call_result_locator_predicate_resolves_element_members`, `tests/name_resolution.rs::call_result_locator_predicate_uses_each_element_specialization`, `tests/name_resolution.rs::call_result_array_of_enums_exposes_enum_methods_only_on_an_element`, `tests/name_resolution.rs::call_result_queue_methods_take_precedence_over_element_members`, `tests/name_resolution.rs::generic_call_result_array_shape_survives_specialization`, `tests/name_resolution.rs::call_result_associative_num_filter_and_covergroup_sample_are_implicit_calls`, `tests/name_resolution.rs::call_result_typedef_names_no_object`, `tests/name_resolution.rs::inline_enum_return_literals_belong_to_the_enclosing_scope`, `tests/name_resolution.rs::a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose`, `tests/name_resolution.rs::a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name`, `tests/name_resolution.rs::a_member_after_a_cast_is_read_in_the_type_the_cast_names`, `tests/name_resolution.rs::a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name`, `tests/name_resolution.rs::a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`, `tests/name_resolution.rs::a_member_after_an_expression_whose_type_is_not_computed_is_not_read`, `tests/name_resolution.rs::a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand`, `tests/name_resolution.rs::a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name`, `tests/name_resolution.rs::a_member_after_a_constant_cast_of_a_chain_in_parentheses_is_read`, `tests/name_resolution.rs::a_member_a_chain_in_parentheses_within_a_constant_cast_lacks_is_reported_at_the_name`, `tests/name_resolution.rs::a_member_after_parentheses_names_what_the_name_in_them_denotes`, `tests/name_resolution.rs::parentheses_preserve_the_specialization_of_a_dotted_name`, `tests/name_resolution.rs::parentheses_preserve_module_instance_bindings_of_a_dotted_name`, `tests/name_resolution.rs::parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays`, `tests/name_resolution.rs::casts_preserve_specialized_iterator_key_types`, `tests/name_resolution.rs::parentheses_preserve_array_iterator_element_and_key_types`, `tests/name_resolution.rs::parentheses_preserve_array_iterator_selects`, `tests/name_resolution.rs::parenthesized_array_iterators_keep_class_specializations`, `tests/name_resolution.rs::a_parenthesized_type_name_still_names_no_object`, `tests/name_resolution.rs::parentheses_continue_a_member_or_select_of_a_call_result`, `tests/name_resolution.rs::a_cast_to_a_type_parameter_uses_the_selected_specialization`, `tests/name_resolution.rs::a_member_after_a_range_select_of_a_value_is_reported_at_the_member`, `tests/name_resolution.rs::the_type_a_range_select_takes_bits_of_is_named_in_the_diagnostic`, `tests/name_resolution.rs::a_member_after_a_range_select_of_the_result_of_a_call_is_reported`, `tests/name_resolution.rs::a_range_select_alone_is_read_and_a_range_of_a_packed_dimension_keeps_it`, `tests/name_resolution.rs::a_member_after_a_range_select_is_reported_through_each_instance`, `tests/name_resolution.rs::a_member_after_a_range_select_is_reported_once_in_a_generic_class`, `tests/name_resolution.rs::a_member_after_a_range_select_of_an_iterator_is_reported`, `tests/name_resolution.rs::range_selects_preserve_their_effect_after_parentheses_or_a_cast`, `tests/name_resolution.rs::a_member_of_a_value_of_an_instance_is_read_in_the_type_the_instantiation_gives`, `tests/name_resolution.rs::each_instance_is_read_with_the_type_arguments_of_its_own_instantiation`, `tests/name_resolution.rs::a_type_parameter_is_read_through_the_instance_that_forwards_it`, `tests/name_resolution.rs::a_member_the_type_the_instance_gives_lacks_is_reported_at_the_member`, `tests/name_resolution.rs::an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instance`, `tests/name_resolution.rs::an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way`, `tests/name_resolution.rs::an_interface_and_a_program_are_read_through_their_instances_the_same_way`, `tests/name_resolution.rs::an_interface_port_is_read_in_the_interface_its_connection_gives_it_in_that_instance`, `tests/name_resolution.rs::a_member_is_read_through_an_instance_from_the_instances_that_enclose_the_name`, `tests/name_resolution.rs::a_dotted_name_is_read_in_each_module_instance_as_its_parenthesized_spelling_is`, `tests/name_resolution.rs::class_qualified_fields_use_the_enclosing_module_instance`, `tests/name_resolution.rs::a_member_read_in_the_body_of_an_element_with_a_type_parameter_is_read_in_each_instantiation`, `tests/name_resolution.rs::a_member_read_in_the_body_is_reported_in_the_instantiations_whose_type_lacks_it` |
-| §8, §6.21, §8.7, §8.10, §8.12, §8.18, §8.21, §8.25, §8.25.1 | A member of a class variable is read in its class and its base classes; `this` and `super`; the base class of an `extends` clause. Unqualified names in methods search base-class members before enclosing lexical scopes (§8.15), including when an earlier wildcard import supplies the base class. A method is found before its declaration in the class body, as a task or a function may be, by a call, through `this` and in a default argument (§13.7, §23.8.1). A nested class is a member of the outer class: it is declared in the scope of the outer class by its simple name and is named through it outside, `C::D`, as a type, as a base class and in a declaration outside the class (§8.23). A nested class has no handle to an instance of its outer class, so a bare name of a non-static property of the outer class, read in the nested class, is reported at the name; a static property by name and a property through a handle are not (§8.23). The class-item qualifier `static` can precede `function`, `task` or a property declaration (§8.9, §8.10). It can also follow `const` in a constant property (A.1.9). In `function static`, `task static` and `var static`, the keyword specifies a lifetime (§6.21), so a bare reference to the instance member is reported. A method of a class declared with that lifetime, `function static` or `task static`, is reported at the lifetime (§6.21). A method declared outside its class, `function C::m`, gives its body to the `extern` prototype `m` of `C` (§8.24): the names of the body are read in the class, then in the scopes that enclose it. The declaration shall follow the class, be in the scope of the class, be of the kind of the prototype and match its argument names and directions. A method of a nested class is defined in the scope that declares the nested class, `function int D::m` inside `C` after `endclass` of `D`; `function int C::D::m` after both classes is outside that scope and is reported at the declaration. The class is named where the declaration is (§26.2, A.1.4, A.2.2.2): through the class that declares it, `function int C::D::m()` in `C` after `endclass` of `D`, and through its package, `function int pk::G::f()` in `pk`; in another scope than the package it is reported at the declaration, naming the class. A class the compilation unit declares is named through `$unit`, `function int $unit::G::f()` in the compilation unit (§3.12.1, A.1.9), as through a package: in another scope than the compilation unit, through `$unit` alone and through a name the unit does not declare as a class, the declaration is reported there. Each name before the last is a class declared in the class before it, and the last names the prototype. The type before the name of the method is read in the scope of the declaration, so a type the class declares is written in the scope of the class, `function C::T C::f()`; the arguments and the body are read in the class (§8.24, A.1.4, A.2.2.2). Escaped and simple spellings of the same argument name match (§5.6.1). A repeated default must be syntactically identical and its corresponding names must resolve to the same declarations. A second definition or a mismatch is reported at the external declaration. A parameterized class is specialized by a parameter assignment as a module is (§8.25): the assignment names the parameters of the class, by name or at the position among overridable header parameters (skipping local parameters), so a name the class does not declare, a local parameter, an assignment past the last parameter and a value given to a type parameter are reported. The unadorned name of a class denotes its default specialization, which a class lacks when a parameter of its header has no default value and no assignment gives it one, including an empty named override. A missing required parameter is reported at the type, including a nested type argument or an explicitly specialized scope prefix. A member of a value whose declared type is a type parameter is read in the specialization that gives the parameter its type, by name, by position, through a typedef, through a specialization of another parameterized class and through the default type of the parameter. Qualified type arguments and defaults retain their class, dependent defaults use the specialization, and an explicit built-in or inline type replaces a class default. A member that type lacks is reported at the member. A member read in the generic class itself through a value whose declared type is its type parameter, or a typedef of one, and a `new` initializing such a property or assigned to it by name, are read in each specialization of the class the design uses (§8.7, §8.25): a specialization whose type lacks the member, hides it (§8.18) or cannot be constructed from there is reported at the member or at the `new`, naming what the parameter is given there, and a class no specialization of which is used is not read. Specializations named by function return types, nested class type arguments, concrete base clauses, selected module type arguments, and type queries such as `$typename(Box#(T))` and `$bits(Box#(T))` are checked too. The names after such a member in a dotted path are read after it in each specialization, `item.inner.x` after the held `item.inner`, and a member read through a handle whose type is a specialization written with a type parameter of the class is held with the handle's path, `Box #(T) b; b.item.x` (§8.25): in each specialization of the class the design uses, one a base class of the class the path is written in supplies included, a method called through the path with its named arguments, a member after the call (§13.5.2.1, §13.4.1), a `new` assigned through the path (§8.7) and the iterator of a locator called through it (§7.12.1) are read as well; a member the type lacks is reported once, without naming the specialization, and the path stays one reference, to what its last name denotes in the first specialization that resolves. A path whose first name is a type parameter, `T::new` and `T::P`, is read in each specialization of the generic class it is written in that the design uses, and in each instantiation of a module, from the class the parameter is given there (§8.25, §8.25.1, §6.20.3), as the path is read from a class named by its name: `T::new` constructs an object of that class (§8.8), which shall not be abstract (§8.21, §8.26.5) and whose constructor is called under §8.18; a class parameter, a static member, a nested class and a member inherited from a base are reached, a member that is not static is reported (§8.10), so is one the class lacks and one declared `local` (§8.18), and the named arguments of a call are checked against the method each specialization selects; a report is made once for each class the specializations give, a type that is no class is reported at the parameter, and a class no specialization of which is used is not read. A type parameter of a package, or of the compilation unit (A.1.1, A.1.2), is read from its default type: neither is instantiated, so nothing gives the parameter another type (§6.20.1), and the path is read once where the scope it is written in has no instantiation or specialization of its own. A typedef of such a parameter is another name of the type the specialization gives it (§6.18), so a path held at the parameter is held at the parameter the typedef names: `TD::P` and `TD::new` for `typedef T TD;`, through a typedef of the typedef, are read as the first name of the path is when it is the parameter itself, in each specialization or instantiation and from the default of a parameter of a package or of the unit, and a type that is no scope is reported at the typedef, naming the parameter and the type given there. A typedef with a dimension of its own names an array, whose element is no scope for `::`. The members read after the value a called method returns, `T::make().x`, are read in the class it returns. A type parameter reached after another scope qualifier is read the same way: `Box#(V)::T` is the type the specialization written gives it, whichever specialization the design uses, through a package, a typedef of a specialization, a class derived from the one that declares the parameter and the class that declares a nested class, and `Box::T` written in `Box` names the current specialization, so the names after it are read in each specialization the design uses, as a type written through it is; a type that is no scope is reported at the parameter naming the type, and the unadorned name outside the class keeps its one report at the class name. A typedef of the parameter is reached after `::` the same way: `Box#(C)::TD::P` in the class the specialization written gives, `Box::TD::P` written in `Box` in each specialization used, and the typedef a class derived from the one that declares the parameter inherits, or a class nested in it reads, in the specialization the `extends` clause supplies. A type named through a type parameter and given to another type parameter, `.U(T::TD)`, is reported as not supported (#728). A derived class reads an inherited type parameter in the specialization supplied by its `extends` clause, including when the property itself is inherited. A member reference records the first resolved declaration among used specializations, and named arguments are checked against every distinct resolved method. Protected access compares specializations with their omitted defaults supplied. A module instance forwarding a class type supplies the class and its specialization from the elaborated caller. Any type can be supplied as a type parameter, an aggregate written in place included (§8.25): a struct or a union given to one, by name, by position, as the default, through a typedef or through a scope qualifier, declares its members in a scope of its own, as one written in a declaration does (§7.2, §7.3), and a member of a value of that type is read in it, through a field of a named type too. The names inside it are read where it is written, and a member it does not declare is reported at the member. The names of an enum given to one are declared in the scope the enum is written in (§6.19), and a value of that type has no member, as a value of a built-in type has none. A nested class uses the specialization of its outer class through a property, a typedef, or consecutive scope qualifiers (§8.23, §8.25.1), and as the base of an `extends` clause, `extends C#(D)::Inner` (§8.23, §8.25.1). A typedef of a class type is another name of that class (§6.18), so a base named through one is the class it names (§8.26): by its simple name, through a chain of typedefs, as a nested class, through its package or an import, and through the specialization of a class the typedef is declared in, `extends Outer#(D)::B`. A typedef of a specialization, `typedef C#(D) B`, gives the derived class that specialization: a member of a value whose type is `T` is read in `D`, and one only the default declares is reported. A typedef of `C#(U)` declared in a parameterized class is read in the specialization of that class, so a nested class extending it inherits the one its outer class is given. The base is bound before the types of the derived class are read, so a type the base declares is one the derived class declares with, and a typedef the base declares names a base class in its turn. A typedef of a type that is no class is reported at the `extends` clause. Outside the class and the declarations of its methods outside it, the unadorned name of a parameterized class is not a prefix of `::`: `C#()::p` and `C#(3)::p` are (§8.25.1). That holds wherever the name is written outside the class, by a first name, after a package, after `$unit` or after the class that declares it as a nested class, `Outer::Inner::q`; a typedef of the class names its default specialization. After the name of a class, `::` reaches a class parameter, a typedef, a nested class and a static property, function or task (§8.7, §8.10). The name of a class names no object, so a member is not read through `.` after it, a property that is static or a method called included, after a package and after the class that declares it as a nested class (§8.7); an object, `this`, `super` and `::` read the members. A scoped constructor creates its object (§8.8). A class that declares no constructor has an implicit one (§8.7), which `C::new()` names and `super.new()` names in the base class of the constructor it is written in, a parameterized base included, before a constructor a further ancestor declares; a constructor the base declares is what `super.new()` resolves to, and another member the base lacks after `super` is reported. A `super.new()` call is the first statement executed in a constructor (§8.15), after its declarations: a call a statement precedes is reported at the call, in the body of the constructor as in a block of it, in a constructor declared in its class and in one whose body is declared outside it, and within a first statement that is neither the call nor a sequential block; the call after the declarations is read, and so is the call first in a sequential block that is the first statement, which holds the first statement executed. The same clause scopes the call to the constructor: a method that is not a constructor has no first statement of a constructor for the call to be, so every call in one is reported at the call, with an argument list and without one, first in the method as after a statement, within a block and under a condition, in a function as in a task, in the class and in a body declared outside it. Both references refuse a call a statement precedes in such a method, and both accept the call first in one, as Icarus Verilog 13.0 accepts a call under a condition in it, so the resolver follows the standard there. A qualified instance member needs an implicit object of the declaring class or a derived class. A nested class supplies its own object (§8.23). A specialized qualifier must agree with the receiver’s value and type parameters (§8.25). The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`. A class extends a class other than itself, and one that does not derive from it (§8.13): a class whose `extends` clause names itself is reported at the name in the clause, and a set of classes that extend one another around a cycle is reported once, at the name in the clause of the class of the set that is declared first, naming a shortest cycle through that class and then each other class of the set as being in the same cycle; a class that extends into the set without being in it is not reported. A set is reported once however many simple cycles it closes, a number that grows factorially with its classes, so the reports of a design are bounded by its classes and never by its cycles. Cycle detection follows every resolved base in an interface class’s `extends` list (§8.26). The bases of a cycle stay bound, and each walk of the base classes stops at a repeat by its own guard. A member declared `local` is read in the class that declares it alone, and one declared `protected` there and in a class derived from it (§8.18): after `::`, through a handle, after `this` or `super` and by name, a constructor included, `C::new()` and `super.new()` too. `new` and `new(...)` without a class name construct an object of the class its context names, the variable whose declaration it initializes or the value it is assigned to, through a handle's member and an element of an array (§8.7), and its call of a constructor declared there follows the same rule: a `local` one is called in its class alone and a `protected` one also in a class derived from it, a constructor declared outside its class included. IEEE 1800-2017 Annex A requires expressions for return values and call arguments. The parser reports a bare class `new` at its token in either position, including in a named argument. A `new[...]` that allocates an array and a `new handle` that makes a shallow copy of an object (§8.12) call no constructor. An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21); an object of an interface class shall not be constructed (§8.26.5). A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written; in a generic class the class a specialization gives a type parameter is read in each specialization the design uses, and the access to the constructor of an abstract class is not read. An abstract handle holds a derived object. A name is read in the class it is written in, a class nested in that one included, and in the body of a method of it declared outside the class. A `localparam` of a class is a parameter, not a `local` member, so `C::L` is read anywhere. A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class; a static member, a local, an argument, a member of a handle and a constructor after `::` are not. A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access. A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18). A `new` in the body of an element with a type parameter, initializing or assigning a value whose type the parameter gives, constructs the class of each instantiation and calls its constructor under the same rule: one that is `local` in the class an instantiation gives is reported at the `new`, and the default decides where an instantiation gives nothing. An interface class contains only type declarations, pure virtual methods, parameter declarations and the empty item (§8.26, Syntax 8-3); a property, an event included (§6.17), a method that is not pure virtual, a constraint block, a covergroup, a nested class, a package import and any other item the parser reads, a net or a process, are reported at the item. A method of an interface class is `pure virtual method_prototype ;`: `pure` without `virtual`, a constructor, a qualifier beside the two and the two in the other order are reported at the name. An interface class is not nested within another class. It extends interface classes only and implements none; a class or a virtual class extends at most one other class, never an interface class, and implements interface classes only; a type parameter is neither extended by an interface class nor implemented (§8.26.2, §8.26.4). An interface class inherits the member types, pure virtual methods and parameters of every interface class it extends: through later bases at any level and unqualified in its body (§8.26, §8.26.3). | partial | The types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system. Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides. Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides. A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses; what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization. Verilator 5.054 passes a member that is `local` or `protected` read through a value whose type a type parameter gives; the resolver refuses it (§8.18), see the class probes below. A class parameter with an access qualifier, `class C #(local int p)`, is not parsed. A name written in a class nested in the class that declares the member is read there, and a class nested in a derived class reads a `protected` member of the base, where Verilator 5.054 refuses both; see the class probes below. Receiver specialization checks read class types and scope qualifiers inside and outside generic class bodies, and follow the specialization a generic class or a module instance forwards to `C#(Q)` through the parameters of each elaborated caller. Specializations reached only through the unresolved chained member reads described above remain open. Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use; past that the check is reported as incomplete at the class declaration. A base named by a class header type parameter (`extends T`) resolves to the parameter. Member lookup and cycle detection do not follow that base through individual specializations. A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class. A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not. A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one. A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4). Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses; see the abstract class probes below. A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax. A type parameter that declares no default is reported at its use in the compilation unit, in a package and in the body of a module; Icarus Verilog 13.0 and Verilator 5.054 refuse the declaration instead, `parameter declared outside parameter port list must have a default value` and `Parameter type without default value is never given value`, and the resolver reads no such rule. A type written through a type parameter, `T::TD d;`, is read in each specialization and resolves to the first, while the type of the declaration in each is the typing's. Types and parameters inherited through `implements` are unavailable to unqualified lookup (§8.26.3). Cycles through `implements` clauses are not reported. A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once. | `class_member`, `class_named`, `class_context`, `resolve_base`, `scope_member`, `implicit_new`, `super_new_call`, `super_new_calls_in`, `late_super_new_calls`, `check_super_new_placement`, `invalid_scope_prefix`, `check_scope_member`, `member_after_type`, `is_constructor`, `static_method`, `check_static_method_member`, `check_member_access`, `check_new`, `hidden_constructor_of`, `abstract_class_denoted`, `is_abstract`, `constructed_abstract`, `member_of_value`, `member_in`, `build_class`, `resolve_out_of_block`, `check_outer_instance_property`, `has_static_qualifier`, `check_method_lifetimes`, `class_assignment`, `class_type_reference`, `type_defaults`, `inline_type`, `type_bindings`, `denoted`, `base_named`, `typedef_reference`, `typedef_base`, `check_base_cycles`, `extending_sets`, `shortest_cycle`, `report_base_cycle`, `held_through_handle`, `held_for_class`, `hold_path_tail`, `scope_link`, `parameter_path_is_held`, `parameter_named_by`, `hold_parameter_path`, `follow`, `check_interface_class_item`, `class_member`, `inherited_class_member` | `tests/name_resolution.rs::a_member_of_a_class_variable_is_read_in_its_class`, `tests/name_resolution.rs::a_member_a_class_does_not_have_is_reported_through_its_base_classes`, `tests/name_resolution.rs::this_and_super_are_read_in_the_class_a_name_is_written_in`, `tests/name_resolution.rs::lexical_class_lookup_checks_base_classes_before_enclosing_scopes`, `tests/name_resolution.rs::a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard`, `tests/name_resolution.rs::a_class_method_is_found_before_its_declaration_in_the_class_body`, `tests/name_resolution.rs::a_nested_class_is_a_member_of_its_outer_class`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_read_in_the_class`, `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_read_in_the_nested_class`, `tests/name_resolution.rs::a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_named_through_its_package`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_named_through_the_unit`, `tests/name_resolution.rs::a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name`, `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_checked_against_its_prototype`, `tests/name_resolution.rs::a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class`, `tests/name_resolution.rs::a_method_declared_outside_its_class_is_checked_against_its_prototype`, `tests/name_resolution.rs::an_external_method_resolves_locals_and_reports_errors_in_its_definition_file`, `tests/name_resolution.rs::the_class_lists_blocks_declared_in_its_external_methods`, `tests/name_resolution.rs::external_methods_match_argument_directions_and_written_defaults`, `tests/name_resolution.rs::external_methods_match_plain_and_escaped_formal_names`, `tests/name_resolution.rs::repeated_external_method_defaults_resolve_to_the_same_declarations`, `tests/name_resolution.rs::a_static_lifetime_does_not_make_a_member_of_an_outer_class_static`, `tests/name_resolution.rs::a_method_of_a_class_cannot_have_a_static_lifetime`, `tests/name_resolution.rs::a_member_of_a_value_whose_type_is_a_type_parameter_is_read_in_the_specialization`, `tests/name_resolution.rs::a_member_the_specialization_does_not_declare_is_reported_at_the_member`, `tests/name_resolution.rs::a_class_parameter_assignment_names_the_parameters_of_the_class`, `tests/name_resolution.rs::a_class_with_no_default_specialization_is_not_a_type_by_its_name_alone`, `tests/name_resolution.rs::a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator_outside_it`, `tests/name_resolution.rs::a_parameterized_class_names_its_types_in_external_method_return_types`, `tests/name_resolution.rs::class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides`, `tests/name_resolution.rs::dependent_class_type_defaults_use_the_specialization`, `tests/name_resolution.rs::ordered_class_arguments_skip_local_parameters`, `tests/name_resolution.rs::class_specializations_require_parameters_in_nested_types_and_scope_prefixes`, `tests/name_resolution.rs::nested_class_members_use_the_enclosing_specialization`, `tests/name_resolution.rs::an_extends_clause_reads_a_nested_base_in_the_specialization_its_qualifier_writes`, `tests/name_resolution.rs::a_class_extends_a_typedef_of_a_class_type`, `tests/name_resolution.rs::a_class_extends_a_typedef_of_a_specialization`, `tests/name_resolution.rs::a_nested_class_extends_a_typedef_in_the_specialization_of_its_outer_class`, `tests/name_resolution.rs::a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended`, `tests/name_resolution.rs::a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qualifier`, `tests/name_resolution.rs::a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_the_class`, `tests/name_resolution.rs::a_member_is_not_read_after_the_name_of_a_class`, `tests/name_resolution.rs::scoped_constructor_creates_its_receiver`, `tests/name_resolution.rs::super_new_names_the_implicit_constructor_of_a_base_that_declares_none`, `tests/name_resolution.rs::super_new_resolves_to_the_constructor_the_base_declares`, `tests/name_resolution.rs::a_member_the_base_lacks_is_reported_after_super`, `tests/name_resolution.rs::a_super_new_after_a_statement_is_reported_at_the_call`, `tests/name_resolution.rs::a_super_new_after_the_declarations_of_a_constructor_is_read`, `tests/name_resolution.rs::a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported`, `tests/name_resolution.rs::a_super_new_in_a_method_that_is_not_a_constructor_is_reported_at_the_call`, `tests/name_resolution.rs::a_super_new_in_a_method_outside_its_class_that_is_not_a_constructor_is_reported`, `tests/name_resolution.rs::a_super_new_in_a_method_is_reported_and_one_in_the_constructor_is_not`, `tests/name_resolution.rs::scoped_outer_method_needs_an_outer_object`, `tests/name_resolution.rs::scoped_instance_method_requires_the_receivers_specialization`, `tests/name_resolution.rs::a_class_that_extends_itself_is_reported_at_the_name_in_the_clause`, `tests/name_resolution.rs::a_cycle_of_extends_clauses_is_reported_once_naming_its_classes`, `tests/name_resolution.rs::a_chain_of_base_classes_that_is_no_cycle_is_not_reported`, `tests/name_resolution.rs::every_walk_of_the_base_classes_terminates_on_a_cycle`, `tests/name_resolution.rs::an_interface_class_checks_every_extends_target_for_cycles`, `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization`, `tests/name_resolution.rs::a_value_parameter_in_the_class_header_cannot_name_a_base_class`, `tests/name_resolution.rs::a_diamond_of_specialized_interface_bases_is_legal`, `tests/name_resolution.rs::overlapping_interface_extends_cycles_are_reported_once`, `tests/name_resolution.rs::a_cluster_of_classes_that_extend_each_other_is_reported_once`, `tests/name_resolution.rs::each_set_of_classes_that_extend_one_another_is_reported_once`, `tests/name_resolution.rs::an_extends_cycle_qualifies_classes_with_the_same_name`, `tests/name_resolution.rs::a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_derived_class`, `tests/name_resolution.rs::a_constructor_declared_local_or_protected_is_called_only_where_its_class_reads_it`, `tests/name_resolution.rs::a_new_in_a_generic_class_is_read_in_each_specialization_the_design_uses`, `tests/name_resolution.rs::a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_design_uses`, `tests/name_resolution.rs::dependent_class_uses_are_checked_for_every_concrete_type_use`, `tests/name_resolution.rs::type_queries_select_class_specializations`, `tests/name_resolution.rs::inherited_type_parameters_follow_the_used_derived_specialization`, `tests/name_resolution.rs::named_arguments_of_dependent_members_use_the_selected_method`, `tests/name_resolution.rs::dependent_protected_access_compares_omitted_and_explicit_defaults`, `tests/name_resolution.rs::dependent_class_uses_read_class_types_forwarded_by_module_instances`, `tests/name_resolution.rs::a_static_method_does_not_read_a_member_that_is_not_static_by_name`, `tests/name_resolution.rs::hidden_members_require_the_declaring_specialization`, `tests/name_resolution.rs::hidden_members_use_the_specialization_forwarded_by_each_caller`, `tests/name_resolution.rs::module_type_parameters_forward_the_elaborated_type`, `tests/name_resolution.rs::recursive_specializations_report_the_member_access_limit`, `tests/name_resolution.rs::a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read`, `tests/name_resolution.rs::a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member`, `tests/name_resolution.rs::the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written`, `tests/name_resolution.rs::a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member`, `tests/name_resolution.rs::a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default`, `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_declares_its_members_once`, `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once`, `tests/name_resolution.rs::a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance`, `tests/name_resolution.rs::a_class_declared_in_the_element_is_read_through_its_instance`, `tests/name_resolution.rs::a_class_given_to_a_type_parameter_is_read_through_the_instance`, `tests/name_resolution.rs::a_new_checks_the_field_declaration_selected_in_each_instance`, `tests/name_resolution.rs::a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives`, `tests/name_resolution.rs::a_new_in_the_body_of_an_element_with_a_type_parameter_constructs_the_class_of_each_instantiation`, `tests/name_resolution.rs::a_member_read_through_a_member_a_type_parameter_gives_is_read_in_each_specialization`, `tests/name_resolution.rs::a_member_read_through_a_handle_written_with_a_type_parameter_is_read_in_each_specialization`, `tests/name_resolution.rs::a_call_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization`, `tests/name_resolution.rs::a_new_assigned_through_a_held_member_of_a_dotted_path_constructs_the_class_of_each_specialization`, `tests/name_resolution.rs::a_locator_predicate_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization`, `tests/name_resolution.rs::an_interface_class_contains_only_pure_virtual_methods_types_and_parameters`, `tests/name_resolution.rs::an_interface_class_is_not_nested_within_another_class`, `tests/name_resolution.rs::an_interface_class_extends_interface_classes_and_a_class_implements_them`, `tests/name_resolution.rs::an_interface_class_inherits_what_every_interface_class_it_extends_declares`, `tests/name_resolution.rs::an_interface_class_inherits_through_later_bases_at_each_level`, `tests/name_resolution.rs::an_object_of_a_virtual_class_or_of_an_interface_class_is_not_constructed`, `tests/name_resolution.rs::a_new_in_a_generic_class_constructs_an_abstract_class_in_each_specialization_that_gives_one`, tests/name_resolution.rs::a_typed_constructor_call_through_a_type_parameter_is_read_in_each_specialization`, tests/name_resolution.rs::a_member_is_reached_after_a_type_parameter_in_each_specialization`, tests/name_resolution.rs::a_type_parameter_of_a_module_qualifies_the_names_after_it_in_each_instance`, `tests/name_resolution.rs::a_type_parameter_is_reached_after_a_specialization_of_its_class`, `tests/name_resolution.rs::a_type_parameter_reached_after_the_receiver_class_is_read_in_each_specialization`, `tests/name_resolution.rs::a_type_parameter_is_reached_after_a_scope_naming_a_package_a_typedef_or_a_derived_class`, `tests/name_resolution.rs::a_type_reached_after_a_class_name_may_be_no_scope`, `tests/name_resolution.rs::a_type_parameter_is_not_reached_after_the_unadorned_name_outside_the_class`, `tests/name_resolution.rs::forwarded_scope_arguments_are_read_in_the_enclosing_specialization`, `tests/name_resolution.rs::a_qualified_type_parameter_default_follows_forwarded_arguments`, `tests/name_resolution.rs::a_qualified_type_parameter_uses_the_written_specialization_inside_its_class`, `tests/name_resolution.rs::a_qualified_inherited_type_parameter_follows_forwarded_arguments`, `tests/name_resolution.rs::invalid_bare_class_prefix_stops_before_looking_up_its_type_parameter`, `tests/name_resolution.rs::defaulted_non_scope_type_is_reported_at_its_parameter`, `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path`, `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path_in_each_scope_it_is_written_in`, `tests/name_resolution.rs::a_type_parameter_that_names_no_type_qualifies_no_path`, `tests/name_resolution.rs::a_typed_constructor_call_through_a_typedef_of_a_type_parameter_is_read_in_each_specialization`, `tests/name_resolution.rs::a_member_is_reached_after_a_typedef_of_a_type_parameter_in_each_specialization`, `tests/name_resolution.rs::a_typedef_of_a_type_parameter_is_reached_after_a_class_name`, `tests/name_resolution.rs::a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path` |
-| §17.2, §17.3 | A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included. Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal. If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12). The default of a formal is read in the checker. A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in. A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`; a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported. An upward name written in a checker declared in a module is searched from each instance of that module. A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6). See the checker probes below. | partial | A checker instantiated in procedural code (§17.3) is not parsed as an instantiation. The order of a checker's declaration and its instantiation in one scope is not checked. A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from. Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal. | `build_checker`, `checker_named`, `check_connections`, `resolve_targets`, `step_member` | `tests/name_resolution.rs::a_checker_is_a_scope_for_its_formals_and_what_its_body_declares`, `tests/name_resolution.rs::a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`, `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`, `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`, `tests/name_resolution.rs::the_default_of_a_checker_formal_is_read_in_the_checker`, `tests/name_resolution.rs::what_a_checker_declares_in_its_items_is_resolved`, `tests/name_resolution.rs::a_checker_instance_connects_its_formals_as_a_module_instance_does`, `tests/name_resolution.rs::a_checker_connection_to_a_formal_the_checker_does_not_declare_is_reported`, `tests/name_resolution.rs::an_ordered_checker_connection_past_the_last_formal_is_reported`, `tests/name_resolution.rs::positional_and_named_checker_connections_are_not_mixed`, `tests/name_resolution.rs::a_checker_formal_connected_more_than_once_is_reported`, `tests/name_resolution.rs::a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope`, `tests/name_resolution.rs::a_checker_is_named_through_its_package`, `tests/name_resolution.rs::a_checker_may_be_declared_in_a_module_a_package_or_a_checker`, `tests/name_resolution.rs::a_hierarchical_name_does_not_reach_into_a_checker`, `tests/name_resolution.rs::a_module_is_not_instantiated_in_a_checker`, `tests/name_resolution.rs::an_upward_name_in_a_checker_is_searched_from_the_scope_it_is_declared_in`, `tests/name_resolution.rs::a_checker_instantiation_naming_no_checker_is_reported`, `tests/name_resolution.rs::a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in` |
-| §23.11 | A `bind` directive can be specified in a module, an interface or the compilation-unit scope, a generate block included, and binds where an instance reads it: one in a generate block that is not elaborated binds nothing. The first form, `bind scope instantiation ;`, names a target scope, which shall be a module or an interface (Syntax 23-9), and its instantiation is inserted into every instance of that element, as if present at the very end of its scope: each instance of the instantiation is declared in the target scope and is in the static instance tree under every instance of the target, and an instance name that clashes with another name in the module name space of the target is reported at the instance name. A simple name that a scope enclosing the directive declares as an instance is the second form, `bind instance instantiation ;`, and so is a hierarchical name, `$root` included: it names instances, each read as a hierarchical name written at the directive is, in each instance of the element that holds it (§23.6–§23.8); where a module or interface name is found by that search as an instance as well, binding occurs only to that instance, and an unindexed instance array names the whole array. The first form with a list, `bind scope : instance, ... instantiation ;`, binds only into the instances it lists, each of which shall be an instance of the target scope. A bind target instance shall be an instance of a module or an interface. The ports and the parameters of the instantiation are read from the viewpoint of the target: a name binds to what the target scope declares or imports and never to a declaration of the scope the directive is written in; a hierarchical name is read from the target, in each instance of it, and for a directive that names target instances in those instances alone; the order of declarations does not apply; a wildcard import of the target is visible without the directive making it locally visible; and the declarations of `$unit` are not seen, which is said at the name. The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree. A target that is an interface, a scope or an instance, is bound an interface or a checker only. A directive shall not bind an instantiation underneath the scope of another bind instantiation: a target scope that is an element instantiated inside one a directive binds, and a target instance that is one a directive binds or is underneath one, are reported. A directive written inside an element a directive binds into one instance is read in that instance, and the instance it binds is in no other instance of its element: a hierarchical name that looks for it there is refused at the name. New instances read their directives as they enter the tree. Repeated targets of a directive receive one child per declaration. Separate directives can introduce the same name in disjoint targets, including checker instances. The instances a directive places keep the tree in preorder. See the bind probes below. | partial | A generate construct of an instance a directive declares is not in the elaboration plan, so its scopes have no instance to search a hierarchical name from. The static tree represents an instance array or a repeated generate declaration by one node. An indexed bind target, including an index on an enclosing path segment, reports the unsupported selection and places no child for that target. Names in its selectors are resolved at the directive. A user-defined type that overrides a type parameter is read in the target only, not also in the scope of the directive. | `classify_binds`, `target_scope`, `place_bound_instances`, `instances_bound_into`, `instances_named`, `instances_to_bind`, `declare_bound_instances`, `check_nested_binds`, `resolve_bind`, `check_connections` | `tests/name_resolution.rs::a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it`, `tests/name_resolution.rs::the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target`, `tests/name_resolution.rs::a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind`, `tests/name_resolution.rs::a_bind_reads_the_parameters_and_the_imports_of_its_target`, `tests/name_resolution.rs::a_hierarchical_name_of_a_bind_is_read_from_the_target`, `tests/name_resolution.rs::a_bind_target_scope_is_a_module_or_an_interface`, `tests/name_resolution.rs::an_interface_is_bound_an_interface_or_a_checker`, `tests/name_resolution.rs::a_bind_instantiation_clashes_with_a_name_of_its_target`, `tests/name_resolution.rs::a_bind_is_in_a_module_an_interface_or_the_compilation_unit`, `tests/name_resolution.rs::a_bind_does_not_bind_underneath_another_bind_instantiation`, `tests/name_resolution.rs::the_connections_of_a_bind_are_checked_as_any_instantiation`, `tests/name_resolution.rs::a_checker_is_bound_into_every_instance_of_its_target`, `tests/name_resolution.rs::a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in`, `tests/name_resolution.rs::a_bind_names_the_instances_of_its_target_scope_that_it_lists`, `tests/name_resolution.rs::an_instance_a_bind_lists_is_an_instance_of_its_target_scope`, `tests/name_resolution.rs::the_second_form_of_bind_binds_into_the_instance_its_name_resolves_to`, `tests/name_resolution.rs::a_name_that_is_both_an_instance_and_a_module_names_the_instance`, `tests/name_resolution.rs::a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive`, `tests/name_resolution.rs::a_bind_target_instance_is_an_instance_of_a_module_or_an_interface`, `tests/name_resolution.rs::the_names_of_a_bind_that_names_target_instances_are_read_in_those_instances`, `tests/name_resolution.rs::a_bind_that_no_instance_reads_binds_nothing`, `tests/name_resolution.rs::a_directive_in_an_element_bound_into_one_instance_is_read_in_that_instance`, `tests/name_resolution.rs::an_instance_bound_into_one_instance_is_in_no_other`, `tests/name_resolution.rs::the_instances_a_bind_places_are_in_the_order_of_the_tree`, `tests/name_resolution.rs::a_bind_processes_readers_created_by_later_directives`, `tests/name_resolution.rs::disjoint_bind_targets_can_declare_the_same_name`, `tests/name_resolution.rs::repeated_bind_targets_place_each_child_once`, `tests/name_resolution.rs::an_indexed_bind_target_reports_the_select_without_placing_a_child`, `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets` |
-| §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | A configuration is a design element of the compilation unit and may share its name with a module: a module of the same name does not hide it (§33.2, §33.2.1). iapyx reads no library map file, so every cell of a compilation is in the library `work`, the library that contains the configuration (§33.3.1, §33.4.1.1): a cell named without a library and one named with `work` are read among the cells of the compilation, and a library another name names, in a cell reference or in a liblist, is reported at the name. The design statement is one and only one and comes before every rule; a cell it names is a module, an interface or a program of the compilation, never a configuration, a package, a primitive, a class or a checker (§33.4.1.1). The default clause takes a liblist only, and there is one default clause per expansion clause (§33.4.1.2). An instance clause starts at a cell the design statement names, and each name after it is an instance declared in the element to which the preceding instance is bound; a net, a generate block or a gate in the middle of the path, and `*`, are reported at the name (§33.4.1.3, A.1.5). A cell clause selects instances of a module, a primitive, an interface or a program, never a configuration, a package or a class, and one with a library name takes no liblist (§33.4.1.4). A use clause names a module, a primitive, an interface, a program or a configuration, and with `:config` a configuration (§33.4.1.6). An instance clause shall not name an instance within a hierarchy another configuration specifies, whether an instance clause or a cell clause binds it (§33.4.2). A clause that names nothing is reported at its keyword, and `*` names no library and no cell. A configuration declares local parameters before its design statement, in the scope of the configuration alone, where the names of their types and of their values are read (§33.4.3, A.1.5). A local parameter of a configuration is assigned a literal value, a signed one included, and a nonliteral initializer is reported at its value (§33.4.3). Each named parameter assignment of a use clause, `.name(value)`, names a parameter of the cell the clause binds to, or, when the clause names no cell, `use .W(4)`, of the instance or of the cell its clause selects, a local parameter being one that cannot be overridden. A type parameter takes a type (§6.20.3), and `.T()` gives it its declared default. A name in a value is a local parameter of the configuration when the configuration declares it, and is otherwise resolved starting in the scope the selected instance is in, its parent, so that a declaration of the compilation unit the configuration also sees does not hide the parent's. A cell clause overrides the instances of its cell (§33.4.1.4) that remain selected after more specific instance rules are applied. If no instance remains selected, iapyx checks the override value in the configuration's scope, including the type supplied to a type parameter. The search follows the effective binding of each ancestor. For unchanged bindings and parameter assignments it uses generate activity below each configured top with its default parameters. An instance in an inactive conditional or case branch, or a loop that runs no iterations, selects no parent. When that hierarchy cannot determine whether a generate branch contains a selected instance, for example below a changed binding or parameter assignment, iapyx reports the unknown generate activity at the override value. The value is resolved starting in each selected instance's declaring scope, including a generate block. A simple design parameter identifier, including one in a bit-select or part-select, shall denote a parameter in every such scope. The index of an enclosing generate loop denotes its implicit local parameter there (§27.4). Genuine undeclared names are reported at the name with the missing parent scopes; other lookup failures retain their cause, source location and parent context. A hierarchical identifier of a design parameter is the whole value, is resolved starting there too (so `sib.SIZE` and `top.WIDTH` both resolve), names a parameter and not another declaration, does not resolve through an arrayed instance or a generate block, and carries an index that is a literal or a local parameter of the configuration; one inside an expression is reported (§33.4.3). A hierarchical identifier that passes through an instance below a top-level cell of the design statement is read in the definition the configuration gives that occurrence, by an instance clause or by a cell clause, in each instance of a parent scope it is read in: a binding that gives the instance the parameter resolves, and one that takes it away is reported at the missing name, naming the definition the instance is bound to. An instance rule takes precedence over a cell rule at the occurrence its path names, including when it keeps the declared definition; an instance of the same name under a parent the path does not name keeps its declared definition, and so does one below a top-level cell the design statement does not name. A call in a value is of a built-in constant system function, and one of a function the design declares is reported at its name (§33.4.3). `use .W(4):config;`, which names no cell, binds the cell the clause selects to the configuration of that name (§33.4.1.6, A.1.5). The label of `endconfig` is the name of the configuration it closes (A.1.5). See the configuration probes below. | partial | A configuration binds nothing: elaboration neither takes the top-level cells from a design statement (§33.4.1.1, §33.5.4) nor applies a liblist or a use clause to an instance, and reports each configuration as not elaborated. A parameter override of a use clause with `:config` has its value read and its name not compared, as no clause of the standard says what it names. A hierarchical identifier in an override that passes through an instance bound to another configuration is reported at the name as unsupported: the hierarchy that configuration specifies is not read (§33.4.2). IEEE 1364-2005 gives a use clause no parameter override (§13.3.1.6, A.1.5): `use leaf(W = 4)` is a syntax error as Verilog-2005. Neither pinned reference reads a parameter override of a use clause, so neither is an oracle for the value of a cell clause's when the cell is instantiated in several elements: Icarus Verilog 13.0 and Verilator 5.054 refuse the program at syntax, and the rule rests on §33.4.3 and its rule test. A cell reference or a liblist naming a library other than `work` is refused, as iapyx reads no library map file (§33.3.1). | `resolve_configs`, `config_cell`, `config_use`, `config_overrides`, `config_value`, `config_path`, `config_path_in`, `config_entered`, `config_name`, `implicit_config`, `cell_selection`, `config_instances`, `config_liblist` | `tests/name_resolution.rs::a_configuration_names_the_cells_of_its_design_statement`, `tests/name_resolution.rs::a_configuration_shall_have_one_design_statement_before_its_rules`, `tests/name_resolution.rs::a_design_statement_names_top_level_cells_that_are_not_configurations`, `tests/name_resolution.rs::a_cell_of_a_configuration_is_named_in_the_library_work_only`, `tests/name_resolution.rs::a_default_clause_takes_one_liblist_only`, `tests/name_resolution.rs::a_cell_clause_with_a_library_name_shall_not_have_a_liblist`, `tests/name_resolution.rs::a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_configuration`, `tests/name_resolution.rs::a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_program`, `tests/name_resolution.rs::an_instance_clause_starts_at_a_cell_of_the_design_statement`, `tests/name_resolution.rs::each_name_of_an_instance_path_is_an_instance_declared_in_the_element_before`, `tests/name_resolution.rs::an_instance_clause_does_not_reach_into_a_hierarchy_another_configuration_specifies`, `tests/name_resolution.rs::a_configuration_shares_its_name_with_a_module_and_not_with_another_configuration`, `tests/name_resolution.rs::a_clause_of_a_configuration_that_names_nothing_is_reported`, `tests/name_resolution.rs::an_asterisk_names_no_cell_of_a_configuration`, `tests/name_resolution.rs::a_configuration_names_the_cells_declared_in_every_file_of_the_compilation`, `tests/name_resolution.rs::a_configuration_declares_its_local_parameters_in_itself`, `tests/name_resolution.rs::a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names`, `tests/name_resolution.rs::an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_of_the_instance`, `tests/name_resolution.rs::a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_instance`, `tests/name_resolution.rs::a_cell_override_reads_the_declaring_scope_of_each_selected_instance`, `tests/name_resolution.rs::a_fully_superseded_cell_clause_reads_its_override_in_the_configuration_scope`, `tests/name_resolution.rs::a_cell_override_checks_the_kind_and_lookup_failure_in_each_parent`, `tests/name_resolution.rs::a_cell_override_follows_the_binding_of_each_ancestor`, `tests/name_resolution.rs::a_cell_override_checks_parameter_names_inside_selects`, `tests/name_resolution.rs::a_cell_override_recognizes_only_the_enclosing_generate_loop_index_as_a_parameter`, `tests/name_resolution.rs::a_cell_override_reads_only_the_parents_of_instances_that_are_elaborated`, `tests/name_resolution.rs::a_cell_override_reports_unknown_generate_activity_after_rebinding`, `tests/name_resolution.rs::a_configured_top_uses_its_default_parameters_for_generate_activity`, `tests/name_resolution.rs::a_hierarchical_override_uses_the_effective_instance_binding`, `tests/name_resolution.rs::a_top_qualified_override_value_is_read_through_the_bound_definition`, `tests/name_resolution.rs::an_instance_rule_binds_only_the_occurrence_its_path_names`, `tests/name_resolution.rs::an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings`, `tests/name_resolution.rs::a_hierarchical_override_value_is_read_through_the_definition_the_configuration_binds`, `tests/name_resolution.rs::a_hierarchical_identifier_in_an_override_names_a_design_parameter`, `tests/name_resolution.rs::only_a_built_in_constant_system_function_is_called_in_an_override`, `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`, `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration` |
-| §19.3–§19.10 | A covergroup is a scope, in a package, a module, a program, an interface, a checker, a class or `$unit`: its formal arguments, those of `with function sample` included, are its names, in one lexical scope, so a name in both lists is declared twice; a formal is an input, by default, or a `ref`, and an `output` or an `inout` is reported at the direction. The clocking event, the expressions of the coverpoints, their guards and their bins, the values of the options and the crosses are read in the covergroup, then in the scope the covergroup is declared in. A covergroup declared in a class is embedded and declares an instance variable (§19.4). A coverpoint is named by its label or by the single variable its expression is; one of another expression has no name the language uses; a data type is written with a label; a coverpoint or a cross declared twice in a covergroup is reported at the second. The bins of a coverpoint are declared in a scope of their own, which no expression reads in. An identifier refers to a coverpoint in the list of a cross, after a covergroup variable in a hierarchical name and after `::` through a covergroup type, and nowhere else (§19.5, §19.6, §8.23). A cross lists the coverpoints of its own covergroup or the variables visible in it, and a variable crossed gets a coverpoint named after it; anything else is reported at the item. `binsof` names a coverpoint the cross lists, or a bin of one. The selection of a bin that is a name is the coverpoint, or the cross, the bin is declared in, and `item` in the `with` filter of a coverpoint's bin is the candidate value (§19.5.1.1, §19.6.1.2). `option` and `type_option` are built-in structures with the members of §19.10, at the levels of Tables 19-2 and 19-4: an option that is none, one written at a level it does not belong to and one specified twice for one item are reported, and its value is read where it is written (§19.7). A variable of a covergroup type is instantiated by `new`; it has the coverage items of the covergroup and not its formal arguments, which no hierarchical name reaches (§19.3), and the methods of Table 19-5. See the covergroup probes below. | partial | A function declared in a cross body, and the types `CrossValType` and `CrossQueueType` the cross declares, are not parsed (§19.6.1.3). A name in a bins expression that is neither a constant nor a non-ref argument of the covergroup, a `type_option` whose value is not a constant expression and a formal of the sample method used outside a coverpoint or a guard are not reported: each needs the type system (§19.5, §19.7.1, §19.8.1). A transition set whose item is a list of ranges, `([7:9],10=>11,12)`, and a select expression with `intersect` inside parentheses are not parsed (§19.5.2, §19.6.1). | `build_covergroup`, `declare_coverpoint`, `declare_cross`, `resolve_coverpoint`, `resolve_cross`, `coverage_option`, `binsof`, `member_of_value` | `tests/name_resolution.rs::a_covergroup_is_a_scope_for_its_formals_and_what_it_covers`, `tests/name_resolution.rs::a_name_used_in_a_covergroup_is_resolved_in_the_scope_the_covergroup_is_declared_in`, `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_covergroup`, `tests/name_resolution.rs::a_covergroup_may_be_declared_in_a_package_an_interface_a_program_a_checker_or_the_unit`, `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_an_input_or_a_ref`, `tests/name_resolution.rs::the_formals_of_the_sample_method_belong_to_the_covergroup`, `tests/name_resolution.rs::a_coverpoint_is_named_by_its_label_or_by_the_variable_it_covers`, `tests/name_resolution.rs::a_coverpoint_or_a_cross_declared_twice_in_a_covergroup_is_reported_at_the_second`, `tests/name_resolution.rs::a_coverpoint_with_a_data_type_is_named_by_its_label`, `tests/name_resolution.rs::a_coverpoint_name_is_read_in_a_cross_in_a_hierarchical_name_and_after_scope_resolution_only`, `tests/name_resolution.rs::a_cross_lists_the_coverpoints_of_its_covergroup_and_variables`, `tests/name_resolution.rs::a_cross_item_that_is_no_coverpoint_and_no_variable_is_reported`, `tests/name_resolution.rs::binsof_names_a_coverpoint_the_cross_lists_or_a_bin_of_one`, `tests/name_resolution.rs::the_selection_of_a_bin_names_its_own_coverpoint_or_cross_only`, `tests/name_resolution.rs::item_in_the_filter_of_a_coverpoint_bin_is_the_candidate_value`, `tests/name_resolution.rs::a_coverage_option_is_read_at_its_level_specified_once_and_with_its_value`, `tests/name_resolution.rs::an_embedded_covergroup_declares_an_instance_variable_that_reads_the_class`, `tests/name_resolution.rs::a_covergroup_variable_has_the_methods_of_a_covergroup`, `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_not_reached_by_a_hierarchical_name`, `tests/name_resolution.rs::the_bins_of_a_coverpoint_are_declared_in_its_own_scope`, `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`, `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints` |
-| IEEE 1364-2005 | Verilog-2005 input uses Verilog-2005 keywords. A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port. | partial | Implicit net declarations and `default_nettype` are not applied. An undeclared simple left-hand name in a continuous assignment reports the implicit-net limitation at that name. | `resolve`, `declare_port`, `walk_net_assignment` | `tests/name_resolution.rs::verilog_2005_is_read_with_its_own_keywords`, `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`, `tests/name_resolution.rs::an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue` |
+The table is the index. What a row says beyond it is in its block under the
+table, under a heading that names the row: `Rules`, `What is not resolved`,
+`Read by` and `Tests`, a statement or a name a line.
+
+| Section | Status |
+|---|---|
+| §23.8 | done |
+| §3.12.1, §23.9 | done |
+| §6.5, §13.7, §23.8.1, §23.3.2 | done |
+| §3.12.1 | done |
+| §23.7, §6.20.5 | not started |
+| §26.3–§26.6 | done |
+| §23.8 | done |
+| §23.8 | done |
+| §23.6 | done |
+| §23.6, §23.7 | done |
+| §27.4, §27.5 | partial |
+| §23.3.2, §23.10 | partial |
+| §23.6, §27.4 | partial |
+| §3.13, §23.3 | partial |
+| §9.3 | done |
+| §13 | done |
+| §23.2.2.3, §25.3, §25.5, §25.7 | partial |
+| §25.8, Clause 27 | done |
+| §25.3.3, §25.5.3 | done |
+| §25.3, §23.3.2.1, §23.3.3.5 | partial |
+| §25.9, §25.5 | partial |
+| §6.19, §6.20, §7 | partial |
+| §8, §6.21, §8.7, §8.10, §8.12, §8.18, §8.21, §8.25, §8.25.1 | partial |
+| §17.2, §17.3 | partial |
+| §23.11 | partial |
+| §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
+| §19.3–§19.10 | partial |
+| IEEE 1364-2005 | partial |
+
+### §23.8
+
+**Rules**
+
+- A simple name is searched a scope at a time: what the scope declares, then its wildcard imports, then the enclosing scope;
+- an explicit import is a symbol of its scope;
+- a name declared twice in a scope is reported
+
+**Read by**
+
+- `lookup`
+- `declare`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_name_is_found_in_its_own_scope_before_an_enclosing_one`
+- `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_with_its_position`
+- `tests/name_resolution.rs::a_declaration_is_found_whatever_the_file_it_is_declared_in`
+- `tests/name_resolution.rs::an_escaped_identifier_is_the_identifier_it_escapes`
+- `tests/name_resolution.rs::a_name_declared_twice_in_a_scope_is_reported`
+- `tests/name_resolution.rs::a_local_declaration_hides_a_wildcard_import`
+- `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`
+- `tests/name_resolution.rs::an_explicit_import_hides_a_wildcard_import`
+- `tests/name_resolution.rs::the_same_explicit_import_twice_is_one`
+- `tests/name_resolution.rs::an_explicit_import_and_a_declaration_of_the_same_name_are_reported`
+
+### §3.12.1, §23.9
+
+**Rules**
+
+- A compilation-unit declaration retains its source file.
+- An explicit `$unit::name` starts in the unit scope even when a local declaration shadows it.
+- `$unit ::` is also the scope of a type, `$unit::T x;`, and of the base of an `extends` clause, `class D extends $unit::G`, each read in the compilation unit as a package's name is read in the package (§3.12.1, §8.13, A.1.9, A.2.1.1).
+- A type parameter may be declared in the unit, `parameter type T = C;`, and the names after `::` are read in the class its default names, as they are after a type parameter of a package (A.1.1, A.1.2, §6.20.1).
+
+**Read by**
+
+- `declare_unit`
+- `lookup`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_name_is_found_in_each_enclosing_scope_up_to_the_unit`
+- `tests/name_resolution.rs::an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope`
+- `tests/name_resolution.rs::unit_qualification_bypasses_a_shadowing_declaration`
+- `tests/name_resolution.rs::unit_declarations_keep_their_source_file_and_range`
+- `tests/name_resolution.rs::a_type_and_a_base_class_are_named_through_the_unit`
+- `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path`
+
+### §6.5, §13.7, §23.8.1, §23.3.2
+
+**Rules**
+
+- A net or a variable, a port included, is declared before it is used, in the scope of the use or in one that encloses it.
+- A declaration that follows the use is not visible to it: the name binds to the next declaration an enclosing scope or an import makes visible, and when none does, the use is reported at its file, line and column with where the declaration is.
+- The name of a non-ANSI port and the expression of an explicit port bind to the declarations of the body wherever those are written (§23.2.2.1);
+- the default value of an ANSI port is read as written (§23.2.2.4).
+- A task and a function may be referenced before their declaration.
+- An instantiated element may be declared after its instantiation.
+- A hierarchical name whose first name is declared later is searched in the enclosing instances (§23.8).
+- An implicit `.name` connection reads its name only after its declaration, and `.*` as an implicit `.name` connection does the same.
+- See the declaration-order probes below.
+
+**Read by**
+
+- `lookup`
+- `declared_before`
+- `used_before`
+- `walk_header`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_net_used_before_its_declaration_is_reported_at_the_use`
+- `tests/name_resolution.rs::a_variable_used_before_its_declaration_is_reported_at_the_use`
+- `tests/name_resolution.rs::a_port_used_before_its_declaration_is_reported_at_the_use`
+- `tests/name_resolution.rs::a_name_is_used_after_its_declaration_only_from_a_nested_scope`
+- `tests/name_resolution.rs::a_use_after_the_declaration_resolves`
+- `tests/name_resolution.rs::a_declaration_after_the_use_does_not_hide_one_an_enclosing_scope_declares`
+- `tests/name_resolution.rs::a_first_name_declared_later_is_searched_in_the_enclosing_instances`
+- `tests/name_resolution.rs::a_task_or_a_function_may_be_referenced_before_its_declaration`
+- `tests/name_resolution.rs::an_instantiated_element_may_be_declared_after_the_instantiation`
+- `tests/name_resolution.rs::an_instance_declared_after_a_hierarchical_name_is_reached`
+- `tests/name_resolution.rs::a_hierarchical_name_whose_first_name_is_declared_later_is_reported`
+- `tests/name_resolution.rs::the_names_of_a_module_header_bind_to_the_declarations_of_its_body`
+- `tests/name_resolution.rs::the_default_value_of_a_port_declaration_is_read_as_written`
+- `tests/name_resolution.rs::an_implicit_port_connection_reads_its_signal_after_its_declaration_only`
+
+### §3.12.1
+
+**Rules**
+
+- Other than a task or a function, a reference reaches only a name the compilation unit defined before it, in the file of the reference or in a file before it;
+- `$unit::` gives no forward referencing
+
+**Read by**
+
+- `lookup`
+- `declared_before`
+- `used_before`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_function_of_the_compilation_unit_may_be_declared_after_its_call`
+- `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_its_definition`
+- `tests/name_resolution.rs::unit_qualification_does_not_reach_a_name_defined_later`
+- `tests/name_resolution.rs::a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition`
+- `tests/name_resolution.rs::a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it`
+
+### §23.7, §6.20.5
+
+**Rules**
+
+- For the other names an element declares, a declaration that follows a name is not yet visible to it;
+- a specify parameter declared outside a specify block is declared before it is referenced
+
+**What is not resolved**
+
+- A parameter, a type, an event, a genvar or a specify parameter used before its declaration in an element is not reported.
+- Icarus Verilog 13.0 refuses the parameter, the type and the event and accepts the genvar and the specify parameter;
+- Verilator 5.054 accepts all of them.
+- No clause states the rule for a parameter, a type or an event inside an element.
+
+### §26.3–§26.6
+
+**Rules**
+
+- Explicit imports bind the original declaration.
+- Distinct declarations with the same imported name conflict.
+- A named export can import a wildcard candidate.
+- The exported name keeps that binding if a later declaration conflicts, including when the export precedes the import.
+- Wildcard exports expose actual imports, and an explicit import stays private until exported.
+- Package names require `::` qualification.
+- Only imports that precede the reference are candidates for its binding.
+- A unique wildcard binding becomes locally visible at the first reference and remains visible after subsequent wildcard imports.
+- A port that binds to an interface in the definitions namespace leaves a same-named wildcard candidate inactive.
+- The resolver reports a later declaration of that name or a later explicit import of a different symbol at its source location (§26.3).
+- This includes a later module parameter.
+- A declaration before the reference hides the import, and a call searches the identifiers of the scope to its end, so that it makes no import visible.
+- See the pinned simulator results below.
+
+**Read by**
+
+- `resolve_imports`
+- `resolve_exports`
+- `exported`
+- `resolve_bases_and_wildcards`
+- `check_wildcard_conflicts`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_explicit_import_brings_one_name_into_its_scope_only`
+- `tests/name_resolution.rs::a_wildcard_import_brings_the_exported_names_in`
+- `tests/name_resolution.rs::a_name_two_wildcard_imports_export_is_ambiguous`
+- `tests/name_resolution.rs::the_same_name_through_two_wildcard_imports_is_not_ambiguous`
+- `tests/name_resolution.rs::an_explicit_import_of_a_name_the_package_does_not_export_is_reported`
+- `tests/name_resolution.rs::a_qualified_name_is_read_in_the_package`
+- `tests/name_resolution.rs::a_qualified_name_the_package_does_not_export_is_reported`
+- `tests/name_resolution.rs::a_name_that_is_not_a_package_is_reported`
+- `tests/name_resolution.rs::a_package_exports_what_it_declares_and_what_it_exports`
+- `tests/name_resolution.rs::explicit_imports_retain_the_original_declaration`
+- `tests/name_resolution.rs::distinct_explicit_imports_collide`
+- `tests/name_resolution.rs::an_explicit_import_is_private_until_exported`
+- `tests/name_resolution.rs::a_named_export_imports_its_candidate_and_retains_its_origin`
+- `tests/name_resolution.rs::dotted_package_paths_cannot_expose_private_imports`
+- `tests/name_resolution.rs::a_declaration_after_a_wildcard_import_was_made_visible_is_reported`
+- `tests/name_resolution.rs::a_wildcard_import_only_participates_after_its_declaration`
+- `tests/name_resolution.rs::a_wildcard_name_stays_visible_after_a_second_wildcard_import`
+- `tests/name_resolution.rs::a_later_explicit_import_conflicts_with_an_activated_wildcard`
+- `tests/name_resolution.rs::a_later_module_parameter_conflicts_with_a_wildcard_use`
+- `tests/name_resolution.rs::an_interface_port_type_does_not_activate_an_unrelated_wildcard_import`
+- `tests/name_resolution.rs::an_inherited_member_does_not_activate_a_wildcard_import`
+- `tests/name_resolution.rs::an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class`
+- `tests/name_resolution.rs::a_later_class_declaration_conflicts_with_an_activated_wildcard_class`
+- `tests/name_resolution.rs::a_named_export_keeps_its_binding_across_a_later_declaration`
+
+### §23.8
+
+**Rules**
+
+- Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance.
+- A value found there has the type supplied by that instance (§6.20.3);
+- a simple name does not leave its element
+
+**Read by**
+
+- `upward`
+- `head`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`
+- `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`
+- `tests/name_resolution.rs::a_name_no_enclosing_instance_declares_is_reported_once`
+- `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`
+- `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance`
+- `tests/name_resolution.rs::an_upward_value_uses_the_type_of_each_enclosing_instance`
+
+### §23.8
+
+**Rules**
+
+- Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration.
+- Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each;
+- a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
+- When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3).
+- Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
+- An instance array and a declaration repeated by a generate loop each have one static site.
+- See the upward reference probes below.
+
+**Read by**
+
+- `upward`
+- `search_upward`
+- `follow_each`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`
+- `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`
+- `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`
+- `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`
+- `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`
+- `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`
+- `tests/name_resolution.rs::an_upward_name_is_reported_once_for_each_way_it_fails`
+- `tests/name_resolution.rs::an_upward_name_no_instance_finds_is_reported_once`
+- `tests/name_resolution.rs::every_instance_of_an_element_is_a_site_wherever_it_is_instantiated`
+- `tests/name_resolution.rs::a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site`
+- `tests/name_resolution.rs::an_element_instantiated_once_is_searched_through_that_instance`
+- `tests/name_resolution.rs::a_generate_case_uses_case_equality_to_choose_lookup_sites`
+- `tests/name_resolution.rs::inactive_generated_children_do_not_contribute_lookup_sites`
+- `tests/name_resolution.rs::a_parameter_override_selects_the_child_lookup_sites`
+- `tests/name_resolution.rs::upward_lookup_uses_only_instances_with_an_active_reference`
+- `tests/name_resolution.rs::a_declared_interface_instance_uses_its_active_generate_scopes`
+- `tests/name_resolution.rs::an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites`
+- `tests/name_resolution.rs::an_unnamed_generate_block_identifies_the_failing_instance`
+- `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance`
+
+### §23.6
+
+**Rules**
+
+- `$root` names the top of the instance tree;
+- every element nothing instantiates is a top-level instance under it
+
+**Read by**
+
+- `resolve_path`
+- `build_instances`
+- `children_of_root`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`
+- `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`
+- `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance`
+
+### §23.6, §23.7
+
+**Rules**
+
+- Downward names follow module instances, generate blocks, and named blocks.
+- Descending through an instance array requires one single-element index per dimension;
+- the index shall select one of the elements (the §23.6, §27.4 row).
+- A member of a gate instance or an instance with an unknown module type reports an error at the member.
+- `defparam` follows the same hierarchy.
+
+**Read by**
+
+- `step_member`
+- `step_scope`
+- `indexed`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_hierarchical_name_reads_downward_through_an_instance`
+- `tests/name_resolution.rs::a_downward_name_is_searched_in_the_scope_it_reaches_only`
+- `tests/name_resolution.rs::an_instance_array_is_indexed_and_a_scalar_instance_is_not`
+- `tests/name_resolution.rs::a_defparam_names_a_parameter_through_the_hierarchy`
+- `tests/name_resolution.rs::select_expressions_resolve_in_the_referencing_scope`
+- `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`
+- `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`
+- `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`
+- `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+
+### §27.4, §27.5
+
+**Rules**
+
+- A loop generate label requires an index on descent.
+- The genvar in the loop header is visible in the header and body, including single-item bodies.
+- Conditional alternatives may share a label, including directly nested conditional branches.
+- Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
+- A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
+
+**What is not resolved**
+
+- A reference from outside alternatives with the same label reports that choosing the active branch requires generate elaboration.
+- Implicit generate block names such as `genblk1` appear in diagnostic paths.
+- Downward lookup by an implicit name is not implemented.
+- A generate control whose constant expression cannot be evaluated reports its source location.
+
+**Read by**
+
+- `declare_generate`
+- `declare_generate_item`
+- `loop_scope`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`
+- `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`
+- `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`
+- `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`
+- `tests/name_resolution.rs::the_genvar_of_a_loop_header_belongs_to_the_loop`
+- `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`
+- `tests/name_resolution.rs::descending_through_a_loop_generate_requires_its_index`
+- `tests/name_resolution.rs::shared_labels_resolve_inside_each_conditional_branch`
+- `tests/name_resolution.rs::an_unevaluable_generate_control_reports_its_location`
+- `tests/name_resolution.rs::a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides`
+- `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`
+- `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+
+### §23.3.2, §23.10
+
+**Rules**
+
+- Named connections bind to the external ports in the header, including renamed ports.
+- Their backing expressions resolve in the child.
+- When an external port names a single local interface port, both ordered and named connections are checked against that local port.
+- A repeated connection is diagnosed at its second name.
+- An ordered connection reaches the port at its position in the header (§23.3.2.1), and one past the last position of the header, an expression or a blank, has no port and is reported at the connection;
+- an empty slot of the header holds its position.
+- Positional and named connections are not mixed in one instantiation;
+- the first connection written in the other form is reported.
+- For each remaining named port, `.*` looks up its external name in the caller.
+- Named parameter overrides bind to the declared parameter.
+- A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
+- A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
+- A parameter port list makes body parameters local (§6.20.4).
+
+**What is not resolved**
+
+- A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked;
+- the expression connected to an interface port is, by position as by name (the §25.3 rows).
+- A `.*` reference is recorded at the `.*` token.
+- Three probes differ between the references: a `.*` that finds no match for a defaulted input, a repeated `.*` and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
+- The resolver rejects the first and accepts the other two;
+- the standard's rules on them are not yet settled here.
+- A header name with no port declaration in the body is not a port.
+
+**Read by**
+
+- `index_ports`
+- `check_connections`
+- `no_port`
+- `module_type_actual`
+- `implicit_connection`
+- `finalize_ports`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`
+- `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`
+- `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`
+- `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`
+- `tests/name_resolution.rs::renamed_ports_expose_the_header_name_and_bind_the_backing_expression`
+- `tests/name_resolution.rs::named_connections_bind_formals_and_actuals_in_their_respective_scopes`
+- `tests/name_resolution.rs::body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list`
+- `tests/name_resolution.rs::a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance`
+- `tests/name_resolution.rs::a_header_name_needs_a_port_declaration`
+- `tests/name_resolution.rs::a_non_ansi_interface_port_is_an_interface_port_not_an_instance`
+- `tests/name_resolution.rs::a_value_is_not_a_type_parameter_actual`
+- `tests/name_resolution.rs::names_in_type_parameter_dimensions_are_value_references`
+- `tests/name_resolution.rs::qualified_type_parameter_actuals_must_name_types`
+- `tests/name_resolution.rs::a_non_ansi_typedef_variable_needs_a_port_direction`
+- `tests/name_resolution.rs::positional_and_named_port_connections_are_not_mixed_in_one_instantiation`
+- `tests/name_resolution.rs::attributed_named_connections_bind_to_the_named_interface_ports`
+- `tests/name_resolution.rs::empty_non_ansi_header_ports_keep_their_positions`
+- `tests/name_resolution.rs::renamed_interface_ports_check_their_external_connections`
+- `tests/name_resolution.rs::an_ordered_connection_with_no_port_at_its_position_is_reported`
+
+### §23.6, §27.4
+
+**Rules**
+
+- An instance select of an instance array, of an array of interface ports or of a loop generate block is a constant expression that shall evaluate to one of the legal index values of the array: each index of an instance array or of an array of interface ports is compared with the dimension it selects, `[size]` counting from zero and `[left:right]` from either bound, the dimensions of a port array being those its declaration writes in each instance that reads the name, whether the port is generic or declares its interface;
+- and an index of a loop generate block with the values its genvar assumed, which need not be contiguous and are none when the loop ran no iteration.
+- An index that selects nothing is reported at the index, naming the legal values;
+- of several indices, the first that selects nothing is reported, and only it.
+- An index is read where the hierarchical name is written, so each instance that reads the name is compared on its own, and each iteration of a generate loop the name is written in, which the diagnostic names.
+- A reference keeps the target of each instance that resolves it.
+- Indices that select a subarray are checked when the subarray supplies an interface port, including through a modport.
+- Each dimension with known bounds is checked independently.
+- For a loop reached through another instance, the plan gives the legal values from the instance the path reaches.
+- An index of a loop generate block names one iteration of it, and what the path reads after it is what that iteration declares: an array the loop repeats with another extent in each iteration is the one the selected iteration declares, wherever the name is written, from outside the loop, from inside another iteration, and through an instance the loop repeats;
+- a parameter that the iteration's instantiation overrides gives an array of the instantiated element its extent there.
+- See the instance select probes below.
+
+**What is not resolved**
+
+- An index whose constant expression the elaboration plan cannot read is not compared: one that is not constant, which Icarus Verilog 13.0 and Verilator 5.054 refuse, and one naming a parameter of a package or of `$unit`.
+- An index of a loop generate block that the plan cannot read selects no iteration, so an array the loop repeats with another extent in each iteration is not compared after it.
+
+**Read by**
+
+- `outside`
+- `declared_in`
+- `in_iterations`
+- `legal_values`
+- `plan_scopes_in`
+- `follow_each`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_instance_select_out_of_range_is_reported_at_the_index`
+- `tests/name_resolution.rs::an_instance_select_is_compared_wherever_the_hierarchy_is_entered`
+- `tests/name_resolution.rs::an_instance_select_is_compared_in_each_instance`
+- `tests/name_resolution.rs::an_instance_select_inside_a_generate_loop_is_compared_in_each_iteration`
+- `tests/name_resolution.rs::an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes`
+- `tests/name_resolution.rs::an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index`
+- `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_through_another_instance`
+- `tests/name_resolution.rs::an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration`
+- `tests/name_resolution.rs::an_index_the_elaboration_plan_cannot_read_is_not_compared`
+- `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_with_its_dimension`
+- `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_wherever_the_hierarchy_is_entered`
+- `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iteration`
+- `tests/name_resolution.rs::an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared`
+- `tests/name_resolution.rs::an_array_port_actual_checks_the_indices_that_select_a_subarray`
+- `tests/name_resolution.rs::an_interface_port_array_reference_keeps_the_target_in_each_valid_instance`
+- `tests/name_resolution.rs::an_interface_port_array_checks_known_bounds_in_each_dimension`
+- `tests/name_resolution.rs::an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects`
+- `tests/name_resolution.rs::a_loop_block_in_a_loop_is_compared_in_the_iteration_the_path_selects`
+- `tests/name_resolution.rs::an_interface_port_array_is_compared_in_the_iteration_the_path_selects`
+
+### §3.13, §23.3
+
+**Rules**
+
+- An instantiation names an element.
+- Unconditional recursive instantiation is reported at the declaration that closes the cycle, even if the element appears under multiple instances or has no top.
+
+**What is not resolved**
+
+- A cycle through a conditional or loop generate reports that determining recursion requires elaborating the generate construct.
+
+**Read by**
+
+- `resolve_targets`
+- `check_recursion`
+- `instantiate`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_unknown_module_type_is_reported`
+- `tests/name_resolution.rs::a_recursive_instantiation_is_reported`
+- `tests/name_resolution.rs::a_recursive_instantiation_reachable_from_a_top_is_reported_once`
+- `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance`
+- `tests/name_resolution.rs::a_module_definition_and_its_instance_may_share_a_name`
+- `tests/name_resolution.rs::a_unit_value_and_a_module_definition_can_share_a_name`
+- `tests/name_resolution.rs::generate_dependent_recursion_reports_the_elaboration_limit`
+
+### §9.3
+
+**Rules**
+
+- Named blocks are scopes and names;
+- the label of a statement is a name;
+- the header of a `for` and a `foreach` declare their variables for the body
+
+**Read by**
+
+- `walk_statements`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_named_block_is_a_scope_and_a_name`
+- `tests/name_resolution.rs::a_label_of_a_statement_is_a_name_a_disable_uses`
+- `tests/name_resolution.rs::a_for_loop_header_declares_its_variables_for_its_body`
+
+### §13
+
+**Rules**
+
+- Subprogram locals and ports are lexically scoped.
+- Named arguments bind only to formal ports declared in the header or body.
+- Hierarchical names can enter a static task or function.
+- A hierarchical path to an automatic local reports its lifetime restriction.
+
+**Read by**
+
+- `declare_subprogram`
+- `named_arguments`
+- `step_member`
+- `automatic_subprogram`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_function_declares_its_ports_and_its_locals`
+- `tests/name_resolution.rs::static_subprogram_locals_are_reachable_only_through_their_scopes`
+- `tests/name_resolution.rs::an_automatic_subprogram_local_cannot_be_reached_hierarchically`
+- `tests/name_resolution.rs::a_subprogram_local_can_override_the_default_lifetime`
+- `tests/name_resolution.rs::named_subprogram_arguments_exclude_locals`
+
+### §23.2.2.3, §25.3, §25.5, §25.7
+
+**Rules**
+
+- An interface port declares its interface and its modport, in a header (`bus.slave b`) or in a body (`bus.slave p;`);
+- a member behind a modport is declared in the modport, a subprogram imported in it, a parameter reachable;
+- an unknown modport and an unknown interface are reported.
+- Explicit modport aliases have their own declarations, with backing expressions bound in the interface scope.
+- An interface type and its port may share a name.
+- Modport signal, imported subprogram and clocking names bind to interface declarations.
+- A repeated port identifier is diagnosed at its second occurrence.
+- See the modport probes below.
+
+**What is not resolved**
+
+- Resolving a subprogram supplied by a connected module and checking its prototype require connection elaboration.
+
+**Read by**
+
+- `declare_port`
+- `define_modport`
+- `resolve_types`
+- `step_member`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_interface_port_declares_its_interface_and_its_modport`
+- `tests/name_resolution.rs::a_member_behind_a_modport_is_declared_in_the_modport`
+- `tests/name_resolution.rs::a_subprogram_behind_a_modport_is_imported_in_the_modport`
+- `tests/name_resolution.rs::a_parameter_of_an_interface_is_reachable_through_a_modport`
+- `tests/name_resolution.rs::a_member_of_an_interface_port_without_a_modport_is_declared_in_the_interface`
+- `tests/name_resolution.rs::an_unknown_modport_is_reported`
+- `tests/name_resolution.rs::an_unknown_interface_type_is_reported`
+- `tests/name_resolution.rs::an_interface_port_declared_in_a_body_names_its_interface`
+- `tests/name_resolution.rs::a_modport_of_an_interface_is_a_name_of_its_scope`
+- `tests/name_resolution.rs::a_bad_modport_allows_resolution_to_continue`
+- `tests/name_resolution.rs::ansi_data_ports_inherit_the_direction_and_type`
+- `tests/name_resolution.rs::continuation_ports_inherit_the_interface_and_modport`
+- `tests/name_resolution.rs::modport_aliases_bind_in_the_modport_and_the_backing_expression_binds_in_the_interface`
+- `tests/name_resolution.rs::an_interface_type_and_its_port_can_share_a_name`
+- `tests/name_resolution.rs::modport_items_bind_to_the_interface_declarations`
+- `tests/name_resolution.rs::modport_diagnoses_duplicate_and_unresolved_items_at_the_name`
+
+### §25.8, Clause 27
+
+**Rules**
+
+- Hierarchical paths reach interface instances through generate blocks and through a module instance’s interface port.
+- Unpacked interface instance arrays and interface port arrays require one single-element index per unpacked dimension before member lookup.
+
+**Read by**
+
+- `declare_var`
+- `resolve_types`
+- `step_member`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_interface_instance_declared_in_a_module_is_an_instance`
+- `tests/name_resolution.rs::a_type_that_is_not_an_interface_declares_a_variable`
+- `tests/name_resolution.rs::an_interface_instantiated_in_a_generate_block_is_reached_through_the_block`
+- `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`
+- `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+
+### §25.3.3, §25.5.3
+
+**Rules**
+
+- A generic `interface` port has, in each instance of the element that declares it, the interface its connection gives it there, named or at the position of the port (§23.3.2.1): an instance of an interface, a modport of one, or an interface port of the instantiating element, which is followed to its own connection in the enclosing instance.
+- A member is read in the interface each instance connects, so one name may be declared in some instances and not in others, and one an instance lacks is reported in that instance.
+- A modport the port declares, or one the connection names, restricts the members, and an interface without a modport the port declares is reported at the connection.
+- An implicit `.name` or `.*` connection is reported at the connection, and a port nothing is connected to, a blank positional connection included, is reported where its member is read, naming the instances.
+- A hierarchical actual through a local instance reads its port in each enclosing instance.
+- A forwarded typed port carries the modport selected at its connection, including its aliases and member restrictions.
+- A connection that names a modport names the one the port declares, and another is reported at the connection, a port forwarded through a port included (§25.5).
+- Forwarding a port of the connected interface follows the binding on that interface instance.
+- A cycle with no supplying interface is reported once at a connection in the cycle.
+- An upward name reaches a generic port of an enclosing instance.
+- See the interface port probes below.
+
+**Read by**
+
+- `connection`
+- `port_binding`
+- `generic_port`
+- `classify`
+- `follow_each`
+- `step_member`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_generic_interface_port_has_the_interface_its_connection_names_in_each_instance`
+- `tests/name_resolution.rs::a_member_a_connected_interface_lacks_is_reported_in_that_instance`
+- `tests/name_resolution.rs::a_generic_interface_port_passes_its_interface_down_through_ports`
+- `tests/name_resolution.rs::a_generic_interface_port_connected_on_to_an_open_port_is_reported_at_its_use`
+- `tests/name_resolution.rs::a_modport_a_generic_interface_port_names_is_read_in_the_connected_interface`
+- `tests/name_resolution.rs::a_modport_the_connection_names_restricts_a_generic_interface_port`
+- `tests/name_resolution.rs::a_generic_interface_port_takes_no_implicit_connection`
+- `tests/name_resolution.rs::a_generic_interface_port_no_connection_gives_an_interface_is_reported_at_its_use`
+- `tests/name_resolution.rs::an_instance_in_a_generate_block_connects_a_generic_interface_port`
+- `tests/name_resolution.rs::an_upward_name_reaches_a_generic_interface_port_of_an_enclosing_instance`
+- `tests/name_resolution.rs::a_generic_interface_port_connected_by_position_has_the_interface_at_its_position`
+- `tests/name_resolution.rs::the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position`
+- `tests/name_resolution.rs::a_hierarchical_actual_reports_a_missing_modport_in_its_enclosing_instance`
+- `tests/name_resolution.rs::a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection`
+- `tests/name_resolution.rs::a_forwarded_interface_member_uses_its_connected_instance`
+- `tests/name_resolution.rs::circular_interface_connections_report_once_at_the_actual`
+- `tests/name_resolution.rs::a_connection_names_the_modport_the_port_names`
+
+### §25.3, §23.3.2.1, §23.3.3.5
+
+**Rules**
+
+- The expression connected to an interface port, generic or not, by name or at the position of the port, is an instance of an interface, a modport of one, or an interface port of the instantiating element;
+- anything else is reported at the expression.
+- A port that declares an interface takes that interface only (§23.3.3.4), in each instance of the instantiation.
+- A scalar port takes one element of an instance array, selected by one index per dimension.
+- An array port can take a whole array or a subarray selected by leading indices, with as many dimensions as the port declares: a single index consumes a dimension and a range select keeps it, by position as by name, for an implicit `.name` connection and for an array port forwarded through a port;
+- an actual with another number of dimensions is reported at its last name, naming the instances unless all of them are connected so.
+- Each dimension of an array port has the size of the dimension of the actual it corresponds to (§23.3.3.5): the size of a dimension is the value of its constant expression in the instance, a parameter overridden there included, and that of a range select is the size the range selects;
+- each iteration of a loop that repeats the instantiation is compared with its own sizes, and one that differs is reported at the last name, naming the instances unless all of them are connected so.
+- An array of instances takes one element or subarray of an interface array to each of its instances, or the whole actual to each where it has the dimensions of the port (§23.3.3.5): the leading dimensions it takes are as many as the instance array has and have the sizes of its own, read as an array port's are, and another number or size is reported at the actual, naming what the instance array and the port take.
+- A range select on the actual names every element of its dimension from the lowest index to the highest, and each shall be a legal index of that dimension (§23.6): a select that reaches past its dimension is reported at the select, with the legal indices and the offending endpoint.
+- This holds for a constant range `[left:right]` and for an indexed range `[base+:width]` or `[base-:width]` (§11.5.1), including when the endpoint exceeds the integer limits of the elaboration plan.
+- The width of an indexed range must be positive (§11.5.1).
+- A known zero or negative width is reported at the width expression independently of whether its base or the declared dimension can be evaluated.
+- These checks run in each instance that reads the name and report the first iteration of a generate loop that fails.
+- A range select before a modport is refused, and a loop generate block takes none.
+- Each index requires a dimension on the actual.
+- The connection can specify a modport of the selected element or array (§25.5).
+- Any select written on the modport name is reported at the select.
+- A hierarchical reference to an interface shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block: such an actual is reported at the name it resolves through, whichever index selects the element of the array, by position as by name, for a generic port as for one that declares its interface.
+- A reference through what is neither is accepted, and one to what is not an interface keeps its own diagnostic.
+- A modport of an interface instance array selects a view of the array;
+- the reference does not resolve through it.
+- Each dimension of an array of interface ports is an unpacked dimension, a constant range or a constant expression (A.2.5): unsized, associative-array and queue dimensions are reported at the bracketed text, so that each dimension has a size to compare.
+- A class name, including a package-qualified class name, denotes an associative-array index type (§7.8).
+- See the interface port probes below.
+
+**What is not resolved**
+
+- A dimension whose constant expression the elaboration plan cannot read, one naming a parameter of a package or of `$unit`, is not compared, nor is a bound of a range select that the plan cannot read.
+- The sizes of a multidimensional array of instances are not compared either, as the plan reads none;
+- its count is.
+
+**Read by**
+
+- `connection`
+- `classify`
+- `suits`
+- `through`
+- `array_at`
+- `arrayed`
+- `check_interface_connection`
+- `different_sizes`
+- `check_port_dimensions`
+- `range_ends`
+
+**Tests**
+
+- `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_to_an_interface_port`
+- `tests/name_resolution.rs::a_typed_interface_port_takes_its_own_interface_only`
+- `tests/name_resolution.rs::a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface`
+- `tests/name_resolution.rs::an_interface_instance_array_is_connected_to_an_interface_port_by_its_index`
+- `tests/name_resolution.rs::an_expression_that_is_not_an_interface_cannot_be_connected_by_position`
+- `tests/name_resolution.rs::an_attributed_positional_connection_reports_the_invalid_expression`
+- `tests/name_resolution.rs::parentheses_preserve_the_interface_actual`
+- `tests/name_resolution.rs::a_select_on_a_modport_is_reported_at_the_select`
+- `tests/name_resolution.rs::an_interface_array_can_connect_through_its_modport`
+- `tests/name_resolution.rs::an_array_port_reports_the_first_excess_index_on_an_interface_actual`
+- `tests/name_resolution.rs::an_array_port_can_select_the_modport_of_an_interface_array_row`
+- `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_an_arrayed_instance_is_refused`
+- `tests/name_resolution.rs::a_hierarchical_actual_that_resolves_through_a_generate_block_is_refused`
+- `tests/name_resolution.rs::a_hierarchical_actual_through_what_is_neither_is_accepted`
+- `tests/name_resolution.rs::what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance`
+- `tests/name_resolution.rs::an_interface_port_array_takes_an_actual_with_as_many_dimensions`
+- `tests/name_resolution.rs::the_dimensions_of_an_array_port_are_compared_for_every_connection`
+- `tests/name_resolution.rs::each_dimension_of_an_array_port_has_the_size_of_the_actual`
+- `tests/name_resolution.rs::the_size_of_an_array_port_dimension_is_compared_in_each_instance`
+- `tests/name_resolution.rs::a_dimension_the_elaboration_plan_cannot_read_is_not_compared`
+- `tests/name_resolution.rs::an_interface_port_array_declares_the_size_of_each_dimension`
+- `tests/name_resolution.rs::an_interface_port_array_rejects_associative_and_queue_dimensions`
+- `tests/name_resolution.rs::an_interface_port_dimension_is_classified_by_the_name_it_resolves_to`
+- `tests/name_resolution.rs::an_interface_array_is_distributed_over_an_array_of_instances`
+- `tests/name_resolution.rs::a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported`
+- `tests/name_resolution.rs::a_range_select_on_an_interface_actual_is_compared_with_its_dimension`
+- `tests/name_resolution.rs::a_range_select_on_an_interface_actual_is_compared_in_each_instance_and_iteration`
+- `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_checks_indices_at_integer_limits`
+- `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_requires_a_positive_width`
+- `tests/name_resolution.rs::an_indexed_range_on_an_interface_actual_checks_width_without_known_bounds`
+- `tests/name_resolution.rs::a_range_select_with_an_unevaluated_operand_still_checks_its_known_endpoint`
+
+### §25.9, §25.5
+
+**Rules**
+
+- A virtual interface is a variable that represents an interface instance, declared `virtual [interface] bus [. m] name`: the declaration makes no instance of the interface, and the components of the interface are reached through it by name, a parameter included, as they are through an instance;
+- a name the interface does not declare is reported at the member, naming the interface.
+- It is read the same way in a module, in a package, in a class property, as an argument of a subprogram, as the result of a function, through a typedef (§6.18) and as an element of an array.
+- The modport its type selects is part of its type, so a member is reached through it as through an interface port that names the modport (§25.5): a net, a variable or a port the modport lists, a task or a function it imports or exports, a clocking block it names, an alias it declares, and any other member of the interface;
+- one outside it is reported at the member, naming the modport.
+- A modport the interface does not declare is reported at the modport.
+- The name a virtual interface type writes shall be an interface's (A.2.2.1): a module, a program, a class, a typedef or a type parameter is reported at the name.
+- A virtual interface shall not be used as a port, as an interface item or as a member of a union, which is reported at the declaration;
+- a member of a struct is allowed.
+- A virtual interface is not connected to an interface port, being a variable (§25.3).
+- An instance the interface declares is reached through a virtual interface by its definition, as a virtual interface denotes no one instance of it.
+
+**What is not resolved**
+
+- Whether two virtual interface types are the same, the parameters of the interface included, and so whether one may be assigned to the other, needs the type system (§25.9, §6.22.3).
+- A member of a virtual interface in a continuous assignment or in a sensitivity list is not reported, and Verilator 5.054 accepts it;
+- which pass reads the rule is to be decided.
+- An instance array the interface declares is not indexed through a virtual interface: `vo.sub[0].x` is reported as an instance unavailable in the static instance tree.
+- A member of a clocking block is not read through a virtual interface, as it is not through an interface port.
+- A virtual interface of an interface that contains a hierarchical reference or a port that references another interface is not reported (§25.9), which needs elaboration.
+
+**Read by**
+
+- `declare_virtual_interfaces`
+- `virtual_interface_of`
+- `virtual_member`
+- `value_member`
+- `modport_reaches`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_virtual_interface_is_a_variable_with_the_components_of_its_interface`
+- `tests/name_resolution.rs::a_modport_a_virtual_interface_selects_is_part_of_its_type`
+- `tests/name_resolution.rs::a_modport_the_interface_does_not_declare_is_reported_at_its_name`
+- `tests/name_resolution.rs::a_virtual_interface_is_read_through_a_typedef`
+- `tests/name_resolution.rs::a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument`
+- `tests/name_resolution.rs::a_virtual_interface_is_not_a_port_an_interface_item_or_a_union_member`
+- `tests/name_resolution.rs::a_virtual_interface_names_an_interface`
+- `tests/name_resolution.rs::an_instance_the_interface_declares_is_read_through_a_virtual_interface`
+- `tests/name_resolution.rs::a_virtual_interface_is_not_connected_to_an_interface_port`
+
+### §6.19, §6.20, §7
+
+**Rules**
+
+- Struct and union members follow declared types through nested aggregates, including inline types, package-qualified types and typedef aliases.
+- Type parameters bind in type positions.
+- Nets, subprogram arguments and explicitly typed parameters retain their declared aggregate members.
+- Enum literals are declared in the scope of the enum type declaration, so selecting a literal through a value of an enum type declared outside a class produces a diagnostic at the literal.
+- The diagnostic suggests a visible bare literal, identifies its declaring scope when qualification is needed, or reports that the enum lacks the literal (§6.19).
+- A class lets an instance of it qualify the names of an enum the class declares (§8.5).
+- A typedef names a type and no object (§6.18), so a member is not read through `.` after the name of a type, of a struct, of a union or of an enum, at `$unit`, through an import, in a method of a class, after a chain of typedefs or after a scope qualifier that names the type;
+- a value of the type reads its members.
+- The resolver recognizes named built-ins and diagnoses unrecognized array methods.
+- All six enum methods resolve on an enum value with or without parentheses, even when a literal has the same name (§6.19.5).
+- A member, a method or a select may follow the argument list of a call (A.8.1), and the result of a function has the type its header declares (§13.4.1): `make().x`, `u.f(1).g()` and `make().x.y` read the member in that type as the member of a value is read, each member of a chain in the type of the one before it.
+- A member the type lacks is reported naming what the call returns;
+- a task and a function declared `void` return no value, which a member after the call is reported against;
+- a member that is `local` or `protected` follows §8.18;
+- a named argument of a method called on a result names its formal (§13.5.2.1);
+- and a result whose type a type parameter of a generic class enclosing the function gives is read in each specialization the design uses (§8.25).
+- A module function’s result uses the type arguments of the instance in which the function is called (§6.20.3, §13.4.1).
+- A parenthesized expression is the expression it encloses, so a member after it is read where the same member after that expression is: after `(v)`, `((v))`, `(arr[0])` or `(u1.v)` in the type of the name, and after `(make())` in the type the call returns.
+- Enclosing a dotted name, a result member or a selected result in parentheses preserves its specialization and selects, as in `(b.value).x`, `(make().p).x` and `(rows()[0]).x`.
+- The dotted receiver uses the type parameter bindings of the module instance where it is declared, including through a hierarchical path.
+- A plain dotted name is read in each instance of the module that reads it the same way (§6.20.3): a member the name reaches through a value whose type a type parameter of the module gives, `b.value.x` where `b` is `Box#(T)` in `leaf #(type T)`, is read in the type the instantiation gives the parameter in that instance, in a function of the module as in an initial block, so a member the type lacks is reported in the instances whose type lacks it alone, as for a parenthesized or called receiver;
+- a hierarchical name names the instance within the parentheses that quote the name, a chain of members after them.
+- A method of a class declared in the module reads `this.v.x` and `super.v.x` with the type arguments of its enclosing module instance.
+- Verilator names the same instance: it passes the read where the instantiation gives a typedef of a struct, and where the type parameter stays a reference it reports the read unsupported, `Unsupported: Member call on object`, so the standard alone decides that the member is read.
+- A type name in parentheses still names no object.
+- A member after a cast is read in the type the cast names (§6.24), `s_t'(y).a` and `(s_t'(y)).n.b`, as the member of a value of that type is.
+- The constant cast gives the operand its own type (§6.24.2), so a member after it, `const'(v).a`, is read as one after the operand in parentheses is: after a name, a call or another cast, and a chain in it, `const'(make().p).x`, as the chain in parentheses is.
+- The parentheses and the constant casts around a chain change only its spelling, in either order and any number, `(const'(make().p)).x`, `const'((make().p)).x` and `(const'(const'(make().p))).x`, which a diagnostic quotes as written.
+- A class name and a type parameter also supply the cast type.
+- A built-in type, `int'(y)`, and a literal or named size, `32'(y)` or `N'(y)`, have no member a name reads, which is reported at the member naming the cast and its type.
+- A signing cast, `signed'(y)` and `unsigned'(y)`, gives the value of its operand the signedness written and keeps its size, and the clause says no more of the result than its size and its signedness (§6.24.1), so it is read as a cast to a vector of `$bits(y)` bits: a member after it, `signed'(y).a` and `(unsigned'(y)).a`, is reported as one after a size is, naming the cast and the bits of its operand.
+- Verilator 5.054 gives the result that shape: for `V` an array of two 4-bit packed structs it reports `$dimensions(signed'(V))` 1, `$size` 8 and `$left` 7, where it reports the array 2, 2 and 3.
+- Neither reference reads a member after the cast, Icarus Verilog 13.0 refusing the form at syntax and Verilator 5.054 at parsing, and Icarus Verilog 13.0 misreads the array itself, `$size` 8 and `$dimensions` 0, so it does not say.
+- Properties and methods of a returned module-local class keep those type arguments through a chain of selections, including when a class type parameter carries the returned type.
+- Each method call uses its receiver’s type arguments, and a parameterless method in a call-result chain reads the members of its return type with or without parentheses (A.8.1).
+- While an unpacked dimension remains, lookup recognizes array methods and reports a missing member at any other name.
+- An element index consumes one dimension, including dimensions supplied through typedefs and specialized type parameters.
+- A field of a packed array of structs also requires an index for each outer packed dimension;
+- a further bit-select has no fields.
+- Local member access compares packed and unpacked dimensions of the class type arguments, including the declared key types of associative arrays (§7, §8.18, §8.25).
+- Parameterless array methods, array methods written with a `with` clause, and the default covergroup sampling method are recognized with or without parentheses (A.8.2, §19.7).
+- On an array variable whose element type has members, a class or a packed struct, the unpacked dimensions the declaration or a typedef writes are read before a member of an element: a parameterless array method resolves with or without parentheses on a queue, a dynamic array, an associative array and a fixed array, the array answers it before an element member named like it, and a name that is neither is reported at the member.
+- See the array method probes below.
+- In a locator predicate on a call result, the optional iterator identifier or the default `item` names the current element, and its dotted members are read in the element type (§7.12).
+- Each nested array predicate binds its own iterator to its receiver’s element type.
+- The iterator shadows wildcard import candidates in its predicate (§26.3).
+- Its `index` selects fields in a named or inline associative key type (§7.12.4).
+- Parentheses preserve the iterator element and associative key types, including their selects and specializations, as in `(item).x`, `(item.index).x`, `(item.index()).x` and `(item).index.x`.
+- A locator on an array cast reads the index in the associative key type of the cast array.
+- Returned class objects expose `get_randstate`, `set_randstate`, `randomize`, `rand_mode` and `constraint_mode`.
+- Random properties and named constraints expose their respective mode methods (§18.8, §18.9).
+- A predicate can refer to a package or class through `::` even when the iterator has the same name.
+- Built-in string methods that take no arguments are recognized with or without parentheses (§6.16).
+- An enum written as a return type declares its literals in the scope enclosing the function (§6.19).
+- An upward call checks the member in every instance that resolves the callee (§23.8).
+- Selections through `option` and `type_option` follow the coverage level (§19.7).
+- A range select written after every unpacked and packed dimension of a receiver is indexed selects bits of its element and leaves a vector, which has no member (§11.5.1): a member or a method read after it is reported at the member, naming the receiver as written and the type it takes bits of, for a variable, an element of an array, a member, the result of a call, an iterator and a name read through an instance, and once for a value whose type a type parameter of a generic class gives.
+- The selects of a name in parentheses keep their effect, as do those of members in a chain starting with a parenthesized expression or a cast.
+- A range select of a packed dimension selects a subarray and keeps the dimension, so an index after it selects an element of it;
+- a range select that no member follows is read.
+- A hierarchical name that enters an instance of a module, an interface or a program having a type parameter reads a member of a value of the instance in the type the instantiation gives the parameter (§6.20.3, §23.3.2.1, §23.6): by position as by name, through a typedef and through an import, through a type parameter of the element that instantiates it, an element of an instance array, an instance a loop generate block repeats, a generate block of the instance and from `$root`;
+- a generic interface port reads the member in the interface instance its connection gives it in that instance (§25.3.3).
+- A class declared in the element captures the parameters of the element and is read with the arguments of the instance, the results of its methods included.
+- Each instance is read with the arguments of its own instantiation, so a member the type lacks is reported in the instances whose type lacks it and read in the others.
+- What a loop index gives a value parameter in each iteration is not kept, as the static instance stands for every iteration and that denotes no one thing there (§27.4).
+- A member read in the body of an element with a type parameter, in a function, a task or a procedure of the body and in a method of a class declared in the element, is read in each instantiation of the element with the arguments its own instantiation gives (§6.20.3, §23.3.2.1), in a module, an interface, a program, an instance array, an instance a loop generate block repeats and the top of the design;
+- a member the type lacks is reported once for each type the parameter is given, naming the type, and a read that resolves in one instantiation resolves to that member.
+- A dotted path continues from the selected member using the type of that member in the enclosing instance.
+
+**What is not resolved**
+
+- Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
+- Checking whether a known built-in applies to a specific receiver needs type analysis.
+- Enum literal ranges report that expansion requires constant evaluation.
+
+**Read by**
+
+- `member_of_value`
+- `member_after_type`
+- `resolve_type_members`
+- `inline_members`
+- `result_member`
+- `returned_member`
+- `return_type`
+- `parenthesized_receiver`
+- `named_receiver`
+- `cast_receiver`
+- `constant_cast_receiver`
+- `enclosed_chain`
+- `cast_member`
+- `bits_selected`
+- `follow`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_member_of_a_value_is_read_through_the_type_its_declaration_names`
+- `tests/name_resolution.rs::a_member_is_not_read_after_the_name_of_a_type`
+- `tests/name_resolution.rs::a_value_of_an_enum_type_declared_outside_a_class_has_no_member`
+- `tests/name_resolution.rs::enum_methods_with_and_without_parentheses_resolve_to_builtins`
+- `tests/name_resolution.rs::enum_diagnostics_only_suggest_visible_literals`
+- `tests/name_resolution.rs::a_member_a_value_does_not_have_is_reported`
+- `tests/name_resolution.rs::a_call_of_a_builtin_method_is_not_a_name`
+- `tests/name_resolution.rs::qualified_types_and_alias_chains_keep_the_original_members`
+- `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
+- `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
+- `tests/name_resolution.rs::an_unknown_array_method_is_diagnosed_at_the_member`
+- `tests/name_resolution.rs::an_enum_range_reports_that_it_requires_constant_evaluation`
+- `tests/name_resolution.rs::nets_arguments_and_parameters_keep_their_declared_aggregate_type`
+- `tests/name_resolution.rs::type_parameters_are_types_and_can_be_overridden_by_name`
+- `tests/name_resolution.rs::a_member_of_the_result_of_a_call_is_read_in_the_type_it_returns`
+- `tests/name_resolution.rs::a_member_the_result_of_a_call_does_not_have_is_reported_at_the_name`
+- `tests/name_resolution.rs::a_member_of_the_result_of_a_task_or_of_a_void_function_is_reported`
+- `tests/name_resolution.rs::a_member_of_the_result_follows_the_access_rules_of_its_class`
+- `tests/name_resolution.rs::a_named_argument_of_a_method_called_on_a_result_names_its_formal`
+- `tests/name_resolution.rs::a_member_of_a_result_whose_type_a_type_parameter_gives_is_read_in_each_specialization`
+- `tests/name_resolution.rs::the_coverage_members_of_a_result_of_a_covergroup_type_are_read`
+- `tests/name_resolution.rs::a_member_after_a_call_of_no_function_is_not_read`
+- `tests/name_resolution.rs::a_long_chain_of_members_after_a_call_is_read_to_its_end_on_a_small_stack`
+- `tests/name_resolution.rs::call_result_uses_the_receivers_type_arguments`
+- `tests/name_resolution.rs::call_result_uses_the_module_instances_type_argument`
+- `tests/name_resolution.rs::call_result_reports_only_the_module_instance_missing_the_field`
+- `tests/name_resolution.rs::call_result_chain_uses_the_enclosing_module_instances_type_argument`
+- `tests/name_resolution.rs::call_result_chain_continues_in_each_used_specialization`
+- `tests/name_resolution.rs::call_result_of_a_chained_method_uses_its_return_type`
+- `tests/name_resolution.rs::call_result_visibility_compares_the_returned_specialization`
+- `tests/name_resolution.rs::call_result_coverage_options_check_names_and_levels`
+- `tests/name_resolution.rs::call_result_of_a_parameterized_static_call_keeps_the_callee`
+- `tests/name_resolution.rs::call_result_keeps_each_upward_callees_members`
+- `tests/name_resolution.rs::call_result_parameterless_methods_use_their_return_type`
+- `tests/name_resolution.rs::call_result_string_methods_resolve_to_builtins`
+- `tests/name_resolution.rs::call_result_parameterless_builtin_methods_may_omit_parentheses`
+- `tests/name_resolution.rs::array_methods_without_parentheses_resolve_on_variables_of_aggregate_arrays`
+- `tests/name_resolution.rs::array_methods_of_a_variable_take_precedence_over_element_members`
+- `tests/name_resolution.rs::call_result_array_methods_keep_unpacked_dimensions_of_aggregate_elements`
+- `tests/name_resolution.rs::call_result_array_fields_require_a_fully_indexed_element`
+- `tests/name_resolution.rs::call_result_packed_array_fields_require_an_element_index`
+- `tests/name_resolution.rs::call_result_packed_struct_bit_select_has_no_fields`
+- `tests/name_resolution.rs::call_result_local_access_compares_array_type_arguments`
+- `tests/name_resolution.rs::call_result_local_access_compares_packed_type_arguments`
+- `tests/name_resolution.rs::call_result_local_access_compares_associative_key_types`
+- `tests/name_resolution.rs::call_result_locator_predicate_binds_its_iterator`
+- `tests/name_resolution.rs::call_result_locator_predicate_reads_the_iterator_index`
+- `tests/name_resolution.rs::call_result_locator_iterator_shadows_wildcard_candidates`
+- `tests/name_resolution.rs::call_result_locator_index_members_use_the_associative_key`
+- `tests/name_resolution.rs::call_result_locator_index_uses_the_specialized_key`
+- `tests/name_resolution.rs::call_result_class_random_state_methods_resolve_to_builtins`
+- `tests/name_resolution.rs::nested_array_predicates_bind_each_receivers_element`
+- `tests/name_resolution.rs::inline_associative_index_fields_bind_to_their_declaration`
+- `tests/name_resolution.rs::returned_class_randomization_methods_check_the_receiver`
+- `tests/name_resolution.rs::call_result_locator_predicate_distinguishes_scopes_from_the_iterator`
+- `tests/name_resolution.rs::call_result_locator_predicate_resolves_element_members`
+- `tests/name_resolution.rs::call_result_locator_predicate_uses_each_element_specialization`
+- `tests/name_resolution.rs::call_result_array_of_enums_exposes_enum_methods_only_on_an_element`
+- `tests/name_resolution.rs::call_result_queue_methods_take_precedence_over_element_members`
+- `tests/name_resolution.rs::generic_call_result_array_shape_survives_specialization`
+- `tests/name_resolution.rs::call_result_associative_num_filter_and_covergroup_sample_are_implicit_calls`
+- `tests/name_resolution.rs::call_result_typedef_names_no_object`
+- `tests/name_resolution.rs::inline_enum_return_literals_belong_to_the_enclosing_scope`
+- `tests/name_resolution.rs::a_member_after_parentheses_is_read_in_the_type_of_what_they_enclose`
+- `tests/name_resolution.rs::a_member_the_value_in_parentheses_does_not_have_is_reported_at_the_name`
+- `tests/name_resolution.rs::a_member_after_a_cast_is_read_in_the_type_the_cast_names`
+- `tests/name_resolution.rs::a_member_the_type_of_a_cast_does_not_have_is_reported_at_the_name`
+- `tests/name_resolution.rs::a_member_after_a_signing_cast_is_reported_as_a_member_of_a_vector`
+- `tests/name_resolution.rs::a_member_after_an_expression_whose_type_is_not_computed_is_not_read`
+- `tests/name_resolution.rs::a_member_after_a_constant_cast_is_read_in_the_type_of_its_operand`
+- `tests/name_resolution.rs::a_member_the_operand_of_a_constant_cast_does_not_have_is_reported_at_the_name`
+- `tests/name_resolution.rs::a_member_after_a_constant_cast_of_a_chain_in_parentheses_is_read`
+- `tests/name_resolution.rs::a_member_a_chain_in_parentheses_within_a_constant_cast_lacks_is_reported_at_the_name`
+- `tests/name_resolution.rs::a_member_after_parentheses_names_what_the_name_in_them_denotes`
+- `tests/name_resolution.rs::parentheses_preserve_the_specialization_of_a_dotted_name`
+- `tests/name_resolution.rs::parentheses_preserve_module_instance_bindings_of_a_dotted_name`
+- `tests/name_resolution.rs::parentheses_preserve_iterator_key_types_of_index_calls_and_cast_arrays`
+- `tests/name_resolution.rs::casts_preserve_specialized_iterator_key_types`
+- `tests/name_resolution.rs::parentheses_preserve_array_iterator_element_and_key_types`
+- `tests/name_resolution.rs::parentheses_preserve_array_iterator_selects`
+- `tests/name_resolution.rs::parenthesized_array_iterators_keep_class_specializations`
+- `tests/name_resolution.rs::a_parenthesized_type_name_still_names_no_object`
+- `tests/name_resolution.rs::parentheses_continue_a_member_or_select_of_a_call_result`
+- `tests/name_resolution.rs::a_cast_to_a_type_parameter_uses_the_selected_specialization`
+- `tests/name_resolution.rs::a_member_after_a_range_select_of_a_value_is_reported_at_the_member`
+- `tests/name_resolution.rs::the_type_a_range_select_takes_bits_of_is_named_in_the_diagnostic`
+- `tests/name_resolution.rs::a_member_after_a_range_select_of_the_result_of_a_call_is_reported`
+- `tests/name_resolution.rs::a_range_select_alone_is_read_and_a_range_of_a_packed_dimension_keeps_it`
+- `tests/name_resolution.rs::a_member_after_a_range_select_is_reported_through_each_instance`
+- `tests/name_resolution.rs::a_member_after_a_range_select_is_reported_once_in_a_generic_class`
+- `tests/name_resolution.rs::a_member_after_a_range_select_of_an_iterator_is_reported`
+- `tests/name_resolution.rs::range_selects_preserve_their_effect_after_parentheses_or_a_cast`
+- `tests/name_resolution.rs::a_member_of_a_value_of_an_instance_is_read_in_the_type_the_instantiation_gives`
+- `tests/name_resolution.rs::each_instance_is_read_with_the_type_arguments_of_its_own_instantiation`
+- `tests/name_resolution.rs::a_type_parameter_is_read_through_the_instance_that_forwards_it`
+- `tests/name_resolution.rs::a_member_the_type_the_instance_gives_lacks_is_reported_at_the_member`
+- `tests/name_resolution.rs::an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instance`
+- `tests/name_resolution.rs::an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way`
+- `tests/name_resolution.rs::an_interface_and_a_program_are_read_through_their_instances_the_same_way`
+- `tests/name_resolution.rs::an_interface_port_is_read_in_the_interface_its_connection_gives_it_in_that_instance`
+- `tests/name_resolution.rs::a_member_is_read_through_an_instance_from_the_instances_that_enclose_the_name`
+- `tests/name_resolution.rs::a_dotted_name_is_read_in_each_module_instance_as_its_parenthesized_spelling_is`
+- `tests/name_resolution.rs::class_qualified_fields_use_the_enclosing_module_instance`
+- `tests/name_resolution.rs::a_member_read_in_the_body_of_an_element_with_a_type_parameter_is_read_in_each_instantiation`
+- `tests/name_resolution.rs::a_member_read_in_the_body_is_reported_in_the_instantiations_whose_type_lacks_it`
+
+### §8, §6.21, §8.7, §8.10, §8.12, §8.18, §8.21, §8.25, §8.25.1
+
+**Rules**
+
+- A member of a class variable is read in its class and its base classes;
+- `this` and `super`;
+- the base class of an `extends` clause.
+- Unqualified names in methods search base-class members before enclosing lexical scopes (§8.15), including when an earlier wildcard import supplies the base class.
+- A method is found before its declaration in the class body, as a task or a function may be, by a call, through `this` and in a default argument (§13.7, §23.8.1).
+- A nested class is a member of the outer class: it is declared in the scope of the outer class by its simple name and is named through it outside, `C::D`, as a type, as a base class and in a declaration outside the class (§8.23).
+- A nested class has no handle to an instance of its outer class, so a bare name of a non-static property of the outer class, read in the nested class, is reported at the name;
+- a static property by name and a property through a handle are not (§8.23).
+- The class-item qualifier `static` can precede `function`, `task` or a property declaration (§8.9, §8.10).
+- It can also follow `const` in a constant property (A.1.9).
+- In `function static`, `task static` and `var static`, the keyword specifies a lifetime (§6.21), so a bare reference to the instance member is reported.
+- A method of a class declared with that lifetime, `function static` or `task static`, is reported at the lifetime (§6.21).
+- A method declared outside its class, `function C::m`, gives its body to the `extern` prototype `m` of `C` (§8.24): the names of the body are read in the class, then in the scopes that enclose it.
+- The declaration shall follow the class, be in the scope of the class, be of the kind of the prototype and match its argument names and directions.
+- A method of a nested class is defined in the scope that declares the nested class, `function int D::m` inside `C` after `endclass` of `D`;
+- `function int C::D::m` after both classes is outside that scope and is reported at the declaration.
+- The class is named where the declaration is (§26.2, A.1.4, A.2.2.2): through the class that declares it, `function int C::D::m()` in `C` after `endclass` of `D`, and through its package, `function int pk::G::f()` in `pk`;
+- in another scope than the package it is reported at the declaration, naming the class.
+- A class the compilation unit declares is named through `$unit`, `function int $unit::G::f()` in the compilation unit (§3.12.1, A.1.9), as through a package: in another scope than the compilation unit, through `$unit` alone and through a name the unit does not declare as a class, the declaration is reported there.
+- Each name before the last is a class declared in the class before it, and the last names the prototype.
+- The type before the name of the method is read in the scope of the declaration, so a type the class declares is written in the scope of the class, `function C::T C::f()`;
+- the arguments and the body are read in the class (§8.24, A.1.4, A.2.2.2).
+- Escaped and simple spellings of the same argument name match (§5.6.1).
+- A repeated default must be syntactically identical and its corresponding names must resolve to the same declarations.
+- A second definition or a mismatch is reported at the external declaration.
+- A parameterized class is specialized by a parameter assignment as a module is (§8.25): the assignment names the parameters of the class, by name or at the position among overridable header parameters (skipping local parameters), so a name the class does not declare, a local parameter, an assignment past the last parameter and a value given to a type parameter are reported.
+- The unadorned name of a class denotes its default specialization, which a class lacks when a parameter of its header has no default value and no assignment gives it one, including an empty named override.
+- A missing required parameter is reported at the type, including a nested type argument or an explicitly specialized scope prefix.
+- A member of a value whose declared type is a type parameter is read in the specialization that gives the parameter its type, by name, by position, through a typedef, through a specialization of another parameterized class and through the default type of the parameter.
+- Qualified type arguments and defaults retain their class, dependent defaults use the specialization, and an explicit built-in or inline type replaces a class default.
+- A member that type lacks is reported at the member.
+- A member read in the generic class itself through a value whose declared type is its type parameter, or a typedef of one, and a `new` initializing such a property or assigned to it by name, are read in each specialization of the class the design uses (§8.7, §8.25): a specialization whose type lacks the member, hides it (§8.18) or cannot be constructed from there is reported at the member or at the `new`, naming what the parameter is given there, and a class no specialization of which is used is not read.
+- Specializations named by function return types, nested class type arguments, concrete base clauses, selected module type arguments, and type queries such as `$typename(Box#(T))` and `$bits(Box#(T))` are checked too.
+- The names after such a member in a dotted path are read after it in each specialization, `item.inner.x` after the held `item.inner`, and a member read through a handle whose type is a specialization written with a type parameter of the class is held with the handle's path, `Box #(T) b; b.item.x` (§8.25): in each specialization of the class the design uses, one a base class of the class the path is written in supplies included, a method called through the path with its named arguments, a member after the call (§13.5.2.1, §13.4.1), a `new` assigned through the path (§8.7) and the iterator of a locator called through it (§7.12.1) are read as well;
+- a member the type lacks is reported once, without naming the specialization, and the path stays one reference, to what its last name denotes in the first specialization that resolves.
+- A path whose first name is a type parameter, `T::new` and `T::P`, is read in each specialization of the generic class it is written in that the design uses, and in each instantiation of a module, from the class the parameter is given there (§8.25, §8.25.1, §6.20.3), as the path is read from a class named by its name: `T::new` constructs an object of that class (§8.8), which shall not be abstract (§8.21, §8.26.5) and whose constructor is called under §8.18;
+- a class parameter, a static member, a nested class and a member inherited from a base are reached, a member that is not static is reported (§8.10), so is one the class lacks and one declared `local` (§8.18), and the named arguments of a call are checked against the method each specialization selects;
+- a report is made once for each class the specializations give, a type that is no class is reported at the parameter, and a class no specialization of which is used is not read.
+- A type parameter of a package, or of the compilation unit (A.1.1, A.1.2), is read from its default type: neither is instantiated, so nothing gives the parameter another type (§6.20.1), and the path is read once where the scope it is written in has no instantiation or specialization of its own.
+- A typedef of such a parameter is another name of the type the specialization gives it (§6.18), so a path held at the parameter is held at the parameter the typedef names: `TD::P` and `TD::new` for `typedef T TD;`, through a typedef of the typedef, are read as the first name of the path is when it is the parameter itself, in each specialization or instantiation and from the default of a parameter of a package or of the unit, and a type that is no scope is reported at the typedef, naming the parameter and the type given there.
+- A typedef with a dimension of its own names an array, whose element is no scope for `::`.
+- The members read after the value a called method returns, `T::make().x`, are read in the class it returns.
+- A type parameter reached after another scope qualifier is read the same way: `Box#(V)::T` is the type the specialization written gives it, whichever specialization the design uses, through a package, a typedef of a specialization, a class derived from the one that declares the parameter and the class that declares a nested class, and `Box::T` written in `Box` names the current specialization, so the names after it are read in each specialization the design uses, as a type written through it is;
+- a type that is no scope is reported at the parameter naming the type, and the unadorned name outside the class keeps its one report at the class name.
+- A typedef of the parameter is reached after `::` the same way: `Box#(C)::TD::P` in the class the specialization written gives, `Box::TD::P` written in `Box` in each specialization used, and the typedef a class derived from the one that declares the parameter inherits, or a class nested in it reads, in the specialization the `extends` clause supplies.
+- A type named through a type parameter and given to another type parameter, `.U(T::TD)`, is reported as not supported (#728).
+- A derived class reads an inherited type parameter in the specialization supplied by its `extends` clause, including when the property itself is inherited.
+- A member reference records the first resolved declaration among used specializations, and named arguments are checked against every distinct resolved method.
+- Protected access compares specializations with their omitted defaults supplied.
+- A module instance forwarding a class type supplies the class and its specialization from the elaborated caller.
+- Any type can be supplied as a type parameter, an aggregate written in place included (§8.25): a struct or a union given to one, by name, by position, as the default, through a typedef or through a scope qualifier, declares its members in a scope of its own, as one written in a declaration does (§7.2, §7.3), and a member of a value of that type is read in it, through a field of a named type too.
+- The names inside it are read where it is written, and a member it does not declare is reported at the member.
+- The names of an enum given to one are declared in the scope the enum is written in (§6.19), and a value of that type has no member, as a value of a built-in type has none.
+- A nested class uses the specialization of its outer class through a property, a typedef, or consecutive scope qualifiers (§8.23, §8.25.1), and as the base of an `extends` clause, `extends C#(D)::Inner` (§8.23, §8.25.1).
+- A typedef of a class type is another name of that class (§6.18), so a base named through one is the class it names (§8.26): by its simple name, through a chain of typedefs, as a nested class, through its package or an import, and through the specialization of a class the typedef is declared in, `extends Outer#(D)::B`.
+- A typedef of a specialization, `typedef C#(D) B`, gives the derived class that specialization: a member of a value whose type is `T` is read in `D`, and one only the default declares is reported.
+- A typedef of `C#(U)` declared in a parameterized class is read in the specialization of that class, so a nested class extending it inherits the one its outer class is given.
+- The base is bound before the types of the derived class are read, so a type the base declares is one the derived class declares with, and a typedef the base declares names a base class in its turn.
+- A typedef of a type that is no class is reported at the `extends` clause.
+- Outside the class and the declarations of its methods outside it, the unadorned name of a parameterized class is not a prefix of `::`: `C#()::p` and `C#(3)::p` are (§8.25.1).
+- That holds wherever the name is written outside the class, by a first name, after a package, after `$unit` or after the class that declares it as a nested class, `Outer::Inner::q`;
+- a typedef of the class names its default specialization.
+- After the name of a class, `::` reaches a class parameter, a typedef, a nested class and a static property, function or task (§8.7, §8.10).
+- The name of a class names no object, so a member is not read through `.` after it, a property that is static or a method called included, after a package and after the class that declares it as a nested class (§8.7);
+- an object, `this`, `super` and `::` read the members.
+- A scoped constructor creates its object (§8.8).
+- A class that declares no constructor has an implicit one (§8.7), which `C::new()` names and `super.new()` names in the base class of the constructor it is written in, a parameterized base included, before a constructor a further ancestor declares;
+- a constructor the base declares is what `super.new()` resolves to, and another member the base lacks after `super` is reported.
+- A `super.new()` call is the first statement executed in a constructor (§8.15), after its declarations: a call a statement precedes is reported at the call, in the body of the constructor as in a block of it, in a constructor declared in its class and in one whose body is declared outside it, and within a first statement that is neither the call nor a sequential block;
+- the call after the declarations is read, and so is the call first in a sequential block that is the first statement, which holds the first statement executed.
+- The same clause scopes the call to the constructor: a method that is not a constructor has no first statement of a constructor for the call to be, so every call in one is reported at the call, with an argument list and without one, first in the method as after a statement, within a block and under a condition, in a function as in a task, in the class and in a body declared outside it.
+- Both references refuse a call a statement precedes in such a method, and both accept the call first in one, as Icarus Verilog 13.0 accepts a call under a condition in it, so the resolver follows the standard there.
+- A qualified instance member needs an implicit object of the declaring class or a derived class.
+- A nested class supplies its own object (§8.23).
+- A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
+- The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`.
+- A class extends a class other than itself, and one that does not derive from it (§8.13): a class whose `extends` clause names itself is reported at the name in the clause, and a set of classes that extend one another around a cycle is reported once, at the name in the clause of the class of the set that is declared first, naming a shortest cycle through that class and then each other class of the set as being in the same cycle;
+- a class that extends into the set without being in it is not reported.
+- A set is reported once however many simple cycles it closes, a number that grows factorially with its classes, so the reports of a design are bounded by its classes and never by its cycles.
+- Cycle detection follows every resolved base in an interface class’s `extends` list (§8.26).
+- The bases of a cycle stay bound, and each walk of the base classes stops at a repeat by its own guard.
+- A member declared `local` is read in the class that declares it alone, and one declared `protected` there and in a class derived from it (§8.18): after `::`, through a handle, after `this` or `super` and by name, a constructor included, `C::new()` and `super.new()` too.
+- `new` and `new(...)` without a class name construct an object of the class its context names, the variable whose declaration it initializes or the value it is assigned to, through a handle's member and an element of an array (§8.7), and its call of a constructor declared there follows the same rule: a `local` one is called in its class alone and a `protected` one also in a class derived from it, a constructor declared outside its class included.
+- IEEE 1800-2017 Annex A requires expressions for return values and call arguments.
+- The parser reports a bare class `new` at its token in either position, including in a named argument.
+- A `new[...]` that allocates an array and a `new handle` that makes a shallow copy of an object (§8.12) call no constructor.
+- An object of a `virtual` class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21);
+- an object of an interface class shall not be constructed (§8.26.5).
+- A `new` or `new(...)` without a class name and a typed constructor call `C::new`, which constructs an object of the class its scope names (§8.8), are each reported at `new` where they construct one, wherever the class is named, by its name, through a typedef, a package, a nested class and a parameter assignment, and wherever the `new` is written;
+- in a generic class the class a specialization gives a type parameter is read in each specialization the design uses, and the access to the constructor of an abstract class is not read.
+- An abstract handle holds a derived object.
+- A name is read in the class it is written in, a class nested in that one included, and in the body of a method of it declared outside the class.
+- A `localparam` of a class is a parameter, not a `local` member, so `C::L` is read anywhere.
+- A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class;
+- a static member, a local, an argument, a member of a handle and a constructor after `::` are not.
+- A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access.
+- A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18).
+- A `new` in the body of an element with a type parameter, initializing or assigning a value whose type the parameter gives, constructs the class of each instantiation and calls its constructor under the same rule: one that is `local` in the class an instantiation gives is reported at the `new`, and the default decides where an instantiation gives nothing.
+- An interface class contains only type declarations, pure virtual methods, parameter declarations and the empty item (§8.26, Syntax 8-3);
+- a property, an event included (§6.17), a method that is not pure virtual, a constraint block, a covergroup, a nested class, a package import and any other item the parser reads, a net or a process, are reported at the item.
+- A method of an interface class is `pure virtual method_prototype ;`: `pure` without `virtual`, a constructor, a qualifier beside the two and the two in the other order are reported at the name.
+- An interface class is not nested within another class.
+- It extends interface classes only and implements none;
+- a class or a virtual class extends at most one other class, never an interface class, and implements interface classes only;
+- a type parameter is neither extended by an interface class nor implemented (§8.26.2, §8.26.4).
+- An interface class inherits the member types, pure virtual methods and parameters of every interface class it extends: through later bases at any level and unqualified in its body (§8.26, §8.26.3).
+
+**What is not resolved**
+
+- The types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system.
+- Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
+- Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
+- A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses;
+- what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization.
+- Verilator 5.054 passes a member that is `local` or `protected` read through a value whose type a type parameter gives;
+- the resolver refuses it (§8.18), see the class probes below.
+- A class parameter with an access qualifier, `class C #(local int p)`, is not parsed.
+- A name written in a class nested in the class that declares the member is read there, and a class nested in a derived class reads a `protected` member of the base, where Verilator 5.054 refuses both;
+- see the class probes below.
+- Receiver specialization checks read class types and scope qualifiers inside and outside generic class bodies, and follow the specialization a generic class or a module instance forwards to `C#(Q)` through the parameters of each elaborated caller.
+- Specializations reached only through the unresolved chained member reads described above remain open.
+- Recursive class references that produce an unbounded sequence of specializations (`C#(P+1) h;` in `C #(int P)`, with a scoped read of a hidden member in the class) are checked up to 256 distinct revisits of a class from a starting use;
+- past that the check is reported as incomplete at the class declaration.
+- A base named by a class header type parameter (`extends T`) resolves to the parameter.
+- Member lookup and cycle detection do not follow that base through individual specializations.
+- A typedef of a type parameter (`extends B` for `typedef T B`) is still reported as no class.
+- A parameter assignment written on a typedef base, `extends B#(D)`, is not read, as one written on a typedef in a declaration is not.
+- A cycle of base classes is reached only where the base is bound: a class of the compilation unit cannot extend a class declared after it, which is reported as used before its declaration, and a forward declaration `typedef class B;` that `class B` follows is reported as a declaration made twice, so a cycle written through a forward reference is not reached as one.
+- A method or a parameter and a type inherited from two interface classes an interface class extends, or a class implements, is not compared with the others (§8.26.6), and an interface class is not reported when it is implemented or extended before it is declared (§8.26.4).
+- Verilator 5.054 reads a `new` and a typed constructor call that construct an abstract class written in the abstract class itself and in a class derived from it, which the resolver refuses;
+- see the abstract class probes below.
+- A member after a typed call through a type parameter, `T::new().x` and `Box::T::new().x`, is not read, as one after `C::new()` is not, and Verilator 5.054 refuses the form at syntax.
+- A type parameter that declares no default is reported at its use in the compilation unit, in a package and in the body of a module;
+- Icarus Verilog 13.0 and Verilator 5.054 refuse the declaration instead, `parameter declared outside parameter port list must have a default value` and `Parameter type without default value is never given value`, and the resolver reads no such rule.
+- A type written through a type parameter, `T::TD d;`, is read in each specialization and resolves to the first, while the type of the declaration in each is the typing's.
+- Types and parameters inherited through `implements` are unavailable to unqualified lookup (§8.26.3).
+- Cycles through `implements` clauses are not reported.
+- A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once.
+
+**Read by**
+
+- `class_member`
+- `class_named`
+- `class_context`
+- `resolve_base`
+- `scope_member`
+- `implicit_new`
+- `super_new_call`
+- `super_new_calls_in`
+- `late_super_new_calls`
+- `check_super_new_placement`
+- `invalid_scope_prefix`
+- `check_scope_member`
+- `member_after_type`
+- `is_constructor`
+- `static_method`
+- `check_static_method_member`
+- `check_member_access`
+- `check_new`
+- `hidden_constructor_of`
+- `abstract_class_denoted`
+- `is_abstract`
+- `constructed_abstract`
+- `member_of_value`
+- `member_in`
+- `build_class`
+- `resolve_out_of_block`
+- `check_outer_instance_property`
+- `has_static_qualifier`
+- `check_method_lifetimes`
+- `class_assignment`
+- `class_type_reference`
+- `type_defaults`
+- `inline_type`
+- `type_bindings`
+- `denoted`
+- `base_named`
+- `typedef_reference`
+- `typedef_base`
+- `check_base_cycles`
+- `extending_sets`
+- `shortest_cycle`
+- `report_base_cycle`
+- `held_through_handle`
+- `held_for_class`
+- `hold_path_tail`
+- `scope_link`
+- `parameter_path_is_held`
+- `parameter_named_by`
+- `hold_parameter_path`
+- `follow`
+- `check_interface_class_item`
+- `class_member`
+- `inherited_class_member`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_member_of_a_class_variable_is_read_in_its_class`
+- `tests/name_resolution.rs::a_member_a_class_does_not_have_is_reported_through_its_base_classes`
+- `tests/name_resolution.rs::this_and_super_are_read_in_the_class_a_name_is_written_in`
+- `tests/name_resolution.rs::lexical_class_lookup_checks_base_classes_before_enclosing_scopes`
+- `tests/name_resolution.rs::a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard`
+- `tests/name_resolution.rs::a_class_method_is_found_before_its_declaration_in_the_class_body`
+- `tests/name_resolution.rs::a_nested_class_is_a_member_of_its_outer_class`
+- `tests/name_resolution.rs::a_method_declared_outside_its_class_is_read_in_the_class`
+- `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_read_in_the_nested_class`
+- `tests/name_resolution.rs::a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it`
+- `tests/name_resolution.rs::a_method_declared_outside_its_class_is_named_through_its_package`
+- `tests/name_resolution.rs::a_method_declared_outside_its_class_is_named_through_the_unit`
+- `tests/name_resolution.rs::a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name`
+- `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_checked_against_its_prototype`
+- `tests/name_resolution.rs::a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class`
+- `tests/name_resolution.rs::a_method_declared_outside_its_class_is_checked_against_its_prototype`
+- `tests/name_resolution.rs::an_external_method_resolves_locals_and_reports_errors_in_its_definition_file`
+- `tests/name_resolution.rs::the_class_lists_blocks_declared_in_its_external_methods`
+- `tests/name_resolution.rs::external_methods_match_argument_directions_and_written_defaults`
+- `tests/name_resolution.rs::external_methods_match_plain_and_escaped_formal_names`
+- `tests/name_resolution.rs::repeated_external_method_defaults_resolve_to_the_same_declarations`
+- `tests/name_resolution.rs::a_static_lifetime_does_not_make_a_member_of_an_outer_class_static`
+- `tests/name_resolution.rs::a_method_of_a_class_cannot_have_a_static_lifetime`
+- `tests/name_resolution.rs::a_member_of_a_value_whose_type_is_a_type_parameter_is_read_in_the_specialization`
+- `tests/name_resolution.rs::a_member_the_specialization_does_not_declare_is_reported_at_the_member`
+- `tests/name_resolution.rs::a_class_parameter_assignment_names_the_parameters_of_the_class`
+- `tests/name_resolution.rs::a_class_with_no_default_specialization_is_not_a_type_by_its_name_alone`
+- `tests/name_resolution.rs::a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator_outside_it`
+- `tests/name_resolution.rs::a_parameterized_class_names_its_types_in_external_method_return_types`
+- `tests/name_resolution.rs::class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides`
+- `tests/name_resolution.rs::dependent_class_type_defaults_use_the_specialization`
+- `tests/name_resolution.rs::ordered_class_arguments_skip_local_parameters`
+- `tests/name_resolution.rs::class_specializations_require_parameters_in_nested_types_and_scope_prefixes`
+- `tests/name_resolution.rs::nested_class_members_use_the_enclosing_specialization`
+- `tests/name_resolution.rs::an_extends_clause_reads_a_nested_base_in_the_specialization_its_qualifier_writes`
+- `tests/name_resolution.rs::a_class_extends_a_typedef_of_a_class_type`
+- `tests/name_resolution.rs::a_class_extends_a_typedef_of_a_specialization`
+- `tests/name_resolution.rs::a_nested_class_extends_a_typedef_in_the_specialization_of_its_outer_class`
+- `tests/name_resolution.rs::a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended`
+- `tests/name_resolution.rs::a_bare_parameterized_class_is_not_a_prefix_of_the_scope_operator_after_a_qualifier`
+- `tests/name_resolution.rs::a_member_that_is_not_static_is_not_reached_after_the_scope_operator_outside_the_class`
+- `tests/name_resolution.rs::a_member_is_not_read_after_the_name_of_a_class`
+- `tests/name_resolution.rs::scoped_constructor_creates_its_receiver`
+- `tests/name_resolution.rs::super_new_names_the_implicit_constructor_of_a_base_that_declares_none`
+- `tests/name_resolution.rs::super_new_resolves_to_the_constructor_the_base_declares`
+- `tests/name_resolution.rs::a_member_the_base_lacks_is_reported_after_super`
+- `tests/name_resolution.rs::a_super_new_after_a_statement_is_reported_at_the_call`
+- `tests/name_resolution.rs::a_super_new_after_the_declarations_of_a_constructor_is_read`
+- `tests/name_resolution.rs::a_super_new_after_a_statement_in_a_constructor_outside_its_class_is_reported`
+- `tests/name_resolution.rs::a_super_new_in_a_method_that_is_not_a_constructor_is_reported_at_the_call`
+- `tests/name_resolution.rs::a_super_new_in_a_method_outside_its_class_that_is_not_a_constructor_is_reported`
+- `tests/name_resolution.rs::a_super_new_in_a_method_is_reported_and_one_in_the_constructor_is_not`
+- `tests/name_resolution.rs::scoped_outer_method_needs_an_outer_object`
+- `tests/name_resolution.rs::scoped_instance_method_requires_the_receivers_specialization`
+- `tests/name_resolution.rs::a_class_that_extends_itself_is_reported_at_the_name_in_the_clause`
+- `tests/name_resolution.rs::a_cycle_of_extends_clauses_is_reported_once_naming_its_classes`
+- `tests/name_resolution.rs::a_chain_of_base_classes_that_is_no_cycle_is_not_reported`
+- `tests/name_resolution.rs::every_walk_of_the_base_classes_terminates_on_a_cycle`
+- `tests/name_resolution.rs::an_interface_class_checks_every_extends_target_for_cycles`
+- `tests/name_resolution.rs::a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization`
+- `tests/name_resolution.rs::a_value_parameter_in_the_class_header_cannot_name_a_base_class`
+- `tests/name_resolution.rs::a_diamond_of_specialized_interface_bases_is_legal`
+- `tests/name_resolution.rs::overlapping_interface_extends_cycles_are_reported_once`
+- `tests/name_resolution.rs::a_cluster_of_classes_that_extend_each_other_is_reported_once`
+- `tests/name_resolution.rs::each_set_of_classes_that_extend_one_another_is_reported_once`
+- `tests/name_resolution.rs::an_extends_cycle_qualifies_classes_with_the_same_name`
+- `tests/name_resolution.rs::a_local_member_is_read_in_its_class_alone_and_a_protected_member_also_in_a_derived_class`
+- `tests/name_resolution.rs::a_constructor_declared_local_or_protected_is_called_only_where_its_class_reads_it`
+- `tests/name_resolution.rs::a_new_in_a_generic_class_is_read_in_each_specialization_the_design_uses`
+- `tests/name_resolution.rs::a_member_read_through_a_type_parameter_is_read_in_each_specialization_the_design_uses`
+- `tests/name_resolution.rs::dependent_class_uses_are_checked_for_every_concrete_type_use`
+- `tests/name_resolution.rs::type_queries_select_class_specializations`
+- `tests/name_resolution.rs::inherited_type_parameters_follow_the_used_derived_specialization`
+- `tests/name_resolution.rs::named_arguments_of_dependent_members_use_the_selected_method`
+- `tests/name_resolution.rs::dependent_protected_access_compares_omitted_and_explicit_defaults`
+- `tests/name_resolution.rs::dependent_class_uses_read_class_types_forwarded_by_module_instances`
+- `tests/name_resolution.rs::a_static_method_does_not_read_a_member_that_is_not_static_by_name`
+- `tests/name_resolution.rs::hidden_members_require_the_declaring_specialization`
+- `tests/name_resolution.rs::hidden_members_use_the_specialization_forwarded_by_each_caller`
+- `tests/name_resolution.rs::module_type_parameters_forward_the_elaborated_type`
+- `tests/name_resolution.rs::recursive_specializations_report_the_member_access_limit`
+- `tests/name_resolution.rs::a_member_of_a_value_whose_type_parameter_is_given_an_aggregate_in_place_is_read`
+- `tests/name_resolution.rs::a_member_an_aggregate_given_to_a_type_parameter_does_not_declare_is_reported_at_the_member`
+- `tests/name_resolution.rs::the_names_inside_an_aggregate_given_to_a_type_parameter_are_read_where_it_is_written`
+- `tests/name_resolution.rs::a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member`
+- `tests/name_resolution.rs::a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default`
+- `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_declares_its_members_once`
+- `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once`
+- `tests/name_resolution.rs::a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance`
+- `tests/name_resolution.rs::a_class_declared_in_the_element_is_read_through_its_instance`
+- `tests/name_resolution.rs::a_class_given_to_a_type_parameter_is_read_through_the_instance`
+- `tests/name_resolution.rs::a_new_checks_the_field_declaration_selected_in_each_instance`
+- `tests/name_resolution.rs::a_member_through_a_generate_iteration_reads_the_type_that_iteration_gives`
+- `tests/name_resolution.rs::a_new_in_the_body_of_an_element_with_a_type_parameter_constructs_the_class_of_each_instantiation`
+- `tests/name_resolution.rs::a_member_read_through_a_member_a_type_parameter_gives_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_member_read_through_a_handle_written_with_a_type_parameter_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_call_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_new_assigned_through_a_held_member_of_a_dotted_path_constructs_the_class_of_each_specialization`
+- `tests/name_resolution.rs::a_locator_predicate_through_a_held_member_of_a_dotted_path_is_read_in_each_specialization`
+- `tests/name_resolution.rs::an_interface_class_contains_only_pure_virtual_methods_types_and_parameters`
+- `tests/name_resolution.rs::an_interface_class_is_not_nested_within_another_class`
+- `tests/name_resolution.rs::an_interface_class_extends_interface_classes_and_a_class_implements_them`
+- `tests/name_resolution.rs::an_interface_class_inherits_what_every_interface_class_it_extends_declares`
+- `tests/name_resolution.rs::an_interface_class_inherits_through_later_bases_at_each_level`
+- `tests/name_resolution.rs::an_object_of_a_virtual_class_or_of_an_interface_class_is_not_constructed`
+- `tests/name_resolution.rs::a_new_in_a_generic_class_constructs_an_abstract_class_in_each_specialization_that_gives_one`
+- `tests/name_resolution.rs::a_typed_constructor_call_through_a_type_parameter_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_member_is_reached_after_a_type_parameter_in_each_specialization`
+- `tests/name_resolution.rs::a_type_parameter_of_a_module_qualifies_the_names_after_it_in_each_instance`
+- `tests/name_resolution.rs::a_type_parameter_is_reached_after_a_specialization_of_its_class`
+- `tests/name_resolution.rs::a_type_parameter_reached_after_the_receiver_class_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_type_parameter_is_reached_after_a_scope_naming_a_package_a_typedef_or_a_derived_class`
+- `tests/name_resolution.rs::a_type_reached_after_a_class_name_may_be_no_scope`
+- `tests/name_resolution.rs::a_type_parameter_is_not_reached_after_the_unadorned_name_outside_the_class`
+- `tests/name_resolution.rs::forwarded_scope_arguments_are_read_in_the_enclosing_specialization`
+- `tests/name_resolution.rs::a_qualified_type_parameter_default_follows_forwarded_arguments`
+- `tests/name_resolution.rs::a_qualified_type_parameter_uses_the_written_specialization_inside_its_class`
+- `tests/name_resolution.rs::a_qualified_inherited_type_parameter_follows_forwarded_arguments`
+- `tests/name_resolution.rs::invalid_bare_class_prefix_stops_before_looking_up_its_type_parameter`
+- `tests/name_resolution.rs::defaulted_non_scope_type_is_reported_at_its_parameter`
+- `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path`
+- `tests/name_resolution.rs::a_type_parameter_of_the_compilation_unit_qualifies_a_path_in_each_scope_it_is_written_in`
+- `tests/name_resolution.rs::a_type_parameter_that_names_no_type_qualifies_no_path`
+- `tests/name_resolution.rs::a_typed_constructor_call_through_a_typedef_of_a_type_parameter_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_member_is_reached_after_a_typedef_of_a_type_parameter_in_each_specialization`
+- `tests/name_resolution.rs::a_typedef_of_a_type_parameter_is_reached_after_a_class_name`
+- `tests/name_resolution.rs::a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path`
+
+### §17.2, §17.3
+
+**Rules**
+
+- A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
+- Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
+- If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
+- The default of a formal is read in the checker.
+- A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in.
+- A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`;
+- a formal the checker does not declare, an ordered connection past the last formal, positional and named connections in one instantiation and a formal connected twice are reported.
+- An upward name written in a checker declared in a module is searched from each instance of that module.
+- A module, an interface or a program is not instantiated in a checker, and a hierarchical name does not reach into a checker, through an instance of one or through the checker itself (§23.6).
+- See the checker probes below.
+
+**What is not resolved**
+
+- A checker instantiated in procedural code (§17.3) is not parsed as an instantiation.
+- The order of a checker's declaration and its instantiation in one scope is not checked.
+- A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
+- Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal.
+
+**Read by**
+
+- `build_checker`
+- `checker_named`
+- `check_connections`
+- `resolve_targets`
+- `step_member`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_checker_is_a_scope_for_its_formals_and_what_its_body_declares`
+- `tests/name_resolution.rs::a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in`
+- `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`
+- `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`
+- `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`
+- `tests/name_resolution.rs::the_default_of_a_checker_formal_is_read_in_the_checker`
+- `tests/name_resolution.rs::what_a_checker_declares_in_its_items_is_resolved`
+- `tests/name_resolution.rs::a_checker_instance_connects_its_formals_as_a_module_instance_does`
+- `tests/name_resolution.rs::a_checker_connection_to_a_formal_the_checker_does_not_declare_is_reported`
+- `tests/name_resolution.rs::an_ordered_checker_connection_past_the_last_formal_is_reported`
+- `tests/name_resolution.rs::positional_and_named_checker_connections_are_not_mixed`
+- `tests/name_resolution.rs::a_checker_formal_connected_more_than_once_is_reported`
+- `tests/name_resolution.rs::a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope`
+- `tests/name_resolution.rs::a_checker_is_named_through_its_package`
+- `tests/name_resolution.rs::a_checker_may_be_declared_in_a_module_a_package_or_a_checker`
+- `tests/name_resolution.rs::a_hierarchical_name_does_not_reach_into_a_checker`
+- `tests/name_resolution.rs::a_module_is_not_instantiated_in_a_checker`
+- `tests/name_resolution.rs::an_upward_name_in_a_checker_is_searched_from_the_scope_it_is_declared_in`
+- `tests/name_resolution.rs::a_checker_instantiation_naming_no_checker_is_reported`
+- `tests/name_resolution.rs::a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in`
+
+### §23.11
+
+**Rules**
+
+- A `bind` directive can be specified in a module, an interface or the compilation-unit scope, a generate block included, and binds where an instance reads it: one in a generate block that is not elaborated binds nothing.
+- The first form, `bind scope instantiation ;`, names a target scope, which shall be a module or an interface (Syntax 23-9), and its instantiation is inserted into every instance of that element, as if present at the very end of its scope: each instance of the instantiation is declared in the target scope and is in the static instance tree under every instance of the target, and an instance name that clashes with another name in the module name space of the target is reported at the instance name.
+- A simple name that a scope enclosing the directive declares as an instance is the second form, `bind instance instantiation ;`, and so is a hierarchical name, `$root` included: it names instances, each read as a hierarchical name written at the directive is, in each instance of the element that holds it (§23.6–§23.8);
+- where a module or interface name is found by that search as an instance as well, binding occurs only to that instance, and an unindexed instance array names the whole array.
+- The first form with a list, `bind scope : instance, ... instantiation ;`, binds only into the instances it lists, each of which shall be an instance of the target scope.
+- A bind target instance shall be an instance of a module or an interface.
+- The ports and the parameters of the instantiation are read from the viewpoint of the target: a name binds to what the target scope declares or imports and never to a declaration of the scope the directive is written in;
+- a hierarchical name is read from the target, in each instance of it, and for a directive that names target instances in those instances alone;
+- the order of declarations does not apply;
+- a wildcard import of the target is visible without the directive making it locally visible;
+- and the declarations of `$unit` are not seen, which is said at the name.
+- The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree.
+- A target that is an interface, a scope or an instance, is bound an interface or a checker only.
+- A directive shall not bind an instantiation underneath the scope of another bind instantiation: a target scope that is an element instantiated inside one a directive binds, and a target instance that is one a directive binds or is underneath one, are reported.
+- A directive written inside an element a directive binds into one instance is read in that instance, and the instance it binds is in no other instance of its element: a hierarchical name that looks for it there is refused at the name.
+- New instances read their directives as they enter the tree.
+- Repeated targets of a directive receive one child per declaration.
+- Separate directives can introduce the same name in disjoint targets, including checker instances.
+- The instances a directive places keep the tree in preorder.
+- See the bind probes below.
+
+**What is not resolved**
+
+- A generate construct of an instance a directive declares is not in the elaboration plan, so its scopes have no instance to search a hierarchical name from.
+- The static tree represents an instance array or a repeated generate declaration by one node.
+- An indexed bind target, including an index on an enclosing path segment, reports the unsupported selection and places no child for that target.
+- Names in its selectors are resolved at the directive.
+- A user-defined type that overrides a type parameter is read in the target only, not also in the scope of the directive.
+
+**Read by**
+
+- `classify_binds`
+- `target_scope`
+- `place_bound_instances`
+- `instances_bound_into`
+- `instances_named`
+- `instances_to_bind`
+- `declare_bound_instances`
+- `check_nested_binds`
+- `resolve_bind`
+- `check_connections`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_bind_names_a_target_scope_and_its_instance_is_in_every_instance_of_it`
+- `tests/name_resolution.rs::the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target`
+- `tests/name_resolution.rs::a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind`
+- `tests/name_resolution.rs::a_bind_reads_the_parameters_and_the_imports_of_its_target`
+- `tests/name_resolution.rs::a_hierarchical_name_of_a_bind_is_read_from_the_target`
+- `tests/name_resolution.rs::a_bind_target_scope_is_a_module_or_an_interface`
+- `tests/name_resolution.rs::an_interface_is_bound_an_interface_or_a_checker`
+- `tests/name_resolution.rs::a_bind_instantiation_clashes_with_a_name_of_its_target`
+- `tests/name_resolution.rs::a_bind_is_in_a_module_an_interface_or_the_compilation_unit`
+- `tests/name_resolution.rs::a_bind_does_not_bind_underneath_another_bind_instantiation`
+- `tests/name_resolution.rs::the_connections_of_a_bind_are_checked_as_any_instantiation`
+- `tests/name_resolution.rs::a_checker_is_bound_into_every_instance_of_its_target`
+- `tests/name_resolution.rs::a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in`
+- `tests/name_resolution.rs::a_bind_names_the_instances_of_its_target_scope_that_it_lists`
+- `tests/name_resolution.rs::an_instance_a_bind_lists_is_an_instance_of_its_target_scope`
+- `tests/name_resolution.rs::the_second_form_of_bind_binds_into_the_instance_its_name_resolves_to`
+- `tests/name_resolution.rs::a_name_that_is_both_an_instance_and_a_module_names_the_instance`
+- `tests/name_resolution.rs::a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive`
+- `tests/name_resolution.rs::a_bind_target_instance_is_an_instance_of_a_module_or_an_interface`
+- `tests/name_resolution.rs::the_names_of_a_bind_that_names_target_instances_are_read_in_those_instances`
+- `tests/name_resolution.rs::a_bind_that_no_instance_reads_binds_nothing`
+- `tests/name_resolution.rs::a_directive_in_an_element_bound_into_one_instance_is_read_in_that_instance`
+- `tests/name_resolution.rs::an_instance_bound_into_one_instance_is_in_no_other`
+- `tests/name_resolution.rs::the_instances_a_bind_places_are_in_the_order_of_the_tree`
+- `tests/name_resolution.rs::a_bind_processes_readers_created_by_later_directives`
+- `tests/name_resolution.rs::disjoint_bind_targets_can_declare_the_same_name`
+- `tests/name_resolution.rs::repeated_bind_targets_place_each_child_once`
+- `tests/name_resolution.rs::an_indexed_bind_target_reports_the_select_without_placing_a_child`
+- `tests/name_resolution.rs::a_bound_checker_name_is_visible_only_in_its_targets`
+
+### §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3
+
+**Rules**
+
+- A configuration is a design element of the compilation unit and may share its name with a module: a module of the same name does not hide it (§33.2, §33.2.1).
+- iapyx reads no library map file, so every cell of a compilation is in the library `work`, the library that contains the configuration (§33.3.1, §33.4.1.1): a cell named without a library and one named with `work` are read among the cells of the compilation, and a library another name names, in a cell reference or in a liblist, is reported at the name.
+- The design statement is one and only one and comes before every rule;
+- a cell it names is a module, an interface or a program of the compilation, never a configuration, a package, a primitive, a class or a checker (§33.4.1.1).
+- The default clause takes a liblist only, and there is one default clause per expansion clause (§33.4.1.2).
+- An instance clause starts at a cell the design statement names, and each name after it is an instance declared in the element to which the preceding instance is bound;
+- a net, a generate block or a gate in the middle of the path, and `*`, are reported at the name (§33.4.1.3, A.1.5).
+- A cell clause selects instances of a module, a primitive, an interface or a program, never a configuration, a package or a class, and one with a library name takes no liblist (§33.4.1.4).
+- A use clause names a module, a primitive, an interface, a program or a configuration, and with `:config` a configuration (§33.4.1.6).
+- An instance clause shall not name an instance within a hierarchy another configuration specifies, whether an instance clause or a cell clause binds it (§33.4.2).
+- A clause that names nothing is reported at its keyword, and `*` names no library and no cell.
+- A configuration declares local parameters before its design statement, in the scope of the configuration alone, where the names of their types and of their values are read (§33.4.3, A.1.5).
+- A local parameter of a configuration is assigned a literal value, a signed one included, and a nonliteral initializer is reported at its value (§33.4.3).
+- Each named parameter assignment of a use clause, `.name(value)`, names a parameter of the cell the clause binds to, or, when the clause names no cell, `use .W(4)`, of the instance or of the cell its clause selects, a local parameter being one that cannot be overridden.
+- A type parameter takes a type (§6.20.3), and `.T()` gives it its declared default.
+- A name in a value is a local parameter of the configuration when the configuration declares it, and is otherwise resolved starting in the scope the selected instance is in, its parent, so that a declaration of the compilation unit the configuration also sees does not hide the parent's.
+- A cell clause overrides the instances of its cell (§33.4.1.4) that remain selected after more specific instance rules are applied.
+- If no instance remains selected, iapyx checks the override value in the configuration's scope, including the type supplied to a type parameter.
+- The search follows the effective binding of each ancestor.
+- For unchanged bindings and parameter assignments it uses generate activity below each configured top with its default parameters.
+- An instance in an inactive conditional or case branch, or a loop that runs no iterations, selects no parent.
+- When that hierarchy cannot determine whether a generate branch contains a selected instance, for example below a changed binding or parameter assignment, iapyx reports the unknown generate activity at the override value.
+- The value is resolved starting in each selected instance's declaring scope, including a generate block.
+- A simple design parameter identifier, including one in a bit-select or part-select, shall denote a parameter in every such scope.
+- The index of an enclosing generate loop denotes its implicit local parameter there (§27.4).
+- Genuine undeclared names are reported at the name with the missing parent scopes;
+- other lookup failures retain their cause, source location and parent context.
+- A hierarchical identifier of a design parameter is the whole value, is resolved starting there too (so `sib.SIZE` and `top.WIDTH` both resolve), names a parameter and not another declaration, does not resolve through an arrayed instance or a generate block, and carries an index that is a literal or a local parameter of the configuration;
+- one inside an expression is reported (§33.4.3).
+- A hierarchical identifier that passes through an instance below a top-level cell of the design statement is read in the definition the configuration gives that occurrence, by an instance clause or by a cell clause, in each instance of a parent scope it is read in: a binding that gives the instance the parameter resolves, and one that takes it away is reported at the missing name, naming the definition the instance is bound to.
+- An instance rule takes precedence over a cell rule at the occurrence its path names, including when it keeps the declared definition;
+- an instance of the same name under a parent the path does not name keeps its declared definition, and so does one below a top-level cell the design statement does not name.
+- A call in a value is of a built-in constant system function, and one of a function the design declares is reported at its name (§33.4.3).
+- `use .W(4):config;`, which names no cell, binds the cell the clause selects to the configuration of that name (§33.4.1.6, A.1.5).
+- The label of `endconfig` is the name of the configuration it closes (A.1.5).
+- See the configuration probes below.
+
+**What is not resolved**
+
+- A configuration binds nothing: elaboration neither takes the top-level cells from a design statement (§33.4.1.1, §33.5.4) nor applies a liblist or a use clause to an instance, and reports each configuration as not elaborated.
+- A parameter override of a use clause with `:config` has its value read and its name not compared, as no clause of the standard says what it names.
+- A hierarchical identifier in an override that passes through an instance bound to another configuration is reported at the name as unsupported: the hierarchy that configuration specifies is not read (§33.4.2).
+- IEEE 1364-2005 gives a use clause no parameter override (§13.3.1.6, A.1.5): `use leaf(W = 4)` is a syntax error as Verilog-2005.
+- Neither pinned reference reads a parameter override of a use clause, so neither is an oracle for the value of a cell clause's when the cell is instantiated in several elements: Icarus Verilog 13.0 and Verilator 5.054 refuse the program at syntax, and the rule rests on §33.4.3 and its rule test.
+- A cell reference or a liblist naming a library other than `work` is refused, as iapyx reads no library map file (§33.3.1).
+
+**Read by**
+
+- `resolve_configs`
+- `config_cell`
+- `config_use`
+- `config_overrides`
+- `config_value`
+- `config_path`
+- `config_path_in`
+- `config_entered`
+- `config_name`
+- `implicit_config`
+- `cell_selection`
+- `config_instances`
+- `config_liblist`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_configuration_names_the_cells_of_its_design_statement`
+- `tests/name_resolution.rs::a_configuration_shall_have_one_design_statement_before_its_rules`
+- `tests/name_resolution.rs::a_design_statement_names_top_level_cells_that_are_not_configurations`
+- `tests/name_resolution.rs::a_cell_of_a_configuration_is_named_in_the_library_work_only`
+- `tests/name_resolution.rs::a_default_clause_takes_one_liblist_only`
+- `tests/name_resolution.rs::a_cell_clause_with_a_library_name_shall_not_have_a_liblist`
+- `tests/name_resolution.rs::a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_configuration`
+- `tests/name_resolution.rs::a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_program`
+- `tests/name_resolution.rs::an_instance_clause_starts_at_a_cell_of_the_design_statement`
+- `tests/name_resolution.rs::each_name_of_an_instance_path_is_an_instance_declared_in_the_element_before`
+- `tests/name_resolution.rs::an_instance_clause_does_not_reach_into_a_hierarchy_another_configuration_specifies`
+- `tests/name_resolution.rs::a_configuration_shares_its_name_with_a_module_and_not_with_another_configuration`
+- `tests/name_resolution.rs::a_clause_of_a_configuration_that_names_nothing_is_reported`
+- `tests/name_resolution.rs::an_asterisk_names_no_cell_of_a_configuration`
+- `tests/name_resolution.rs::a_configuration_names_the_cells_declared_in_every_file_of_the_compilation`
+- `tests/name_resolution.rs::a_configuration_declares_its_local_parameters_in_itself`
+- `tests/name_resolution.rs::a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names`
+- `tests/name_resolution.rs::an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_of_the_instance`
+- `tests/name_resolution.rs::a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_instance`
+- `tests/name_resolution.rs::a_cell_override_reads_the_declaring_scope_of_each_selected_instance`
+- `tests/name_resolution.rs::a_fully_superseded_cell_clause_reads_its_override_in_the_configuration_scope`
+- `tests/name_resolution.rs::a_cell_override_checks_the_kind_and_lookup_failure_in_each_parent`
+- `tests/name_resolution.rs::a_cell_override_follows_the_binding_of_each_ancestor`
+- `tests/name_resolution.rs::a_cell_override_checks_parameter_names_inside_selects`
+- `tests/name_resolution.rs::a_cell_override_recognizes_only_the_enclosing_generate_loop_index_as_a_parameter`
+- `tests/name_resolution.rs::a_cell_override_reads_only_the_parents_of_instances_that_are_elaborated`
+- `tests/name_resolution.rs::a_cell_override_reports_unknown_generate_activity_after_rebinding`
+- `tests/name_resolution.rs::a_configured_top_uses_its_default_parameters_for_generate_activity`
+- `tests/name_resolution.rs::a_hierarchical_override_uses_the_effective_instance_binding`
+- `tests/name_resolution.rs::a_top_qualified_override_value_is_read_through_the_bound_definition`
+- `tests/name_resolution.rs::an_instance_rule_binds_only_the_occurrence_its_path_names`
+- `tests/name_resolution.rs::an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings`
+- `tests/name_resolution.rs::a_hierarchical_override_value_is_read_through_the_definition_the_configuration_binds`
+- `tests/name_resolution.rs::a_hierarchical_identifier_in_an_override_names_a_design_parameter`
+- `tests/name_resolution.rs::only_a_built_in_constant_system_function_is_called_in_an_override`
+- `tests/name_resolution.rs::an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects`
+- `tests/name_resolution.rs::the_label_of_endconfig_names_the_configuration`
+
+### §19.3–§19.10
+
+**Rules**
+
+- A covergroup is a scope, in a package, a module, a program, an interface, a checker, a class or `$unit`: its formal arguments, those of `with function sample` included, are its names, in one lexical scope, so a name in both lists is declared twice;
+- a formal is an input, by default, or a `ref`, and an `output` or an `inout` is reported at the direction.
+- The clocking event, the expressions of the coverpoints, their guards and their bins, the values of the options and the crosses are read in the covergroup, then in the scope the covergroup is declared in.
+- A covergroup declared in a class is embedded and declares an instance variable (§19.4).
+- A coverpoint is named by its label or by the single variable its expression is;
+- one of another expression has no name the language uses;
+- a data type is written with a label;
+- a coverpoint or a cross declared twice in a covergroup is reported at the second.
+- The bins of a coverpoint are declared in a scope of their own, which no expression reads in.
+- An identifier refers to a coverpoint in the list of a cross, after a covergroup variable in a hierarchical name and after `::` through a covergroup type, and nowhere else (§19.5, §19.6, §8.23).
+- A cross lists the coverpoints of its own covergroup or the variables visible in it, and a variable crossed gets a coverpoint named after it;
+- anything else is reported at the item.
+- `binsof` names a coverpoint the cross lists, or a bin of one.
+- The selection of a bin that is a name is the coverpoint, or the cross, the bin is declared in, and `item` in the `with` filter of a coverpoint's bin is the candidate value (§19.5.1.1, §19.6.1.2).
+- `option` and `type_option` are built-in structures with the members of §19.10, at the levels of Tables 19-2 and 19-4: an option that is none, one written at a level it does not belong to and one specified twice for one item are reported, and its value is read where it is written (§19.7).
+- A variable of a covergroup type is instantiated by `new`;
+- it has the coverage items of the covergroup and not its formal arguments, which no hierarchical name reaches (§19.3), and the methods of Table 19-5.
+- See the covergroup probes below.
+
+**What is not resolved**
+
+- A function declared in a cross body, and the types `CrossValType` and `CrossQueueType` the cross declares, are not parsed (§19.6.1.3).
+- A name in a bins expression that is neither a constant nor a non-ref argument of the covergroup, a `type_option` whose value is not a constant expression and a formal of the sample method used outside a coverpoint or a guard are not reported: each needs the type system (§19.5, §19.7.1, §19.8.1).
+- A transition set whose item is a list of ranges, `([7:9],10=>11,12)`, and a select expression with `intersect` inside parentheses are not parsed (§19.5.2, §19.6.1).
+
+**Read by**
+
+- `build_covergroup`
+- `declare_coverpoint`
+- `declare_cross`
+- `resolve_coverpoint`
+- `resolve_cross`
+- `coverage_option`
+- `binsof`
+- `member_of_value`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_covergroup_is_a_scope_for_its_formals_and_what_it_covers`
+- `tests/name_resolution.rs::a_name_used_in_a_covergroup_is_resolved_in_the_scope_the_covergroup_is_declared_in`
+- `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_covergroup`
+- `tests/name_resolution.rs::a_covergroup_may_be_declared_in_a_package_an_interface_a_program_a_checker_or_the_unit`
+- `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_an_input_or_a_ref`
+- `tests/name_resolution.rs::the_formals_of_the_sample_method_belong_to_the_covergroup`
+- `tests/name_resolution.rs::a_coverpoint_is_named_by_its_label_or_by_the_variable_it_covers`
+- `tests/name_resolution.rs::a_coverpoint_or_a_cross_declared_twice_in_a_covergroup_is_reported_at_the_second`
+- `tests/name_resolution.rs::a_coverpoint_with_a_data_type_is_named_by_its_label`
+- `tests/name_resolution.rs::a_coverpoint_name_is_read_in_a_cross_in_a_hierarchical_name_and_after_scope_resolution_only`
+- `tests/name_resolution.rs::a_cross_lists_the_coverpoints_of_its_covergroup_and_variables`
+- `tests/name_resolution.rs::a_cross_item_that_is_no_coverpoint_and_no_variable_is_reported`
+- `tests/name_resolution.rs::binsof_names_a_coverpoint_the_cross_lists_or_a_bin_of_one`
+- `tests/name_resolution.rs::the_selection_of_a_bin_names_its_own_coverpoint_or_cross_only`
+- `tests/name_resolution.rs::item_in_the_filter_of_a_coverpoint_bin_is_the_candidate_value`
+- `tests/name_resolution.rs::a_coverage_option_is_read_at_its_level_specified_once_and_with_its_value`
+- `tests/name_resolution.rs::an_embedded_covergroup_declares_an_instance_variable_that_reads_the_class`
+- `tests/name_resolution.rs::a_covergroup_variable_has_the_methods_of_a_covergroup`
+- `tests/name_resolution.rs::a_formal_argument_of_a_covergroup_is_not_reached_by_a_hierarchical_name`
+- `tests/name_resolution.rs::the_bins_of_a_coverpoint_are_declared_in_its_own_scope`
+- `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`
+- `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints`
+
+### IEEE 1364-2005
+
+**Rules**
+
+- Verilog-2005 input uses Verilog-2005 keywords.
+- A non-ANSI output direction declaration and a separate net or variable declaration bind to the same port.
+
+**What is not resolved**
+
+- Implicit net declarations and `default_nettype` are not applied.
+- An undeclared simple left-hand name in a continuous assignment reports the implicit-net limitation at that name.
+
+**Read by**
+
+- `resolve`
+- `declare_port`
+- `walk_net_assignment`
+
+**Tests**
+
+- `tests/name_resolution.rs::verilog_2005_is_read_with_its_own_keywords`
+- `tests/name_resolution.rs::a_non_ansi_output_can_have_a_separate_net_or_variable_declaration`
+- `tests/name_resolution.rs::an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue`
 
 ## Totals
 
@@ -1771,8 +3376,9 @@ and Verilator 5.054 faults on it, `Internal Error`, so it has no probe.
 
 ## How the table is kept true
 
-- A rule that becomes done adds its test to the table in the same change;
-  a rule that starts to be resolved moves out of the `not started` rows.
+- A rule that becomes done adds its test to the `Tests` of its block
+  under the table in the same change; a rule that starts to be resolved
+  moves out of the `not started` rows.
 - The package probes use both versions in `tools/oracle/pins.toml`.
   Other simulator observations in this table identify the version probed.
 - `array_methods_of_class_arrays_agree_with_verilator` compares class-array

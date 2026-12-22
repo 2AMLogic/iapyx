@@ -13,7 +13,7 @@ repository's code cites them.
 | Status | Meaning |
 |---|---|
 | done | Every rule of the row is followed, with a test per rule and, where a reference reads the construct, a differential check against the pinned pair. |
-| partial | The rules the row names are followed; the `What is not done` cell names the constructs of the same section that are not read yet. |
+| partial | The rules the row names are followed; the `What is not done` of its block names the constructs of the same section that are not read yet. |
 | not started | Nothing of the row is read; each construct it names is reported as unsupported, where the construct is written. |
 
 A status is a claim about typing an expression and evaluating a constant
@@ -24,72 +24,1716 @@ name resolution is built. A row that names another scope says so.
 
 [`tests/typing_coverage.rs`](../iapyx/tests/typing_coverage.rs) fails when
 a status is not one of the three, a row that is done names something not
-done or any other status an empty cell, a row that reads something names
-no function of the crate and no test that shows it, the totals below
+done or any other status nothing, a row that reads something names no
+function of the crate and no test that shows it, the totals below
 disagree with the table, or a construct a row lists as not read is not
 reported as unsupported where it is written.
 
 ## The table
 
-| Standard | Section | Rules | Status | What is not done | Implemented by | Tests |
-|---|---|---|---|---|---|---|
-| 1364-2005 | §2.5 | Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation | done | | `based`, `decimal` | `tests/typing.rs::decimal_literals_are_32_bits_and_signed`, `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`, `tests/typing.rs::sized_based_literals_pad_and_truncate`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
-| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax, and a literal of zero characters is the one NUL character | done | | `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`, `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
-| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`, `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`, `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's. An untyped parameter takes the type of its value, so a two-state one, a `bit` vector, `int` or another integer atom type, only when the value holds no unknown bit; a value with an unknown bit gives it the four-state type of the same bits | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value` |
-| 1364-2005 | §3.12 | Specparams use their declared range or take the type of their initializer | partial | `PATHPULSE$` | `specparam_with_type` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
-| 1364-2005 | §5.1.1 | `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder | done | | `arithmetic`, `power` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`, `tests/typing.rs::a_power_is_as_wide_as_its_base`, `tests/typing_differential.rs::constant_expressions_match_icarus_verilog` |
-| 1364-2005 | §5.1.3, §5.1.4 | Relational and equality operators, `===` and `!==`, with unknown bits | done | | `comparison` | `tests/typing.rs::comparisons_are_one_bit_outside_the_context` |
-| 1364-2005 | §5.1.5 | Logical operators over the truth of their operands. `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (IEEE 1800-2017 §11.4.7, §11.4.9, Table 11-21); a string literal is the packed constant of its characters (§5.9), an integral operand of `-` and `~` | done | | `logical`, `logical_not`, `sign_operator` | `tests/typing.rs::logical_operators_are_one_bit`, `tests/typing_sv.rs::logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant` |
-| 1364-2005 | §5.1.6, §5.1.7 | Bitwise and reduction operators | done | | `arithmetic`, `reduction` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::reductions_are_one_bit`, `tests/typing.rs::unknown_bits_propagate` |
-| 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
-| 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition. The type is the same whether or not a value is read: of a two-state element when the condition and each branch give a two-state type to the operator they stand in (IEEE 1800-2017 §11.4.11, §11.3.4) | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches`, `tests/typing_sv.rs::a_conditional_gives_one_type_with_and_without_a_value` |
-| 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication. A replication with a count of zero has no bits: within a concatenation that has an operand of a positive size it is ignored, giving the vector neither a width nor a state type, and alone, alone in its braces, beside operands that are all ignored or as the list a replication repeats it is an error (IEEE 1800-2017 §11.4.12.1); a select of one is refused | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation`, `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`, `tests/typing_sv.rs::a_select_is_read_up_to_the_widest_value` |
-| 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
-| 1364-2005 | §5.5.2 | `$signed` and `$unsigned`, called by a bare system identifier, with one argument given by position and no `with` clause (IEEE 1800-2017 Annex A.8.2); a type parameter used as the argument is a type, not a value | done | | `sign_function`, `BitQuery::validate_bare` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign`, `tests/typing_sv.rs::the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause` |
-| 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
-| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs; the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references`, `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`, `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`, `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`, `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`, `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope` |
-| 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first; a mathematical function takes positional arguments, a bare identifier and a number, and a string, a type, a named or an empty argument is an error where it stands | done | | `number_function`, `number_function_call`, `math_value`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`, `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
-| 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`: `$itor` takes an integer and `$bitstoreal` an integral value, and an argument of another kind, a type, a name or an empty one is an error where it stands | done | | `number_function`, `number_function_call`, `conversion_function` | `tests/typing.rs::conversion_functions`, `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`, `tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`, `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`, `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call` |
-| 1364-2005, 1800-2017 | §4; §6.20.2, §11.2.1 | What a constant expression may hold; a variable is not a constant, and a hierarchical name is none: where the scope reads a receiver through the hierarchy, a member of it is an error at the name, in a taken arm and in an untaken one, and a select of a value whose type is none adds no report of its own | done | | `path_before`, `hierarchical_name_error`, `member_selection` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error`, `tests/typing_sv.rs::a_hierarchical_receiver_is_reported_as_a_hierarchical_name`, `tests/typing_sv.rs::a_select_of_a_receiver_of_no_type_names_no_placeholder` |
-| 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
-| 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::parameter_port_defaults_use_the_module_time_scale` |
-| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
-| 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings, or a string and an integral value, compare by their characters with `==` and `!=`. The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less; the case and the wildcard equalities take no string. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. An integral value assigned to a string gives a character for each of its bytes that is not 0. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses; none takes a `with` clause, which Annex A.8.2 gives an array method call alone), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte. The typing layer reads a signed `byte` through `getc`, an index of a named string, and an index after a string concatenation or replication (§6.16.3, Table 6-9 and §6.11.1). A byte at or above 0x80 reads negative and a wider type extends it with its sign bit. In a parameter initializer, elaboration reads an index of a named string through this layer's evaluator, and evaluates none of it itself. Method arguments are positional values, with empty arguments and type names diagnosed. The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and for a finite input `realtoa` writes the fewest digits that `atoreal` reads back as the same value; the string is a variable of the function, an argument it receives, or an element or a member of one. Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for. A concatenation with an operand of the string type is a string: each operand is converted to a string as an assignment converts it, and the characters are joined in order; a replication repeats them, and the characters are bounded as the bits of a value are. The result initializes a string and compares as a string, and reaches an integral target only by an explicit conversion. An index of a string value, `S[i]` of a string parameter or `v[i]` of a string variable, reads a byte, the ASCII code at the index, as `getc` gives it (Table 6-9): the type `byte`, signed, the value of a constant and the type alone of a variable, and 0 outside the string. A range or a part select of a string is an error at the select. A string literal alone is still the unsigned constant it stands for. A value of the string type gives `$bits` 8 for each of its characters (§20.6), and `inside` and a `case` in a constant function compare it by `==` (§11.4.13, §12.5). For a string member, the integral selector's arithmetic uses its own width before conversion to a string. Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case`. Indexed assignments in a constant function write the converted byte to the selected character (§6.16.2) | done | | `comparison`, `incompatible_assignment`, `concat`, `concatenated`, `joined`, `replication`, `repeated`, `method_call`, `method_arguments`, `string_result`, `string_written`, `putc`, `integer_text`, `real_text`, `string_method`, `compare`, `substr`, `atoi`, `atoreal`, `string_byte`, `selected`, `selection` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::strings_compare_in_lexicographic_order`, `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`, `tests/typing_sv.rs::strings_compare_in_a_constant_function`, `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`, `tests/typing_differential.rs::string_relations_match_both_references`, `tests/typing_differential.rs::string_orders_match_verilator`, `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_string_operand_makes_a_concatenation_a_string`, `tests/typing_sv.rs::a_string_concatenation_in_a_constant_function`, `tests/typing_sv.rs::a_string_concatenation_is_bounded_as_a_value_is`, `tests/typing_differential.rs::string_concatenations_match_both_references`, `tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`, `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`, `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`, `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`, `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`, `tests/typing_sv.rs::a_string_concatenation_or_replication_can_be_indexed_by_character`, `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`, `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`, `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`, `tests/typing_sv.rs::indexed_string_writes_in_constant_functions`, `tests/typing_differential.rs::indexed_string_writes_match_verilator_at_runtime`, `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns`, `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`, `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family` |
-| 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
-| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses. `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope. `name` returns the identifier spelling without escape delimiters. `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum; a value the enum does not name has an empty name, and `next` and `prev` give the default value of the base type, the step count being an `int unsigned`. A range after a name declares a sequence of names, each the identifier with its number appended (Annex A.2.2.1): `[n]` gives `0` to `n - 1` and `[n:m]` gives `n` to `m`, in the order written, a descending range as much as an ascending one; a written value is that of the first name of the sequence and each next one is one more than the name before it, in a typedef and in a local typedef of a constant function. Each bound must be a known, nonnegative integral number. Invalid bounds are diagnosed where written. A zero count or a range above the tool's limit is diagnosed at the range. The names of an enum that a declaration writes as its type are constants of the enum's type in the scope of the declaration, as a typedef's are: a variable, an array of them, a `const` variable, a net, a port of a module's header, a parameter and a parameter port of a header, and a function's return type, bound before the declaration's own initializer is read. An inline enum in a type parameter's default likewise introduces its names in that scope; in a constant function a local, a `const` local and a local parameter bind them after the declaration and in the block that holds them. Each declaration is a type of its own, and the declared name has the type of its names. An enum among the members of a struct binds no name, as Verilator 5.054 reads it and Icarus Verilog 13.0 does not | done | | `enumeration`, `incompatible_assignment`, `method_call`, `enum_result`, `enum_member_names`, `enum_name_number`, `integral_number`, `declares_enum`, `bind_enum_names` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`, `tests/typing_sv.rs::enum_queries_use_the_declared_type_of_the_receiver`, `tests/typing_sv.rs::enum_queries_read_declared_types_in_constant_functions`, `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::method_arguments_must_be_values`, `tests/typing_sv.rs::enum_names_with_a_range_declare_sequences_of_names`, `tests/typing_sv.rs::enum_name_ranges_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::enum_name_initializers_see_earlier_generated_members_in_both_scopes`, `tests/typing_sv.rs::enum_name_bounds_have_the_same_diagnostics_in_both_scopes`, `tests/typing_sv.rs::enum_name_ranges_accept_the_full_name_limit`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator`, `tests/typing_differential.rs::enum_name_ranges_match_both_references`, `tests/typing_sv.rs::enums_written_as_the_type_of_a_declaration_bind_their_names_in_the_scope`, `tests/typing_sv.rs::enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope`, `tests/typing_sv.rs::enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope`, `tests/typing_sv.rs::enum_defaults_of_type_parameter_ports_bind_their_names`, `tests/typing_sv.rs::a_local_enum_of_a_constant_function_declares_its_names_after_its_declaration`, `tests/typing_sv.rs::enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_differential.rs::enums_written_in_declarations_match_both_references` |
-| 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | The flat scope declares the parameters of a module's `#( ... )` list, in the order of the list and before its ports and the items of its body: each by its name, with the type its declaration writes and its default value, as the body reads a parameter declaration (§3.11): a `parameter`, a `localparam`, a type parameter as a type, a parameter with a written type, a range or a signing, one with unpacked dimensions after its name, and the value converted to that type. An element of the list that writes a keyword or a full data type starts a new type declaration, a name alone inherits the preceding type, and the active parameter keyword persists until the next explicit keyword. A signing or packed dimension without a base type requires a parameter keyword. A value parameter requires a constant expression as its default and a type parameter requires a data type. A type parameter takes no unpacked dimensions after its name (§A.2.4). Read as Verilog-2005, the first element of the list requires `parameter` (IEEE 1364-2005 §12.2.1). A default reads the parameters before it. The ranges and defaults of the ports, the items of the body and a constant function read every parameter. A default can call a constant function declared in the body, which reads the constants visible at its own declaration and the type of a port declared after the parameter through what the header resolved. The names of an enum written as the type of a parameter or the default of a type parameter are the module's (§6.19). The module's time unit and precision apply to header defaults (§3.14.2, §5.8). A localparam requires a default even across changes of data type without a new keyword (§6.20.1). A parameter with no default retains its declared unpacked dimensions and uses an implicit logic element when no element type is written. A name that a parameter and another parameter of the list, a port or an item of the body both declare is reported at the second declaration and the first binding stands. A default that reads a parameter declared after it, a port or a variable is an error at that name. A header with no port list and an empty parameter list declare what they write. An attribute instance before an element is no assignment of it. A parameter with a default and no written type has the type of its value | partial | `a parameter port with neither a type nor a default value` | `add_ports`, `read_parameters`, `add_parameters`, `bind_parameters`, `parameter`, `parameter_type`, `in_header` | tests/typing_sv.rs::parameter_ports_of_a_module_header_are_declared_in_the_scope, tests/typing_sv.rs::parameter_ports_of_a_verilog_header_are_declared_in_the_scope, tests/typing_sv.rs::a_name_alone_in_a_parameter_port_list_continues_the_declaration_before_it, tests/typing_sv.rs::defaults_of_parameter_ports_call_module_functions, tests/typing_sv.rs::a_name_a_parameter_port_and_a_port_or_the_body_declare_is_reported_at_the_second, tests/typing_sv.rs::enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope, tests/typing_sv.rs::parameter_ports_report_what_breaks_a_rule_where_it_is_written, tests/typing_sv.rs::a_header_without_a_port_list_declares_its_parameters_alone, tests/typing_differential.rs::parameter_ports_of_a_header_match_both_references, tests/typing_differential.rs::aggregate_parameter_ports_of_a_header_match_verilator, tests/typing_sv.rs::enum_defaults_of_type_parameter_ports_bind_their_names, tests/typing_sv.rs::parameter_port_defaults_use_the_module_time_scale, tests/typing_sv.rs::localparam_ports_require_defaults, tests/typing_sv.rs::a_parameter_port_without_a_default_keeps_its_unpacked_dimensions, tests/typing_sv.rs::parameter_defaults_must_match_the_declaration_kind, tests/typing_sv.rs::implicit_types_of_parameter_ports_require_a_keyword, tests/typing_sv.rs::type_parameters_take_no_unpacked_dimensions, tests/typing_sv.rs::a_verilog_header_requires_its_first_parameter_keyword, tests/typing_differential.rs::parameter_ports_enum_defaults_match_both_references, tests/typing_differential.rs::parameter_ports_use_module_timeunit_like_verilator |
-| 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | The flat scope declares ANSI ports with their types and packed and unpacked dimensions. Explicit `var`, `ref` and outputs with an explicit data type and no net kind declare variables. `reg` names a data type, so `input reg a` has the default net kind. A bare name inherits the preceding declaration. A written net kind or data type starts a new declaration that can inherit the direction. A visible typedef names a data type even when the direction is omitted. Header ranges and input defaults can call module constant functions using the constants visible at each function declaration, including those that query a later port’s type. Input defaults must be constant and assignment-compatible. Verilog-2005 output variable initializers require constant expressions (A.2.1.2), including on bare continuations. SystemVerilog output variable initializers can read signals. Defaults on explicit or inherited `inout`, on a first net port with implicit `inout`, and on `ref` are diagnosed at the value. Port types answer `$bits` and array queries in constant expressions, and an inline enum binds its names (§6.19). `.name` ports and headers of names declare nothing here. Interface ports (§25) report an unsupported construct and bind themselves and their bare continuations to the error type. A repeated name is reported at its later declaration and the first binding stands | done | | `add_ports`, `type_in`, `with_dimensions`, `bind_enum_names` | `tests/typing_sv.rs::ports_of_a_module_header_are_declared_in_the_scope`, `tests/typing_sv.rs::ports_of_a_verilog_header_are_declared_in_the_scope`, `tests/typing_sv.rs::a_written_net_kind_starts_a_new_port_declaration`, `tests/typing_sv.rs::port_direction_and_written_kind_determine_whether_a_typed_port_is_a_net`, `tests/typing_sv.rs::a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction`, `tests/typing_sv.rs::enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope`, `tests/typing_sv.rs::port_ranges_and_input_defaults_can_call_module_functions`, `tests/typing_sv.rs::port_header_calls_read_constants_at_the_callee_declaration`, `tests/typing_sv.rs::a_port_header_call_resolves_nested_calls_at_their_own_declarations`, `tests/typing_sv.rs::port_header_functions_can_query_later_port_types`, `tests/typing_sv.rs::verilog_output_port_initializers_require_constants`, `tests/typing_sv.rs::a_port_precedes_a_module_function_of_the_same_name`, `tests/typing_sv.rs::an_input_default_is_constant_and_an_output_initializer_can_read_a_signal`, `tests/typing_sv.rs::ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::bare_ports_inherit_the_error_type_of_an_unsupported_interface`, `tests/typing_differential.rs::ports_of_a_header_match_both_references` |
-| 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, a constant expression that may be in parentheses or the name of a value, read in the declaration-time constant scope (a function input cannot supply the size), which keeps the signedness of its operand, reads a real operand signed and takes an integral operand, a value of the string type none; a signing, a named type, `const'`; a cast to a real type, which reads an integral value by its known bits and a string by its bytes; a cast to `string`, which takes a string or integral operand with no unknown bit; and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value | done | | `cast`, `cast_type`, `cast_size_written`, `cast_width`, `Value::cast_to_real` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`, `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`, `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`, `tests/typing_sv.rs::a_cast_to_a_string_takes_no_unknown_bit`, `tests/typing_sv.rs::a_real_cannot_be_cast_to_a_string`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`, `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`, `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`, `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`, `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`, `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`, `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`, `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast` |
-| 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
-| 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
-| 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
-| 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types; the index type of an associative array is the keyword or the typedef name in brackets, and shall be an integral type or `string` (§7.8) | done | | `array_dimension`, `index_type`, `assoc_index` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::associative_array_index_types_are_integral_or_a_string` |
-| 1800-2017 | §7.5, §7.8, §7.10 | The value of a dynamic array and of a queue: a positional assignment pattern gives one as many elements as the pattern has values, each converted to the element type, a replication and a nested pattern included; an array of another kind gives it its elements (§7.6), and one that nothing has given an element holds none; an element is read and written by its index from 0 in a constant expression and in a constant function, by a compound assignment and by `++` too, and an index past the elements the array holds, a negative one or one that is not known reads the default value of the element type and gives no element a value, the right-hand side still read; `size` gives the number of elements (§7.5.3, §7.10.2), and is no method of a fixed-size array; a bounded queue `[$:N]` holds N + 1 elements, the bound being its last index, and keeps the first of any more it is given (§7.10.3; the overflow warning is not issued, as the diagnostics have no warning severity), and a write at the index just past a queue's last element appends it, through a select of its bits too (§7.10.2); the methods that write one are read in a constant function, called as statements on a local, an argument, a member of a struct or an element of an array: `push_back`, `push_front` and `insert` give a queue the item in the element's type, an `insert` at the end appending and an index that is negative or past the end leaving it as it is; `delete` removes every element or the one at its index, and empties a dynamic array; `pop_front` and `pop_back` remove the first or the last element and give it, as a statement and as the whole of the value an assignment, an initializer or a `return` takes, by a compound assignment and as a condition, and as an operand of a larger expression, read where it is written, before the operands after it and before the element an assignment gives a value to is chosen again, the default value of the element type for a queue that holds none (§7.10.2); where a pop shortens the destination queue of an assignment, its already evaluated index is checked against the new length; a bounded queue keeps its first N + 1 elements when an insertion would give it more (§7.10.3); each element a method adds counts against the width limit as an element an assignment appends does; `new [ size ]` gives a dynamic array as many elements as its size names, in a constant function, by an assignment and in the initializer of a local: each is the default value of its type, or, with a value in parentheses, the elements in order of the array that value names, the rest the default (§7.6), and any other value there, or none, is an error; the size is a constant, known, nonnegative integer read in the context of a `longint`, each element counts against the width limit, a queue and a fixed-size array take no `new`, and outside a constant function `new` is no constant expression; `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type; on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read; a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1); the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it; on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue; a slice that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, a slice by a compound assignment, by `++`, with a select after it, and a slice a method that writes the array is called on, are reported as unsupported at the slice; the array query functions read the outermost dimension of either by the elements it holds (§20.7) | partial | a method that writes an array through `a select that appends` an element to a queue, `new` as an operand of an expression or as an argument of a call, and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names | `assign_pattern`, `positional_pattern`, `new_array`, `new_elements`, `selection`, `slice_bound`, `select`, `method_call`, `selection_path`, `refit`, `store`, `write_slice`, `array_call`, `array_written`, `write_array`, `pop_operand` | `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`, `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`, `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`, `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`, `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`, `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`, `tests/typing_sv.rs::methods_that_write_an_array_count_against_the_width_limit`, `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`, `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`, `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`, `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`, `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`, `tests/typing_sv.rs::new_gives_a_dynamic_array_its_elements_in_a_constant_function`, `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`, `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::new_is_typed_where_a_runtime_variable_is_initialized`, `tests/typing_differential.rs::new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`, `tests/typing_differential.rs::the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`, `tests/typing_sv.rs::the_last_element_of_a_queue_is_read_through_a_dollar`, `tests/typing_sv.rs::the_last_element_of_a_queue_is_written_through_a_dollar`, `tests/typing_sv.rs::a_dollar_names_no_element_of_another_array`, `tests/typing_sv.rs::a_slice_of_a_queue_gives_the_elements_a_range_names`, `tests/typing_sv.rs::a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written`, `tests/typing_differential.rs::queue_slices_match_verilator_at_runtime`, `tests/typing_sv.rs::a_slice_of_a_queue_is_written_by_an_assignment`, `tests/typing_sv.rs::a_written_slice_of_a_queue_updates_the_width_budget`, `tests/typing_differential.rs::queue_slices_written_match_verilator_at_runtime`, `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`, `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime` |
-| 1800-2017 | §7.8 | An associative array holds the entries a write gives it by key, and none until then, in a constant function: a local, an argument, a member of a struct and an element of an array, indexed by a string, by an integral type, by an enum and by the wildcard `*`. A key is read in the index type, as an assignment converts it, and integral keys of a wildcard array name the same entry when their unsigned bit patterns agree after zero extension (§7.8.1). A read takes the element of its key, or, where no write gave it one, the value the `default` of an assignment pattern gave the array and else the default value of the element type, and adds no entry. A write gives the key an entry, or replaces its element, converted to the element type; a compound assignment and `++` read the element first, as a read does where the array holds none for the key; a select inside the element and a member of a struct element give the entry its element and leave the rest of a new one what a read of the key took; and an array an entry holds takes the methods that write it and a `new` (§7.5.1, §7.10.2). A whole array assigned to another, or passed as an `input` argument, is a copy that shares nothing. An assignment pattern gives the array its entries (§10.9): each `key: value` entry gives its key an entry, the key a constant read as an index is and the value in the element type, in the order the entries are written, by an assignment, in the initializer of a local and in a local parameter, and the empty pattern none. A `default: value` entry gives no key an entry: `num`, `exists`, the methods that find a key, `foreach` and `==` see the entries alone, `delete` leaves the value, a copy of the array and an `input` argument take it, and a pattern without one ends it. `num` gives the number of entries, with or without its parentheses, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry; the key of a method is read as an index is, and shall be integral for `*`. A key that is not known names no entry: a read takes the default and a write gives none a value; converted to a two-state index type it takes its `x` and `z` as 0, as any conversion to a two-state type does (§6.3.2). Each entry counts against the width limit by the bits of its key and of its element, and a `delete` gives them back; the value of a `default` counts as an element without a key. The methods that find a key, `first`, `last`, `next` and `prev`, write the key they find into the variable that is their argument and give 1, or give 0 and leave the variable as it is where there is none: `first` the smallest key of the array and `last` the largest, `next` the smallest key greater than the value the argument reads and `prev` the largest key smaller than it, the value needing to be no key; two strings come in the order of their characters and two integral values in the order of their size with the signedness of the index type, an enum by its base type. The argument is a variable of the function, or a member or an element of one, of a type the key is assignment-compatible with; another value, one of another type and a `const` one are errors at the argument. A bit-select or a part-select of a packed variable, a dimension of a packed array and a member of a packed struct select bits, which the `ref` formal of §7.8.2 does not take (§13.5.2): each is an error at the argument in a constant function and in the initializer of a runtime variable, as Verilator at 5.050, the build on the measuring host, refuses each of them. The rule also applies after a resolved qualified name such as `p::k`. Verilator 5.054 accepts the whole qualified variable and reports a selection of its packed bits for each of the four methods. The call is read as a statement, as `void'( ... )`, and as an operand of an assignment, a `return` or a condition. A `foreach` over one runs its body once for each key the array holds when the loop starts, in that order (§12.7.5); the loop variable has the index type, belongs to the loop alone, and takes each key in turn whatever the body assigns it, a second loop variable iterates the dimensions of the element, and an array that holds no entry runs no pass; the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has | partial | the methods `first`, `last`, `next` and `prev` and a `foreach` for the wildcard index type, whose keys have no one type to order them by, in the first dimension the loop variables name or in one nested in another; the `size` method (§7.9.1) | `assoc_key`, `assoc_pattern`, `key_names`, `entry`, `entry_or_default`, `delete_entries`, `insert_default_entry`, `array_result`, `method_arguments`, `key_before`, `sorted_keys`, `iterated_key`, `iterator_operand`, `iterator_target`, `packed_selection`, `iterator_statement`, `foreach_keys`, `foreach_selected`, `loop_variable_type` | `tests/typing_sv.rs::associative_arrays_hold_the_entries_written_by_key`, `tests/typing_sv.rs::num_exists_and_delete_read_and_write_an_associative_array`, `tests/typing_sv.rs::associative_array_wildcard_keys_have_one_identity_in_either_write_order`, `tests/typing_sv.rs::associative_array_exists_observes_its_argument_side_effects`, `tests/typing_sv.rs::associative_arrays_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::associative_array_writes_are_typed_where_no_value_is_read`, `tests/typing_sv.rs::associative_arrays_count_their_entries_against_the_width_limit`, `tests/typing_differential.rs::associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::first_last_next_and_prev_find_the_keys_of_an_associative_array`, `tests/typing_sv.rs::foreach_over_an_associative_array_takes_its_keys_in_order`, `tests/typing_sv.rs::finding_a_key_and_foreach_are_checked_where_no_value_is_read`, `tests/typing_sv.rs::associative_array_iterators_report_a_packed_select_as_their_argument`, `tests/typing_sv.rs::associative_array_iterators_report_packed_selects_of_qualified_variables`, `tests/typing_differential.rs::associative_array_iterators_match_verilator_at_runtime`, `tests/typing_differential.rs::foreach_over_associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::a_foreach_iterates_an_associative_array_nested_in_another_dimension`, `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::assignment_patterns_give_an_associative_array_its_entries`, `tests/typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads`, `tests/typing_sv.rs::associative_defaults_fill_the_parts_of_aggregate_elements`, `tests/typing_sv.rs::associative_defaults_charge_the_completed_write_to_a_missing_key`, `tests/typing_sv.rs::a_default_of_an_associative_array_reads_what_verilator_does_not`, `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime` |
-| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; a type key is written as a keyword, as the name of a type or as a name followed by dimensions, `T[1:0]`, and names the data type that `type ( T[1:0] )` names (§6.23); a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does; a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value; a positional pattern for a dynamic array or a queue gives it as many elements as the pattern has values, the empty pattern none, as a fixed-size array (§7.5, §7.10); a keyed pattern gives an associative array an entry for each `key: value` entry, in the order the entries are written, the key a constant read as an index of the array is (§7.8) and the value in the element type, and the empty pattern no entry; a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes; each assignment-compatible value is converted to its destination type. An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value; a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer; a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes | partial | a pattern that is `mixed`, one that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `placed_values`, `replication_count`, `keyed_entries`, `keyed_pattern`, `assoc_pattern`, `entry_or_default`, `member_pattern`, `type_keyed_slots`, `fill_from_keys`, `filled_from_keys`, `fill_parts`, `pattern_key`, `type_key`, `selected_type_key`, `packed_dimension`, `assembled`, `argument_typed`, `bind_arguments` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_replicated_pattern`, `tests/typing_sv.rs::replicated_assignment_patterns_report_the_count_before_the_values`, `tests/typing_sv.rs::replicated_assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::replicated_assignment_patterns_charge_each_copy`, `tests/typing_sv.rs::replicated_assignment_patterns_read_a_value_once`, `tests/typing_sv.rs::replicated_assignment_patterns_count_a_nested_pattern_as_a_level`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`, `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`, `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`, `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`, `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::type_keys_written_with_dimensions_give_slots_of_that_type_their_values`, `tests/typing_sv.rs::type_keys_written_with_dimensions_are_read_in_variables_and_constant_functions`, `tests/typing_sv.rs::type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`, `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`, `tests/typing_sv.rs::a_constant_function_reads_keys_that_reach_into_aggregate_locals`, `tests/typing_sv.rs::keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::nested_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`, `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`, `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_packed_struct_constants`, `tests/typing_sv.rs::positional_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::keyed_assignment_patterns_of_vector_constants`, `tests/typing_sv.rs::packed_patterns_inside_aggregates_variables_and_constant_functions`, `tests/typing_differential.rs::packed_positional_patterns_match_both_references`, `tests/typing_differential.rs::ascending_vector_patterns_match_icarus_verilog`, `tests/typing_differential.rs::keyed_and_replicated_patterns_of_packed_values_match_verilator`, `tests/typing_sv.rs::assignment_patterns_give_an_associative_array_its_entries`, `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_read_what_verilator_does_not`, `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read`, `tests/typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads`, `tests/typing_sv.rs::associative_defaults_fill_the_parts_of_aggregate_elements`, `tests/typing_sv.rs::associative_defaults_charge_the_completed_write_to_a_missing_key`, `tests/typing_sv.rs::a_default_of_an_associative_array_reads_what_verilator_does_not`, `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`, `tests/typing_sv.rs::an_assignment_pattern_is_read_as_an_argument_of_a_call`, `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule`, `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read`, `tests/typing_differential.rs::assignment_patterns_as_call_arguments_match_verilator_at_runtime` |
-| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` read a dimension of a type, dimension 1 the outermost; the outermost dimension of a dynamic array and of a queue is `[0:size-1]` where a value is read, by the elements the array holds (§7.5.1, §7.10.1): `$size` gives their number, `$left` and `$low` give 0, `$right` and `$high` the index of the last element and `-1` where it holds none, and `$increment` gives `-1` at every length; only length-dependent results of the outermost dimension read the value; a runtime `$size` query of a dynamic array or queue expression is typed `int` without a value, and reports an error at the argument if a constant size is required but unavailable; all eight queries reject a type identifier or type reference for an array with a variable-sized dimension, including queries of a fixed dimension (§20.7). An expression may select a fixed dimension or its outermost dynamic array or queue dimension (§20.7.1). A string value stands as the packed constant of its characters, one byte each and one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), as Icarus Verilog 13.0 reads it, and only bounds that depend on its byte length read the value; a type named with packed dimensions after it, `T [1:0]`, is a packed array of it (A.2.2.1, §7.4.1); the eight functions, with `$bits` and `$clog2`, take positional arguments alone, none named and none omitted, a bare identifier and no `with` clause (Annex A.8.2), and in Verilog-2005 each of the eight is an error | done | | `array_query`, `query_dimensions`, `read_dimension`, `size_query_arguments`, `type_or_expression` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`, `tests/typing_sv.rs::array_queries_report_what_breaks_a_rule_where_it_is_written`, `tests/typing_sv.rs::array_queries_type_check_runtime_size_arguments`, `tests/typing_sv.rs::array_queries_reject_invalid_dynamic_arguments_for_every_function`, `tests/typing_sv.rs::array_queries_read_values_only_for_length_dependent_results`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime`, `tests/typing_sv.rs::array_queries_of_a_string_value_read_its_bytes`, `tests/typing_sv.rs::a_type_named_with_packed_dimensions_is_a_packed_array_of_it`, `tests/typing_sv.rs::size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause`, `tests/typing_sv.rs::array_queries_require_systemverilog` |
-| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?`. `==` and `!=` between two values of an unpacked type, a fixed-size array, an unpacked struct, a dynamic array, a queue or an associative array, whose operands shall be of equivalent types (§6.22.2), fixed dimensions corresponding by length: each pair of elements or members compares under `==` and the results combine, so a pair that differs makes the whole differ and otherwise a pair that is ambiguous makes the whole ambiguous, an `x` or a `z` bit being equal to nothing; two variable-size arrays of different lengths differ; and two associative arrays agree when each key of one names an entry of the other whose element agrees, whatever the order of the entries. The bit is `bit` when each operand is of a two-state type in every part and `logic` otherwise. Both operands are read. The other comparison operators take no unpacked operand, and operands of types that are not equivalent are an error at the comparison | done | | `comparison`, `unpacked_equality`, `logical_equality`, `wholly_two_state`, `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality`, `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`, `tests/typing_sv.rs::equality_of_unpacked_values_takes_equivalent_types_alone`, `tests/typing_sv.rs::equality_of_unpacked_values_is_read_in_a_constant_function`, `tests/typing_sv.rs::equality_of_unpacked_values_reads_both_operands`, `tests/typing_differential.rs::equality_of_unpacked_values_match_verilator` |
-| 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
-| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition. Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value, and two that differ give what Table 7-1 gives an aggregate, the default of each of its members and elements (Table 6-7), a dynamic array, a queue or an associative array holding none; an arm with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one give the default. Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1). As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule. A real that is no number takes the branch a nonzero real takes | done | | `conditional`, `ambiguous_branches`, `arms_agree`, `string_branches`, `truth_of` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function`, `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_reads_both_arms`, `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`, `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes` |
-| 1800-2017 | §11.4.13 | `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for; beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives; what the operators do not take is an error at the operand or at the member (§6.16). The operand shall be singular: an unpacked array or struct is an error at the operand. A member that is an unpacked array is traversed down to its singular elements, and the operand is inside it when it is inside one of them; a range bound takes no array. `case ... inside` follows the same rule (§12.5.4). Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16). Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case` | done | | `inside`, `inside_type`, `compare_strings`, `operands_of` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`, `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`, `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`, `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`, `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`, `tests/typing_sv.rs::inside_compares_strings_by_their_characters`, `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`, `tests/typing_sv.rs::inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand`, `tests/typing_sv.rs::a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::inside_of_strings_match_verilator`, `tests/typing_differential.rs::inside_of_string_literals_match_verilator`, `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator` |
-| 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §5.6.3, §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type, and of a value of the string type, 8 for each of its characters, reading the value where the type alone has no size, and of a type parameter written with a packed dimension as a packed array of it (A.2.2.1); `$countones`, `$onehot`, `$onehot0`, `$isunknown`, of an integral value or of an unpacked value of bit-stream types, of a fixed size or dynamically sized: the elements of a fixed-size array from the left bound of the outermost range on, of a dynamic array or a queue from index 0 on and the stored values of an associative array, the members of a struct as declared and the characters of a string, eight bits each, give the bits of the stream, a bit that is `x` or `z` being none of them one (§6.24.3); `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count; a named argument, an omitted one and a data type keyword are refused (Annex A.8.2), and a control of `$countbits` that is no integral value is an error at the control; each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs | done | | `bits_function`, `bit_query`, `evaluate_parts`, `stream_parts`, `is_bit_stream`, `countbits`, `size_query_arguments`, `type_or_expression` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`, `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`, `tests/typing_differential.rs::bits_of_a_string_value_match_both_references`, `tests/typing_differential.rs::bits_of_strings_in_constant_functions_match_verilator`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::bit_vector_queries_read_a_fixed_size_unpacked_value`, `tests/typing_sv.rs::bit_vector_queries_read_an_unpacked_value_in_a_constant_function`, `tests/typing_sv.rs::bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read`, `tests/typing_differential.rs::isunknown_of_unpacked_values_match_verilator`, `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value`, `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function`, `tests/typing_sv.rs::bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read`, `tests/typing_differential.rs::isunknown_of_dynamically_sized_values_match_verilator_at_runtime`, `tests/elaboration.rs::bit_queries_read_dynamically_sized_operands_in_constant_expressions`, `tests/typing_sv.rs::bit_queries_read_a_string_literal_as_an_integral_value`, `tests/typing_sv.rs::bit_predicates_return_a_two_state_bit_of_each_operand`, `tests/typing_sv.rs::bit_query_typing_rejects_a_named_argument`, `tests/typing_sv.rs::bit_query_typing_takes_one_written_argument`, `tests/typing_sv.rs::countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::a_type_named_with_packed_dimensions_is_a_packed_array_of_it`, `tests/typing_sv.rs::size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written`, `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable; a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call; a `case` whose selector, or one of the expressions of an arm, is of the string type compares the selector with each of them in order by `==`, by their characters as a string and an integral value compare, and runs the first arm that matches; every arm is typed before the selector is read, and `casez` and `casex` read as `case`, a string having no don't-care bit (§12.5, §6.16); a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside; an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13); a call of a function as a statement, `f(x);`, `void'(f(x));` or `f;`, runs the function as a call read for a value does, with each argument read in the type of its port, and does without the value it gives; a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a statement that is a cast to `void` of anything but a call is not read (§13.4.1, A.6.10, §6.24) | partial | `case ... matches` | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_elements`, `foreach_keys`, `foreach_selected`, `foreach_dimensions`, `string_case`, `strings_equal`, `case_inside`, `inside_members`, `call_statement`, `call_at`, `called_function`, `function_called_by_name` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`, `tests/typing_sv.rs::a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue`, `tests/typing_sv.rs::a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension`, `tests/typing_sv.rs::foreach_headers_are_checked_without_executing_the_loop_or_call`, `tests/typing_differential.rs::foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime`, `tests/typing_sv.rs::a_foreach_iterates_an_associative_array_nested_in_another_dimension`, `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`, `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`, `tests/typing_sv.rs::a_string_case_reports_the_arm_that_cannot_compare`, `tests/typing_sv.rs::case_rejects_a_type_name_before_selecting_an_arm`, `tests/typing_sv.rs::a_case_inside_compares_each_arm_as_inside_does`, `tests/typing_sv.rs::a_case_inside_reports_what_cannot_compare`, `tests/typing_differential.rs::cases_inside_match_verilator`, `tests/typing_sv.rs::case_matches_in_a_constant_function_is_reported_at_the_keyword`, `tests/typing_differential.rs::cases_of_strings_match_verilator`, `tests/typing_sv.rs::a_call_of_a_function_is_a_statement_of_a_constant_function`, `tests/typing_sv.rs::call_statements_of_a_constant_function_report_what_breaks_a_rule`, `tests/typing_sv.rs::call_statements_are_typed_where_no_value_is_read`, `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`, `tests/typing_differential.rs::names_declared_afresh_in_a_function_match_both_references` |
-| 1800-2017 | §6.23 | A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand. It preserves declared bounds, signing and aggregate identity. Hierarchical names and elements of dynamic objects are illegal in the expression. Two type references are compared by `==` and `!=`, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise. Each operand gives the type of its expression and no value is read. A type reference beside another operator, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression. | done | | `type_reference`, `path`, `selection`, `type_comparison`, `type_reference_in`, `binary`, `matches_type` | `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`, `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`, `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`, `tests/typing_sv.rs::type_references_compare_by_the_matching_rules`, `tests/typing_sv.rs::a_type_comparison_reads_no_value_and_stands_in_a_constant_expression`, `tests/typing_sv.rs::a_type_reference_is_compared_with_another_by_equality_alone`, `tests/typing_differential.rs::type_reference_declarations_match_verilator`, `tests/typing_differential.rs::type_reference_comparisons_match_verilator` |
-| 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
-| 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
-| 1364-2005, 1800-2017 | §4.3, §26 | A name or a type in another scope: a hierarchical name, a name qualified by a package | not started | a `hierarchical name`, a `type in another scope` | | |
+The table is the index. What a row says beyond it is in its block under the
+table, under a heading that names the row: `Rules`, `What is not done`,
+`Implemented by` and `Tests`, a statement or a name a line.
+
+| Standard | Section | Status |
+|---|---|---|
+| 1364-2005 | §2.5 | done |
+| 1364-2005 | §2.5.3 | done |
+| 1364-2005 | §2.6 | done |
+| 1364-2005 | §3.2 to §3.10 | done |
+| 1364-2005 | §3.10 | done |
+| 1364-2005 | §3.11 | done |
+| 1364-2005 | §3.12 | partial |
+| 1364-2005 | §5.1.1 | done |
+| 1364-2005 | §5.1.3, §5.1.4 | done |
+| 1364-2005 | §5.1.5 | done |
+| 1364-2005 | §5.1.6, §5.1.7 | done |
+| 1364-2005 | §5.1.8 | done |
+| 1364-2005 | §5.1.9 | done |
+| 1364-2005 | §5.1.10, §5.1.11 | done |
+| 1364-2005 | §5.2.1 | done |
+| 1364-2005 | §5.4.1 | done |
+| 1364-2005 | §5.4.2, §5.5.1 | done |
+| 1364-2005 | §5.5.2 | done |
+| 1364-2005 | §7.12 | done |
+| 1364-2005 | §10.3.5 | done |
+| 1364-2005 | §17.11, §4.8.2 | done |
+| 1364-2005 | §17.4 | done |
+| 1364-2005, 1800-2017 | §4; §6.20.2, §11.2.1 | done |
+| 1800-2017 | §5.7.1 | done |
+| 1800-2017 | §5.8 | done |
+| 1800-2017 | §6.3 | done |
+| 1800-2017 | §6.3.3 | done |
+| 1800-2017 | §6.16 | done |
+| 1800-2017 | §6.18 | done |
+| 1800-2017 | §6.19 | done |
+| 1364-2005, 1800-2017 | §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3 | partial |
+| 1364-2005, 1800-2017 | §12.3.3, §23.2.2.2–4 | done |
+| 1800-2017 | §6.20.2 | done |
+| 1800-2017 | §6.24 | done |
+| 1800-2017 | §7.2 | done |
+| 1800-2017 | §7.3 | partial |
+| 1800-2017 | §7.4 | done |
+| 1800-2017 | §6.7 | done |
+| 1800-2017 | §7.5, §7.8, §7.10 | done |
+| 1800-2017 | §7.5, §7.8, §7.10 | partial |
+| 1800-2017 | §7.8 | partial |
+| 1800-2017 | §10.9 | partial |
+| 1800-2017 | §20.7 | done |
+| 1800-2017 | §11.5.1 | done |
+| 1800-2017 | §11.6.1 | done |
+| 1800-2017 | §11.4.6 | done |
+| 1800-2017 | §11.4.7 | done |
+| 1800-2017 | §11.4.11 | done |
+| 1800-2017 | §11.4.13 | done |
+| 1800-2017 | §11.4.14 | done |
+| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | done |
+| 1800-2017 | §5.6.3, §20.6.2, §20.9 | done |
+| 1800-2017 | §13.4 | partial |
+| 1800-2017 | §6.23 | done |
+| 1800-2017 | §8, §25 | not started |
+| 1800-2017 | §18 | not started |
+| 1364-2005, 1800-2017 | §4.3, §26 | not started |
+
+### 1364-2005 §2.5
+
+**Rules**
+
+- Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation
+
+**Implemented by**
+
+- `based`
+- `decimal`
+
+**Tests**
+
+- `tests/typing.rs::decimal_literals_are_32_bits_and_signed`
+- `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`
+- `tests/typing.rs::sized_based_literals_pad_and_truncate`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1364-2005 §2.5.3
+
+**Rules**
+
+- Real literals
+
+**Implemented by**
+
+- `real`
+
+**Tests**
+
+- `tests/typing.rs::real_literals`
+
+### 1364-2005 §2.6
+
+**Rules**
+
+- A string literal is an unsigned constant of eight bits a character, its escape sequences read by the one reader of them in iapyx-syntax, and a literal of zero characters is the one NUL character
+
+**Implemented by**
+
+- `string_literal`
+
+**Tests**
+
+- `tests/typing.rs::string_literals_are_eight_bits_a_character`
+- `tests/typing.rs::an_empty_string_literal_is_one_nul_character`
+- `tests/typing_sv.rs::string_escapes_contribute_one_byte_each`
+- `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1364-2005 §3.2 to §3.10
+
+**Rules**
+
+- Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing
+
+**Implemented by**
+
+- `type_in`
+- `bit_width`
+
+**Tests**
+
+- `tests/typing.rs::the_helpers_report_what_an_expression_is`
+- `tests/typing.rs::a_net_keeps_its_range_and_signing`
+- `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`
+- `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`
+- `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`
+
+### 1364-2005 §3.10
+
+**Rules**
+
+- Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter;
+- a constant of a fixed-size array, read by index inside the declared range and outside it
+
+**Implemented by**
+
+- `element_count`
+- `with_dimensions`
+- `selection`
+
+**Tests**
+
+- `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`
+- `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`
+- `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`
+- `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1364-2005 §3.11
+
+**Rules**
+
+- Parameters: typed, untyped, with a range, `signed` with no type;
+- the type is the value's.
+- An untyped parameter takes the type of its value, so a two-state one, a `bit` vector, `int` or another integer atom type, only when the value holds no unknown bit;
+- a value with an unknown bit gives it the four-state type of the same bits
+
+**Implemented by**
+
+- `parameter`
+- `signing_only`
+- `with_sign`
+
+**Tests**
+
+- `tests/typing.rs::signed_parameters_and_specparams`
+- `tests/typing.rs::the_helpers_report_what_an_expression_is`
+- `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value`
+
+### 1364-2005 §3.12
+
+**Rules**
+
+- Specparams use their declared range or take the type of their initializer
+
+**What is not done**
+
+- `PATHPULSE$`
+
+**Implemented by**
+
+- `specparam_with_type`
+
+**Tests**
+
+- `tests/typing.rs::signed_parameters_and_specparams`
+- `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`
+
+### 1364-2005 §5.1.1
+
+**Rules**
+
+- `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder
+
+**Implemented by**
+
+- `arithmetic`
+- `power`
+
+**Tests**
+
+- `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`
+- `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`
+- `tests/typing.rs::a_power_is_as_wide_as_its_base`
+- `tests/typing_differential.rs::constant_expressions_match_icarus_verilog`
+
+### 1364-2005 §5.1.3, §5.1.4
+
+**Rules**
+
+- Relational and equality operators, `===` and `!==`, with unknown bits
+
+**Implemented by**
+
+- `comparison`
+
+**Tests**
+
+- `tests/typing.rs::comparisons_are_one_bit_outside_the_context`
+
+### 1364-2005 §5.1.5
+
+**Rules**
+
+- Logical operators over the truth of their operands.
+- `!` reads the truth of a real, 0 for a NaN and an infinity and 1 for a zero real, and of a string (IEEE 1800-2017 §11.4.7, §11.4.9, Table 11-21);
+- a string literal is the packed constant of its characters (§5.9), an integral operand of `-` and `~`
+
+**Implemented by**
+
+- `logical`
+- `logical_not`
+- `sign_operator`
+
+**Tests**
+
+- `tests/typing.rs::logical_operators_are_one_bit`
+- `tests/typing_sv.rs::logical_negation_reads_reals_and_strings_and_a_string_literal_is_a_packed_constant`
+
+### 1364-2005 §5.1.6, §5.1.7
+
+**Rules**
+
+- Bitwise and reduction operators
+
+**Implemented by**
+
+- `arithmetic`
+- `reduction`
+
+**Tests**
+
+- `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`
+- `tests/typing.rs::reductions_are_one_bit`
+- `tests/typing.rs::unknown_bits_propagate`
+
+### 1364-2005 §5.1.8
+
+**Rules**
+
+- Shift operators, `>>>` by the signedness of the whole expression
+
+**Implemented by**
+
+- `shift`
+
+**Tests**
+
+- `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`
+- `tests/typing.rs::a_target_signedness_does_not_change_the_expression`
+
+### 1364-2005 §5.1.9
+
+**Rules**
+
+- The conditional operator: the wider branch, an unknown condition.
+- The type is the same whether or not a value is read: of a two-state element when the condition and each branch give a two-state type to the operator they stand in (IEEE 1800-2017 §11.4.11, §11.3.4)
+
+**Implemented by**
+
+- `conditional`
+
+**Tests**
+
+- `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`
+- `tests/typing.rs::an_unknown_condition_merges_the_branches`
+- `tests/typing_sv.rs::a_conditional_gives_one_type_with_and_without_a_value`
+
+### 1364-2005 §5.1.10, §5.1.11
+
+**Rules**
+
+- Concatenation and replication.
+- A replication with a count of zero has no bits: within a concatenation that has an operand of a positive size it is ignored, giving the vector neither a width nor a state type, and alone, alone in its braces, beside operands that are all ignored or as the list a replication repeats it is an error (IEEE 1800-2017 §11.4.12.1);
+- a select of one is refused
+
+**Implemented by**
+
+- `concat`
+- `replication`
+
+**Tests**
+
+- `tests/typing.rs::a_concatenation_sums_its_operands`
+- `tests/typing.rs::a_replication_multiplies_its_concatenation`
+- `tests/typing_sv.rs::a_replication_with_a_count_of_zero_is_ignored_beside_an_operand_of_a_positive_size`
+
+### 1364-2005 §5.2.1
+
+**Rules**
+
+- Bit selects, part selects and indexed part selects of a constant
+
+**Implemented by**
+
+- `selection`
+
+**Tests**
+
+- `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`
+- `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`
+- `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range`
+- `tests/typing_sv.rs::a_bit_select_leaves_one_bit_which_no_select_reads_again`
+- `tests/typing_sv.rs::a_select_is_read_up_to_the_widest_value`
+
+### 1364-2005 §5.4.1
+
+**Rules**
+
+- Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator
+
+**Implemented by**
+
+- `type_of`
+- `eval`
+
+**Tests**
+
+- `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`
+- `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`
+- `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1364-2005 §5.4.2, §5.5.1
+
+**Rules**
+
+- Signedness: signed when every context-determined operand is;
+- the signedness of the whole expression reaches every operand;
+- the assignment conversion
+
+**Implemented by**
+
+- `signs_together`
+- `convert_to`
+
+**Tests**
+
+- `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`
+- `tests/typing.rs::a_target_signedness_does_not_change_the_expression`
+- `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`
+- `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`
+- `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it`
+
+### 1364-2005 §5.5.2
+
+**Rules**
+
+- `$signed` and `$unsigned`, called by a bare system identifier, with one argument given by position and no `with` clause (IEEE 1800-2017 Annex A.8.2);
+- a type parameter used as the argument is a type, not a value
+
+**Implemented by**
+
+- `sign_function`
+- `BitQuery::validate_bare`
+
+**Tests**
+
+- `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign`
+- `tests/typing_sv.rs::the_signedness_functions_take_no_named_argument_no_scoped_name_and_no_with_clause`
+
+### 1364-2005 §7.12
+
+**Rules**
+
+- `min:typ:max`, the typical value
+
+**Implemented by**
+
+- `min_typ_max`
+
+**Tests**
+
+- `tests/typing.rs::min_typ_max_gives_the_typical_value`
+
+### 1364-2005 §10.3.5
+
+**Rules**
+
+- Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain;
+- an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs;
+- the name of a supported constant system function written in another case is reported in an index whether or not the statement runs, and a runtime system function in one is accepted where the statement does not run;
+- an index outside the declared range, or one with an `x` or a `z`, gives no element a value
+
+**Implemented by**
+
+- `call_function`
+
+**Tests**
+
+- `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`
+- `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
+- `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`
+- `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`
+- `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`
+- `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`
+- `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
+- `tests/typing_differential.rs::array_element_assignments_match_both_references`
+- `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`
+- `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`
+- `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
+- `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
+- `tests/typing_sv.rs::a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted`
+- `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
+
+### 1364-2005 §17.11, §4.8.2
+
+**Rules**
+
+- The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first;
+- a mathematical function takes positional arguments, a bare identifier and a number, and a string, a type, a named or an empty argument is an error where it stands
+
+**Implemented by**
+
+- `number_function`
+- `number_function_call`
+- `math_value`
+- `clog2`
+- `clog2_of_real`
+
+**Tests**
+
+- `tests/typing.rs::mathematical_functions`
+- `tests/typing.rs::clog2`
+- `tests/typing_sv.rs::clog2_reads_a_real_operand`
+- `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`
+- `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`
+- `tests/typing_differential.rs::clog2_of_a_real_matches_the_references`
+
+### 1364-2005 §17.4
+
+**Rules**
+
+- `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits`: `$itor` takes an integer and `$bitstoreal` an integral value, and an argument of another kind, a type, a name or an empty one is an error where it stands
+
+**Implemented by**
+
+- `number_function`
+- `number_function_call`
+- `conversion_function`
+
+**Tests**
+
+- `tests/typing.rs::conversion_functions`
+- `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`
+- `tests/typing_sv.rs::itor_takes_an_integer_and_reports_a_real_argument`
+- `tests/typing_sv.rs::a_string_parameter_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::a_type_is_no_argument_of_a_mathematical_function_or_a_conversion`
+- `tests/typing_sv.rs::a_mathematical_function_and_a_conversion_refuse_a_malformed_call`
+
+### 1364-2005, 1800-2017 §4; §6.20.2, §11.2.1
+
+**Rules**
+
+- What a constant expression may hold;
+- a variable is not a constant, and a hierarchical name is none: where the scope reads a receiver through the hierarchy, a member of it is an error at the name, in a taken arm and in an untaken one, and a select of a value whose type is none adds no report of its own
+
+**Implemented by**
+
+- `path_before`
+- `hierarchical_name_error`
+- `member_selection`
+
+**Tests**
+
+- `tests/typing.rs::a_variable_is_not_a_constant`
+- `tests/typing.rs::a_non_constant_system_function_is_an_error`
+- `tests/typing_sv.rs::a_hierarchical_receiver_is_reported_as_a_hierarchical_name`
+- `tests/typing_sv.rs::a_select_of_a_receiver_of_no_type_names_no_placeholder`
+
+### 1800-2017 §5.7.1
+
+**Rules**
+
+- The unbased unsized literals `'0`, `'1`, `'x`, `'z`
+
+**Implemented by**
+
+- `unbased`
+
+**Tests**
+
+- `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`
+
+### 1800-2017 §5.8
+
+**Rules**
+
+- Time literals, in the unit of the scope's scale of time and rounded to its precision
+
+**Implemented by**
+
+- `time_literal`
+- `in_unit`
+
+**Tests**
+
+- `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`
+- `tests/typing_sv.rs::parameter_port_defaults_use_the_module_time_scale`
+
+### 1800-2017 §6.3
+
+**Rules**
+
+- The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness.
+- A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function.
+
+**Implemented by**
+
+- `type_in`
+- `convert_to`
+- `Selection::store`
+
+**Tests**
+
+- `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`
+- `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`
+- `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns`
+
+### 1800-2017 §6.3.3
+
+**Rules**
+
+- `shortreal`, and the type of an operation over reals
+
+**Implemented by**
+
+- `real_result`
+
+**Tests**
+
+- `tests/typing_sv.rs::shortreals`
+- `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`
+- `tests/typing.rs::real_operands_make_a_real_result`
+
+### 1800-2017 §6.16
+
+**Rules**
+
+- A string parameter keeps its string.
+- Two strings, or a string and an integral value, compare by their characters with `==` and `!=`.
+- The operators `<`, `<=`, `>` and `>=` take two strings or a string and a string literal (Table 6-9) and give a two-state `bit` in lexicographic order, where at the first byte that differs the smaller byte is less and a string that is a prefix of the other is less;
+- the case and the wildcard equalities take no string.
+- Assigning a declared `string` to an integral or real target requires an explicit conversion.
+- A real cannot initialize a string implicitly.
+- A string literal can initialize an integral target.
+- An integral value assigned to a string gives a character for each of its bytes that is not 0.
+- The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each taking the arguments the standard gives it (`compare` and `icompare` one string; a method that needs none may be written without parentheses; none takes a `with` clause, which Annex A.8.2 gives an array method call alone), with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0, the digit scan starting at its first byte.
+- The typing layer reads a signed `byte` through `getc`, an index of a named string, and an index after a string concatenation or replication (§6.16.3, Table 6-9 and §6.11.1).
+- A byte at or above 0x80 reads negative and a wider type extends it with its sign bit.
+- In a parameter initializer, elaboration reads an index of a named string through this layer's evaluator, and evaluates none of it itself.
+- Method arguments are positional values, with empty arguments and type names diagnosed.
+- The methods of a string that write it, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` and `realtoa`, are read as a statement of a constant function, `s.putc(i, c);` or `void'(s.itoa(n));`: `putc` writes a byte where its index names and leaves the string as it is for a character that is 0, a negative index or an index at or past its end, `itoa` writes the decimal of an `integer` with its sign, `hextoa`, `octtoa` and `bintoa` its bits in that base without leading zeros, and for a finite input `realtoa` writes the fewest digits that `atoreal` reads back as the same value;
+- the string is a variable of the function, an argument it receives, or an element or a member of one.
+- Read where a value is needed, such a method is an error at the method: it gives none, and has the type `void` where none is asked for.
+- A concatenation with an operand of the string type is a string: each operand is converted to a string as an assignment converts it, and the characters are joined in order;
+- a replication repeats them, and the characters are bounded as the bits of a value are.
+- The result initializes a string and compares as a string, and reaches an integral target only by an explicit conversion.
+- An index of a string value, `S[i]` of a string parameter or `v[i]` of a string variable, reads a byte, the ASCII code at the index, as `getc` gives it (Table 6-9): the type `byte`, signed, the value of a constant and the type alone of a variable, and 0 outside the string.
+- A range or a part select of a string is an error at the select.
+- A string literal alone is still the unsigned constant it stands for.
+- A value of the string type gives `$bits` 8 for each of its characters (§20.6), and `inside` and a `case` in a constant function compare it by `==` (§11.4.13, §12.5).
+- For a string member, the integral selector's arithmetic uses its own width before conversion to a string.
+- Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case`.
+- Indexed assignments in a constant function write the converted byte to the selected character (§6.16.2)
+
+**Implemented by**
+
+- `comparison`
+- `incompatible_assignment`
+- `concat`
+- `concatenated`
+- `joined`
+- `replication`
+- `repeated`
+- `method_call`
+- `method_arguments`
+- `string_result`
+- `string_written`
+- `putc`
+- `integer_text`
+- `real_text`
+- `string_method`
+- `compare`
+- `substr`
+- `atoi`
+- `atoreal`
+- `string_byte`
+- `selected`
+- `selection`
+
+**Tests**
+
+- `tests/typing_sv.rs::string_parameters`
+- `tests/typing_sv.rs::strings_compare_in_lexicographic_order`
+- `tests/typing_sv.rs::string_ordering_requires_strings_or_string_literals`
+- `tests/typing_sv.rs::strings_compare_in_a_constant_function`
+- `tests/typing_sv.rs::the_case_and_wildcard_equalities_take_no_strings`
+- `tests/typing_differential.rs::string_relations_match_both_references`
+- `tests/typing_differential.rs::string_orders_match_verilator`
+- `tests/typing_differential.rs::string_orders_in_constant_functions_match_verilator`
+- `tests/typing_sv.rs::a_string_operand_makes_a_concatenation_a_string`
+- `tests/typing_sv.rs::a_string_concatenation_in_a_constant_function`
+- `tests/typing_sv.rs::a_string_concatenation_is_bounded_as_a_value_is`
+- `tests/typing_differential.rs::string_concatenations_match_both_references`
+- `tests/typing_differential.rs::string_concatenations_in_constant_functions_match_verilator`
+- `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`
+- `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`
+- `tests/typing_sv.rs::string_methods_read_a_constant_string`
+- `tests/typing_sv.rs::atoreal_scans_a_decimal_prefix`
+- `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`
+- `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`
+- `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`
+- `tests/typing_sv.rs::method_arguments_must_be_values`
+- `tests/typing_sv.rs::methods_of_values_are_not_read_yet`
+- `tests/typing_differential.rs::string_lengths_match_both_references`
+- `tests/typing_differential.rs::string_and_enum_methods_match_verilator`
+- `tests/typing_sv.rs::string_methods_that_write_their_string_write_a_variable_of_a_constant_function`
+- `tests/typing_sv.rs::string_methods_write_an_element_of_an_array_and_a_member_of_a_struct`
+- `tests/typing_sv.rs::realtoa_writes_what_atoreal_reads_back`
+- `tests/typing_sv.rs::string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments`
+- `tests/typing_sv.rs::a_method_that_writes_its_string_gives_no_value`
+- `tests/typing_sv.rs::a_string_concatenation_or_replication_can_be_indexed_by_character`
+- `tests/typing_sv.rs::a_byte_read_from_a_string_is_a_signed_byte_through_getc_and_an_index`
+- `tests/typing_differential.rs::a_byte_of_a_string_is_signed_here_and_unsigned_in_verilator`
+- `tests/typing_differential.rs::string_methods_that_write_their_string_match_verilator`
+- `tests/typing_sv.rs::indexed_string_writes_in_constant_functions`
+- `tests/typing_differential.rs::indexed_string_writes_match_verilator_at_runtime`
+- `tests/typing_sv.rs::an_index_of_a_string_reads_the_byte_that_getc_returns`
+- `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`
+- `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`
+- `tests/typing_sv.rs::inside_compares_strings_by_their_characters`
+- `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`
+- `tests/elaboration.rs::elaboration_and_typing_give_one_parameter_value_in_each_agreeing_family`
+
+### 1800-2017 §6.18
+
+**Rules**
+
+- Typedefs, with the dimensions after the name
+
+**Implemented by**
+
+- `typedef`
+
+**Tests**
+
+- `tests/typing_sv.rs::typedefs_resolve_through_the_scope`
+
+### 1800-2017 §6.19
+
+**Rules**
+
+- Enums: the base type, the names and their values, a name as a constant.
+- Assigning a value from outside the enum type requires an explicit cast (§6.19.3).
+- The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses.
+- `first`, `last` and `num` use the receiver’s declared type, including when a constant function queries a variable of its declaring scope.
+- `name` returns the identifier spelling without escape delimiters.
+- `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum;
+- a value the enum does not name has an empty name, and `next` and `prev` give the default value of the base type, the step count being an `int unsigned`.
+- A range after a name declares a sequence of names, each the identifier with its number appended (Annex A.2.2.1): `[n]` gives `0` to `n - 1` and `[n:m]` gives `n` to `m`, in the order written, a descending range as much as an ascending one;
+- a written value is that of the first name of the sequence and each next one is one more than the name before it, in a typedef and in a local typedef of a constant function.
+- Each bound must be a known, nonnegative integral number.
+- Invalid bounds are diagnosed where written.
+- A zero count or a range above the tool's limit is diagnosed at the range.
+- The names of an enum that a declaration writes as its type are constants of the enum's type in the scope of the declaration, as a typedef's are: a variable, an array of them, a `const` variable, a net, a port of a module's header, a parameter and a parameter port of a header, and a function's return type, bound before the declaration's own initializer is read.
+- An inline enum in a type parameter's default likewise introduces its names in that scope;
+- in a constant function a local, a `const` local and a local parameter bind them after the declaration and in the block that holds them.
+- Each declaration is a type of its own, and the declared name has the type of its names.
+- An enum among the members of a struct binds no name, as Verilator 5.054 reads it and Icarus Verilog 13.0 does not
+
+**Implemented by**
+
+- `enumeration`
+- `incompatible_assignment`
+- `method_call`
+- `enum_result`
+- `enum_member_names`
+- `enum_name_number`
+- `integral_number`
+- `declares_enum`
+- `bind_enum_names`
+
+**Tests**
+
+- `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`
+- `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`
+- `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`
+- `tests/typing_sv.rs::enum_queries_use_the_declared_type_of_the_receiver`
+- `tests/typing_sv.rs::enum_queries_read_declared_types_in_constant_functions`
+- `tests/typing_sv.rs::escaped_method_and_enum_names_use_identifier_spelling`
+- `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`
+- `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`
+- `tests/typing_sv.rs::method_arguments_must_be_values`
+- `tests/typing_sv.rs::enum_names_with_a_range_declare_sequences_of_names`
+- `tests/typing_sv.rs::enum_name_ranges_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::enum_name_initializers_see_earlier_generated_members_in_both_scopes`
+- `tests/typing_sv.rs::enum_name_bounds_have_the_same_diagnostics_in_both_scopes`
+- `tests/typing_sv.rs::enum_name_ranges_accept_the_full_name_limit`
+- `tests/typing_differential.rs::string_and_enum_methods_match_verilator`
+- `tests/typing_differential.rs::enum_name_ranges_match_both_references`
+- `tests/typing_sv.rs::enums_written_as_the_type_of_a_declaration_bind_their_names_in_the_scope`
+- `tests/typing_sv.rs::enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope`
+- `tests/typing_sv.rs::enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope`
+- `tests/typing_sv.rs::enum_defaults_of_type_parameter_ports_bind_their_names`
+- `tests/typing_sv.rs::a_local_enum_of_a_constant_function_declares_its_names_after_its_declaration`
+- `tests/typing_sv.rs::enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_differential.rs::enums_written_in_declarations_match_both_references`
+
+### 1364-2005, 1800-2017 §12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3
+
+**Rules**
+
+- The flat scope declares the parameters of a module's `#( ... )` list, in the order of the list and before its ports and the items of its body: each by its name, with the type its declaration writes and its default value, as the body reads a parameter declaration (§3.11): a `parameter`, a `localparam`, a type parameter as a type, a parameter with a written type, a range or a signing, one with unpacked dimensions after its name, and the value converted to that type.
+- An element of the list that writes a keyword or a full data type starts a new type declaration, a name alone inherits the preceding type, and the active parameter keyword persists until the next explicit keyword.
+- A signing or packed dimension without a base type requires a parameter keyword.
+- A value parameter requires a constant expression as its default and a type parameter requires a data type.
+- A type parameter takes no unpacked dimensions after its name (§A.2.4).
+- Read as Verilog-2005, the first element of the list requires `parameter` (IEEE 1364-2005 §12.2.1).
+- A default reads the parameters before it.
+- The ranges and defaults of the ports, the items of the body and a constant function read every parameter.
+- A default can call a constant function declared in the body, which reads the constants visible at its own declaration and the type of a port declared after the parameter through what the header resolved.
+- The names of an enum written as the type of a parameter or the default of a type parameter are the module's (§6.19).
+- The module's time unit and precision apply to header defaults (§3.14.2, §5.8).
+- A localparam requires a default even across changes of data type without a new keyword (§6.20.1).
+- A parameter with no default retains its declared unpacked dimensions and uses an implicit logic element when no element type is written.
+- A name that a parameter and another parameter of the list, a port or an item of the body both declare is reported at the second declaration and the first binding stands.
+- A default that reads a parameter declared after it, a port or a variable is an error at that name.
+- A header with no port list and an empty parameter list declare what they write.
+- An attribute instance before an element is no assignment of it.
+- A parameter with a default and no written type has the type of its value
+
+**What is not done**
+
+- `a parameter port with neither a type nor a default value`
+
+**Implemented by**
+
+- `add_ports`
+- `read_parameters`
+- `add_parameters`
+- `bind_parameters`
+- `parameter`
+- `parameter_type`
+- `in_header`
+
+**Tests**
+
+- `tests/typing_sv.rs::parameter_ports_of_a_module_header_are_declared_in_the_scope`
+- `tests/typing_sv.rs::parameter_ports_of_a_verilog_header_are_declared_in_the_scope`
+- `tests/typing_sv.rs::a_name_alone_in_a_parameter_port_list_continues_the_declaration_before_it`
+- `tests/typing_sv.rs::defaults_of_parameter_ports_call_module_functions`
+- `tests/typing_sv.rs::a_name_a_parameter_port_and_a_port_or_the_body_declare_is_reported_at_the_second`
+- `tests/typing_sv.rs::enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope`
+- `tests/typing_sv.rs::parameter_ports_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::a_header_without_a_port_list_declares_its_parameters_alone`
+- `tests/typing_differential.rs::parameter_ports_of_a_header_match_both_references`
+- `tests/typing_differential.rs::aggregate_parameter_ports_of_a_header_match_verilator`
+- `tests/typing_sv.rs::enum_defaults_of_type_parameter_ports_bind_their_names`
+- `tests/typing_sv.rs::parameter_port_defaults_use_the_module_time_scale`
+- `tests/typing_sv.rs::localparam_ports_require_defaults`
+- `tests/typing_sv.rs::a_parameter_port_without_a_default_keeps_its_unpacked_dimensions`
+- `tests/typing_sv.rs::parameter_defaults_must_match_the_declaration_kind`
+- `tests/typing_sv.rs::implicit_types_of_parameter_ports_require_a_keyword`
+- `tests/typing_sv.rs::type_parameters_take_no_unpacked_dimensions`
+- `tests/typing_sv.rs::a_verilog_header_requires_its_first_parameter_keyword`
+- `tests/typing_differential.rs::parameter_ports_enum_defaults_match_both_references`
+- `tests/typing_differential.rs::parameter_ports_use_module_timeunit_like_verilator`
+
+### 1364-2005, 1800-2017 §12.3.3, §23.2.2.2–4
+
+**Rules**
+
+- The flat scope declares ANSI ports with their types and packed and unpacked dimensions.
+- Explicit `var`, `ref` and outputs with an explicit data type and no net kind declare variables.
+- `reg` names a data type, so `input reg a` has the default net kind.
+- A bare name inherits the preceding declaration.
+- A written net kind or data type starts a new declaration that can inherit the direction.
+- A visible typedef names a data type even when the direction is omitted.
+- Header ranges and input defaults can call module constant functions using the constants visible at each function declaration, including those that query a later port’s type.
+- Input defaults must be constant and assignment-compatible.
+- Verilog-2005 output variable initializers require constant expressions (A.2.1.2), including on bare continuations.
+- SystemVerilog output variable initializers can read signals.
+- Defaults on explicit or inherited `inout`, on a first net port with implicit `inout`, and on `ref` are diagnosed at the value.
+- Port types answer `$bits` and array queries in constant expressions, and an inline enum binds its names (§6.19).
+- `.name` ports and headers of names declare nothing here.
+- Interface ports (§25) report an unsupported construct and bind themselves and their bare continuations to the error type.
+- A repeated name is reported at its later declaration and the first binding stands
+
+**Implemented by**
+
+- `add_ports`
+- `type_in`
+- `with_dimensions`
+- `bind_enum_names`
+
+**Tests**
+
+- `tests/typing_sv.rs::ports_of_a_module_header_are_declared_in_the_scope`
+- `tests/typing_sv.rs::ports_of_a_verilog_header_are_declared_in_the_scope`
+- `tests/typing_sv.rs::a_written_net_kind_starts_a_new_port_declaration`
+- `tests/typing_sv.rs::port_direction_and_written_kind_determine_whether_a_typed_port_is_a_net`
+- `tests/typing_sv.rs::a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction`
+- `tests/typing_sv.rs::enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope`
+- `tests/typing_sv.rs::port_ranges_and_input_defaults_can_call_module_functions`
+- `tests/typing_sv.rs::port_header_calls_read_constants_at_the_callee_declaration`
+- `tests/typing_sv.rs::a_port_header_call_resolves_nested_calls_at_their_own_declarations`
+- `tests/typing_sv.rs::port_header_functions_can_query_later_port_types`
+- `tests/typing_sv.rs::verilog_output_port_initializers_require_constants`
+- `tests/typing_sv.rs::a_port_precedes_a_module_function_of_the_same_name`
+- `tests/typing_sv.rs::an_input_default_is_constant_and_an_output_initializer_can_read_a_signal`
+- `tests/typing_sv.rs::ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::bare_ports_inherit_the_error_type_of_an_unsupported_interface`
+- `tests/typing_differential.rs::ports_of_a_header_match_both_references`
+
+### 1800-2017 §6.20.2
+
+**Rules**
+
+- Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern
+
+**Implemented by**
+
+- `parameter`
+
+**Tests**
+
+- `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type`
+
+### 1800-2017 §6.24
+
+**Rules**
+
+- Casts: a size, a constant expression that may be in parentheses or the name of a value, read in the declaration-time constant scope (a function input cannot supply the size), which keeps the signedness of its operand, reads a real operand signed and takes an integral operand, a value of the string type none;
+- a signing, a named type, `const'`;
+- a cast to a real type, which reads an integral value by its known bits and a string by its bytes;
+- a cast to `string`, which takes a string or integral operand with no unknown bit;
+- and `void'`, which reads its operand and gives no value, as a function declared `void` does, so a value of that type gives no other type a value
+
+**Implemented by**
+
+- `cast`
+- `cast_type`
+- `cast_size_written`
+- `cast_width`
+- `Value::cast_to_real`
+
+**Tests**
+
+- `tests/typing_sv.rs::casts_convert_to_the_cast_type`
+- `tests/typing_sv.rs::the_size_of_a_size_cast_is_a_constant_expression`
+- `tests/typing_sv.rs::a_string_cast_to_an_integral_type_keeps_its_low_bytes`
+- `tests/typing_sv.rs::a_cast_to_a_real_reads_the_known_bits_and_the_bytes_of_a_string`
+- `tests/typing_sv.rs::a_cast_to_a_string_takes_no_unknown_bit`
+- `tests/typing_sv.rs::a_real_cannot_be_cast_to_a_string`
+- `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`
+- `tests/typing_sv.rs::a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits`
+- `tests/typing_sv.rs::a_size_cast_keeps_every_bit_of_a_real_beyond_128_bits`
+- `tests/typing_sv.rs::a_nan_or_an_infinity_is_unknown_in_a_wide_size_cast`
+- `tests/typing_differential.rs::reals_converted_to_wide_values_match_the_references`
+- `tests/typing_differential.rs::size_casts_of_a_real_operand_match_verilator`
+- `tests/typing_sv.rs::a_void_cast_has_the_type_and_no_value`
+- `tests/typing_sv.rs::a_function_input_is_no_size_of_a_size_cast`
+
+### 1800-2017 §7.2
+
+**Rules**
+
+- Packed structs: the width, the members and their offsets, `packed signed`
+
+**Implemented by**
+
+- `record`
+
+**Tests**
+
+- `tests/typing_sv.rs::packed_structs_sum_their_members`
+- `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`
+
+### 1800-2017 §7.3
+
+**Rules**
+
+- Packed unions: members of equal width, all at bit 0
+
+**What is not done**
+
+- `tagged` unions
+
+**Implemented by**
+
+- `record`
+
+**Tests**
+
+- `tests/typing_sv.rs::packed_unions_require_equal_member_widths`
+- `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location`
+
+### 1800-2017 §7.4
+
+**Rules**
+
+- Packed arrays of several dimensions;
+- a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own
+
+**Implemented by**
+
+- `PackedLayout::of`
+- `query_dimensions`
+
+**Tests**
+
+- `tests/typing_sv.rs::array_query_functions_read_the_dimensions`
+- `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`
+- `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`
+- `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`
+- `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1800-2017 §6.7
+
+**Rules**
+
+- An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant
+
+**Implemented by**
+
+- `record`
+- `member`
+
+**Tests**
+
+- `tests/typing_sv.rs::unpacked_structs_are_aggregates`
+- `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`
+
+### 1800-2017 §7.5, §7.8, §7.10
+
+**Rules**
+
+- Dynamic arrays, associative arrays and queues as declared types;
+- the index type of an associative array is the keyword or the typedef name in brackets, and shall be an integral type or `string` (§7.8)
+
+**Implemented by**
+
+- `array_dimension`
+- `index_type`
+- `assoc_index`
+
+**Tests**
+
+- `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`
+- `tests/typing_sv.rs::associative_array_index_types_are_integral_or_a_string`
+
+### 1800-2017 §7.5, §7.8, §7.10
+
+**Rules**
+
+- The value of a dynamic array and of a queue: a positional assignment pattern gives one as many elements as the pattern has values, each converted to the element type, a replication and a nested pattern included;
+- an array of another kind gives it its elements (§7.6), and one that nothing has given an element holds none;
+- an element is read and written by its index from 0 in a constant expression and in a constant function, by a compound assignment and by `++` too, and an index past the elements the array holds, a negative one or one that is not known reads the default value of the element type and gives no element a value, the right-hand side still read;
+- `size` gives the number of elements (§7.5.3, §7.10.2), and is no method of a fixed-size array;
+- a bounded queue `[$:N]` holds N + 1 elements, the bound being its last index, and keeps the first of any more it is given (§7.10.3; the overflow warning is not issued, as the diagnostics have no warning severity), and a write at the index just past a queue's last element appends it, through a select of its bits too (§7.10.2);
+- the methods that write one are read in a constant function, called as statements on a local, an argument, a member of a struct or an element of an array: `push_back`, `push_front` and `insert` give a queue the item in the element's type, an `insert` at the end appending and an index that is negative or past the end leaving it as it is;
+- `delete` removes every element or the one at its index, and empties a dynamic array;
+- `pop_front` and `pop_back` remove the first or the last element and give it, as a statement and as the whole of the value an assignment, an initializer or a `return` takes, by a compound assignment and as a condition, and as an operand of a larger expression, read where it is written, before the operands after it and before the element an assignment gives a value to is chosen again, the default value of the element type for a queue that holds none (§7.10.2);
+- where a pop shortens the destination queue of an assignment, its already evaluated index is checked against the new length;
+- a bounded queue keeps its first N + 1 elements when an insertion would give it more (§7.10.3);
+- each element a method adds counts against the width limit as an element an assignment appends does;
+- `new [ size ]` gives a dynamic array as many elements as its size names, in a constant function, by an assignment and in the initializer of a local: each is the default value of its type, or, with a value in parentheses, the elements in order of the array that value names, the rest the default (§7.6), and any other value there, or none, is an error;
+- the size is a constant, known, nonnegative integer read in the context of a `longint`, each element counts against the width limit, a queue and a fixed-size array take no `new`, and outside a constant function `new` is no constant expression;
+- `$` selects the last element of a queue and of no other array (§7.10.1): a read takes that element of a local, an argument, a constant of the scope, a member and a queue inside a queue, and a queue that holds none gives the default value of the element type;
+- on the left-hand side `$` names the last element when the write happens, so a pop on the right-hand side is read first, and a queue that holds none takes no element from the write, the right-hand side still read;
+- a slice `q[lo:hi]` of a queue gives a queue of the same type with the elements at the indices from `lo` to `hi`, `$` in a bound the index of the last element, a range that reaches past the first or the last element the elements the queue holds there, and a range that names none a queue that holds none (§7.10.1);
+- the bounds are constant integers read in order, the low one first, a bound that is not known is an error at the bound, the slice is a value of its own that shares nothing with its queue, and a select after it reads it;
+- on the left-hand side of an assignment a slice gives the elements at the indices from its low to its high bound, `$` in a bound naming the last element when the write happens, those of a right-hand side of as many elements, from a pattern, a queue, a slice, a fixed-size array or a dynamic array, each converted to the element type without truncating the outer source length, and charged together to the width limit by the net change in width, in a constant function on a local, an argument, a member of a struct, an element of an array and a queue inside a queue;
+- a slice that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names, a slice by a compound assignment, by `++`, with a select after it, and a slice a method that writes the array is called on, are reported as unsupported at the slice;
+- the array query functions read the outermost dimension of either by the elements it holds (§20.7)
+
+**What is not done**
+
+- a method that writes an array through `a select that appends` an element to a queue, `new` as an operand of an expression or as an argument of a call, and `a slice on the left-hand side` of an assignment that reaches past the elements the queue holds, whose bounds are reversed or that takes a right-hand side of another number of elements than it names
+
+**Implemented by**
+
+- `assign_pattern`
+- `positional_pattern`
+- `new_array`
+- `new_elements`
+- `selection`
+- `slice_bound`
+- `select`
+- `method_call`
+- `selection_path`
+- `refit`
+- `store`
+- `write_slice`
+- `array_call`
+- `array_written`
+- `write_array`
+- `pop_operand`
+
+**Tests**
+
+- `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
+- `tests/typing_sv.rs::constant_functions_read_and_write_elements_of_dynamic_arrays_and_queues`
+- `tests/typing_differential.rs::dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::methods_write_a_queue_and_a_dynamic_array_in_a_constant_function`
+- `tests/typing_sv.rs::methods_that_write_an_array_report_what_is_not_read`
+- `tests/typing_sv.rs::methods_that_write_an_array_do_not_write_a_const_variable`
+- `tests/typing_sv.rs::methods_that_write_an_array_count_against_the_width_limit`
+- `tests/typing_sv.rs::a_pop_outside_a_constant_function_is_reported_as_unsupported`
+- `tests/typing_differential.rs::methods_that_write_an_array_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_pop_as_an_operand_of_a_larger_expression_is_read_where_it_is_written`
+- `tests/typing_sv.rs::a_pop_as_an_operand_is_typed_where_no_value_is_read`
+- `tests/typing_differential.rs::pops_as_operands_of_a_larger_expression_match_verilator_at_runtime`
+- `tests/typing_sv.rs::new_gives_a_dynamic_array_its_elements_in_a_constant_function`
+- `tests/typing_sv.rs::the_value_in_parentheses_of_new_gives_the_elements_their_values`
+- `tests/typing_sv.rs::new_reports_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::new_is_typed_where_a_runtime_variable_is_initialized`
+- `tests/typing_differential.rs::new_gives_a_dynamic_array_its_elements_as_both_references_do_at_runtime`
+- `tests/typing_differential.rs::the_last_element_of_a_queue_and_the_other_forms_of_new_match_verilator_at_runtime`
+- `tests/typing_sv.rs::the_last_element_of_a_queue_is_read_through_a_dollar`
+- `tests/typing_sv.rs::the_last_element_of_a_queue_is_written_through_a_dollar`
+- `tests/typing_sv.rs::a_dollar_names_no_element_of_another_array`
+- `tests/typing_sv.rs::a_slice_of_a_queue_gives_the_elements_a_range_names`
+- `tests/typing_sv.rs::a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_differential.rs::queue_slices_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_slice_of_a_queue_is_written_by_an_assignment`
+- `tests/typing_sv.rs::a_written_slice_of_a_queue_updates_the_width_budget`
+- `tests/typing_differential.rs::queue_slices_written_match_verilator_at_runtime`
+- `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`
+- `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime`
+
+### 1800-2017 §7.8
+
+**Rules**
+
+- An associative array holds the entries a write gives it by key, and none until then, in a constant function: a local, an argument, a member of a struct and an element of an array, indexed by a string, by an integral type, by an enum and by the wildcard `*`.
+- A key is read in the index type, as an assignment converts it, and integral keys of a wildcard array name the same entry when their unsigned bit patterns agree after zero extension (§7.8.1).
+- A read takes the element of its key, or, where no write gave it one, the value the `default` of an assignment pattern gave the array and else the default value of the element type, and adds no entry.
+- A write gives the key an entry, or replaces its element, converted to the element type;
+- a compound assignment and `++` read the element first, as a read does where the array holds none for the key;
+- a select inside the element and a member of a struct element give the entry its element and leave the rest of a new one what a read of the key took;
+- and an array an entry holds takes the methods that write it and a `new` (§7.5.1, §7.10.2).
+- A whole array assigned to another, or passed as an `input` argument, is a copy that shares nothing.
+- An assignment pattern gives the array its entries (§10.9): each `key: value` entry gives its key an entry, the key a constant read as an index is and the value in the element type, in the order the entries are written, by an assignment, in the initializer of a local and in a local parameter, and the empty pattern none.
+- A `default: value` entry gives no key an entry: `num`, `exists`, the methods that find a key, `foreach` and `==` see the entries alone, `delete` leaves the value, a copy of the array and an `input` argument take it, and a pattern without one ends it.
+- `num` gives the number of entries, with or without its parentheses, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry;
+- the key of a method is read as an index is, and shall be integral for `*`.
+- A key that is not known names no entry: a read takes the default and a write gives none a value;
+- converted to a two-state index type it takes its `x` and `z` as 0, as any conversion to a two-state type does (§6.3.2).
+- Each entry counts against the width limit by the bits of its key and of its element, and a `delete` gives them back;
+- the value of a `default` counts as an element without a key.
+- The methods that find a key, `first`, `last`, `next` and `prev`, write the key they find into the variable that is their argument and give 1, or give 0 and leave the variable as it is where there is none: `first` the smallest key of the array and `last` the largest, `next` the smallest key greater than the value the argument reads and `prev` the largest key smaller than it, the value needing to be no key;
+- two strings come in the order of their characters and two integral values in the order of their size with the signedness of the index type, an enum by its base type.
+- The argument is a variable of the function, or a member or an element of one, of a type the key is assignment-compatible with;
+- another value, one of another type and a `const` one are errors at the argument.
+- A bit-select or a part-select of a packed variable, a dimension of a packed array and a member of a packed struct select bits, which the `ref` formal of §7.8.2 does not take (§13.5.2): each is an error at the argument in a constant function and in the initializer of a runtime variable, as Verilator at 5.050, the build on the measuring host, refuses each of them.
+- The rule also applies after a resolved qualified name such as `p::k`.
+- Verilator 5.054 accepts the whole qualified variable and reports a selection of its packed bits for each of the four methods.
+- The call is read as a statement, as `void'( ... )`, and as an operand of an assignment, a `return` or a condition.
+- A `foreach` over one runs its body once for each key the array holds when the loop starts, in that order (§12.7.5);
+- the loop variable has the index type, belongs to the loop alone, and takes each key in turn whatever the body assigns it, a second loop variable iterates the dimensions of the element, and an array that holds no entry runs no pass;
+- the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has
+
+**What is not done**
+
+- the methods `first`, `last`, `next` and `prev` and a `foreach` for the wildcard index type, whose keys have no one type to order them by, in the first dimension the loop variables name or in one nested in another;
+- the `size` method (§7.9.1)
+
+**Implemented by**
+
+- `assoc_key`
+- `assoc_pattern`
+- `key_names`
+- `entry`
+- `entry_or_default`
+- `delete_entries`
+- `insert_default_entry`
+- `array_result`
+- `method_arguments`
+- `key_before`
+- `sorted_keys`
+- `iterated_key`
+- `iterator_operand`
+- `iterator_target`
+- `packed_selection`
+- `iterator_statement`
+- `foreach_keys`
+- `foreach_selected`
+- `loop_variable_type`
+
+**Tests**
+
+- `tests/typing_sv.rs::associative_arrays_hold_the_entries_written_by_key`
+- `tests/typing_sv.rs::num_exists_and_delete_read_and_write_an_associative_array`
+- `tests/typing_sv.rs::associative_array_wildcard_keys_have_one_identity_in_either_write_order`
+- `tests/typing_sv.rs::associative_array_exists_observes_its_argument_side_effects`
+- `tests/typing_sv.rs::associative_arrays_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::associative_array_writes_are_typed_where_no_value_is_read`
+- `tests/typing_sv.rs::associative_arrays_count_their_entries_against_the_width_limit`
+- `tests/typing_differential.rs::associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::first_last_next_and_prev_find_the_keys_of_an_associative_array`
+- `tests/typing_sv.rs::foreach_over_an_associative_array_takes_its_keys_in_order`
+- `tests/typing_sv.rs::finding_a_key_and_foreach_are_checked_where_no_value_is_read`
+- `tests/typing_sv.rs::associative_array_iterators_report_a_packed_select_as_their_argument`
+- `tests/typing_sv.rs::associative_array_iterators_report_packed_selects_of_qualified_variables`
+- `tests/typing_differential.rs::associative_array_iterators_match_verilator_at_runtime`
+- `tests/typing_differential.rs::foreach_over_associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_foreach_iterates_an_associative_array_nested_in_another_dimension`
+- `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::assignment_patterns_give_an_associative_array_its_entries`
+- `tests/typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads`
+- `tests/typing_sv.rs::associative_defaults_fill_the_parts_of_aggregate_elements`
+- `tests/typing_sv.rs::associative_defaults_charge_the_completed_write_to_a_missing_key`
+- `tests/typing_sv.rs::a_default_of_an_associative_array_reads_what_verilator_does_not`
+- `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
+
+### 1800-2017 §10.9
+
+**Rules**
+
+- Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a replication `N { ... }` in one the values of its list `N` times over;
+- a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type;
+- a type key is written as a keyword, as the name of a type or as a name followed by dimensions, `T[1:0]`, and names the data type that `type ( T[1:0] )` names (§6.23);
+- a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does;
+- a packed struct takes the same patterns for its members, and a packed array, a vector and an integer atom type one value for each element of the first packed dimension or each bit of the atom (§6.3.2, §7.4.1), with the parts assembled into one packed value;
+- a positional pattern for a dynamic array or a queue gives it as many elements as the pattern has values, the empty pattern none, as a fixed-size array (§7.5, §7.10);
+- a keyed pattern gives an associative array an entry for each `key: value` entry, in the order the entries are written, the key a constant read as an index of the array is (§7.8) and the value in the element type, and the empty pattern no entry;
+- a `default: value` entry of such a pattern gives no key an entry, and its value, in the element type, is what a read of a key without an entry takes;
+- each assignment-compatible value is converted to its destination type.
+- An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value;
+- a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it;
+- diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer;
+- a pattern written as an actual argument of a call, as the default value of an omitted argument, or as an argument of a method, has the type of the formal argument it is passed to (§13.5), as an initializer has the type of what it initializes
+
+**What is not done**
+
+- a pattern that is `mixed`, one that is `keyed` for a dynamic array or a queue, one for an associative array with `a data type as its key`, one whose `default` reaches into the elements of an associative array it does not take as a whole, a pattern for a `real`, an `enum`, a `scalar of one bit` or a `union`, and a pattern with `no type from its context`
+
+**Implemented by**
+
+- `assign_pattern`
+- `pattern_value`
+- `placed_values`
+- `replication_count`
+- `keyed_entries`
+- `keyed_pattern`
+- `assoc_pattern`
+- `entry_or_default`
+- `member_pattern`
+- `type_keyed_slots`
+- `fill_from_keys`
+- `filled_from_keys`
+- `fill_parts`
+- `pattern_key`
+- `type_key`
+- `selected_type_key`
+- `packed_dimension`
+- `assembled`
+- `argument_typed`
+- `bind_arguments`
+
+**Tests**
+
+- `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::replicated_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::replicated_assignment_patterns_of_struct_constants`
+- `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_replicated_pattern`
+- `tests/typing_sv.rs::replicated_assignment_patterns_report_the_count_before_the_values`
+- `tests/typing_sv.rs::replicated_assignment_patterns_type_the_initializers_of_variables`
+- `tests/typing_sv.rs::replicated_assignment_patterns_charge_each_copy`
+- `tests/typing_sv.rs::replicated_assignment_patterns_read_a_value_once`
+- `tests/typing_sv.rs::replicated_assignment_patterns_count_a_nested_pattern_as_a_level`
+- `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`
+- `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`
+- `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`
+- `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`
+- `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`
+- `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`
+- `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`
+- `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`
+- `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`
+- `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`
+- `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`
+- `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`
+- `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`
+- `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`
+- `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`
+- `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`
+- `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`
+- `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`
+- `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`
+- `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`
+- `tests/typing_sv.rs::type_keys_written_with_dimensions_give_slots_of_that_type_their_values`
+- `tests/typing_sv.rs::type_keys_written_with_dimensions_are_read_in_variables_and_constant_functions`
+- `tests/typing_sv.rs::type_keys_written_with_dimensions_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`
+- `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`
+- `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`
+- `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`
+- `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`
+- `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`
+- `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`
+- `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`
+- `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`
+- `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`
+- `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`
+- `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`
+- `tests/typing_sv.rs::a_constant_function_reads_keys_that_reach_into_aggregate_locals`
+- `tests/typing_sv.rs::keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern`
+- `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`
+- `tests/typing_sv.rs::nested_assignment_patterns_of_array_constants`
+- `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`
+- `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`
+- `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`
+- `tests/typing_sv.rs::dynamic_arrays_and_queues_have_values`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_sv.rs::positional_assignment_patterns_of_packed_struct_constants`
+- `tests/typing_sv.rs::keyed_assignment_patterns_of_packed_struct_constants`
+- `tests/typing_sv.rs::positional_assignment_patterns_of_vector_constants`
+- `tests/typing_sv.rs::keyed_assignment_patterns_of_vector_constants`
+- `tests/typing_sv.rs::packed_patterns_inside_aggregates_variables_and_constant_functions`
+- `tests/typing_differential.rs::packed_positional_patterns_match_both_references`
+- `tests/typing_differential.rs::ascending_vector_patterns_match_icarus_verilog`
+- `tests/typing_differential.rs::keyed_and_replicated_patterns_of_packed_values_match_verilator`
+- `tests/typing_sv.rs::assignment_patterns_give_an_associative_array_its_entries`
+- `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_read_what_verilator_does_not`
+- `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::assignment_patterns_for_an_associative_array_are_typed_where_no_value_is_read`
+- `tests/typing_differential.rs::assignment_patterns_for_associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_default_entry_gives_an_associative_array_what_a_key_without_an_entry_reads`
+- `tests/typing_sv.rs::associative_defaults_fill_the_parts_of_aggregate_elements`
+- `tests/typing_sv.rs::associative_defaults_charge_the_completed_write_to_a_missing_key`
+- `tests/typing_sv.rs::a_default_of_an_associative_array_reads_what_verilator_does_not`
+- `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
+- `tests/typing_sv.rs::an_assignment_pattern_is_read_as_an_argument_of_a_call`
+- `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_reports_what_breaks_a_rule`
+- `tests/typing_sv.rs::an_assignment_pattern_as_an_argument_is_typed_where_no_value_is_read`
+- `tests/typing_differential.rs::assignment_patterns_as_call_arguments_match_verilator_at_runtime`
+
+### 1800-2017 §20.7
+
+**Rules**
+
+- `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` read a dimension of a type, dimension 1 the outermost;
+- the outermost dimension of a dynamic array and of a queue is `[0:size-1]` where a value is read, by the elements the array holds (§7.5.1, §7.10.1): `$size` gives their number, `$left` and `$low` give 0, `$right` and `$high` the index of the last element and `-1` where it holds none, and `$increment` gives `-1` at every length;
+- only length-dependent results of the outermost dimension read the value;
+- a runtime `$size` query of a dynamic array or queue expression is typed `int` without a value, and reports an error at the argument if a constant size is required but unavailable;
+- all eight queries reject a type identifier or type reference for an array with a variable-sized dimension, including queries of a fixed dimension (§20.7).
+- An expression may select a fixed dimension or its outermost dynamic array or queue dimension (§20.7.1).
+- A string value stands as the packed constant of its characters, one byte each and one NUL byte for none (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), as Icarus Verilog 13.0 reads it, and only bounds that depend on its byte length read the value;
+- a type named with packed dimensions after it, `T [1:0]`, is a packed array of it (A.2.2.1, §7.4.1);
+- the eight functions, with `$bits` and `$clog2`, take positional arguments alone, none named and none omitted, a bare identifier and no `with` clause (Annex A.8.2), and in Verilog-2005 each of the eight is an error
+
+**Implemented by**
+
+- `array_query`
+- `query_dimensions`
+- `read_dimension`
+- `size_query_arguments`
+- `type_or_expression`
+
+**Tests**
+
+- `tests/typing_sv.rs::array_query_functions_read_the_dimensions`
+- `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`
+- `tests/typing_sv.rs::array_queries_report_what_breaks_a_rule_where_it_is_written`
+- `tests/typing_sv.rs::array_queries_type_check_runtime_size_arguments`
+- `tests/typing_sv.rs::array_queries_reject_invalid_dynamic_arguments_for_every_function`
+- `tests/typing_sv.rs::array_queries_read_values_only_for_length_dependent_results`
+- `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`
+- `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::array_queries_of_a_string_value_read_its_bytes`
+- `tests/typing_sv.rs::a_type_named_with_packed_dimensions_is_a_packed_array_of_it`
+- `tests/typing_sv.rs::size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause`
+- `tests/typing_sv.rs::array_queries_require_systemverilog`
+
+### 1800-2017 §11.5.1
+
+**Rules**
+
+- Selects of a packed array and of a packed struct's members
+
+**Implemented by**
+
+- `selection`
+- `path`
+
+**Tests**
+
+- `tests/typing_sv.rs::packed_structs_sum_their_members`
+- `tests/typing_sv.rs::typedefs_resolve_through_the_scope`
+- `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`
+- `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`
+- `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1800-2017 §11.6.1
+
+**Rules**
+
+- Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime)
+
+**Implemented by**
+
+- `type_of`
+
+**Tests**
+
+- `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`
+- `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`
+- `tests/typing_sv.rs::casts_convert_to_the_cast_type`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1800-2017 §11.4.6
+
+**Rules**
+
+- The wildcard equality `==?` and `!=?`.
+- `==` and `!=` between two values of an unpacked type, a fixed-size array, an unpacked struct, a dynamic array, a queue or an associative array, whose operands shall be of equivalent types (§6.22.2), fixed dimensions corresponding by length: each pair of elements or members compares under `==` and the results combine, so a pair that differs makes the whole differ and otherwise a pair that is ambiguous makes the whole ambiguous, an `x` or a `z` bit being equal to nothing;
+- two variable-size arrays of different lengths differ;
+- and two associative arrays agree when each key of one names an entry of the other whose element agrees, whatever the order of the entries.
+- The bit is `bit` when each operand is of a two-state type in every part and `logic` otherwise.
+- Both operands are read.
+- The other comparison operators take no unpacked operand, and operands of types that are not equivalent are an error at the comparison
+
+**Implemented by**
+
+- `comparison`
+- `unpacked_equality`
+- `logical_equality`
+- `wholly_two_state`
+- `wildcard_eq`
+
+**Tests**
+
+- `tests/typing_sv.rs::wildcard_equality`
+- `tests/typing_sv.rs::equality_of_unpacked_values_compares_each_part`
+- `tests/typing_sv.rs::equality_of_unpacked_values_takes_equivalent_types_alone`
+- `tests/typing_sv.rs::equality_of_unpacked_values_is_read_in_a_constant_function`
+- `tests/typing_sv.rs::equality_of_unpacked_values_reads_both_operands`
+- `tests/typing_differential.rs::equality_of_unpacked_values_match_verilator`
+
+### 1800-2017 §11.4.7
+
+**Rules**
+
+- The logical implication `->` and the equivalence `<->`
+
+**Implemented by**
+
+- `logical`
+
+**Tests**
+
+- `tests/typing_sv.rs::implication_and_equivalence`
+
+### 1800-2017 §11.4.11
+
+**Rules**
+
+- A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition.
+- Under an ambiguous condition both arms are read, as the arms of a real or a string conditional are, and compared for logical equality (§11.4.5): two arms of an unpacked type that agree give their common value, and two that differ give what Table 7-1 gives an aggregate, the default of each of its members and elements (Table 6-7), a dynamic array, a queue or an associative array holding none;
+- an arm with an unknown bit compares unknown, which is not equal, so two arms of one value that holds one give the default.
+- Under an ambiguous condition two string arms give their common value if equal and `""` otherwise (Table 7-1).
+- As an extension, iapyx also converts a bare packed integral arm beside a string before applying this rule.
+- A real that is no number takes the branch a nonzero real takes
+
+**Implemented by**
+
+- `conditional`
+- `ambiguous_branches`
+- `arms_agree`
+- `string_branches`
+- `truth_of`
+
+**Tests**
+
+- `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns`
+- `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_gives_the_common_value_or_the_default`
+- `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_is_read_in_a_constant_function`
+- `tests/typing_sv.rs::an_ambiguous_condition_with_unpacked_branches_reads_both_arms`
+- `tests/typing_sv.rs::a_branch_of_the_string_type_makes_a_conditional_a_string`
+- `tests/typing_sv.rs::a_real_that_is_no_number_takes_the_branch_a_nonzero_real_takes`
+
+### 1800-2017 §11.4.13
+
+**Rules**
+
+- `inside`: integral operands at the width of the widest and with the wildcard equality, a range by its two bounds, and a string literal as the operand or as a member being the unsigned constant it stands for;
+- beside a string of the string type, each member by `==` and each bound of a range by `<=`, as those operators compare the operand with it: two strings, or a string and an integral value, by their characters after the conversion an assignment to a string makes, and a range in the order Table 6-9 gives;
+- what the operators do not take is an error at the operand or at the member (§6.16).
+- The operand shall be singular: an unpacked array or struct is an error at the operand.
+- A member that is an unpacked array is traversed down to its singular elements, and the operand is inside it when it is inside one of them;
+- a range bound takes no array.
+- `case ... inside` follows the same rule (§12.5.4).
+- Membership against a string uses `==` (§11.4.13), so context-determined arithmetic in an integral selector uses its own width before string conversion (§6.16).
+- Verilator 5.054 uses 64 bits for `inside` and can disagree with its own `==` and `case`
+
+**Implemented by**
+
+- `inside`
+- `inside_type`
+- `compare_strings`
+- `operands_of`
+
+**Tests**
+
+- `tests/typing_sv.rs::inside`
+- `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`
+- `tests/typing_sv.rs::inside_keeps_wildcards_on_the_set_member_beside_a_string`
+- `tests/typing_sv.rs::inside_sizes_integral_members_together_beside_a_string`
+- `tests/typing_sv.rs::inside_evaluates_its_selector_once_beside_a_string`
+- `tests/typing_sv.rs::inside_reads_the_selector_as_a_string_at_its_own_width`
+- `tests/typing_sv.rs::inside_compares_computed_selectors_with_strings_at_their_own_width`
+- `tests/typing_sv.rs::inside_compares_strings_by_their_characters`
+- `tests/typing_sv.rs::inside_beside_a_string_reports_what_cannot_compare`
+- `tests/typing_sv.rs::inside_traverses_an_unpacked_array_member_and_rejects_an_aggregate_operand`
+- `tests/typing_sv.rs::a_case_inside_traverses_an_array_item_and_rejects_an_aggregate_selector`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_differential.rs::inside_of_strings_match_verilator`
+- `tests/typing_differential.rs::inside_of_string_literals_match_verilator`
+- `tests/typing_differential.rs::inside_of_strings_in_constant_functions_match_verilator`
+
+### 1800-2017 §11.4.14
+
+**Rules**
+
+- The streaming concatenation
+
+**Implemented by**
+
+- `streaming`
+
+**Tests**
+
+- `tests/typing_sv.rs::streaming_concatenation`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1800-2017 Annex A.8.1, A.8.4; §11.4.12, §11.5.1
+
+**Rules**
+
+- The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf;
+- a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise.
+- An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type;
+- a `signed'` or `unsigned'` cast by the state its operand would give a concatenation;
+- an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is, where the arm a known condition leaves is typed and not run (§11.4.11), so an unknown bit only its evaluation would produce is not seen;
+- a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit;
+- and an operand whose value holds an unknown bit never, even when a later operator masks it.
+- The type of an operator's result has a two-state element when each operand's type has one
+
+**Implemented by**
+
+- `concat`
+- `replication`
+- `selected`
+- `operand_two_state`
+- `concatenated_two_state`
+- `result_vector`
+- `flag`
+
+**Tests**
+
+- `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`
+- `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`
+- `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`
+- `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+
+### 1800-2017 §5.6.3, §20.6.2, §20.9
+
+**Rules**
+
+- `$bits` of a fixed-size bit-stream expression or type, a net or a variable among them by its declared type, and of a value of the string type, 8 for each of its characters, reading the value where the type alone has no size, and of a type parameter written with a packed dimension as a packed array of it (A.2.2.1);
+- `$countones`, `$onehot`, `$onehot0`, `$isunknown`, of an integral value or of an unpacked value of bit-stream types, of a fixed size or dynamically sized: the elements of a fixed-size array from the left bound of the outermost range on, of a dynamic array or a queue from index 0 on and the stored values of an associative array, the members of a struct as declared and the characters of a string, eight bits each, give the bits of the stream, a bit that is `x` or `z` being none of them one (§6.24.3);
+- `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count;
+- a named argument, an omitted one and a data type keyword are refused (Annex A.8.2), and a control of `$countbits` that is no integral value is an error at the control;
+- each name is matched as written, and a name in another case is rejected at the call, in a constant function whether or not the statement runs
+
+**Implemented by**
+
+- `bits_function`
+- `bit_query`
+- `evaluate_parts`
+- `stream_parts`
+- `is_bit_stream`
+- `countbits`
+- `size_query_arguments`
+- `type_or_expression`
+
+**Tests**
+
+- `tests/typing_sv.rs::bits_requires_a_bit_stream_type`
+- `tests/typing_sv.rs::bits_of_a_net_or_a_variable_reads_the_declared_type`
+- `tests/typing_sv.rs::bits_of_a_string_value_count_its_characters`
+- `tests/typing_differential.rs::bits_of_a_string_value_match_both_references`
+- `tests/typing_differential.rs::bits_of_strings_in_constant_functions_match_verilator`
+- `tests/typing_sv.rs::bit_query_functions`
+- `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`
+- `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`
+- `tests/typing_sv.rs::countbits_typing_checks_every_control`
+- `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`
+- `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`
+- `tests/typing_sv.rs::bit_vector_queries_read_a_fixed_size_unpacked_value`
+- `tests/typing_sv.rs::bit_vector_queries_read_an_unpacked_value_in_a_constant_function`
+- `tests/typing_sv.rs::bit_vector_queries_of_an_unpacked_value_are_typed_where_no_value_is_read`
+- `tests/typing_differential.rs::isunknown_of_unpacked_values_match_verilator`
+- `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`
+- `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`
+- `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value`
+- `tests/typing_sv.rs::bit_vector_queries_read_a_dynamically_sized_value_in_a_constant_function`
+- `tests/typing_sv.rs::bit_vector_queries_of_a_dynamically_sized_value_are_typed_where_no_value_is_read`
+- `tests/typing_differential.rs::isunknown_of_dynamically_sized_values_match_verilator_at_runtime`
+- `tests/elaboration.rs::bit_queries_read_dynamically_sized_operands_in_constant_expressions`
+- `tests/typing_sv.rs::bit_queries_read_a_string_literal_as_an_integral_value`
+- `tests/typing_sv.rs::bit_predicates_return_a_two_state_bit_of_each_operand`
+- `tests/typing_sv.rs::bit_query_typing_rejects_a_named_argument`
+- `tests/typing_sv.rs::bit_query_typing_takes_one_written_argument`
+- `tests/typing_sv.rs::countbits_typing_rejects_a_control_that_is_no_control_bit_at_the_control`
+- `tests/typing_sv.rs::array_query_functions_read_the_dimensions`
+- `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`
+- `tests/typing_sv.rs::a_type_named_with_packed_dimensions_is_a_packed_array_of_it`
+- `tests/typing_sv.rs::size_queries_refuse_a_named_argument_an_omitted_one_and_a_with_clause`
+- `tests/typing_differential.rs::known_expressions_match_both_references`
+- `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written`
+- `tests/typing_sv.rs::a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs`
+
+### 1800-2017 §13.4
+
+**Rules**
+
+- Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`;
+- an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after;
+- an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type;
+- a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
+- an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
+- a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
+- a `case` whose selector, or one of the expressions of an arm, is of the string type compares the selector with each of them in order by `==`, by their characters as a string and an integral value compare, and runs the first arm that matches;
+- every arm is typed before the selector is read, and `casez` and `casex` read as `case`, a string having no don't-care bit (§12.5, §6.16);
+- a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside;
+- an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13);
+- a call of a function as a statement, `f(x);`, `void'(f(x));` or `f;`, runs the function as a call read for a value does, with each argument read in the type of its port, and does without the value it gives;
+- a function declared `void` is called this way alone, its name having the type `void` and no value, a task and a system task are not called, and a statement that is a cast to `void` of anything but a call is not read (§13.4.1, A.6.10, §6.24)
+
+**What is not done**
+
+- `case ... matches`
+
+**Implemented by**
+
+- `call_function`
+- `frame`
+- `selection_path`
+- `store`
+- `member_selection`
+- `foreach_loop`
+- `foreach_level`
+- `foreach_elements`
+- `foreach_keys`
+- `foreach_selected`
+- `foreach_dimensions`
+- `string_case`
+- `strings_equal`
+- `case_inside`
+- `inside_members`
+- `call_statement`
+- `call_at`
+- `called_function`
+- `function_called_by_name`
+
+**Tests**
+
+- `tests/typing_sv.rs::constant_functions_of_ieee_1800`
+- `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
+- `tests/typing_sv.rs::function_defaults_follow_the_declared_type`
+- `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`
+- `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`
+- `tests/typing_sv.rs::writes_to_struct_members_report_their_target`
+- `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
+- `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`
+- `tests/typing_differential.rs::struct_member_assignments_match_both_references`
+- `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`
+- `tests/typing_differential.rs::foreach_loops_match_both_references`
+- `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`
+- `tests/typing_sv.rs::a_foreach_iterates_the_elements_of_a_dynamic_array_and_a_queue`
+- `tests/typing_sv.rs::a_foreach_iterates_a_dynamic_array_or_a_queue_nested_in_another_dimension`
+- `tests/typing_sv.rs::foreach_headers_are_checked_without_executing_the_loop_or_call`
+- `tests/typing_differential.rs::foreach_over_nested_dynamic_arrays_and_queues_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_foreach_iterates_an_associative_array_nested_in_another_dimension`
+- `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`
+- `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`
+- `tests/typing_sv.rs::a_string_case_reports_the_arm_that_cannot_compare`
+- `tests/typing_sv.rs::case_rejects_a_type_name_before_selecting_an_arm`
+- `tests/typing_sv.rs::a_case_inside_compares_each_arm_as_inside_does`
+- `tests/typing_sv.rs::a_case_inside_reports_what_cannot_compare`
+- `tests/typing_differential.rs::cases_inside_match_verilator`
+- `tests/typing_sv.rs::case_matches_in_a_constant_function_is_reported_at_the_keyword`
+- `tests/typing_differential.rs::cases_of_strings_match_verilator`
+- `tests/typing_sv.rs::a_call_of_a_function_is_a_statement_of_a_constant_function`
+- `tests/typing_sv.rs::call_statements_of_a_constant_function_report_what_breaks_a_rule`
+- `tests/typing_sv.rs::call_statements_are_typed_where_no_value_is_read`
+- `tests/typing_sv.rs::a_constant_function_reports_a_name_declared_twice_in_one_scope`
+- `tests/typing_differential.rs::names_declared_afresh_in_a_function_match_both_references`
+
+### 1800-2017 §6.23
+
+**Rules**
+
+- A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand.
+- It preserves declared bounds, signing and aggregate identity.
+- Hierarchical names and elements of dynamic objects are illegal in the expression.
+- Two type references are compared by `==` and `!=`, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise.
+- Each operand gives the type of its expression and no value is read.
+- A type reference beside another operator, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression.
+
+**Implemented by**
+
+- `type_reference`
+- `path`
+- `selection`
+- `type_comparison`
+- `type_reference_in`
+- `binary`
+- `matches_type`
+
+**Tests**
+
+- `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`
+- `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`
+- `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`
+- `tests/typing_sv.rs::type_references_compare_by_the_matching_rules`
+- `tests/typing_sv.rs::a_type_comparison_reads_no_value_and_stands_in_a_constant_expression`
+- `tests/typing_sv.rs::a_type_reference_is_compared_with_another_by_equality_alone`
+- `tests/typing_differential.rs::type_reference_declarations_match_verilator`
+- `tests/typing_differential.rs::type_reference_comparisons_match_verilator`
+
+### 1800-2017 §8, §25
+
+**Rules**
+
+- Classes, virtual classes and interfaces as types
+
+**What is not done**
+
+- `class`, `virtual` interface
+
+### 1800-2017 §18
+
+**Rules**
+
+- Randomize and its constraints
+
+**What is not done**
+
+- `randomize`
+
+### 1364-2005, 1800-2017 §4.3, §26
+
+**Rules**
+
+- A name or a type in another scope: a hierarchical name, a name qualified by a package
+
+**What is not done**
+
+- a `hierarchical name`, a `type in another scope`
 
 ## Totals
 
@@ -2880,8 +4524,8 @@ A.6.10 does not admit, and a system function called as a statement,
 
 ## How the table is kept true
 
-- A row that becomes done adds its test to the table in the same change
-  and empties its `What is not done` cell.
+- A row that becomes done adds its test to the `Tests` of its block under
+  the table in the same change and removes its `What is not done`.
 - A construct a row lists as not done is written in backticks and has a
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
