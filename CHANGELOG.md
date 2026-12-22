@@ -280,6 +280,11 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- In a constant function, converting an integral value to a `shortreal`
+  variable, return value or argument now reads each `x` or `z` bit as
+  zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
+  previously gave NaN. The conversion rounds directly to binary32.
+
 - A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
   `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
   `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and
