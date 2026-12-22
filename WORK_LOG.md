@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **Issue #719** (closed): fix(typing): refuse a trailing comma that gives a constant function call too many arguments
+- **PR #724**: fix(typing): count a trailing comma in a constant function call
+- **Issue #721** (closed): Share the array-method and associative-iterator fixtures between typing_sv.rs and typing_differential.rs through typing_common
+- **PR #727**: refactor(tests): share array method and associative iterator fixtures
+- **Issue #723** (closed): Read foreach loop-variable slots through one ForeachStmt accessor instead of two identical copies
+- **PR #725**: refactor(syntax): read foreach loop-variable slots through ForeachStmt
+- **Issue #699** (closed): Route the remaining hand-written simulator calls in elaboration_differential.rs through its helpers
+- **PR #711**: refactor(elab): route simulator calls through the test's helpers
 - **PR #717**: refactor: drop ten SyntaxKind node variants the parser never builds
 - **PR #712**: feat(elab): read a default value of an input argument of a subroutine
 - **Issue #716** (closed): Remove the ten syntax node kinds the parser never builds
