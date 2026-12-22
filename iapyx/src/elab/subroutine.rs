@@ -372,8 +372,12 @@ impl Elaborator<'_> {
                 });
         let automatic = inherited || header.lifetime == Some("automatic");
         let signature_diagnostics = self.held_diagnostics();
+        let returns = match kind {
+            SubroutineKind::Function { returns } => returns,
+            SubroutineKind::Task => None,
+        };
         let (initializers, mut startup) =
-            self.body_variables(inner, node, automatic, header.ports.is_none());
+            self.body_variables(inner, node, automatic, header.ports.is_none(), returns);
         // Startup initializers can also name arguments and the return
         // variable, whose types were constructed before the body declarations.
         if !automatic && !initializers.is_empty() {
@@ -537,10 +541,41 @@ impl Elaborator<'_> {
     /// [7:0] q; reg [7:0] q;`, and a bit when none does.
     fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Vec<Formal>) {
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
+        // Only a declaration that names an output or an inout supplies the
+        // type of an object here. A local is resolved where it is declared,
+        // after the parameters before it, and reports from there.
+        let typed: HashSet<String> = items
+            .iter()
+            .filter_map(|item| item.child_node(TF_PORT).map(ast::TfPort::from_syntax))
+            .filter(|port| {
+                matches!(
+                    port.direction().and_then(direction_of),
+                    Some(Direction::Output | Direction::Inout)
+                )
+            })
+            .flat_map(|port| {
+                port.syntax()
+                    .child_nodes(DECL_ITEM)
+                    .filter_map(|decl| decl.child_node(NAME))
+                    .chain(port.syntax().child_nodes(NAME))
+                    .filter_map(|name| {
+                        name.first_token_text()
+                            .map(|text| identifier_key(text).to_owned())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let mut variables = Vec::new();
         for item in &items {
             if let Some(decl) = item.child_node(VAR_DECL) {
-                variables.append(&mut self.declaration_views(ctx, &decl));
+                let supplies = decl.child_nodes(DECL_ITEM).any(|declared| {
+                    declared
+                        .child_text(NAME)
+                        .is_some_and(|name| typed.contains(identifier_key(name)))
+                });
+                if supplies {
+                    variables.append(&mut self.declaration_views(ctx, &decl));
+                }
             }
         }
         for item in &items {
@@ -607,9 +642,11 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The variables and events the body declares. An initializer on the
-    /// separate variable declaration of an output or inout initializes
-    /// the argument's existing object. An initializer is read as IEEE 1800 and
+    /// The variables and events the body declares. One variable declaration
+    /// may name the return variable of a function, or an argument declared
+    /// in the body, and its initializer is then that of the existing
+    /// object; on a `ref` argument it is not supported. A second one is a
+    /// duplicate. An initializer is read as IEEE 1800 and
     /// returned with the variable it initializes, to be lowered in the
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
@@ -627,10 +664,12 @@ impl Elaborator<'_> {
         node: &SyntaxNode,
         automatic: bool,
         separate_arguments: bool,
+        returns: Option<ObjectId>,
     ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
         let mut initializers = Vec::new();
         let mut declarations = Vec::new();
         let mut startup = Vec::new();
+        let mut declared_variables = HashSet::new();
         for item in node.child_nodes(BLOCK_ITEM) {
             let Some(decl) = item.children().next() else {
                 continue;
@@ -640,34 +679,76 @@ impl Elaborator<'_> {
             match decl.kind() {
                 VAR_DECL => {
                     let initialized = initializers.len();
-                    for (name, view) in self.declaration_views(ctx, &decl) {
+                    let explicit_static = decl
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_static);
+                    let views = self.declaration_views(ctx, &decl);
+                    // The type of an output or an inout was resolved with
+                    // the arguments, and its diagnostics are held from there.
+                    let resolved_as_arguments = separate_arguments
+                        && !explicit_static
+                        && views.iter().all(|(name, _)| {
+                            self.design().lookup(ctx.scope, name).is_some_and(|object| {
+                                matches!(
+                                    self.design().object(object).port,
+                                    Some(Direction::Output | Direction::Inout)
+                                )
+                            })
+                        });
+                    if resolved_as_arguments {
+                        self.take_diagnostics_from(held);
+                    }
+                    for (name, view) in views {
                         let written = decl
                             .child_nodes(DECL_ITEM)
                             .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
                             .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
-                        let object = match self.design().lookup(ctx.scope, &name) {
-                            // The separate declaration gives the argument its
-                            // type and may also give it an initializer.
-                            Some(object)
-                                if separate_arguments
-                                    && matches!(
-                                        self.design().object(object).port,
-                                        Some(Direction::Output | Direction::Inout)
-                                    ) =>
-                            {
+                        let previous = self.design().lookup(ctx.scope, &name);
+                        let object = match previous {
+                            Some(object) => {
+                                let existing = self.design().object(object);
+                                let (port, first) = (existing.port, existing.loc);
+                                let formal = separate_arguments && port.is_some();
+                                if !(formal || returns == Some(object))
+                                    || !declared_variables.insert(object)
+                                {
+                                    // The program's error and not the
+                                    // call's, so it does not wait.
+                                    let before = self.held_diagnostics();
+                                    let (later, first) = later_of(view.loc, first);
+                                    self.duplicate_object(&name, later, first);
+                                    startup.extend(self.take_diagnostics_from(before));
+                                    continue;
+                                }
+                                if port == Some(Direction::Ref) {
+                                    if let Some((_, Some(value))) = &written {
+                                        let before = self.held_diagnostics();
+                                        self.unsupported(
+                                            Section::TasksFunctions,
+                                            self.loc(value),
+                                            "an initializer of the variable declaration of a \
+                                             `ref` argument",
+                                        );
+                                        startup.extend(self.take_diagnostics_from(before));
+                                    }
+                                    continue;
+                                }
                                 Some(object)
                             }
-                            Some(_) => continue,
-                            None => self.declare(Object {
-                                name,
-                                scope: ctx.scope,
-                                kind: ObjKind::Var,
-                                ty: view.ty,
-                                port: None,
-                                implicit: false,
-                                net: None,
-                                loc: view.loc,
-                            }),
+                            None => {
+                                let object = self.declare(Object {
+                                    name,
+                                    scope: ctx.scope,
+                                    kind: ObjKind::Var,
+                                    ty: view.ty,
+                                    port: None,
+                                    implicit: false,
+                                    net: None,
+                                    loc: view.loc,
+                                });
+                                declared_variables.extend(object);
+                                object
+                            }
                         };
                         if node.language().is_systemverilog() {
                             if let (Some(object), Some((declaration, Some(value)))) =
@@ -681,9 +762,6 @@ impl Elaborator<'_> {
                             }
                         }
                     }
-                    let explicit_static = decl
-                        .children_with_tokens()
-                        .any(|part| part.kind() == KW_static);
                     let diagnostics = self.take_diagnostics_from(held);
                     if explicit_static && initializers.len() > initialized {
                         startup.extend(diagnostics);

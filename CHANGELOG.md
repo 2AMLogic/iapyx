@@ -17,9 +17,11 @@ The entry format and the release steps are in
   subroutine and as the body is, so it names an argument, a variable of
   the body declared before it and the objects of the instance as a
   statement of the body does, and `Subroutine::initializers` holds each
-  with its variable, in the order of the declarations. An initializer on a
-  separate variable declaration of an output or inout initializes the
-  argument's object. A `static` subroutine applies them once, before the
+  with its variable, in the order of the declarations. An initializer on the one
+  variable declaration of a function's return variable, or of an input,
+  output or inout declared in the body, initializes that object; on a
+  `ref` argument it is not supported, and a second declaration of a name
+  in a task or a function is reported as a duplicate. A `static` subroutine applies them once, before the
   processes start, and an `automatic` one at each call. Read as
   Verilog-2005, the `=` is a syntax
   error, as Icarus Verilog refuses it where Verilator reads it. An
@@ -30,7 +32,7 @@ The entry format and the release steps are in
   those of the variables, parameters, arguments and return variable such
   an initializer can name and of an initialized variable written `static`.
   `docs/elaboration-coverage.md` records the references' disagreements,
-  including reads by a static initializer and initialization of an `inout`.
+  including reads by a static initializer and initialization of an `input` or an `inout`.
 
 - The default value of an input argument of a task or a function is read
   (IEEE 1800 §13.5.4), where it was reported as not elaborated yet. The

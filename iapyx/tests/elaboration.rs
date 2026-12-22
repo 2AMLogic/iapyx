@@ -27819,6 +27819,94 @@ fn a_subroutine_initializer_initializes_a_separately_declared_argument() {
     }
 }
 
+/// The return variable and a separately declared input already have their
+/// objects, so their variable declarations initialize those.
+#[test]
+fn a_subroutine_initializer_initializes_the_return_variable_and_a_separate_input() {
+    let found = systemverilog(concat!(
+        "module top;\n  function automatic f;\n    reg f = 1;\n  endfunction\n",
+        "  task automatic t;\n    input q;\n    reg q = 1;\n  endtask\n",
+        "  reg v;\n  initial begin v = f(); t(v); end\nendmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, path) in [("f", "top.f.f"), ("t", "top.t.q")] {
+        let (held, _) = subroutine(&found, name);
+        assert_eq!(held.initializers.len(), 1, "{}", found.render());
+        assert_eq!(held.initializers[0].object, object(&found, path));
+        assert_eq!(
+            expr(&found, held.initializers[0].value).kind,
+            ExprKind::Const(Const::int(1, 32, true))
+        );
+    }
+    let found = systemverilog(concat!(
+        "module top;\n  task automatic t;\n    input q;\n    reg q = MISSING;\n",
+        "  endtask\n  reg v;\n  initial t(v);\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:13: nothing declares `MISSING`"],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_initializer_of_a_separately_declared_ref_argument_is_not_supported() {
+    let found = systemverilog(
+        "module top;\n  task automatic t;\n    ref q;\n    reg q = 1;\n  endtask\nendmodule\n",
+    );
+    assert!(
+        found
+            .render()
+            .contains("top.sv:4:13: error: an initializer of the variable declaration of a `ref`"),
+        "{}",
+        found.render()
+    );
+}
+
+/// An argument, the return variable and a local each take one variable
+/// declaration, whether or not a call reaches the subroutine.
+#[test]
+fn a_second_variable_declaration_in_a_subroutine_is_a_duplicate() {
+    for (subroutine, column) in [
+        (
+            "task automatic t; output q; reg q = 1; reg q = 0; endtask",
+            46,
+        ),
+        (
+            "task automatic t; inout q; reg q = 1; reg q = 0; endtask",
+            45,
+        ),
+        ("task automatic t; input q; reg q; reg q; endtask", 41),
+        (
+            "function automatic f; reg f = 1; reg f = 0; endfunction",
+            40,
+        ),
+        ("task automatic t; reg q; reg q; endtask", 32),
+    ] {
+        let found = systemverilog(&format!("module top;\n  {subroutine}\nendmodule\n"));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{subroutine}\n{}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:2:{column}: ")),
+            "{subroutine}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The bound of a local can name a local parameter declared before it, so
+/// nothing reports it from a pass that runs before the parameter.
+#[test]
+fn a_local_bound_by_an_earlier_local_parameter_reports_nothing() {
+    for header in ["function int f", "function int f()"] {
+        let found = systemverilog(&format!(
+            "module top;\n  {header};\n    localparam W = 8;\n    logic [W-1:0] x = 1;\n    return x;\n  endfunction\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+}
+
 /// A startup initializer can query the type of a formal or the return
 /// variable. Errors in those types must be reported even without a call.
 #[test]

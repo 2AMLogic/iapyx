@@ -12292,6 +12292,41 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         };
         assert_eq!(lines(&output), [expected], "{simulator} {version}");
     }
+    // The return variable and a separately declared input take their own
+    // initializer too. The references differ on an input: Icarus prints the
+    // initializer and Verilator the actual.
+    let source = concat!(
+        "module top;\n",
+        "  function automatic f; reg f = 1; endfunction\n",
+        "  task automatic t; input q; reg q = 1; $display(\"q=%b\", q); endtask\n",
+        "  reg v = 0;\n",
+        "  initial begin $display(\"f=%b\", f()); t(v); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    for subroutine in found.design.subroutines() {
+        assert_eq!(subroutine.initializers.len(), 1, "{}", subroutine.name);
+    }
+    let path = work.path().join("input.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 26),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 26),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+        let expected = match *simulator {
+            "iverilog" => ["f=1", "q=1"],
+            _ => ["f=1", "q=0"],
+        };
+        assert_eq!(lines(&output), expected, "{simulator} {version}");
+    }
     // Read as Verilog-2005, a variable declaration assignment in a task or
     // a function is a syntax error at the `=` here and in Icarus Verilog,
     // and Verilator reads it. The disagreement is recorded in

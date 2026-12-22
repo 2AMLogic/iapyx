@@ -264,13 +264,6 @@ fn subroutines(
             )
         );
         for object in design.scope(subroutine.own).objects.iter() {
-            if subroutine
-                .arguments
-                .iter()
-                .any(|argument| argument.object == *object)
-            {
-                continue;
-            }
             let id = *object;
             let initializer = subroutine
                 .initializers
@@ -280,6 +273,18 @@ fn subroutines(
                     format!(" = {}", design.expr_text(initializer.value))
                 });
             let object = design.object(id);
+            // An argument is on the line of the subroutine. The initializer
+            // of its variable declaration is no default, so it is its own.
+            if subroutine
+                .arguments
+                .iter()
+                .any(|argument| argument.object == id)
+            {
+                if !initializer.is_empty() {
+                    let _ = writeln!(out, "{indent}  {} declared{initializer}", object.name);
+                }
+                continue;
+            }
             let _ = writeln!(
                 out,
                 "{indent}  {} {} {}{}",
