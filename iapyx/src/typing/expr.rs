@@ -1433,6 +1433,12 @@ impl Evaluator<'_> {
             *holder = None;
             return self.named_method(ty, value, select, want);
         }
+        if !want && write_at.is_none() {
+            if let Some((_, slice_type)) = self.fixed_slices.iter().find(|(node, _)| node == select)
+            {
+                return Evaluated::new(slice_type.clone(), None);
+            }
+        }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {
@@ -1901,18 +1907,7 @@ impl PackedLayout {
             Some(base) => (base, plus),
             None => (self.range.right, !ascending),
         };
-        // Keep the full width even when an out-of-range endpoint exceeds i128.
-        let low = if is_low {
-            bound.min(i128::MAX - span)
-        } else {
-            bound.saturating_sub(span)
-        };
-        let high = low + span;
-        if ascending {
-            Range::new(low, high)
-        } else {
-            Range::new(high, low)
-        }
+        self.range.indexed_slice(bound, span, is_low)
     }
 
     /// An index removes the first dimension. A slice of a packed array

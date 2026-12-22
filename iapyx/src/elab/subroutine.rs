@@ -2,27 +2,48 @@
 //! what a declaration elaborates to, how a call binds its arguments to the
 //! subroutine it names, and `return`.
 
+use std::collections::{HashMap, HashSet};
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::inherits_port_type;
 use super::decl::View;
-use super::{direction_of, Ctx, Elaborator, JumpScope, NonValueName};
+use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
-    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Loc, ObjKind, Object, Scope,
-    ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
+    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
+    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    SubroutineKind,
 };
+use crate::elab::Diagnostic;
 use crate::typing::scope::identifier_key;
+use crate::typing::{ArrayDimension, DataType, Range};
 
 /// A task or a function whose declaration elaboration read. Its body is
 /// lowered once every subroutine of the scope is declared, so that a body
 /// can call one written after it.
-#[derive(Clone, Copy)]
 pub(crate) struct Declared {
     pub id: SubroutineId,
     /// The scope of its arguments and of the variables its body declares.
     pub own: ScopeId,
+    /// Calls in automatic initializers become reachable with this subroutine.
+    initializer_calls: HashSet<SubroutineId>,
+}
+
+/// A declared subroutine whose initializers are not lowered yet.
+pub(crate) struct PendingInitializers {
+    id: SubroutineId,
+    /// The declaration, which places it among the items of the scope.
+    pub node: SyntaxNode,
+    initializers: Vec<VariableInitializer>,
+}
+
+/// A variable declaration assignment awaiting expression lowering.
+struct VariableInitializer {
+    object: ObjectId,
+    declaration: SyntaxNode,
+    value: SyntaxNode,
 }
 
 /// One formal argument as its declaration writes it.
@@ -30,6 +51,9 @@ struct Formal {
     name: String,
     direction: Direction,
     view: View,
+    /// A direction declaration with an implicit type can be completed by
+    /// a separate variable declaration.
+    can_complete: bool,
     /// The default value the header writes for an input (IEEE 1800
     /// §13.5.4), read as IEEE 1800.
     default: Option<SyntaxNode>,
@@ -106,7 +130,7 @@ impl Elaborator<'_> {
         &mut self,
         ctx: Ctx,
         items: &[ast::GenerateKind],
-    ) -> Vec<Declared> {
+    ) -> Vec<PendingInitializers> {
         let nodes: Vec<SyntaxNode> = items
             .iter()
             .filter_map(|item| match item {
@@ -121,17 +145,27 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+    fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
         self.refuse_verilog_2005_defaults(node);
+        self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
         // subroutine; a declaration nothing declares is reported at once.
         self.deferring = Some(Vec::new());
         let declared = self.declare_subroutine_declaration(ctx, node);
         let held = self.deferring.take().expect("deferring");
         match declared {
-            Some(declared) => {
-                self.deferred.insert(declared.id, held);
-                Some(declared)
+            Some((id, initializers, startup)) => {
+                self.deferred.insert(id, held);
+                // What a startup initializer needs is reported whether or
+                // not a call reaches the subroutine.
+                for diagnostic in startup {
+                    self.report(diagnostic);
+                }
+                Some(PendingInitializers {
+                    id,
+                    node: node.clone(),
+                    initializers,
+                })
             }
             None => {
                 for diagnostic in held {
@@ -167,6 +201,39 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Read as Verilog-2005, a variable declaration assignment in a task
+    /// or a function is a syntax error at its `=`: a task and a function
+    /// declare their variables as a block does, and the grammar of a
+    /// block item gives no assignment (IEEE 1364-2005 A.2.4), as Icarus
+    /// Verilog refuses it where Verilator reads it. It is the program's
+    /// error and not the call's, so it is reported at once, whether or not
+    /// a call reaches the subroutine. The initializers of a block inside
+    /// the body are refused as the body is lowered.
+    fn refuse_verilog_2005_initializers(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() {
+            return;
+        }
+        for item in node
+            .child_nodes(BLOCK_ITEM)
+            .filter_map(|item| item.child_node(VAR_DECL))
+            .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+        {
+            for token in item
+                .children_with_tokens()
+                .filter_map(SyntaxElement::into_token)
+                .filter(|token| token.kind() == EQ)
+            {
+                self.error(
+                    Code::Syntax,
+                    self.token_loc(&token),
+                    "a variable declaration assignment inside a task or a function requires \
+                     SystemVerilog (IEEE 1364-2005 A.2.4)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
     /// One task or function. Its name shares the namespace of the scope
     /// with every object, block label, instance and generate block of it,
     /// so a second declaration of it is reported at the later one. The
@@ -175,7 +242,11 @@ impl Elaborator<'_> {
     /// writes, a bit when it writes none, and a function declared `void`
     /// has none. The default value of an input is lowered in the scope of
     /// the subroutine, as the body is.
-    fn declare_subroutine_declaration(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+    fn declare_subroutine_declaration(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+    ) -> Option<(SubroutineId, Vec<VariableInitializer>, Vec<Diagnostic>)> {
         let header = Header::read(node);
         let name_node = node.child_node(NAME);
         let Some(name) = header.name else {
@@ -245,11 +316,13 @@ impl Elaborator<'_> {
         }
         let mut arguments = Vec::new();
         let mut defaults = Vec::new();
+        let mut incomplete = HashMap::new();
         for formal in formals {
             let Formal {
                 name,
                 direction,
                 view,
+                can_complete,
                 default,
             } = formal;
             let loc = view.loc;
@@ -264,6 +337,9 @@ impl Elaborator<'_> {
                 loc,
             });
             if let Some(object) = object {
+                if can_complete {
+                    incomplete.insert(object, view);
+                }
                 if let Some(default) = default {
                     defaults.push((arguments.len(), default));
                 }
@@ -293,15 +369,6 @@ impl Elaborator<'_> {
             });
             SubroutineKind::Function { returns }
         };
-        self.body_variables(inner, node);
-        // A default value is lowered once, in the scope of the subroutine
-        // and as the body is, so it names the arguments and the variables
-        // of the body as a statement of the body does (IEEE 1800
-        // §13.5.4); a call that leaves the argument out passes it.
-        for (index, default) in defaults {
-            arguments[index].default = Some(self.lower_expr(inner, &default));
-        }
-        self.builder.sort_scope(own);
         let def = self.design().instance(ctx.instance).def;
         let inherited = header.lifetime.is_none()
             && self.modules[def.index()]
@@ -313,6 +380,32 @@ impl Elaborator<'_> {
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_automatic)
                 });
+        let automatic = inherited || header.lifetime == Some("automatic");
+        let signature_diagnostics = self.held_diagnostics();
+        let returns = match kind {
+            SubroutineKind::Function { returns } => returns,
+            SubroutineKind::Task => None,
+        };
+        let (initializers, mut startup) =
+            self.body_variables(inner, node, automatic, incomplete, returns);
+        // Startup initializers can also name arguments and the return
+        // variable, whose types were constructed before the body declarations.
+        if !automatic && !initializers.is_empty() {
+            startup.extend(
+                self.deferring
+                    .as_mut()
+                    .expect("deferring")
+                    .drain(..signature_diagnostics),
+            );
+        }
+        // A default value is lowered once, in the scope of the subroutine
+        // and as the body is, so it names the arguments and the variables
+        // of the body as a statement of the body does (IEEE 1800
+        // §13.5.4); a call that leaves the argument out passes it.
+        for (index, default) in defaults {
+            arguments[index].default = Some(self.lower_expr(inner, &default));
+        }
+        self.builder.sort_scope(own);
         self.subroutine_nodes.insert(id, node.clone());
         self.builder.set_subroutine(
             id,
@@ -322,13 +415,375 @@ impl Elaborator<'_> {
                 own,
                 instance: ctx.instance,
                 kind,
-                automatic: inherited || header.lifetime == Some("automatic"),
+                automatic,
                 arguments,
+                initializers: Vec::new(),
                 body: None,
                 loc,
             },
         );
-        Some(Declared { id, own })
+        Some((id, initializers, startup))
+    }
+
+    /// Lowers the initializer expressions of one subroutine where it is
+    /// declared among the items of the scope. Every signature and return
+    /// variable of the scope exists by then, so they can call any of its
+    /// subroutines, and so does each implicit net declared above. Static
+    /// initializers run before the processes start; automatic ones run
+    /// with each call, so hold their diagnostics and callees until a call
+    /// reaches their owner.
+    pub(crate) fn lower_subroutine_initializers(
+        &mut self,
+        ctx: Ctx,
+        pending: PendingInitializers,
+    ) -> Declared {
+        let PendingInitializers {
+            id, initializers, ..
+        } = pending;
+        let mut record = self.design().subroutine(id).clone();
+        let own = record.own;
+        let inner = Ctx {
+            scope: own,
+            in_process: true,
+            initializer: Some(id),
+            ..ctx
+        };
+        let previous_calls = if record.automatic {
+            self.deferring = Some(Vec::new());
+            Some(std::mem::take(&mut self.called))
+        } else {
+            None
+        };
+        record.initializers = initializers
+            .into_iter()
+            .map(|initializer| {
+                let reports = self.report_attempts;
+                let value = self.lower_expr(inner, &initializer.value);
+                let quiet = reports == self.report_attempts;
+                self.check_initializer_type(
+                    inner,
+                    initializer.object,
+                    &initializer.value,
+                    value,
+                    quiet,
+                );
+                self.initializer_slices.clear();
+                Initializer {
+                    object: initializer.object,
+                    value,
+                    loc: self.initializer_loc(&initializer.declaration, &initializer.value),
+                }
+            })
+            .collect();
+        self.builder.set_subroutine(id, record);
+        let initializer_calls = if let Some(previous_calls) = previous_calls {
+            let held = self.deferring.take().expect("deferring");
+            self.deferred.entry(id).or_default().extend(held);
+            std::mem::replace(&mut self.called, previous_calls)
+        } else {
+            HashSet::new()
+        };
+        Declared {
+            id,
+            own,
+            initializer_calls,
+        }
+    }
+
+    /// A declaration assignment has the assignment compatibility rules
+    /// of IEEE 1800 §6.22 and §7.6. Use the lowered object's type and the
+    /// typing evaluator's runtime expression type in this lexical scope.
+    /// The evaluator also finds type errors inside the expression that
+    /// lowering does not; `quiet` says lowering reported nothing, so they
+    /// are reported here.
+    fn check_initializer_type(
+        &mut self,
+        ctx: Ctx,
+        object: ObjectId,
+        node: &SyntaxNode,
+        value: ExprId,
+        quiet: bool,
+    ) {
+        let target = self.design().r#type(self.design().object(object).ty);
+        if target.is_error() || matches!(self.design().expr(value).kind, ExprKind::Unsupported) {
+            return;
+        }
+        let target = plan::data_type(target);
+        let loc = self.loc(node);
+        // The braces give the elements of an unpacked array (§10.10),
+        // which the lowered concatenation of bits does not hold.
+        if matches!(target, DataType::Array(_)) && self.is_concatenation(value) {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                "an unpacked array concatenation as an initializer",
+            );
+            return;
+        }
+        let queried =
+            self.initializer_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
+        let queried = match queried {
+            Ok(ty) => Some(ty),
+            Err(found) => {
+                if quiet {
+                    for diagnostic in found {
+                        if diagnostic.code != Code::Unsupported {
+                            self.error(
+                                Code::Assignment,
+                                diagnostic.loc.unwrap_or(loc),
+                                diagnostic.message,
+                            );
+                        }
+                    }
+                }
+                None
+            }
+        };
+        // A resolved object or function has a declared type even if typing
+        // an operand encountered an unsupported construct.
+        let Some(source) = self.initializer_stored_type(value).or(queried) else {
+            return;
+        };
+        if target.incompatible_assignment_from(&source) {
+            self.error(
+                Code::Assignment,
+                loc,
+                format!(
+                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
+                    node.text()
+                ),
+            );
+        }
+    }
+
+    /// Query an initializer or one of its bounds in its lexical scope. Calls
+    /// and reads of a function's return variable have separate lookups (§13.4).
+    /// A function `lowered` calls takes its actuals in the types its
+    /// declaration elaborated to.
+    fn initializer_query<T>(
+        &self,
+        ctx: Ctx,
+        lowered: &[ExprId],
+        node: &SyntaxNode,
+        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+    ) -> Result<T, Vec<Diagnostic>> {
+        let loc = self.loc(node);
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let mut formals = Vec::new();
+        for expr in lowered {
+            self.called_formals(*expr, &mut formals);
+        }
+        plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            plan::Lowered {
+                fixed_slices: &self.initializer_slices,
+                formals: &formals,
+            },
+            read,
+        )
+    }
+
+    /// The types of the arguments of each function the expression calls, as
+    /// its declaration elaborated them: a body declaration that completes
+    /// one reads the parameters of the body (IEEE 1800 §13.3, §13.4).
+    fn called_formals(&self, expr: ExprId, formals: &mut Vec<plan::Formals>) {
+        let found = self.design().expr(expr);
+        if let ExprKind::Call {
+            callee: Callee::Function(id),
+            ..
+        } = &found.kind
+        {
+            if let Some(node) = self.subroutine_nodes.get(id) {
+                if !formals.iter().any(|(known, _)| known == node) {
+                    let types = self
+                        .design()
+                        .subroutine(*id)
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            let ty = self.design().object(argument.object).ty;
+                            (
+                                identifier_key(&argument.name).to_owned(),
+                                plan::data_type(self.design().r#type(ty)),
+                            )
+                        })
+                        .collect();
+                    formals.push((node.clone(), types));
+                }
+            }
+        }
+        for operand in found.operands() {
+            self.called_formals(operand, formals);
+        }
+    }
+
+    /// A slice of an unpacked array of fixed size has constant bounds in
+    /// the direction of the array, or a constant positive width (IEEE 1800
+    /// §7.4.6). Check the operands before supplying the resulting array
+    /// type to the enclosing expression.
+    pub(super) fn check_initializer_slice(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        base: ExprId,
+        bounds: &[(SyntaxNode, ExprId)],
+        select: &Select,
+    ) {
+        let Some(DataType::Array(mut array)) = self.initializer_stored_type(base) else {
+            return;
+        };
+        let Some(ArrayDimension::Fixed(declared)) = array.dims.first() else {
+            return;
+        };
+        let declared = *declared;
+        let loc = self.loc(node);
+        let indexed = matches!(select, Select::Up { .. } | Select::Down { .. });
+        let mut fixed_base = None;
+        let mut constants = Vec::new();
+        for (position, (bound, operand)) in bounds.iter().enumerate() {
+            if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
+                return;
+            }
+            let queried = self.initializer_query(ctx, &[*operand], bound, |evaluator| {
+                evaluator.type_of(bound)
+            });
+            let at = self.loc(bound);
+            match queried {
+                Err(found) => {
+                    let mut failed = false;
+                    for diagnostic in found {
+                        if diagnostic.code != Code::Unsupported {
+                            let loc = diagnostic.loc.unwrap_or(loc);
+                            self.error(Code::Range, loc, diagnostic.message);
+                            failed = true;
+                        }
+                    }
+                    if failed {
+                        return;
+                    }
+                }
+                // The base of an indexed part select may vary at run time,
+                // and is an integer as an index is (IEEE 1800 §11.5.1).
+                Ok(ty) if indexed && position == 0 => {
+                    if ty != DataType::Error && !ty.is_integral() {
+                        self.error(Code::Range, at, format!("`{ty}` is not an integer"));
+                        return;
+                    }
+                }
+                Ok(_) => {}
+            }
+            // A fixed-size type query needs only its operand's declared
+            // type. Value reads elsewhere in the bound must still be constant.
+            let value = self
+                .initializer_query(ctx, &[*operand], bound, |evaluator| {
+                    let value = evaluator.evaluate(bound, None)?.to_i128()?;
+                    evaluator.check_constant_expression(bound).then_some(value)
+                })
+                .ok()
+                .flatten();
+            if indexed && position == 0 {
+                fixed_base = value;
+                continue;
+            }
+            let Some(value) = value else {
+                self.error(
+                    Code::Range,
+                    at,
+                    format!(
+                        "`{}` is not a constant, as the bounds and the width of a slice shall be",
+                        bound.text()
+                    ),
+                );
+                return;
+            };
+            constants.push(value);
+        }
+        let wrong = match constants.as_slice() {
+            [width] if *width <= 0 => Some("has a width that is not positive"),
+            [left, right]
+                if left != right
+                    && declared.left != declared.right
+                    && (left > right) != (declared.left > declared.right) =>
+            {
+                Some("is in the reverse of the direction of the array")
+            }
+            _ => None,
+        };
+        if let Some(wrong) = wrong {
+            self.error(
+                Code::Range,
+                loc,
+                format!("the slice `{}` {wrong}", node.text()),
+            );
+            return;
+        }
+        // A query of a constant slice reads its selected indices (§20.7).
+        // With a runtime base, only the number of elements is known here.
+        let range = match constants.as_slice() {
+            [width] => match fixed_base {
+                Some(base) => {
+                    declared.indexed_slice(base, width - 1, matches!(select, Select::Up { .. }))
+                }
+                None => Range::new(0, width - 1),
+            },
+            [left, right] => {
+                if i128::try_from(left.abs_diff(*right)).is_err() {
+                    self.error(Code::Range, loc, "the slice is too wide".to_owned());
+                    return;
+                }
+                Range::new(*left, *right)
+            }
+            _ => return,
+        };
+        array.dims[0] = ArrayDimension::Fixed(range);
+        self.initializer_slices
+            .push((node.clone(), DataType::Array(array)));
+    }
+
+    /// The declared type of an object or function result, or the type of
+    /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
+    /// An initializer of a subroutine variable reads a slice as
+    /// `check_initializer_slice` validated it, where `stored_type` computes
+    /// one from the lowered bounds for a statement.
+    fn initializer_stored_type(&self, expr: ExprId) -> Option<DataType> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) => Some(plan::data_type(
+                self.design().r#type(self.design().object(*id).ty),
+            )),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => {
+                let SubroutineKind::Function {
+                    returns: Some(result),
+                } = self.design().subroutine(*id).kind
+                else {
+                    return None;
+                };
+                Some(plan::data_type(
+                    self.design().r#type(self.design().object(result).ty),
+                ))
+            }
+            ExprKind::Select {
+                base,
+                select: Select::Bit(_),
+            } => Some(self.initializer_stored_type(*base)?.array()?.element_type()),
+            ExprKind::Select { .. } => {
+                let end = self.design().expr(expr).loc.end;
+                self.initializer_slices
+                    .iter()
+                    .rev()
+                    .find(|(select, _)| select.text_range().end.as_u32() == end)
+                    .map(|(_, ty)| ty.clone())
+            }
+            _ => None,
+        }
     }
 
     /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,
@@ -394,131 +849,213 @@ impl Elaborator<'_> {
                 name,
                 direction,
                 view: View { loc, ..view },
+                can_complete: false,
                 default,
             });
         }
     }
 
-    /// The arguments declared in the body (IEEE 1364-2005 §10.2.1,
-    /// §10.3.1): a direction declaration gives each name its direction
-    /// and, for an input, its type. An output or an inout takes the type
-    /// of the variable declaration of the body that names it, `output
-    /// [7:0] q; reg [7:0] q;`, and a bit when none does.
+    /// The direction declarations of a non-ANSI task or function (IEEE
+    /// 1800 §13.3, §13.4). A separate variable declaration completes an
+    /// implicit type when the body is read in declaration order.
     fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Vec<Formal>) {
-        let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
-        let mut variables = Vec::new();
-        for item in &items {
-            if let Some(decl) = item.child_node(VAR_DECL) {
-                variables.append(&mut self.declaration_views(ctx, &decl));
-            }
-        }
-        for item in &items {
-            let Some(port) = item.child_node(TF_PORT).map(ast::TfPort::from_syntax) else {
-                continue;
-            };
-            let direction = port
-                .direction()
-                .and_then(direction_of)
-                .unwrap_or(Direction::Input);
-            let scan = self.scan(port.syntax());
-            let base = self.view(ctx, port.syntax(), &scan, None);
-            // Read as Verilog-2005, a name of the declaration is a node
-            // of its own; read as IEEE 1800, it is inside a `DECL_ITEM`.
-            let names: Vec<(SyntaxNode, SyntaxNode)> = port
-                .syntax()
-                .child_nodes(DECL_ITEM)
-                .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
-                .collect();
-            let names = if names.is_empty() {
-                port.syntax()
-                    .child_nodes(NAME)
-                    .map(|name| (name.clone(), name))
-                    .collect()
-            } else {
-                names
-            };
-            for (decl, name_node) in names {
-                let name = name_node.first_token_text().unwrap_or_default().to_owned();
-                // The variable declaration of a body gives an output or an
-                // inout its type; `output [7:0] q; reg [7:0] q;` writes it
-                // twice, and either gives it.
-                let view = match (
-                    direction,
-                    variables
-                        .iter()
-                        .find(|(declared, _)| identifier_key(declared) == identifier_key(&name)),
-                ) {
-                    (Direction::Output | Direction::Inout, Some((_, view))) => view.clone(),
-                    _ => self.with_unpacked(ctx, &base, &decl),
-                };
-                let loc = self.loc(&name_node);
-                formals.push(Formal {
-                    name,
-                    direction,
-                    view: View { loc, ..view },
-                    default: None,
+        for item in node.child_nodes(BLOCK_ITEM) {
+            let mut previous: Option<(Direction, View, bool)> = None;
+            for port in item.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+                let direction = port
+                    .direction()
+                    .and_then(direction_of)
+                    .or(previous.as_ref().map(|(direction, _, _)| *direction))
+                    .unwrap_or(Direction::Input);
+                let inherits = inherits_port_type(port.syntax())
+                    || (!port.syntax().language().is_systemverilog()
+                        && port
+                            .syntax()
+                            .children_with_tokens()
+                            .all(|part| part.is_trivia() || part.kind() == NAME));
+                let (base, can_complete) = if inherits {
+                    previous
+                        .as_ref()
+                        .map(|(_, view, complete)| (view.clone(), *complete))
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    let scan = self.scan(port.syntax());
+                    let base = self.view(ctx, port.syntax(), &scan, None);
+                    let implicit = !base.typed
+                        && !base.reg
+                        && !port
+                            .syntax()
+                            .children_with_tokens()
+                            .any(|part| part.kind() == KW_var);
+                    (base, implicit)
                 });
+                previous = Some((direction, base.clone(), can_complete));
+                // Read as Verilog-2005, the name is a node of its own.
+                let names: Vec<_> = port
+                    .syntax()
+                    .child_nodes(DECL_ITEM)
+                    .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
+                    .chain(
+                        port.syntax()
+                            .child_nodes(NAME)
+                            .map(|name| (name.clone(), name)),
+                    )
+                    .collect();
+                for (decl, name_node) in names {
+                    let name = name_node.first_token_text().unwrap_or_default().to_owned();
+                    let loc = self.loc(&name_node);
+                    let view = self.with_unpacked(ctx, &base, &decl);
+                    formals.push(Formal {
+                        name,
+                        direction,
+                        view: View { loc, ..view },
+                        can_complete,
+                        default: None,
+                    });
+                }
             }
         }
     }
 
-    /// What each name of a variable declaration declares.
+    /// Resolves the shared type once for the declarators of this declaration.
     fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
-        let scan = self.scan(decl);
-        let view = self.view(ctx, decl, &scan, None);
+        let mut base = None;
         decl.child_nodes(DECL_ITEM)
             .filter_map(|item| {
-                let name = item.child_text(NAME)?.to_owned();
-                let loc = self.loc(&item.child_node(NAME)?);
-                let view = self.with_unpacked(ctx, &view, &item);
-                Some((name, View { loc, ..view }))
+                let name_node = item.child_node(NAME)?;
+                let name = name_node.first_token_text()?;
+                let base = base.get_or_insert_with(|| self.view(ctx, decl, &self.scan(decl), None));
+                let view = self.with_unpacked(ctx, base, &item);
+                let loc = self.loc(&name_node);
+                Some((name.to_owned(), View { loc, ..view }))
             })
             .collect()
     }
 
-    /// The variables and events the body declares, other than its
-    /// arguments. An initializer of one is not read. Anything else a
-    /// block item may declare is reported where it stands.
-    fn body_variables(&mut self, ctx: Ctx, node: &SyntaxNode) {
+    /// The variables and events the body declares. A variable declaration
+    /// may complete an implicitly typed non-ANSI argument or name the return
+    /// variable of a function, and its initializer is then that of the existing
+    /// object; on a `ref` argument it is not supported. A second variable
+    /// declaration is a duplicate. An initializer is read as IEEE 1800 and
+    /// returned with the variable it initializes, to be lowered in the
+    /// scope of the subroutine; read as Verilog-2005 it is refused with
+    /// the declaration. Anything else a block item may declare is
+    /// reported where it stands.
+    ///
+    /// Also returns the diagnostics of the declarations that cannot wait
+    /// for a call. A `static` subroutine with an initializer applies it at
+    /// startup, so those of its variables and parameters, which the
+    /// initializer can target or name, are reported. So are those of an
+    /// initialized variable written `static`, whose initializer runs at
+    /// startup whatever the lifetime of its subroutine.
+    fn body_variables(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        automatic: bool,
+        mut incomplete: HashMap<ObjectId, View>,
+        returns: Option<ObjectId>,
+    ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
+        let mut initializers = Vec::new();
+        let mut declarations = Vec::new();
+        let mut startup = Vec::new();
+        let mut declared_variables = HashSet::new();
         for item in node.child_nodes(BLOCK_ITEM) {
             let Some(decl) = item.children().next() else {
                 continue;
             };
             let loc = self.loc(&item);
+            let held = self.held_diagnostics();
             match decl.kind() {
                 VAR_DECL => {
-                    // A declaration that names an argument gives it its
-                    // type, `output [7:0] q; reg [7:0] q;`, and declares
-                    // nothing more.
-                    for (name, view) in self.declaration_views(ctx, &decl) {
-                        if self.design().lookup(ctx.scope, &name).is_some() {
-                            continue;
-                        }
-                        if decl
+                    let initialized = initializers.len();
+                    let explicit_static = decl
+                        .children_with_tokens()
+                        .any(|part| part.kind() == KW_static);
+                    let views = self.declaration_views(ctx, &decl);
+                    for (name, view) in views {
+                        let written = decl
                             .child_nodes(DECL_ITEM)
                             .find(|declared| declared.child_text(NAME) == Some(name.as_str()))
-                            .is_some_and(|declared| ast::exprs(&declared).next().is_some())
-                        {
-                            self.unsupported(
-                                Section::TasksFunctions,
-                                view.loc,
-                                "an initializer of a variable a task or a function declares",
-                            );
+                            .map(|declared| (declared.clone(), ast::exprs(&declared).next()));
+                        let previous = self.design().lookup(ctx.scope, &name);
+                        let object = match previous {
+                            Some(object) => {
+                                let existing = self.design().object(object);
+                                let (port, first) = (existing.port, existing.loc);
+                                let completion = incomplete.remove(&object);
+                                if !(completion.is_some() || returns == Some(object))
+                                    || !declared_variables.insert(object)
+                                {
+                                    // The program's error and not the
+                                    // call's, so it does not wait.
+                                    let before = self.held_diagnostics();
+                                    let (later, first) = later_of(view.loc, first);
+                                    self.duplicate_object(&name, later, first);
+                                    startup.extend(self.take_diagnostics_from(before));
+                                    continue;
+                                }
+                                if let Some(direction) = completion {
+                                    let before = self.held_diagnostics();
+                                    self.complete_argument(object, &direction, &view);
+                                    startup.extend(self.take_diagnostics_from(before));
+                                }
+                                if let (Some(Direction::Ref), Some((_, Some(value)))) =
+                                    (port, &written)
+                                {
+                                    let before = self.held_diagnostics();
+                                    self.unsupported(
+                                        Section::TasksFunctions,
+                                        self.loc(value),
+                                        "an initializer of the variable declaration of a \
+                                         `ref` argument",
+                                    );
+                                    startup.extend(self.take_diagnostics_from(before));
+                                    continue;
+                                }
+                                Some(object)
+                            }
+                            None => {
+                                let object = self.declare(Object {
+                                    name,
+                                    scope: ctx.scope,
+                                    kind: ObjKind::Var,
+                                    ty: view.ty,
+                                    port: None,
+                                    implicit: false,
+                                    net: None,
+                                    loc: view.loc,
+                                });
+                                declared_variables.extend(object);
+                                object
+                            }
+                        };
+                        if node.language().is_systemverilog() {
+                            if let (Some(object), Some((declaration, Some(value)))) =
+                                (object, written)
+                            {
+                                initializers.push(VariableInitializer {
+                                    object,
+                                    declaration,
+                                    value,
+                                });
+                            }
                         }
-                        self.declare(Object {
-                            name,
-                            scope: ctx.scope,
-                            kind: ObjKind::Var,
-                            ty: view.ty,
-                            port: None,
-                            implicit: false,
-                            net: None,
-                            loc: view.loc,
-                        });
+                    }
+                    let diagnostics = self.take_diagnostics_from(held);
+                    if explicit_static && initializers.len() > initialized {
+                        startup.extend(diagnostics);
+                    } else {
+                        declarations.extend(diagnostics);
                     }
                 }
                 EVENT_DECL => self.declare_event(ctx, None, &decl),
-                PARAM_DECL => self.declare_block_parameters(ctx, &decl),
+                PARAM_DECL => {
+                    self.declare_block_parameters(ctx, &decl);
+                    declarations.extend(self.take_diagnostics_from(held));
+                }
                 TYPEDEF_DECL => self.unsupported(
                     Section::AggregateTypes,
                     loc,
@@ -540,19 +1077,74 @@ impl Elaborator<'_> {
                 ),
             }
         }
+        if !automatic && !initializers.is_empty() {
+            startup.append(&mut declarations);
+        } else if let Some(deferred) = &mut self.deferring {
+            deferred.append(&mut declarations);
+        }
+        (initializers, startup)
+    }
+
+    /// Complete the existing argument with the variable type resolved at
+    /// its declaration, after any preceding local parameters. The two
+    /// declarations must agree on ranges and signing supplied by both.
+    fn complete_argument(&mut self, object: ObjectId, direction: &View, data: &View) {
+        let port = self.design().object(object);
+        let port_ty = self.design().r#type(direction.ty);
+        let data_ty = self.design().r#type(data.ty);
+        if port_ty.is_error() {
+            return;
+        }
+        if !data_ty.is_error()
+            && ((direction.ranged && port_ty.packed != data_ty.packed)
+                || (!port_ty.unpacked.is_empty() && port_ty.unpacked != data_ty.unpacked)
+                || (direction.signing.is_some()
+                    && data.signing.is_some()
+                    && direction.signing != data.signing))
+        {
+            self.error(
+                Code::Port,
+                data.loc,
+                format!(
+                    "the argument `{}` is declared as `{port_ty}` and as `{data_ty}`",
+                    port.name
+                ),
+            );
+            return;
+        }
+        let ty = if let Some(signed) = direction.signing.filter(|_| data.signing.is_none()) {
+            let mut ty = data_ty.clone();
+            ty.signed = signed;
+            self.builder.add_type(ty)
+        } else {
+            data.ty
+        };
+        self.builder.set_object_type(object, ty);
+    }
+
+    /// How many diagnostics the declaration being read holds back.
+    fn held_diagnostics(&self) -> usize {
+        self.deferring.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Takes back the diagnostics held since there were `held` of them.
+    fn take_diagnostics_from(&mut self, held: usize) -> Vec<Diagnostic> {
+        self.deferring
+            .as_mut()
+            .map_or_else(Vec::new, |deferred| deferred.split_off(held))
     }
 
     /// Lowers the body of each task and function a call the design lowers
-    /// reaches, starting from the processes and following the calls inside
-    /// the bodies: its statement, or a block without a name holding its
-    /// statements (IEEE 1364-2005 §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
+    /// reaches, starting from processes and static initializers and
+    /// following calls in automatic initializers and bodies: its statement,
+    /// or a block without a name holding its statements (IEEE 1364-2005
+    /// §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
     /// §13.5.1), in the scope of the subroutine. A `return` in it finds
     /// the subroutine, and one in a fork-join block of it is refused. The
     /// block labels of the body are names of its scope, so a `disable` in
     /// the body finds them. What the declaration did not read is reported
-    /// with the body; a subroutine no call reaches reports nothing of what
-    /// it declares, since none of it runs. Returns how many bodies were
-    /// lowered.
+    /// with the body. Static initializer diagnostics are reported when
+    /// those initializers are lowered. Returns how many bodies were lowered.
     pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
         let mut pending = declared;
         let mut lowered = Vec::new();
@@ -577,7 +1169,12 @@ impl Elaborator<'_> {
 
     /// The body of one subroutine, in its scope.
     fn lower_subroutine_body(&mut self, ctx: Ctx, declared: Declared) {
-        let Declared { id, own } = declared;
+        let Declared {
+            id,
+            own,
+            initializer_calls,
+        } = declared;
+        self.called.extend(initializer_calls);
         let Some(node) = self.subroutine_node(id) else {
             return;
         };

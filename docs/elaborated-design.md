@@ -527,16 +527,48 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   instance as a statement of the body does; `Argument::default` holds it.
   A default on an `output`, an `inout` or a `ref` argument is not read. A
   variable or an event the body declares is an object of the scope of the
-  subroutine, `top.f.c` for a `c` declared in `f`; its block labels are
+  subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a
+  variable the body declares, `int c = 0`, is the blocking assignment the
+  declaration stands for, lowered once per declaration in the scope of
+  the subroutine and as the body is, so it names an argument, a variable
+  of the body declared before it and the objects of the instance as a
+  statement of the body does. Initializer expressions are lowered after
+  all subroutine signatures in the scope are declared, so forward and
+  recursive calls can bind, and where the subroutine stands among the
+  items of the scope, so they name the implicit nets declared above it.
+  `Subroutine::initializers` holds each with its variable, in the order
+  of the declarations. An initializer on the one variable declaration of
+  a function's return variable, or of an implicitly typed input, output or
+  inout argument declared in the body, initializes that object. The separate
+  variable declaration supplies the argument's type in declaration order,
+  including bounds that name preceding local parameters. Conflicting ranges
+  and signing are errors, and an explicitly typed argument cannot be
+  redeclared. An initializer on a `ref` argument is not supported, and a
+  second variable declaration of a name is a duplicate. The initializer's
+  expression must be assignment-compatible with the variable's type
+  (IEEE 1800 §6.22, §7.6), and a type error inside it is reported. An
+  unpacked array concatenation as the value (§10.10) is not elaborated
+  yet.
+  A `static` subroutine applies them once, before the processes start
+  ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
+  each call, which is the kernel's. Read as Verilog-2005, the `=` is a
+  syntax error reported with the declaration, as Icarus Verilog refuses
+  it where Verilator reads it, and none is held. Its block labels are
   names of that scope, so a `disable` in the body finds them. The lifetime
   written in the declaration is held, and the lifetime of an `automatic`
   module is inherited. The body is lowered once a call the design lowers reaches
-  the subroutine, from a process or from another body, as a process is
+  the subroutine, from a process, a static initializer, or a reachable
+  subroutine's body or automatic initializer, as a process is
   lowered, in the scope of the subroutine: its statement, or a block
   without a name over its statements. A subroutine no call reaches keeps
-  its body out of the design (`Subroutine::body` is `None`) and reports
-  nothing of what it declares: a function only a constant expression
-  calls is read by the constant evaluator alone. A call in an expression
+  its body out of the design (`Subroutine::body` is `None`). Its static
+  initializer diagnostics are reported even then, because the initializers
+  run at startup, and so are those of the arguments, return variable,
+  local variables and parameters of a `static` subroutine that has an
+  initializer, and those of an initialized variable written `static`.
+  The other declaration diagnostics wait until
+  a call reaches the subroutine. A function only a constant expression calls
+  has its body read by the constant evaluator. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its
@@ -572,7 +604,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   a default value of an argument is checked by
   `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`
   and
-  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`.
+  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`;
+  an initializer of a variable a subroutine declares is checked by
+  `tests/elaboration.rs::an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it`
+  and
+  `tests/elaboration_differential.rs::subroutine_variable_initializers_run_as_the_references_run_them`.
   Constant calls require input ports. In `input integer a, b`, both
   formals are integers. In `input integer a, input b`, `b` is one bit.
   A timing control, parallel block, nonblocking assignment, hierarchical

@@ -11,6 +11,34 @@ The entry format and the release steps are in
 
 ### Added
 
+- An initializer of a variable a task or a function declares, `int c = 0`,
+  is read (IEEE 1800 clause 6, clause 13), where it was reported as not
+  elaborated yet. It is lowered once per declaration, in the scope of the
+  subroutine and as the body is, so it names an argument, a variable of
+  the body declared before it and the objects of the instance as a
+  statement of the body does, and `Subroutine::initializers` holds each
+  with its variable, in the order of the declarations. An initializer on the one
+  variable declaration of a function's return variable, or of an input,
+  output or inout declared in the body, initializes that object; on a
+  `ref` argument it is not supported, and a second declaration of a name
+  in a task or a function is reported as a duplicate. A `static` subroutine applies them once, before the
+  processes start, and an `automatic` one at each call. Read as
+  Verilog-2005, the `=` is a syntax
+  error, as Icarus Verilog refuses it where Verilator reads it. An
+  initializer can call a function declared later or recursively call its
+  owning function. A call in an initializer reads the default and the
+  return type of its function in the scope that declares it, so a function
+  a generate block declares names a parameter of the block. Automatic
+  initializer calls become reachable with
+  their subroutine, and their diagnostics are reported then. Static
+  initializer diagnostics are reported independently of calls, as are
+  those of the variables, parameters, arguments and return variable such
+  an initializer can name and of an initialized variable written `static`.
+  `docs/elaboration-coverage.md` records the references' disagreements,
+  including reads by a static initializer and initialization of an `input` or an `inout`.
+  A type error inside such an initializer is reported, and an unpacked
+  array concatenation as one is not elaborated yet.
+
 - A module type override that names its type through a type parameter of
   the instantiating module may write a parameter assignment on a nested
   class of the path, `child #(.U(T::Inner#(byte)::TD)) u();` in `module m
@@ -252,6 +280,24 @@ The entry format and the release steps are in
   where one wider than 1048576 bits held its low digits. Icarus Verilog
   13.0 and Verilator 5.054 refuse each of the four literals named here in
   every one of those places.
+- A parameter value assignment written inside a parameter override, the
+  `#(8)` of the class type in `leaf #(.T(C#(8))) c ();` or of the class
+  scope in `val #(.W(C#(8)::P)) h ();`, gives its values to the class it
+  specializes and none to the instance (IEEE 1800-2017 §6.20.3, §8.25,
+  §23.10). The overrides of an instance are the values of its own list:
+  the instance recorded each nested value as a further override,
+  `Instance::params`, and the hierarchy pass reported ``the parameter `T`
+  is overridden twice``, ``too many parameter overrides: `leaf` takes at
+  most 1`` or, for the named value of `C#(.N(8))`, ``no parameter named
+  `N` in `leaf` ``, for text that holds no such error. A positional value
+  of the class also took the place of the next positional override, so
+  `two #(C#(8, 9), 5)` gave the second parameter 8, and name resolution,
+  which reads the parameters of an instance from the same pass, gave the
+  first type of `child #(.U(C#(t_t, s_t)::TD), .W(s_t))` to `W`.
+  Verilator 5.054 accepts each form; Icarus Verilog 13.0 reads no class
+  declaration and gives no verdict. A class type and a name in a class
+  scope given to a parameter are reported as not elaborated yet, as
+  before.
 - A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
   for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
   type that is no scope, where the name after it was read in the class of
