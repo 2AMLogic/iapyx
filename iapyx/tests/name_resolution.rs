@@ -22619,6 +22619,206 @@ fn an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instan
 }
 
 #[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance() {
+    // A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
+    // named type with packed dimensions after it is one (§7.4.1, A.2.2.1):
+    // an element of the value is a value of the named type, and a member is
+    // read in it, as it is where the value is declared with the type in
+    // place. The grammar reads such an override as an expression, the
+    // dimensions being its selects. Before, they were not kept, so the
+    // element was read as a bit of the struct and the whole value as the
+    // struct.
+    let program = |declarations: &str, body: &str| {
+        format!(
+            "{}{declarations}module top; {body} endmodule\n",
+            typed_leaf("type T = int")
+        )
+    };
+    let through = "module m; leaf #(.T(s_t [1:0])) u(); endmodule\n";
+    let scoped = "class C; typedef s_t TD; endclass\n";
+    let scoped_through =
+        "class C; typedef s_t TD; endclass\nmodule m; leaf #(.T(C::TD [1:0])) u(); endmodule\n";
+    for (declarations, body, read, name) in [
+        (through, "m a(); int x = a.u.v[0].a;", "a.u.v[0].a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].a;",
+            "a.u.v[0].a",
+            "a",
+        ),
+        (
+            scoped,
+            "leaf #(C::TD [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;",
+            "u.v[0][1].a",
+            "a",
+        ),
+        (
+            "",
+            "parameter N = 2; leaf #(.T(s_t [N-1:0])) u(); int x = u.v[1].a;",
+            "u.v[1].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U) u(); endmodule\n",
+            "middle #(s_t [1:0]) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U [1:0]) u(); endmodule\n",
+            "middle #(s_t) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, read), field(&design, name), "{body}");
+    }
+
+    // A member the struct lacks is reported at the member, and so is one
+    // read before each dimension is indexed: a packed array of structs is
+    // not a struct.
+    for (declarations, body, read, member) in [
+        (
+            through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        ("", "leaf #(s_t [1:0]) u(); int x = u.v.a;", "u.v.a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0].a;",
+            "u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let line = program.lines().count();
+        member_reported(
+            &program,
+            line,
+            read,
+            member,
+            format!("`v` is a variable and has no member `{member}` ({read})"),
+        );
+        assert_eq!(reference(&resolve(&program), read).target, None, "{read}");
+    }
+
+    // Each instance keeps the dimensions its own instantiation writes.
+    let program = program(
+        "",
+        "leaf #(s_t [1:0]) u(); leaf #(s_t) w(); int x = u.v[0].a; int y = w.v.b; int z = w.v[0].a;",
+    );
+    let design = resolve(&program);
+    one_error(
+        &design,
+        &["error: `v` is a variable and has no member `a` (w.v[0].a)"],
+    );
+    assert_eq!(target(&design, "u.v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "w.v.b"), field(&design, "b"));
+}
+
+#[test]
+fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
+    let leaf = format!(
+        "typedef struct packed {{int intended;}} rec;\n{}",
+        typed_leaf("type T = s_t [1:0]")
+    );
+    for (ty, invalid) in [
+        ("rec [0+:2]", "[0+:2]"),
+        ("rec [1-:2]", "[1-:2]"),
+        ("rec [1]", "[1]"),
+        ("rec [1:0][1]", "[1]"),
+    ] {
+        let instance = format!("module top; leaf #(.T({ty})) u();");
+        let program = format!("{leaf}{instance} endmodule");
+        error_at(&program, 4, invalid, &["packed dimension", invalid]);
+        let design = resolve(&format!(
+            "{leaf}{instance} leaf d();
+             int x = u.v[0].a; int y = u.v[0].intended; int z = d.v[0].a; endmodule"
+        ));
+        assert_eq!(reference(&design, "u.v[0].a").target, None, "{ty}");
+        assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
+        assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
+    }
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_through_a_deferred_type_name() {
+    let program = |dim: &str| {
+        format!(
+            "{}class C; typedef s_t TD; endclass\n\
+             module m #(type U = C); leaf #(.T(U::TD {dim})) u(); endmodule\n\
+             module top; m a(); int x = a.u.v[0].a; endmodule",
+            typed_leaf("type T = int")
+        )
+    };
+    let design = resolve(&program("[1:0]"));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.v[0].a"), field(&design, "a"));
+
+    let design = resolve(&program("[0+:2]"));
+    assert!(rendered(&design)
+        .iter()
+        .any(|d| d.contains("packed dimension")));
+    assert_eq!(reference(&design, "a.u.v[0].a").target, None);
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_in_the_body_and_in_a_class() {
+    // The dimensions written after the type an override names belong to
+    // the type the parameter denotes wherever a value of it is read: in the
+    // body of the element, read in each instantiation (§6.20.3, §23.3.2.1),
+    // and in a class given the type (§8.25).
+    let body = |read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int); T v; int y = {read}; endmodule\nmodule top; leaf #(s_t [1:0]) u(); endmodule\n"
+        )
+    };
+    let design = resolve(&body("v[0].a"));
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    member_reported(
+        &body("v[0].c"),
+        2,
+        "v[0].c",
+        "c",
+        "`v` is a variable and has no member `c` where `T` is `s_t` (v[0].c)".to_owned(),
+    );
+
+    let class = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class K #(type U = int); U v; function int f(); return v[0].a; endfunction endclass\n",
+        "module top; K #(s_t [1:0]) k = new; int x = k.v[1].b; endmodule\n",
+    );
+    let design = resolve(class);
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "k.v[1].b"), field(&design, "b"));
+}
+
+#[test]
 fn an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way() {
     // An element of an instance array, an instance a loop generate block
     // repeats and a generate block of the instance are each entered with
@@ -26412,6 +26612,45 @@ fn a_type_read_through_a_type_parameter_is_read_in_each_definition_a_bind_reache
         let design = resolve(&text);
         assert_eq!(reference_in(&design, "T::TD", "m").target, None);
         assert_eq!(reference_in(&design, "T::TD", "n").target, None);
+    }
+}
+
+#[test]
+fn an_inline_aggregate_field_type_is_read_in_each_definition_a_bind_reaches() {
+    let m = "module m #(type T = C); endmodule";
+    let n = "module n #(type T = D); endmodule";
+    for (first, second) in [(m, n), (n, m)] {
+        for d in ["static int", "typedef int"] {
+            let program = format!(
+                "class C; typedef int TD; endclass\n\
+                 class D; {d} TD; endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 {first}\n{second}\n\
+                 module leaf; bind c child #(.U(struct packed {{T::TD f;}})) u(); endmodule\n\
+                 module h1; m c(); leaf l(); endmodule\n\
+                 module h2; n c(); leaf l(); endmodule\n\
+                 module top; h1 a(); h2 b(); endmodule\n"
+            );
+            let design = resolve(&program);
+            let typedef = |class| Target::Symbol(design.symbols_of(body(&design, class))["TD"]);
+            let target_in = |scope| reference_in(&design, "T::TD", scope).target;
+            if d == "static int" {
+                error_at(&program, 6, "TD f", &["`T::TD` is a variable, not a type"]);
+                assert_eq!(target_in("n"), None);
+            } else {
+                clean(&design);
+                assert_eq!(target_in("n"), Some(typedef("D")));
+            }
+            assert_eq!(target_in("m"), Some(typedef("C")));
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.node.text() == "T::TD")
+                    .count(),
+                2
+            );
+        }
     }
 }
 

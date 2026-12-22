@@ -907,6 +907,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a range select that no member follows is read.
 - A hierarchical name that enters an instance of a module, an interface or a program having a type parameter reads a member of a value of the instance in the type the instantiation gives the parameter (§6.20.3, §23.3.2.1, §23.6): by position as by name, through a typedef and through an import, through a type parameter of the element that instantiates it, an element of an instance array, an instance a loop generate block repeats, a generate block of the instance and from `$root`;
 - a generic interface port reads the member in the interface instance its connection gives it in that instance (§25.3.3).
+- A named type given to a type parameter with packed dimensions after it, `leaf #(.T(s_t [1:0]))` and `leaf #(.T(C::TD [1:0]))`, keeps them (§6.20.3, §7.4.1), for an element and for a class: a member is read in an element of the value once each dimension is indexed, `u.v[0].a`, and reported before that, as where the value is declared with the type in place.
 - A class declared in the element captures the parameters of the element and is read with the arguments of the instance, the results of its methods included.
 - Each instance is read with the arguments of its own instantiation, so a member the type lacks is reported in the instances whose type lacks it and read in the others.
 - What a loop index gives a value parameter in each iteration is not kept, as the static instance stands for every iteration and that denotes no one thing there (§27.4).
@@ -1037,6 +1038,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_type_parameter_is_read_through_the_instance_that_forwards_it`
 - `tests/name_resolution.rs::a_member_the_type_the_instance_gives_lacks_is_reported_at_the_member`
 - `tests/name_resolution.rs::an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instance`
+- `tests/name_resolution.rs::a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance`
+- `tests/name_resolution.rs::a_type_parameter_given_packed_dimensions_keeps_them_in_the_body_and_in_a_class`
 - `tests/name_resolution.rs::an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way`
 - `tests/name_resolution.rs::an_interface_and_a_program_are_read_through_their_instances_the_same_way`
 - `tests/name_resolution.rs::an_interface_port_is_read_in_the_interface_its_connection_gives_it_in_that_instance`
@@ -3069,6 +3072,61 @@ resolver diagnoses under §8.18. One reads the local field `u.d.x` through a
 type parameter. The other reads a protected field through a different specialization. An aggregate written in place at the
 instantiation is in neither, Verilator faulting on it; it has a rule test.
 
+### A type parameter given a named type with packed dimensions
+
+A type parameter may be given any data type (§6.20.3), and a named type with
+packed dimensions after it, `s_t [1:0]`, is one (§7.4.1): a value of the
+parameter is a packed array of the named type, an element of it is a value
+of that type, and a member is read in the element as it is where the value
+is declared with the type in place, `s_t [1:0] v;`. The grammar reads such
+an override as an expression. A trailing select of the form `[left:right]`
+supplies a packed range, including when the type name is resolved later
+through a parameter, as in `T::TD [1:0]`. A single index and either indexed
+part-select are diagnosed at the brackets (A.2.5). Previously the resolver
+discarded even valid ranges. It read `u.v[0]` as a bit of the struct and
+refused the programs both references accept, and it read a member of the
+whole value, `u.v.a`, which Verilator refuses. Each probe has `leaf #(type T
+= int)` with `T v;` and the packed struct `s_t` with the fields `a` and `b`.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `leaf #(.T(s_t [1:0])) u()` in `m`, `m a()` and `a.u.v[0].a`; `leaf #(s_t [1:0]) u()` and `u.v[1].b`, by position | An element of the value is an `s_t`, whose member is read (§6.20.3, §7.4.1). | Accept | Accept |
+| `module leaf; s_t [1:0] v; endmodule` and `a.u.v[0].a` | The control, the type declared in place. | Accept | Accept |
+| `leaf #(s_t [1:0][2:0]) u()` and `u.v[0][1].a` | Each dimension the override writes is indexed before the member. | Accept | Accept |
+| `parameter N = 2; leaf #(.T(s_t [N-1:0])) u()` and `u.v[1].a` | A bound is read where the override is written. | Accept | Accept |
+| `middle #(s_t [1:0]) m()` with `leaf #(U) u()` in `middle #(type U = int)`, and `m.u.v[0].a`; `middle #(s_t) m()` with `leaf #(U [1:0]) u()` | The dimensions follow the parameter through the element that forwards it, and may be written after the parameter forwarded. | Accept | Accept |
+| `int y = v[0].a;` in the body of `leaf`, with `leaf #(s_t [1:0]) u()` | The body is read in each instantiation with the same type. | Accept | Accept |
+| `a.u.v[0].missing` for the first probe | A member the struct lacks is reported at the member. | Reject, `Member missing is not a member of struct type of v` | Reject, `Member 'missing' not found in structure` |
+| `s_t [0+:2]` and `s_t [1-:2]` as type overrides | An indexed part-select cannot declare a packed range (A.2.5). | Reject | Reject |
+| `s_t [1]` as a type override | A single index cannot declare a packed range (A.2.5). | Accept | Reject |
+
+A type named through a class and a class given the type have Verilator
+5.054 for their one reference, Icarus Verilog 13.0 reading no class. On the
+probes of the last two rows Icarus Verilog 13.0 fails an internal
+assertion, `failed assertion base_index.size()+1 ==
+net->packed_dimensions()`, so it does not say.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `class C; typedef s_t TD; endclass`, `leaf #(.T(C::TD [1:0])) u()` in `m` and `a.u.v[0].a`; `leaf #(C::TD [1:0]) u()` and `u.v[1].b` | A type named through a class is given with packed dimensions as a type of the compilation unit is. | Accept |
+| `a.u.v[0].missing` through `C::TD [1:0]` | A member the struct lacks is reported at the member. | Reject, `Member 'missing' not found in structure` |
+| `class K #(type U = int); U v;` reading `v[0].a` in a method, `K #(s_t [1:0]) k = new` and `k.v[1].b` | A class given the type keeps the dimensions, in its body and through a handle (§8.25). | Accept |
+| `leaf #(s_t [1:0]) u()` and `u.v.a`; `leaf #(s_t [1:0][2:0]) u()` and `u.v[0].a` | A packed array of structs is not a struct (§7.4.1): a member read before each dimension is indexed is reported. | Reject, `Member selection of non-struct/union object` |
+| `leaf #(s_t [1:0]) u(); leaf #(s_t) w();` with `u.v[0].a` and `w.v[0].a` | Each instance keeps the dimensions of its own instantiation: `w.v[0]` is a bit of the struct. | Reject, `Unsupported: Member call on object` |
+
+`members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_references`
+holds both references and the resolver to the verdicts of the first table,
+and
+`members_of_an_element_of_a_class_scoped_type_given_packed_dimensions_agree_with_verilator`
+holds Verilator 5.054 to those of the second.
+
+For `leaf #(.T(U::TD [1:0]))` inside `m #(type U = C)`, the instance gives
+`U` the class `C`, so the field resolves as it does through `C::TD [1:0]`
+(§6.20.3, §7.4.1). Verilator 5.054 rejects this override with
+`Parameter type pin value isn't a type`.
+`a_deferred_type_given_packed_dimensions_follows_the_standard` checks the
+two verdicts.
+
 ### A member read in the body of an element with a type parameter
 
 The body of an element is elaborated in each of its instantiations, with the
@@ -3511,7 +3569,10 @@ and Verilator 5.054 faults on it, `Internal Error`, so it has no probe.
   argument probes and the probes of a member read in the body of an element
   with a type parameter are checked against both, and those with a class handle,
   a class given to the parameter or an interface port, and the `new` in such
-  a body, against Verilator alone; the interface port
+  a body, against Verilator alone; the probes of a type parameter given a
+  named type with packed dimensions are checked against both, and those
+  through a class or read before each dimension is indexed against
+  Verilator alone; the interface port
   probes, the nested-class probes among the class probes, the checker
   probes and the covergroup probes are checked
   against Verilator alone, as Icarus Verilog reads no interface port, no
