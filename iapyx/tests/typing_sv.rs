@@ -14260,6 +14260,68 @@ fn untaken_call_statements_check_the_callee_body_without_running_it() {
     }
 }
 
+/// A comma that ends the list of arguments of a call written as a statement
+/// of a constant function is an argument the call leaves out, as it is in a
+/// call read for a value (IEEE 1800-2017 A.6.10): `f(x,);` and
+/// `void'(f(x,));`, whether the statement runs or not. The argument left
+/// out takes the default of its port. After the last argument the function
+/// takes it is one argument too many, an error at the call, and after a
+/// named argument it is refused at the comma.
+#[test]
+fn a_trailing_comma_in_a_call_statement_of_a_constant_function_is_an_argument_left_out() {
+    const FUNCTIONS: &str = "function automatic int give(input int a); return a + 1; endfunction
+        function automatic int pair(input int a = 1, input int b = 2); return a + b; endfunction";
+    for c in [0, 1] {
+        for call in ["pair(5,)", "pair(,)"] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let scope = scope_of_sv(&format!(
+                    "{FUNCTIONS}
+                     function automatic int f(input int c); {statement} return 7; endfunction
+                     localparam int R = f({c});"
+                ));
+                assert_eq!(
+                    eval_sv(&scope, "R").to_i128(),
+                    Some(7),
+                    "{statement} with c = {c}"
+                );
+            }
+        }
+        for (call, at, message) in [
+            ("give(1,)", "give(1,)", "`give` takes at most 1 argument"),
+            (
+                "pair(5, 6,)",
+                "pair(5, 6,)",
+                "`pair` takes at most 2 arguments",
+            ),
+            (
+                "pair(.a(5),)",
+                ",",
+                "a positional argument cannot follow a named argument",
+            ),
+        ] {
+            for statement in [
+                format!("{call};"),
+                format!("void'({call});"),
+                format!("if (c) {call};"),
+                format!("if (c) void'({call});"),
+            ] {
+                let source = format!(
+                    "module m;
+                    {FUNCTIONS}
+                    function automatic int f(input int c); {statement} return 7; endfunction
+                    localparam int R = f({c}); endmodule"
+                );
+                assert_call_diagnostic(&source, at, message);
+            }
+        }
+    }
+}
+
 #[test]
 fn unevaluated_call_arguments_report_pattern_errors_at_the_pattern() {
     for (decl, stmt) in [
