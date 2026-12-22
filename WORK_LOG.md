@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #740**: feat(names): read a type parameter of the compilation unit after `::`
+- **PR #737**: refactor(elab): share packed byte extraction with typing for strings
+- **PR #732**: feat(typing): declare a module header's ports in the flat scope
+- **PR #735**: chore(loom): resync installed Loom to v0.20.164
+- **PR #733**: feat(names): read a type parameter reached after a class name
+- **PR #655**: Bump Repo Skills 0.29.23 -> 0.29.29
+- **Issue #736** (closed): Share packed character byte extraction between elaboration and typing
 - **PR #731**: test: read the grammar coverage table through the shared helpers
 - **PR #718**: feat(names): read names written after a type parameter
 - **PR #692**: feat(typing): report a name declared twice in a scope
