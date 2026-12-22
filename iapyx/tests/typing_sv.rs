@@ -15461,8 +15461,7 @@ fn clog2_reads_a_real_operand() {
 
 /// An `x` or a `z` bit of an integral argument reads 0 where a mathematical
 /// function or a conversion makes the value a real (IEEE 1364-2005 §4.8.2,
-/// §17.11, §17.4; IEEE 1800-2017 §20.8, §20.4): the standard rounds the
-/// integral value to a real and names no value for an unknown bit. Icarus
+/// §17.11, §17.4; IEEE 1800-2017 §6.12.2, §20.8, §20.4). Icarus
 /// Verilog 13.0 and Verilator 5.054 print `$ln(8'hx1)` as 0, `$ln(X)` for
 /// `localparam X = 4'bx010` as 0.693147, `$itor(8'hx1)` as 1 and `$itor(X)`
 /// as 2; Verilator 5.054 prints the bits of 2.0 for `$realtobits(X)`, where
@@ -19501,6 +19500,37 @@ fn function_defaults_follow_the_declared_type() {
     assert_eq!(eval_sv(&scope, "bare()").to_i128(), Some(0));
     assert!(eval_sv(&scope, "nested()").is_unknown());
     assert_eq!(eval_sv(&scope, "textval()").to_u128(), Some(1));
+}
+
+#[test]
+fn shortreal_assignments_read_unknown_bits_as_zero() {
+    let scope = scope_of_sv(
+        "function automatic real assigned(input logic [63:0] v);
+           shortreal s; s = v; return s; endfunction
+         function automatic real initialized(input logic [3:0] v);
+           shortreal s = v; return s; endfunction
+         function automatic shortreal returned(input logic [3:0] v); return v; endfunction
+         function automatic real argument(input shortreal s); return s; endfunction
+         function automatic real signed_value(input logic signed [3:0] v);
+           shortreal s; s = v; return s; endfunction",
+    );
+    for call in ["assigned", "initialized", "returned", "argument"] {
+        for literal in ["4'b1x01", "4'b1z01"] {
+            let expr = format!("{call}({literal})");
+            assert_eq!(eval_sv(&scope, &expr).as_real(), Some(9.0), "{expr}");
+        }
+    }
+    for (expr, expected) in [
+        ("signed_value(4'sb1x01)", -7.0),
+        ("signed_value(4'sbz101)", 5.0),
+        // The low 1 is just above the binary32 midpoint and is lost in binary64.
+        (
+            "assigned(64'h0080_0000_8000_00x1)",
+            ((1u64 << 55) + (1u64 << 32)) as f64,
+        ),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).as_real(), Some(expected), "{expr}");
+    }
 }
 
 #[test]

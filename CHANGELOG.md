@@ -311,6 +311,12 @@ The entry format and the release steps are in
   runs the calls of a process as iapyx reads them and Icarus Verilog 13.0
   stops in `vvp`; both refuse the constant call, and
   `docs/elaboration-coverage.md` records each.
+
+- In a constant function, converting an integral value to a `shortreal`
+  variable, return value or argument now reads each `x` or `z` bit as
+  zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
+  previously gave NaN. The conversion rounds directly to binary32.
+
 - A type query of a function a generate block declares, `logic
   [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
   the query reads the type the function returns and calls nothing (IEEE

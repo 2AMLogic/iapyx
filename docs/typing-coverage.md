@@ -4036,11 +4036,11 @@ readings. Measured on 2026-12-18 for `$rtoi`.
 
 ### An integral value with an unknown bit read as a real
 
-Where a constant expression makes an integral value a real (IEEE
-1364-2005 §4.8.2), a mathematical function, `$itor`, `$realtobits`, a real
-operator, a real conditional and a cast to `real` read an `x` or a `z`
-bit of it as 0 and keep the others, with the sign of the value. The
-standard rounds the integral value and names no value for an unknown bit.
+IEEE 1800-2017 §6.12.2 and IEEE 1364-2005 §4.8.2 specify that assignment
+to a real treats each `x` or `z` bit as zero. Assignment to a `real` or
+`shortreal` variable keeps the other bits and the signedness of the integral
+value. A mathematical function, `$itor`, `$realtobits`, a real operator,
+a real conditional and a cast to `real` read the bits the same way.
 Icarus Verilog 13.0 and Verilator 5.054 print the same for an unsigned
 one, `0` for `$ln(8'hx1)`, `0.693147` for `$ln(X)` and `1` for `$itor(8'hx1)`
 with `localparam X = 4'bx010`, `0` for `localparam real R = 'x` and `1`
@@ -4052,6 +4052,15 @@ of such an argument, where Verilator 5.054 gives the bits of the real.
 This crate read NaN before #524. Measured with `tools/oracle` on
 2026-12-19; `tests/typing_sv.rs::mathematical_functions_and_conversions_read_an_unknown_bit_as_zero`
 and `tests/typing.rs::real_operands_make_a_real_result` check it.
+
+In a constant function, assigning or initializing a `shortreal` variable,
+returning a `shortreal` or passing a `shortreal` argument gives 9.0 for
+`4'b1x01`. Both pinned references agree. For `4'sb1x01` assigned to a
+`shortreal` variable, Icarus Verilog 13.0 gives -3.0 and Verilator 5.054
+gives -7.0. This crate reads the signed bits `1001` as -7.0.
+`tests/typing_sv.rs::shortreal_assignments_read_unknown_bits_as_zero`
+checks these conversions and direct binary32 rounding. The unsigned
+assignment also runs in `known_expressions_match_both_references`.
 
 ### What Icarus Verilog 13.0 does not read
 
@@ -4581,9 +4590,10 @@ A.6.10 does not admit, and a system function called as a statement,
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  On 2026-12-19, across 974 distinct known-value expressions, Icarus Verilog
-  13.0 and Verilator 5.054 made 1,623 comparisons with zero mismatches, the 18 calls
-  of `array_element_assignments_match_both_references` 36 more, the 14
+  On 2026-12-22, across 975 distinct known-value expressions, Icarus Verilog
+  13.0 and Verilator 5.054 made 1,625 comparisons with zero mismatches.
+  On 2026-12-19, the 18 calls
+  of `array_element_assignments_match_both_references` made 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
   calls of `foreach_loops_of_several_dimensions_match_verilator` and the 12
