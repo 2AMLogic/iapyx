@@ -12219,7 +12219,20 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
         "Parameter type pin value isn't a type",
         "Member 'a' not found in structure",
     );
-    let cases: [(&str, String, &[&str], &[&str]); 10] = [
+    // A bound instance is given the type in its target (§23.11).
+    let bound = |class: &str, default: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\ntypedef struct packed {{int b;}} other;\nclass C; typedef {class} TD; endclass\nmodule child #(type U = {default}); U v; int x; initial x = v.a; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); endmodule\nbind m child #(.U(T::TD)) u();\n"
+        )
+    };
+    let cases: [(&str, String, &[&str], &[&str]); 12] = [
+        ("a_bound_instance", bound("rec", "other"), &[], &[]),
+        (
+            "a_bound_instance_whose_type_lacks_the_member",
+            bound("other", "rec"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` where `U` is `other` (v.a)"],
+        ),
         (
             "the_default",
             program(".U(T::TD)", "m a();", "a.u.v.a"),

@@ -786,14 +786,18 @@ impl Builder {
                 super::compact_lexical_sites(&mut sites, target);
                 first.descended
             });
-            targets.insert(path, (held.node, target, instance, sites));
+            // An override's type is not left to the typing pass, which
+            // reads no path held at a type parameter.
+            let publish = type_actual.is_some() || !self.typed.contains(&held.node);
+            if publish {
+                targets.insert(path, (held.node, target, instance, sites));
+            }
         }
         if !targets.is_empty() {
             for reference in &mut self.references {
                 let at = super::source_loc(reference.file, &reference.node);
                 if let Some((node, target, instance, sites)) = targets.get(&at) {
-                    // The declared type is read by the typing pass.
-                    if &reference.node == node && !self.typed.contains(node) {
+                    if &reference.node == node {
                         reference.target = *target;
                         reference.instance = *instance;
                         reference.sites.clone_from(sites);
@@ -1493,6 +1497,11 @@ impl Builder {
                 .get(&site)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
+            let held = self
+                .bound_held_types
+                .get(&site)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let module = &self.elements[element];
             let formals: Vec<_> = plan
                 .definition(&module.name)
@@ -1504,8 +1513,24 @@ impl Builder {
                 .site_parameter_bindings(plan, instance.scope, parent, cache)
                 .into_iter()
                 .map(|enclosing| {
+                    // A type named through a type parameter of the target
+                    // is the one this instantiation of it names (§6.20.3).
+                    // A form that is not read is reported where the path
+                    // is checked, and must not stand for the default.
+                    let mut given = given.to_vec();
+                    given.extend(held.iter().filter_map(|(symbol, actual)| {
+                        let TypeActual::Held { path, shape } = actual else {
+                            return None;
+                        };
+                        let ty = self.held_type(path, shape, &enclosing).unwrap_or(TypeRef {
+                            shape: Default::default(),
+                            name: TypeName::Unknown,
+                            arguments: Vec::new(),
+                        });
+                        Some((*symbol, ClassArgument::Type(ty)))
+                    }));
                     let mut bindings = Vec::new();
-                    self.bind_formals(formals.iter().copied(), given, &enclosing, &mut bindings);
+                    self.bind_formals(formals.iter().copied(), &given, &enclosing, &mut bindings);
                     bindings
                 })
                 .collect();

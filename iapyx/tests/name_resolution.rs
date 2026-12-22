@@ -25044,6 +25044,68 @@ fn a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instan
 }
 
 #[test]
+fn a_type_read_through_a_type_parameter_is_given_to_a_bound_instance() {
+    // A bound instance is read in its target scope (IEEE 1800 §23.11), so
+    // `bind m child #(.U(T::TD)) u();` gives `U` the type `TD` names in the
+    // class each instantiation of `m` gives `T` (§6.20.3), not the default
+    // of `U`.
+    let program = |class: &str, default: &str, instantiations: &str, read: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\n\
+             class C; typedef {class} TD; endclass\n\
+             module child #(type U = {default}); U v; int x; initial x = v.a; endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; {instantiations} int y = {read}; endmodule\n\
+             bind m child #(.U(T::TD)) u();\n"
+        )
+    };
+    clean(&resolve(&program("rec", "int", "m a();", "a.u.v.a")));
+    clean(&resolve(&program("rec", "int", "m a(), a2();", "a2.u.v.a")));
+    one_error_at(
+        &program("int", "rec", "m a();", "0"),
+        3,
+        "a; endmodule",
+        &["`v` is a variable and has no member `a` where `U` is `C::TD` (v.a)".to_owned()],
+    );
+}
+
+#[test]
+fn an_override_read_through_a_type_parameter_names_what_each_instantiation_selects() {
+    // The override is one name in the source (IEEE 1800 §6.20.3): it
+    // resolves to the typedef of the class each instantiation gives the
+    // parameter, and records each instance when they select different ones.
+    let program = |instantiations: &str| {
+        format!(
+            "class C; typedef int TD; endclass\n\
+             class D; typedef byte TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    let typedef =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["TD"]);
+    let design = resolve(&program("m a();"));
+    clean(&design);
+    assert_eq!(target(&design, "T::TD"), typedef(&design, "C"));
+    assert!(reference(&design, "T::TD").sites.is_empty());
+    let design = resolve(&program("m a(); m #(D) b();"));
+    clean(&design);
+    let sites: Vec<_> = reference(&design, "T::TD")
+        .sites
+        .iter()
+        .map(|site| (site.instance, site.target))
+        .collect();
+    assert_eq!(
+        sites,
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.b"), Some(typedef(&design, "D"))),
+        ]
+    );
+}
+
+#[test]
 fn a_nested_type_actual_checks_the_class_given_to_the_child() {
     one_error_at(
         &nested_type_actual::program("Ty", "Value"),

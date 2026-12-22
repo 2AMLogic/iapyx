@@ -159,6 +159,7 @@ impl ClassArgument {
 
 /// The type an override gives a type parameter of an element (IEEE 1800
 /// §6.20.3).
+#[derive(Clone)]
 pub(super) enum TypeActual {
     /// A type the third pass read where the override is written.
     Read(TypeRef),
@@ -356,6 +357,9 @@ pub(crate) struct Builder {
     /// Actual arguments at instances placed by a bind, whose hierarchy is
     /// absent from the elaboration plan. Names are resolved in the target.
     pub(super) bound_arguments: HashMap<InstanceId, ClassBindings>,
+    /// The type actuals among them that are held at a type parameter of the
+    /// bind target, which each instantiation of the target gives its type.
+    pub(super) bound_held_types: HashMap<InstanceId, Vec<(SymbolId, TypeActual)>>,
     /// The instance of the interface an interface port is connected to in
     /// the instance that reads the port, and that interface, as the last
     /// connection read found them (§25.3): a member of the interface is
@@ -547,6 +551,7 @@ impl Builder {
             class_type_uses: BTreeMap::new(),
             module_type_actuals: BTreeMap::new(),
             bound_arguments: HashMap::new(),
+            bound_held_types: HashMap::new(),
             port_instances: HashMap::new(),
             member_qualifiers: HashMap::new(),
             static_property_ranges: BTreeMap::new(),

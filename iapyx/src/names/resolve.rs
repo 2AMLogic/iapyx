@@ -9276,6 +9276,7 @@ impl Builder {
             return;
         }
         let mut arguments = Vec::new();
+        let mut held_types = Vec::new();
         let bound_sites: Vec<_> = inst
             .child_nodes(INSTANCE)
             .filter(|_| !self.bound.is_empty())
@@ -9322,10 +9323,14 @@ impl Builder {
                 continue;
             };
             if matches!(self.symbols[symbol].kind, SymbolKind::TypeParam { .. }) {
-                if let Some(ty) = self.module_type_actual(scope, file, &argument) {
-                    if !bound_sites.is_empty() {
+                let actual = self.module_type_actual(scope, file, &argument);
+                match actual {
+                    Some(_) if bound_sites.is_empty() => {}
+                    Some(TypeActual::Read(ty)) => {
                         arguments.push((symbol, ClassArgument::Type(ty)));
                     }
+                    Some(held @ TypeActual::Held { .. }) => held_types.push((symbol, held)),
+                    None => {}
                 }
             } else if !bound_sites.is_empty() {
                 if let Some(expr) = argument.child_node(EXPR) {
@@ -9335,6 +9340,7 @@ impl Builder {
         }
         for site in bound_sites {
             self.bound_arguments.insert(site, arguments.clone());
+            self.bound_held_types.insert(site, held_types.clone());
         }
     }
 
@@ -9732,18 +9738,17 @@ impl Builder {
     /// resolves dimensions and other nested expressions in the caller. A
     /// type named through a type parameter of the element the override is
     /// written in is kept held where the walk holds it: each instantiation
-    /// of the element gives it its type, which the plan reads there, and
-    /// nothing is returned for it here.
+    /// of the element gives it its type, which is read there.
     fn module_type_actual(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
-    ) -> Option<TypeRef> {
+    ) -> Option<TypeActual> {
         let ty = self.check_type_value(scope, file, argument, HeldType::Keep);
         let at = source_loc(file, argument);
-        let actual = match &ty {
-            Some(ty) => TypeActual::Read(ty.clone()),
+        let actual = match ty {
+            Some(ty) => TypeActual::Read(ty),
             None => {
                 let (_, held) = self
                     .dependent_scopes
@@ -9757,8 +9762,8 @@ impl Builder {
                 }
             }
         };
-        self.module_type_actuals.insert(at, (scope, actual));
-        ty
+        self.module_type_actuals.insert(at, (scope, actual.clone()));
+        Some(actual)
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
