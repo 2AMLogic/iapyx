@@ -28093,6 +28093,56 @@ fn a_subroutine_initializer_reports_errors_inside_its_value() {
     }
 }
 
+/// A slice keeps the other arm of a conditional and the formal argument it
+/// supplies checked (IEEE 1800 §11.4.11, §7.6), and a width that asks for
+/// `$bits` of the enclosing function calls it.
+#[test]
+fn a_subroutine_initializer_checks_what_stands_around_a_slice() {
+    let module = |declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int first(input int a[2]); return a[0]; endfunction\n  task automatic t(input bit n);\n    {declarations}\n  endtask\n  initial t(1);\nendmodule\n"
+        ))
+    };
+    for declarations in [
+        "int w[4]; int a[2] = n ? w[0:1] : 0;",
+        "int w[4]; int a[2] = n ? 0 : w[0:1];",
+        "int w[4]; int a[2] = n ? w[0:1] : n + 1;",
+        "int w[4]; int a[2] = n ? w[0:1] : w[0];",
+        "int w[4]; int x = first(w[0:2]);",
+        "int w[4]; int x = first(w[0:0]);",
+        "int w[4]; int x = first(n ? w[0:1] : w[0:2]);",
+    ] {
+        let found = module(declarations);
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "{declarations}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.diagnostics[0].code,
+            Code::Assignment,
+            "{declarations}"
+        );
+        assert!(found.render().contains("top.sv:4:"), "{}", found.render());
+    }
+    for declarations in [
+        "int w[4]; int b[2]; int a[2] = n ? w[0:1] : b;",
+        "int w[4]; int x = first(w[0:1]);",
+    ] {
+        let found = module(declarations);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top;\n  function automatic bit f(input bit n);\n    int w[2];\n    int a[1] = w[0 +: $bits(f(n))];\n    return n;\n  endfunction\n  initial $display(f(1));\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
 /// A call of its own function inside an initializer does not hide what
 /// else the value gets wrong.
 #[test]

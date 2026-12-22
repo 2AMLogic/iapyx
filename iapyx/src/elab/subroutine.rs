@@ -12,8 +12,8 @@ use super::decl::inherits_port_type;
 use super::decl::View;
 use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
-    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
-    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    Argument, Callee, Code, Const, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind,
+    Object, ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
     SubroutineKind,
 };
 use crate::elab::Diagnostic;
@@ -454,6 +454,7 @@ impl Elaborator<'_> {
         } else {
             None
         };
+        self.initializer_owner = Some(id);
         record.initializers = initializers
             .into_iter()
             .map(|initializer| {
@@ -475,6 +476,7 @@ impl Elaborator<'_> {
                 }
             })
             .collect();
+        self.initializer_owner = None;
         self.builder.set_subroutine(id, record);
         let initializer_calls = if let Some(previous_calls) = previous_calls {
             let held = self.deferring.take().expect("deferring");
@@ -511,6 +513,7 @@ impl Elaborator<'_> {
         }
         let target = plan::data_type(target);
         let loc = self.loc(node);
+        self.check_slice_actuals(value);
         // The braces give the elements of an unpacked array (§10.10),
         // which the lowered concatenation of bits does not hold.
         if matches!(target, DataType::Array(_)) && self.is_concatenation(value) {
@@ -548,6 +551,17 @@ impl Elaborator<'_> {
                 .find(|source| target.incompatible_assignment_from(source)),
             _ => None,
         };
+        if matches!(target, DataType::Array(_)) && self.has_scalar_branch(value) {
+            self.error(
+                Code::Assignment,
+                loc,
+                format!(
+                    "`{}` has a branch that is not an array, and the target has type `{target}`",
+                    node.text()
+                ),
+            );
+            return;
+        }
         // Only report an assignment mismatch for a known source type.
         let Some(source) = mismatch
             .or_else(|| self.source_type(value))
@@ -668,6 +682,87 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Whether a branch of a conditional is by its form no array: a
+    /// number, the result of an operator, or a select of what is none.
+    fn has_scalar_branch(&self, value: ExprId) -> bool {
+        let ExprKind::Conditional {
+            then, otherwise, ..
+        } = &self.design().expr(value).kind
+        else {
+            return false;
+        };
+        [*then, *otherwise]
+            .into_iter()
+            .any(|branch| match &self.design().expr(branch).kind {
+                ExprKind::Const(Const::Int { .. } | Const::Fill(_) | Const::Real(_))
+                | ExprKind::Unary { .. }
+                | ExprKind::Binary { .. } => true,
+                ExprKind::Select { base, .. } => self
+                    .stored_type(*base)
+                    .is_some_and(|ty| !matches!(ty, DataType::Array(_))),
+                _ => self.has_scalar_branch(branch),
+            })
+    }
+
+    /// A slice of an unpacked array passed to a formal argument shall be
+    /// compatible with it (IEEE 1800 §7.6, §13.5). The query of the whole
+    /// value does not read a slice, so it does not check this.
+    fn check_slice_actuals(&mut self, value: ExprId) {
+        let found = self.design().expr(value);
+        let operands = found.operands();
+        if let ExprKind::Call {
+            callee: Callee::Function(id),
+            args,
+        } = &found.kind
+        {
+            let mut wrong = Vec::new();
+            for (formal, actual) in self.design().subroutine(*id).arguments.iter().zip(args) {
+                let target =
+                    plan::data_type(self.design().r#type(self.design().object(formal.object).ty));
+                for slice in self.slice_branches(*actual) {
+                    let Some(source) = self.stored_type(slice) else {
+                        continue;
+                    };
+                    if target.incompatible_assignment_from(&source) {
+                        wrong.push((
+                            self.design().expr(slice).loc,
+                            format!(
+                                "the argument `{}` has type `{target}`, and the slice passed to \
+                                 it has type `{source}`",
+                                formal.name
+                            ),
+                        ));
+                    }
+                }
+            }
+            for (loc, message) in wrong {
+                self.error(Code::Assignment, loc, message);
+            }
+        }
+        for operand in operands {
+            self.check_slice_actuals(operand);
+        }
+    }
+
+    /// The slices of unpacked arrays that can be the value of `expr`: it,
+    /// or a branch of a conditional.
+    fn slice_branches(&self, expr: ExprId) -> Vec<ExprId> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Conditional {
+                then, otherwise, ..
+            } => {
+                let mut slices = self.slice_branches(*then);
+                slices.extend(self.slice_branches(*otherwise));
+                slices
+            }
+            ExprKind::Select {
+                base,
+                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
+            } if matches!(self.stored_type(*base), Some(DataType::Array(_))) => vec![expr],
+            _ => Vec::new(),
+        }
+    }
+
     /// A slice of an unpacked array of fixed size has constant bounds in
     /// the direction of the array, or a constant positive width (IEEE 1800
     /// §7.4.6). Holds each constant for `stored_type`. Reports what the
@@ -695,7 +790,17 @@ impl Elaborator<'_> {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
-            if let Err(found) = self.initializer_type_query(ctx, bound, None) {
+            // A bound that calls the enclosing function reads its name as
+            // the function, as the whole initializer does.
+            let owner = self
+                .initializer_owner
+                .filter(|owner| self.calls(*operand, *owner));
+            let function = owner.map(|owner| self.design().subroutine(owner).name.clone());
+            let queried = match self.initializer_owner {
+                Some(owner) => self.query_initializer(ctx, owner, bound, *operand),
+                None => self.initializer_type_query(ctx, bound, None),
+            };
+            if let Err(found) = queried {
                 let mut failed = false;
                 for diagnostic in found {
                     if diagnostic.code != Code::Unsupported {
@@ -716,12 +821,21 @@ impl Elaborator<'_> {
             let site = plan::Site {
                 reference: Some(at),
                 in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, at),
+                declaration: &|name| {
+                    if function
+                        .as_ref()
+                        .is_some_and(|own| identifier_key(own) == identifier_key(name))
+                    {
+                        return None;
+                    }
+                    self.procedural_declaration(ctx, name, at)
+                },
             };
             let value =
                 plan::expression_resolved(self.hierarchy, ctx.plan_scope, bound, None, site)
                     .value
-                    .to_i128();
+                    .to_i128()
+                    .or_else(|| self.bits_of_operand(*operand));
             let Some(value) = value else {
                 self.error(
                     Code::Range,
@@ -754,6 +868,27 @@ impl Elaborator<'_> {
                 format!("the slice `{}` {wrong}", node.text()),
             );
         }
+    }
+
+    /// The value of `$bits` of an integral operand of known type. The
+    /// constant evaluator also checks the body of a function the operand
+    /// calls, and does not read a body that slices an unpacked array.
+    fn bits_of_operand(&self, expr: ExprId) -> Option<i128> {
+        let ExprKind::Call {
+            callee: Callee::System(name),
+            args,
+        } = &self.design().expr(expr).kind
+        else {
+            return None;
+        };
+        let [operand] = args.as_ref() else {
+            return None;
+        };
+        let ty = self.source_type(*operand).filter(DataType::is_integral)?;
+        if name.trim_start_matches('$') != "bits" {
+            return None;
+        }
+        ty.value_bits()?.try_into().ok()
     }
 
     /// Where the slices of unpacked arrays in an expression are.

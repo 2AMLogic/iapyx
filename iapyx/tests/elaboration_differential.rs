@@ -12630,6 +12630,11 @@ fn subroutine_initializer_type_checks_agree_with_references() {
             "",
             Code::Assignment,
         ),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : 0;",
+            "",
+            Code::Assignment,
+        ),
     ] {
         let source = format!("module top;\n  task automatic t;\n    {declarations}\n  endtask\n  int v; initial t({actual});\nendmodule\n");
         let parsed = Language::SystemVerilog.parse(&source);

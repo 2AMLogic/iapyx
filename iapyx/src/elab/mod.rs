@@ -222,6 +222,8 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
+    /// The subroutine whose initializers are being lowered.
+    initializer_owner: Option<SubroutineId>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// The loops and the fork-join blocks a statement is in, innermost
@@ -297,6 +299,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
+        initializer_owner: None,
         blocks: Vec::new(),
         jumps: Vec::new(),
         loop_variables: std::collections::HashSet::new(),
