@@ -869,11 +869,8 @@ impl Builder {
         let Some(target) = target else {
             return;
         };
-        let range = held
-            .parsed
-            .segments
-            .last()
-            .map_or(held.range, |segment| segment.node.text_range());
+        let last = held.parsed.segments.last();
+        let range = last.map_or(held.range, |segment| segment.node.text_range());
         if let Err(what) = self.require_type(target) {
             self.error(
                 held.file,
@@ -885,14 +882,27 @@ impl Builder {
         let Some((shape, assignments)) = type_actual else {
             return;
         };
+        // The ordinary walk has already read the argument names in the
+        // caller. Check them against this class's formals, retaining only
+        // diagnostics that the lexical read could not give.
+        let typed = self.typed.len();
+        let references = self.references.len();
+        let reported = self.diagnostics.len();
         let read = self.argument_type(
             held.scope,
             held.file,
             &held.node,
-            None,
+            last.and_then(|name| name.assignment.as_ref()),
             target,
             scope_arguments.clone(),
         );
+        self.typed.truncate(typed);
+        self.references.truncate(references);
+        for diagnostic in self.diagnostics.split_off(reported) {
+            if !self.diagnostics[..reported].contains(&diagnostic) {
+                self.diagnostics.push(diagnostic);
+            }
+        }
         let mut array_at = None;
         if read.is_none()
             || self
@@ -931,13 +941,12 @@ impl Builder {
     /// names select, and is the type its last name selects in the last of
     /// them, read against the specialization of the class that declares it
     /// (§8.25.1). A class a name selects is specialized by the parameter
-    /// assignment the name writes, `T::Inner#(X)::TD`, which `assignments`
-    /// holds by the segment of the name: each argument is read in this
+    /// assignment the name writes, including when the path ends at
+    /// `T::Inner#(X)`. The assignments are held by segment and read in this
     /// instantiation, so one that forwards a type parameter of the element
     /// gives what the instantiation gives that parameter. `None` when a
     /// name selects no type or no scope, which that reading reports, or
-    /// when a parameter assignment is written on the last name of the path
-    /// or on a name that is not a class.
+    /// when a parameter assignment is written on a name that is not a class.
     fn held_type(
         &self,
         held: &DependentScope,
@@ -1001,53 +1010,43 @@ impl Builder {
                 .get(&segment.text)
                 .copied()
                 .or_else(|| self.tables().class_member(class, &segment.text))?;
-            let is_class = matches!(
-                &self.symbols[symbol].kind,
-                SymbolKind::Element(inner) if self.elements[*inner].kind == ElementKind::Class
-            );
-            if !is_class
-                && !matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
-                )
-            {
-                return None;
-            }
-            // A parameter assignment specializes the class its name
-            // selects, for the names after it (§8.25.1).
-            let last = index + 1 == names.len();
-            if segment.assignment.is_some() && (last || !is_class) {
-                return None;
-            }
             // What the qualifier's own defaults and its bases give the type
             // parameters belongs to the specialization its name is read in.
             self.bind_scope_type_defaults(class, &mut arguments);
             self.bind_class_bases(class, &mut arguments, 0, false, Substitution::Forwarding);
+            let last = index + 1 == names.len();
+            match self.symbols[symbol].kind {
+                SymbolKind::Element(inner) if self.elements[inner].kind == ElementKind::Class => {
+                    // A bare class name used before `::` needs a specialization
+                    // outside the class. An alias already denotes one (§8.25.1).
+                    // The last name is the type the path names, not a qualifier.
+                    if !last
+                        && segment.assignment.is_none()
+                        && !self.class_parameters(inner).is_empty()
+                        && !self.written_in_class(held.scope, held.file, &segment.node, inner)
+                    {
+                        return None;
+                    }
+                    scope = self.elements[inner].scope;
+                    if segment.assignment.is_some() {
+                        let written = assignments.get(&(held.start + 1 + index))?;
+                        arguments
+                            .extend(self.held_assignment(inner, held.scope, written, enclosing)?);
+                    }
+                }
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
+                    if segment.assignment.is_none() =>
+                {
+                    selected = Some(symbol)
+                }
+                _ => return None,
+            }
             if last {
                 return Some(TypeRef {
                     shape: shape.clone(),
                     name: TypeName::Symbol(symbol),
                     arguments,
                 });
-            }
-            match &self.symbols[symbol].kind {
-                SymbolKind::Element(inner) => {
-                    // A bare class name used before `::` needs a specialization
-                    // outside the class. An alias already denotes one (§8.25.1).
-                    if segment.assignment.is_none()
-                        && !self.class_parameters(*inner).is_empty()
-                        && !self.written_in_class(held.scope, held.file, &segment.node, *inner)
-                    {
-                        return None;
-                    }
-                    scope = self.elements[*inner].scope;
-                    if segment.assignment.is_some() {
-                        let written = assignments.get(&(held.start + 1 + index))?;
-                        arguments
-                            .extend(self.held_assignment(*inner, held.scope, written, enclosing)?);
-                    }
-                }
-                _ => selected = Some(symbol),
             }
         }
         None
