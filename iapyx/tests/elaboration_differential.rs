@@ -12644,6 +12644,64 @@ fn subroutine_initializer_slice_expressions_match_verilator() {
     }
 }
 
+/// A non-ANSI ref argument gets its type from its variable declaration
+/// (IEEE 1800 §13.3, §13.5.2). An initializer that reads it follows the
+/// unpacked array assignment rules (§7.6).
+#[test]
+fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ref-argument-initializer");
+    let path = work.path().join("top.sv");
+    for (local, display, expected_error) in [
+        ("a[2]", r#"$display("copied=%0d,%0d", a[0], a[1]);"#, None),
+        ("a", "$display(a);", Some(Code::Assignment)),
+    ] {
+        let source = format!(
+            "module top;
+               task automatic t;
+                 ref q;
+                 int q[2];
+                 int {local} = q;
+                 {display}
+               endtask
+               int v[2];
+               initial begin v[0] = 3; v[1] = 7; t(v); $finish; end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes,
+            expected_error.as_slice(),
+            "{local}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "verilator" && expected_error.is_none() {
+                let output = run_verilator(&path, work.path(), 0).expect("run the array copy");
+                assert_eq!(lines(&output), ["copied=3,7"], "{simulator} {version}");
+            } else {
+                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                let reason = if *simulator == "iverilog" {
+                    "Reference ports not supported"
+                } else {
+                    "not assignment compatible"
+                };
+                assert!(
+                    !accepted && stderr.contains(reason),
+                    "{simulator} {version}, {local}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
 /// Separate formal declarations and declaration assignments agree with the
 /// references on both legal types and conflicting types.
 #[test]

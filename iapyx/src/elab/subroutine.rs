@@ -997,23 +997,23 @@ impl Elaborator<'_> {
                                     startup.extend(self.take_diagnostics_from(before));
                                     continue;
                                 }
-                                if port == Some(Direction::Ref) {
-                                    if let Some((_, Some(value))) = &written {
-                                        let before = self.held_diagnostics();
-                                        self.unsupported(
-                                            Section::TasksFunctions,
-                                            self.loc(value),
-                                            "an initializer of the variable declaration of a \
-                                             `ref` argument",
-                                        );
-                                        startup.extend(self.take_diagnostics_from(before));
-                                    }
-                                    continue;
-                                }
                                 if let Some(direction) = completion {
                                     let before = self.held_diagnostics();
                                     self.complete_argument(object, &direction, &view);
                                     startup.extend(self.take_diagnostics_from(before));
+                                }
+                                if let (Some(Direction::Ref), Some((_, Some(value)))) =
+                                    (port, &written)
+                                {
+                                    let before = self.held_diagnostics();
+                                    self.unsupported(
+                                        Section::TasksFunctions,
+                                        self.loc(value),
+                                        "an initializer of the variable declaration of a \
+                                         `ref` argument",
+                                    );
+                                    startup.extend(self.take_diagnostics_from(before));
+                                    continue;
                                 }
                                 Some(object)
                             }
