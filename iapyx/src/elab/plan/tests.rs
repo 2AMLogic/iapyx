@@ -1482,6 +1482,96 @@ fn an_empty_named_override_keeps_the_default() {
     assert_eq!(decimal(&design, "top.u", "N"), "3");
 }
 
+/// A parameter value assignment nested in an override, the `#(8)` of the
+/// class type in `.T(C#(8))` or of the class scope in `C#(8)::P`, gives its
+/// values to the class it specializes (IEEE 1800-2017 §8.25). The overrides
+/// of the instance are the values of its own list (§23.10), so a nested
+/// value is not a second override, not one too many and not a parameter
+/// the module lacks, and it takes the place of no later override.
+#[test]
+fn a_parameter_value_nested_in_an_override_is_no_override_of_the_instance() {
+    const DECLARED: &str = concat!(
+        "class C #(parameter int N = 4, parameter int M = 2);\n",
+        "  localparam int P = N;\n",
+        "  typedef logic [N-1:0] TD;\n",
+        "endclass\n",
+        "class Outer;\n",
+        "  class Inner #(type T = int);\n",
+        "    typedef T TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module val #(parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module two #(parameter type T = int, parameter int W = 1) ();\n",
+        "endmodule\n",
+    );
+    // The three reports of an override the module cannot take, as rendered.
+    let reports = |design: &Plan| -> Vec<String> {
+        design
+            .render_diagnostics()
+            .lines()
+            .filter(|line| {
+                [
+                    "is overridden twice",
+                    "too many parameter overrides",
+                    "no parameter named",
+                ]
+                .iter()
+                .any(|report| line.contains(report))
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let nested = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8))) c ();\n",
+            "  leaf #(C#(8)) d ();\n",
+            "  leaf #(.T(C#(.N(8)))) e ();\n",
+            "  leaf #(.T(C#(8, 9))) f ();\n",
+            "  leaf #(.T(C#(8)::TD)) g ();\n",
+            "  val #(.W(C#(8)::P)) h ();\n",
+            "  val #(C#(8)::P) i ();\n",
+            "  leaf #(.T(Outer::Inner#(byte)::TD)) u ();\n",
+            "  leaf #(.T(C#(C#(8)::P, 9))) n ();\n",
+            "  two #(C#(8, 9), 5) p ();\n",
+            "  two #(.T(C#(.N(8), .M(9))), .W(6)) q ();\n",
+            "endmodule\n",
+        )
+    ));
+    let misread = reports(&nested);
+    assert!(misread.is_empty(), "{misread:#?}");
+    // The override written after a specialized class is the one its own
+    // place or name gives it: `8` and `9` are values of `C`.
+    assert_eq!(decimal(&nested, "top.p", "W"), "5");
+    assert_eq!(decimal(&nested, "top.q", "W"), "6");
+
+    // What the instance itself writes twice, once too often or for a name
+    // the module does not declare is reported where it is written.
+    let written = design(&format!(
+        "{DECLARED}{}",
+        concat!(
+            "module top;\n",
+            "  leaf #(.T(C#(8)), .T(C#(9))) a ();\n",
+            "  leaf #(C#(8), C#(9)) b ();\n",
+            "  leaf #(.Z(C#(.N(8)))) c ();\n",
+            "endmodule\n",
+        )
+    ));
+    assert_eq!(
+        reports(&written),
+        [
+            "top.sv:17:21: error: the parameter `T` is overridden twice",
+            "top.sv:18:17: error: too many parameter overrides: `leaf` takes at most 1",
+            "top.sv:19:10: error: no parameter named `Z` in `leaf`",
+        ]
+    );
+}
+
 #[test]
 fn an_escaped_instance_name_is_found_by_its_path() {
     let design = design(concat!(
