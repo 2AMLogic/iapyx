@@ -903,33 +903,19 @@ impl Builder {
                 self.diagnostics.push(diagnostic);
             }
         }
-        let mut array_at = None;
-        if read.is_none()
-            || self
-                .held_type_at(held, shape, assignments, enclosing, &mut array_at)
-                .is_some()
+        if read.is_some()
+            && self
+                .held_type(held, shape, assignments, enclosing)
+                .is_none()
         {
-            return;
-        }
-        match array_at.and_then(|index| held.parsed.segments.get(index)) {
-            // The scope of an array's element cannot qualify the path: the
-            // override names no type, which is said at the qualifier.
-            Some(qualifier) => self.error(
-                held.file,
-                qualifier.node.text_range(),
-                format!(
-                    "`{}` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
-                    qualifier.text, held.text
-                ),
-            ),
-            None => self.error(
+            self.error(
                 held.file,
                 range,
                 format!(
                     "a type read through a type parameter is not supported yet ({})",
                     held.text
                 ),
-            ),
+            );
         }
     }
 
@@ -954,21 +940,6 @@ impl Builder {
         assignments: &HeldAssignments,
         enclosing: &ClassBindings,
     ) -> Option<TypeRef> {
-        self.held_type_at(held, shape, assignments, enclosing, &mut None)
-    }
-
-    /// [`Self::held_type`], which also gives `array_at` the index in the path
-    /// of the name before a `::` that is a typedef or a type parameter of an
-    /// array type, when that is why the path names no type: the scope of an
-    /// array's element cannot qualify the path.
-    fn held_type_at(
-        &self,
-        held: &DependentScope,
-        shape: &ArrayShape,
-        assignments: &HeldAssignments,
-        enclosing: &ClassBindings,
-        array_at: &mut Option<usize>,
-    ) -> Option<TypeRef> {
         let prefix = TypeRef {
             shape: Default::default(),
             name: TypeName::Symbol(held.prefix),
@@ -987,8 +958,8 @@ impl Builder {
                 return None;
             }
             if let Some(symbol) = selected.take() {
+                // The reading of the path reports an array before `::`.
                 if self.array_qualifier(symbol, &arguments) {
-                    *array_at = Some(held.start + index);
                     return None;
                 }
                 let reference = match &self.symbols[symbol].kind {
