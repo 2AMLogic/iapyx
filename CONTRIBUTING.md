@@ -14,11 +14,11 @@ place, the sources register: [`docs/sources.md`](docs/sources.md). Add a
 row before opening a source that is not there, and read a row again before
 relying on it.
 
-- **Open to all.** Standards, standards-committee material, papers,
-  textbooks, tool manuals and permissively licensed projects may be read
-  for understanding and for design ideas. Cite the clause, the paper or
-  the document in the code that implements it. Nothing is copied or
-  transliterated from any of them.
+- **Open to all.** Standards, published standards-committee material,
+  papers, textbooks, tool manuals and permissively licensed projects may
+  be read for understanding and for design ideas. Cite the clause, the
+  paper or the document in the code that implements it. Nothing is copied
+  or transliterated from any of them.
 - **Spec route only.** Copyleft simulators, suites and tools are run as
   external programs and nothing more. Their source is opened only on a
   `Spec:` issue, by a session that writes a specification and no engine

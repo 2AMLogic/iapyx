@@ -43,7 +43,7 @@ and the new row names the revision read and the specification it produced.
 | IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-20 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
-| Standards-committee material | A standards committee's reflector threads, Mantis items and working-group drafts: the record of what a clause was meant to mean | n/a | open to all | 2026-12-22 | — | — |
+| Published standards-committee material | Reflector threads, Mantis items and working-group drafts that a standards committee has published, the record of what a clause was meant to mean; one circulated only inside a working group is not covered | n/a | open to all | 2026-12-22 | — | — |
 | [sv-bc reflector thread 9366](https://accellera.org/images/eda/sv-bc/9366.html) | The thread on Mantis 2611, package and class lookup, cited as background by PR #782 for its reading of §23.7.1 | n/a | open to all | 2026-12-22 | — | — |
 | [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-22 | — | — |
 | [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-20 | — | — |
@@ -101,16 +101,34 @@ authority and the detection reports `NOASSERTION`.
 
 ## Standards-committee material
 
-A reflector thread, a Mantis item and a working-group draft are published
-texts, not software, so they are `open to all`: read for what a clause
-was meant to mean and cited where a design relies on that reading; nothing
-is copied. The class row in the register covers every one of them, and the
-date on it is the day the one thread beside it was read. A thread, item
-or draft that a tracked document or a pull request's description cites
-gets a row of its own beside the class row, as a paper cited from
-[`batching.md`](batching.md) gets one below. The licence is `n/a`: the
-archive carries no licence notice, and the site hosting it reserves all
-rights, so the text is copyrighted and grants nothing for reuse.
+Standards-committee material is a reflector thread, a Mantis item or a
+working-group draft. The class row in the register covers one its
+committee has published: archived where anyone can read it, without
+membership or credentials. Whether an item is published is checked at its
+own source, item by item. A published item is a text, not software, so it
+is `open to all`: read for what a clause was meant to mean and cited
+where a design relies on that reading; nothing is copied.
+
+A draft circulated only inside a working group, or any other item its
+committee has not published, is not covered by the class row or by any
+other row here. It is a source that is not in this register, so the rule
+at the top of this file applies: add a row before opening it, with the
+terms it was circulated under read from its source.
+
+A published thread, item or draft that a tracked document or a pull
+request's description cites gets a row of its own beside the class row,
+as a paper cited from [`batching.md`](batching.md) gets one below. That
+row's licence and date are read at the item's own source, as
+[Checking a row](#checking-a-row) says, and are not carried over from the
+class row or from another item's row. The class row's `n/a` says only
+that the material is text, not software.
+
+Thread 9366 was the first item read, on 2026-12-22, and the class row
+carries that date. Its page in the sv-bc archive answered without
+credentials and carried no licence notice, and accellera.org, the site
+hosting it, reserved all rights. So that thread is published, its text is
+copyrighted and grants nothing for reuse, and its row's licence is `n/a`.
+Those observations are about thread 9366 and no other item.
 
 ## Not in this register
 
