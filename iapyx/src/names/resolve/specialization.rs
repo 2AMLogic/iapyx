@@ -202,6 +202,8 @@ pub(in crate::names) struct DependentScope {
     /// The members read after the value a call returns, `T::make().x`, read
     /// once the method each specialization selects is known.
     pub(super) tail: Option<ResultTail>,
+    /// The path names an aggregate field's declared type (§7.2, §7.3).
+    pub(super) field_type: bool,
     /// The instances of the element the path is read in, when the
     /// instantiation of a `bind` directive that names target instances
     /// writes it: the path is read in those alone (§23.11).
@@ -708,6 +710,7 @@ impl Builder {
                     }
                     _ => None,
                 });
+            let requires_type = type_actual.is_some() || held.field_type;
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
             let prefix = TypeRef {
@@ -762,19 +765,17 @@ impl Builder {
                         });
                         receivers.push(receiver);
                     }
-                    // An override gives a type parameter a type (§6.20.3):
-                    // what the reading itself reports of the path stands
-                    // alone. What is not a type is no target of the
-                    // override in this reading, as where one is written
-                    // (`checked_type`).
+                    // An override or field type can resolve to a different
+                    // declaration in each target. Preserve any diagnostic
+                    // from the path lookup itself.
                     let mut named = resolved.target;
-                    if let Some(shape) = &type_actual {
+                    if requires_type {
                         if self.diagnostics.len() == before {
-                            self.check_type_actual(
+                            self.check_held_type(
                                 &held,
                                 named,
                                 &resolved.scope_arguments,
-                                shape,
+                                type_actual.as_ref(),
                                 enclosing,
                             );
                         }
@@ -817,9 +818,9 @@ impl Builder {
                 super::compact_lexical_sites(&mut sites, target);
                 first.descended
             });
-            // An override's type is not left to the typing pass, which
-            // reads no path held at a type parameter.
-            let publish = type_actual.is_some() || !self.typed.contains(&held.node);
+            // Publish the specialized type even when the declaration walk
+            // already recorded a reference for its syntax node.
+            let publish = requires_type || !self.typed.contains(&held.node);
             if publish {
                 targets.insert((path, read_in), (held.node, target, instance, sites));
             }
@@ -851,19 +852,15 @@ impl Builder {
         }
     }
 
-    /// What §6.20.3 says of the type an override gives a type parameter
-    /// through a path held at a type parameter, once the path is read in
-    /// one instantiation: it shall name a type, and what it names instead
-    /// is reported as it is where an override is written; the plan reads
-    /// the type there as [`Self::held_type`] does, and a form it does not
-    /// read is reported as unsupported. What the reading itself reports of
-    /// a path that names nothing stands alone.
-    fn check_type_actual(
+    /// A field declaration (§7.2, §7.3) or a type override (§6.20.3) must
+    /// name a type in each specialization. For the override itself, also
+    /// check that the plan can supply the type with its written dimensions.
+    fn check_held_type(
         &mut self,
         held: &DependentScope,
         target: Option<Target>,
         scope_arguments: &ClassBindings,
-        shape: &ArrayShape,
+        actual_shape: Option<&ArrayShape>,
         enclosing: &ClassBindings,
     ) {
         let Some(target) = target else {
@@ -882,6 +879,9 @@ impl Builder {
             );
             return;
         }
+        let Some(shape) = actual_shape else {
+            return;
+        };
         let read = self.argument_type(
             held.scope,
             held.file,
