@@ -13134,6 +13134,95 @@ fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
     }
 }
 
+/// A constant call that leaves an argument out does not read a default
+/// that names an earlier argument (IEEE 1800 §13.4.3, §11.2.1): both
+/// references refuse `localparam int Q = f(4);` for `b = a + 1`, with the
+/// argument by position or by name, and for `c = b` where the call
+/// supplies `b`. Both read a default that names a parameter of the module,
+/// `K + 1`, and one that reads the type of the argument alone, `$bits(a)`.
+/// They part on a function another constant function calls, and on an
+/// operand the default does not evaluate, `0 && a`: Icarus Verilog refuses
+/// each, and Verilator reads each.
+#[test]
+fn a_constant_call_does_not_read_a_default_that_names_an_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-constant-call");
+    let path = work.path().join("top.sv");
+    let earlier = "function automatic int f(input int a, input int b = a + 1); return b; \
+                   endfunction";
+    let supplied = "function automatic int f(input int a, input int b = 2, input int c = b); \
+                    return c; endfunction";
+    let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x); endfunction";
+    let skipped = "function automatic int f(input int a, input int b = 0 && a); return b; \
+                   endfunction";
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    // What each of Icarus Verilog and Verilator prints, `None` where it
+    // refuses the program. Elaboration refuses where Icarus Verilog does.
+    for (index, (functions, call, icarus, verilator)) in [
+        (earlier, "f(4)", None, None),
+        (earlier, "f(.a(4))", None, None),
+        (supplied, "f(4, 5)", None, None),
+        (nested, "f(4)", None, Some("q=5")),
+        (skipped, "f(4)", None, Some("q=0")),
+        (constant, "f(4)", Some("q=5"), Some("q=5")),
+        (query, "f(4)", Some("q=32"), Some("q=32")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n  \
+             initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let rendered = found.render();
+        if icarus.is_some() {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{functions}, {call}: {rendered}"
+            );
+        } else {
+            assert!(
+                found.has_errors() && rendered.contains("is a variable: a constant expression"),
+                "{functions}, {call}: {rendered}"
+            );
+        }
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, expected, refusal) = match *simulator {
+                "iverilog" => (
+                    run_iverilog(&path, work.path(), index),
+                    icarus,
+                    "is not allowed in a constant expression",
+                ),
+                _ => (
+                    run_verilator(&path, work.path(), index),
+                    verilator,
+                    "Expecting expression to be constant",
+                ),
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(output), Some(expected)) => lines(output) == [expected],
+                (Err(error), None) => error.contains(refusal),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `{call}` of `{functions}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
