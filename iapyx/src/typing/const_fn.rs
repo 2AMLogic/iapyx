@@ -200,6 +200,10 @@ impl Resolver for Locals<'_> {
         self.parent.enter_constant_function(function)
     }
 
+    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
+        self.parent.enter_queried_function(function);
+    }
+
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.parent.declaring_scope().unwrap_or(self.parent))
     }
@@ -348,7 +352,7 @@ impl<'a> Evaluator<'a> {
         let SyntaxElement::Node(node) = operand else {
             return true;
         };
-        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
+        self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, false))
     }
 
     /// Read a query operand for its type. Elaboration also needs to know
@@ -360,7 +364,7 @@ impl<'a> Evaluator<'a> {
         self.initializer_calls = initializer_calls;
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
-            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None))
+            && !self.check_call_bodies(validate::typed_call_tree(node, self.scope, None, true))
         {
             return Self::poison();
         }
@@ -1859,7 +1863,7 @@ impl Frame<'_> {
                 if let Some(skipped) = skipped {
                     let node = skipped.syntax();
                     let bodies = self.read_declarations(evaluator, |inner| {
-                        validate::typed_call_tree(node, inner.scope, Some(&self.name))
+                        validate::typed_call_tree(node, inner.scope, Some(&self.name), false)
                     });
                     if !evaluator.check_call_bodies(bodies) {
                         return Err(());

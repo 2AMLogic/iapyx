@@ -85,6 +85,28 @@ struct ReferencedCall {
     node: SyntaxNode,
     defaults: Vec<SyntaxNode>,
     access: Access,
+    /// The call stands in the operand of a type query, or is reached from
+    /// one that does. The query reads the type the function returns and runs
+    /// nothing (IEEE 1800-2017 §20.6.2), so no function it reaches is called
+    /// as a constant function.
+    queried: bool,
+}
+
+/// Whether one of the type query operands met so far holds `call`.
+fn in_operand(operands: &[TextRange], call: &SyntaxNode) -> bool {
+    operands
+        .iter()
+        .any(|operand| operand.contains(call.text_range().start))
+}
+
+/// Whether the callee is `$bits` or an array query function, which reads its
+/// first argument for a type.
+fn is_type_query(callee: &ast::PathExpr) -> bool {
+    callee.is_system()
+        && callee
+            .name()
+            .and_then(|name| name.strip_prefix('$'))
+            .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name))
 }
 
 /// Each disable statement and the enclosing block it exits.
@@ -172,19 +194,32 @@ pub(super) fn skipped_operand(
 
 /// The expression checker has already typed this operand's arguments in
 /// their own contexts (including type queries). Start at its user functions.
+/// With `queried`, the operand is that of a type query and every call in it
+/// is read for a type; otherwise only a call inside a type query of it is.
 pub(super) fn typed_call_tree(
     node: &SyntaxNode,
     site: &dyn Resolver,
     active: Option<&str>,
+    queried: bool,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
+    let mut operands = Vec::new();
     for node in std::iter::once(node.clone()).chain(node.descendants()) {
         let (function, args, trailing_comma, at) = match node.kind() {
+            TYPE_EXPR => {
+                operands.push(node.text_range());
+                continue;
+            }
             CALL => {
                 let call = ast::Call::from_syntax(node);
                 let Some(callee) = call.callee() else {
                     continue;
                 };
+                if is_type_query(&callee) {
+                    let operand = super::Evaluator::arguments(&call).into_iter().next();
+                    operands.extend(operand.map(|operand| operand.syntax().text_range()));
+                    continue;
+                }
                 let segments: Vec<_> = callee.segments().collect();
                 let names: Vec<_> = segments.iter().map(String::as_str).collect();
                 let Some(function) = site.function(&names) else {
@@ -213,6 +248,7 @@ pub(super) fn typed_call_tree(
                 trailing_comma,
                 &at,
                 Access::Names,
+                queried || in_operand(&operands, &at),
                 Some(&mut calls),
             )?;
         }
@@ -226,14 +262,18 @@ fn referenced_bodies(
     reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let declaring_scope = site.declaring_scope().unwrap_or(site);
-    let mut pending: Vec<_> = calls
+    // A function that a call for a value reaches is a constant function,
+    // whatever type query names it too. Those calls and what they reach are
+    // entered first, so a type query records only what nothing else did.
+    let (mut queried, mut pending): (Vec<_>, Vec<_>) = calls
         .into_iter()
         .map(|call| (call, site, reads.map(|reads| (reads, Vec::new()))))
-        .collect();
+        .partition(|(call, ..)| call.queried);
     let mut checked = Vec::new();
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
-    while let Some((call, scope, caller)) = pending.pop() {
+    while let Some((call, scope, caller)) = pending.pop().or_else(|| queried.pop()) {
+        let in_query = call.queried;
         let lexical = FunctionScope::new(scope, &call.function);
         let mut callees = Vec::new();
         let needs_body_values = call.access.reads_value() && call.access != Access::UntakenRead;
@@ -257,9 +297,15 @@ fn referenced_bodies(
             }
         }
         if body.is_some() || !checked.contains(call.function.syntax()) {
-            scope
-                .enter_constant_function(&call.function)
-                .map_err(|message| BodyError::Invalid(call.node.text_range(), message.into()))?;
+            if in_query {
+                scope.enter_queried_function(&call.function);
+            } else {
+                scope
+                    .enter_constant_function(&call.function)
+                    .map_err(|message| {
+                        BodyError::Invalid(call.node.text_range(), message.into())
+                    })?;
+            }
             if body.is_none() {
                 checked.push(call.function.syntax().clone());
                 functions.push(call.function.clone());
@@ -282,11 +328,20 @@ fn referenced_bodies(
                 },
             )?;
         }
-        pending.extend(
-            callees
-                .drain(..)
-                .map(|callee| (callee, declaring_scope, body.clone())),
-        );
+        // Nothing a type query reaches runs: neither the body of the function
+        // it names nor a default of the call.
+        let mut reach = |mut callee: ReferencedCall, caller| {
+            callee.queried |= in_query;
+            let calls = if callee.queried {
+                &mut queried
+            } else {
+                &mut pending
+            };
+            calls.push((callee, declaring_scope, caller));
+        };
+        for callee in callees.drain(..) {
+            reach(callee, body.clone());
+        }
         for default in call.defaults {
             let key = (
                 default.clone(),
@@ -308,11 +363,9 @@ fn referenced_bodies(
                 )?;
             }
         }
-        pending.extend(
-            callees
-                .into_iter()
-                .map(|callee| (callee, declaring_scope, caller.clone())),
-        );
+        for callee in callees {
+            reach(callee, caller.clone());
+        }
     }
     Ok(functions)
 }
@@ -367,6 +420,8 @@ fn walk(
     // whose names are being declared began.
     let mut blocks: Vec<usize> = Vec::new();
     let mut enums: Vec<usize> = Vec::new();
+    // The operands of the type queries met so far, each read for a type.
+    let mut operands: Vec<TextRange> = Vec::new();
     while let Some(visit) = pending.pop() {
         let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -468,7 +523,16 @@ fn walk(
             // kind is checked as a path below.
             TASK_ENABLE if node.child_node(CALL).is_none() => {
                 if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
-                    record_call(function, &[], None, &path, access, calls.as_deref_mut())?;
+                    let queried = in_operand(&operands, &path);
+                    record_call(
+                        function,
+                        &[],
+                        None,
+                        &path,
+                        access,
+                        queried,
+                        calls.as_deref_mut(),
+                    )?;
                     continue;
                 }
             }
@@ -510,10 +574,13 @@ fn walk(
                     }
                 }
             }
-            TYPE_EXPR => pending.extend(
-                node.children()
-                    .map(|child| Visit::Node(child, Access::Names)),
-            ),
+            TYPE_EXPR => {
+                operands.push(node.text_range());
+                pending.extend(
+                    node.children()
+                        .map(|child| Visit::Node(child, Access::Names)),
+                );
+            }
             PATH_EXPR => pending.extend(node.children().map(|child| {
                 let access = if child.kind() == SELECT {
                     select_access(access)
@@ -555,6 +622,7 @@ fn walk(
                 scope,
                 site,
                 &mut pending,
+                &mut operands,
                 calls.as_deref_mut(),
             )?,
             PATTERN_ITEM => {
@@ -749,6 +817,7 @@ fn port_name_range(port: &ast::TfPort) -> TextRange {
         .map_or_else(|| port.syntax().text_range(), |name| name.text_range())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_children(
     call: ast::Call,
     access: Access,
@@ -756,6 +825,7 @@ fn call_children(
     scope: &dyn Resolver,
     site: WalkSite<'_>,
     pending: &mut Vec<Visit>,
+    operands: &mut Vec<TextRange>,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
     let Some(callee) = call.callee() else {
@@ -824,20 +894,19 @@ fn call_children(
             trailing_comma,
             call.syntax(),
             access,
+            in_operand(operands, call.syntax()),
             calls,
         )?;
     }
 
-    let type_query = callee.is_system()
-        && name
-            .strip_prefix('$')
-            .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
+    let type_query = is_type_query(&callee);
     for (index, arg) in args.into_iter().enumerate() {
         let needs_value = access != Access::UntakenRead
             && site.skipped_reads().is_some_and(|(reads, path)| {
                 reads.needs_query_value(path, arg.syntax(), access.reads_value())
             });
         let operand = if type_query && index == 0 && !needs_value {
+            operands.push(arg.syntax().text_range());
             Access::Names
         } else {
             access
@@ -876,6 +945,7 @@ fn record_call(
     trailing_comma: Option<TextRange>,
     node: &SyntaxNode,
     access: Access,
+    queried: bool,
     calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
     let ports: Vec<_> = function.ports().collect();
@@ -903,6 +973,7 @@ fn record_call(
             node: node.clone(),
             defaults,
             access,
+            queried,
         });
     }
     Ok(())
