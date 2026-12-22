@@ -22819,7 +22819,11 @@ fn typed_leaf(params: &str) -> String {
 
 /// The member `name` of `s_t` declared at the compilation unit.
 fn field(design: &Design, name: &str) -> Target {
-    let item = design.symbols_of(design.unit())["s_t"];
+    struct_field(design, "s_t", name)
+}
+
+fn struct_field(design: &Design, ty: &str, name: &str) -> Target {
+    let item = design.symbols_of(design.unit())[ty];
     let fields = design.symbol(item).members.unwrap();
     Target::Member(design.symbols_of(fields)[name])
 }
@@ -23300,6 +23304,98 @@ fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
         assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
         assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
     }
+}
+
+#[test]
+fn an_invalid_type_override_leaves_the_default_field_unresolved() {
+    let requires_type = "a type parameter override requires a type";
+    let missing_specialization = "`K` has no default specialization: parameter `A` has no default";
+    for (assignment, diagnostic) in [
+        (".T(q[1])", "`q[1]` is a variable, not a type"),
+        (".T(q)", "`q` is a variable, not a type"),
+        ("q", "`q` is a variable, not a type"),
+        (".T(w)", "`w` is a net, not a type"),
+        (".T(W)", "`W` is a parameter, not a type"),
+        (".T(f)", "`f` is a function, not a type"),
+        (".T(nope)", "`nope` is not declared"),
+        (".T(3)", requires_type),
+        (".T(q + 1)", requires_type),
+        (".T(K)", missing_specialization),
+        ("K", missing_specialization),
+        (".T(K#())", missing_specialization),
+    ] {
+        let design = resolve(&format!(
+            "class K #(type A); endclass\n\
+             typedef struct packed {{int fallback;}} other;\n\
+             module leaf #(type T = other [1:0]); T v; endmodule\n\
+             module top; int q; wire w; parameter W = 3;\n\
+             function int f(); return 0; endfunction\n\
+             leaf #({assignment}) u(); leaf d();\n\
+             int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.starts_with("t.sv:6:") && line.contains(diagnostic)),
+            "{assignment}: {}",
+            design.render()
+        );
+        assert_eq!(
+            reference(&design, "u.v[0].fallback").target,
+            None,
+            "{assignment}"
+        );
+        assert_eq!(
+            target(&design, "d.v[0].fallback"),
+            struct_field(&design, "other", "fallback")
+        );
+    }
+}
+
+#[test]
+fn an_invalid_type_override_is_used_inside_the_element_and_through_its_instance() {
+    for element in ["module", "interface", "program"] {
+        let design = resolve(&format!(
+            "typedef struct packed {{int fallback;}} other;\n\
+             {element} leaf #(type T = other [1:0]); T v;\n\
+             function int f(); return v[0].fallback; endfunction end{element}\n\
+             module top; int q; leaf #(.T(q)) u(); int bad = u.v[0].fallback; endmodule"
+        ));
+        assert!(
+            rendered(&design)
+                .iter()
+                .any(|line| line.contains("`q` is a variable, not a type")),
+            "{element}"
+        );
+        for read in ["v[0].fallback", "u.v[0].fallback"] {
+            assert_eq!(reference(&design, read).target, None, "{element}: {read}");
+        }
+    }
+}
+
+#[test]
+fn a_bound_instance_with_an_invalid_type_override_has_no_default_fields() {
+    let design = resolve(concat!(
+        "typedef struct packed {int fallback;} other;\n",
+        "typedef struct packed {int intended;} rec;\n",
+        "module leaf #(type T = other [1:0]); T v; endmodule\n",
+        "module m; int q; endmodule\n",
+        "module top; m a(); bind a leaf #(.T(q)) u();\n",
+        "leaf #(.T()) d(); leaf #(.T(rec [1:0])) r();\n",
+        "int bad = a.u.v[0].fallback; int good = d.v[0].fallback; int chosen = r.v[0].intended; endmodule",
+    ));
+    assert!(rendered(&design)
+        .iter()
+        .any(|line| line.contains("`q` is a variable, not a type")));
+    assert_eq!(reference(&design, "a.u.v[0].fallback").target, None);
+    assert_eq!(
+        target(&design, "d.v[0].fallback"),
+        struct_field(&design, "other", "fallback")
+    );
+    assert_eq!(
+        target(&design, "r.v[0].intended"),
+        struct_field(&design, "rec", "intended")
+    );
 }
 
 #[test]
@@ -26737,6 +26833,129 @@ fn a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instanti
             read,
             lacking,
             format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_dependent_type_override_uses_the_specialization_named_by_an_alias() {
+    use nested_type_actual::{specialized_parameter, specialized_typedef, TWO_TYPEDEF_INSTANCES};
+
+    for program in [
+        specialized_typedef("T::Via::TD", TWO_TYPEDEF_INSTANCES),
+        specialized_parameter(),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        for (path, class, field) in [("a.u.v.b", "B", "b"), ("d.u.v.b2", "B2", "b2")] {
+            assert_eq!(
+                target(&design, path),
+                Target::Member(symbol_of(&design, class, field))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dependent_type_override_uses_the_default_specialization_named_by_a_typedef() {
+    use nested_type_actual::default_specialization;
+
+    clean(&resolve(&default_specialization("")));
+    one_error(
+        &resolve(&default_specialization("int value = U::p;")),
+        &["`U` is `int`, which is not a scope"],
+    );
+}
+
+#[test]
+fn a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier() {
+    let program = nested_type_actual::bare_class();
+    one_error_at(&program, 6, "Inner::TD", &[
+        "`Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)`".to_owned(),
+    ]);
+}
+
+#[test]
+fn a_dependent_type_override_needs_a_specialization_only_before_the_scope_operator() {
+    // A bare parameterized class before `::` names no specialization outside
+    // the class (IEEE 1800 §8.25.1): the override gives the child no type, so
+    // `v` has no member of the class's default. As the last name of the path
+    // the class is the type the override names, with its defaults when it
+    // writes no assignment and with what its assignment gives when it does.
+    let program = |actual: &str, read: &str| {
+        format!(
+            "class B; int b; endclass\n\
+             class B2; int b2; endclass\n\
+             class C; class Inner #(type X = B); typedef X TD; X f; endclass endclass\n\
+             module child #(type U = byte); U v; endmodule\n\
+             module m #(type T = C); child #(.U({actual})) u(); endmodule\n\
+             module top; m a(); int value = {read}; endmodule\n"
+        )
+    };
+    let refused = program("T::Inner::TD", "a.u.v.b");
+    let column =
+        |line: usize, at: &str| refused.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    assert_eq!(
+        rendered(&resolve(&refused)),
+        [
+            format!(
+                "t.sv:5:{}: error: `Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)` (T::Inner::TD)",
+                column(5, "Inner::TD")
+            ),
+            format!(
+                "t.sv:6:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                column(6, "b;")
+            ),
+        ]
+    );
+    for (actual, read, class, field) in [
+        ("T::Inner", "a.u.v.f.b", "B", "b"),
+        ("T::Inner#(B2)", "a.u.v.f.b2", "B2", "b2"),
+        ("T::Inner#()::TD", "a.u.v.b", "B", "b"),
+        ("T::Inner#(B2)::TD", "a.u.v.b2", "B2", "b2"),
+    ] {
+        let design = resolve(&program(actual, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            Target::Member(symbol_of(&design, class, field)),
+            "{actual}"
+        );
+    }
+}
+
+#[test]
+fn a_dependent_type_override_refuses_an_array_alias_before_the_scope_operator() {
+    use nested_type_actual::{array_parameter, array_typedef};
+
+    // The scope of an array's element qualifies no path (IEEE 1800 §8.23):
+    // the alias is reported where it is written, and the override gives the
+    // child no type, so `v` has no member of the element's class.
+    for (program, qualifier) in [
+        (array_typedef("typedef Box#(B) Via[2];"), "Via"),
+        (array_typedef("typedef Box#(B) Via[$];"), "Via"),
+        (
+            array_typedef("typedef Box#(B) Arr[2]; typedef Arr Via;"),
+            "Via",
+        ),
+        (array_parameter(), "Y"),
+    ] {
+        let column =
+            |line: usize, at: &str| program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+        let path = format!("T::{qualifier}::TD");
+        assert_eq!(
+            rendered(&resolve(&program)),
+            [
+                format!(
+                    "t.sv:6:{}: error: `{qualifier}` is an array type, which is not a scope; `::` needs a package, a type or a class ({path})",
+                    column(6, &format!("{qualifier}::TD"))
+                ),
+                format!(
+                    "t.sv:7:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                    column(7, "b;")
+                ),
+            ],
+            "{program}"
         );
     }
 }
