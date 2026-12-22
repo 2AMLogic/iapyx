@@ -1220,7 +1220,8 @@ impl Evaluator<'_> {
     /// What one assignment of a parameter declaration declares: the name,
     /// and the parameter's type and value (IEEE 1364-2005 §3.11). A parameter
     /// with neither a written type nor dimensions has the type of its value;
-    /// a type parameter binds a type. `None` when the value is not a constant.
+    /// a type parameter binds a type, and takes no unpacked dimensions (IEEE
+    /// 1800-2017 §A.2.4). `None` when the value is not a constant.
     pub fn parameter(
         &mut self,
         assign: &ast::ParamAssign,
@@ -1230,10 +1231,23 @@ impl Evaluator<'_> {
     ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
+        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
+        // A type parameter is a `type_assignment`, a name and an optional
+        // data type (IEEE 1800-2017 §A.2.4, §6.20.3): only a value
+        // parameter writes unpacked dimensions after its name. The name is
+        // bound to the error type, so that a read of it reports nothing more.
+        if is_type {
+            if let Some(dimension) = dimensions.peek() {
+                self.diags.error(
+                    dimension.text_range(),
+                    "a type parameter cannot have unpacked dimensions",
+                );
+                return Some((name, Binding::Type(DataType::Error)));
+            }
+        }
         // A parameter of a header's list may have no default (IEEE 1800-2017
         // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
         // the type its declaration writes and no value.
-        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
         // Dimensions after the name give even an implicit array a logic
         // element type (§6.20.2, §7.4.2, §10.9), with or without a default.
         let declared_element = written.cloned().or_else(|| {
@@ -1707,8 +1721,9 @@ impl MapScope {
     /// §A.1.3.1), each as the body reads a parameter declaration. An
     /// element that writes a keyword or data type starts a new type
     /// declaration; a name alone inherits the preceding type. The active
-    /// parameter keyword persists until the next explicit keyword. The
-    /// module's functions are in scope for a default value.
+    /// parameter keyword persists until the next explicit keyword. Read as
+    /// Verilog-2005, the first element of the list requires `parameter`.
+    /// The module's functions are in scope for a default value.
     fn read_parameters(
         &mut self,
         params: &[ast::ParamDecl],
@@ -1716,8 +1731,23 @@ impl MapScope {
         diags: &mut Diagnostics,
     ) {
         let mut declaration = ParameterDeclaration::default();
-        for decl in params {
+        for (index, decl) in params.iter().enumerate() {
             let keyword = decl.keyword();
+            // A Verilog-2005 list is one of `parameter_declaration`s (IEEE
+            // 1364-2005 §12.2.1, §A.1.3), so its first element writes the
+            // keyword and a name alone can only continue a declaration. A
+            // list that starts with a name is IEEE 1800's
+            // `list_of_param_assignments` (§A.1.3).
+            if index == 0 && keyword.is_none() && !decl.syntax().language().is_systemverilog() {
+                let at = decl.assignments().next().map_or_else(
+                    || decl.syntax().text_range(),
+                    |assign| name_range(assign.syntax()),
+                );
+                diags.error(
+                    at,
+                    "a parameter port list that omits its first `parameter` requires SystemVerilog",
+                );
+            }
             if let Some(keyword) = keyword {
                 declaration.is_local = keyword == "localparam";
             } else if let Some(implicit) = decl

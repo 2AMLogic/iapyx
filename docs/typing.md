@@ -460,7 +460,12 @@ dimensions or default is reported as unsupported at its name, since an
 instance gives it both type and value. A localparam with no default reports
 an error at its name (§6.20.1). A value parameter requires a constant
 expression as its default, and a type parameter requires a data type
-(§6.20.2, §6.20.3). The port declarations of a module
+(§6.20.2, §6.20.3). A type parameter takes no unpacked dimensions after
+its name (§A.2.4): one is reported where it is written, in a header, in a
+body and in a constant function, and the name is bound to the error type.
+Read as Verilog-2005, the first element of the list requires `parameter`
+(IEEE 1364-2005 §12.2.1): a list that starts with a name is reported at
+that name, and its names are still bound. The port declarations of a module
 with a non-ANSI header, which a net or a variable declaration of the body
 completes, are still not read by a flat scope: name resolution's scope tree
 reads those.

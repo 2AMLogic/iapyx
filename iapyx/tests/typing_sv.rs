@@ -18330,6 +18330,204 @@ fn implicit_types_of_parameter_ports_require_a_keyword() {
     }
 }
 
+/// A type parameter is a `type_assignment`, a name and an optional data
+/// type (IEEE 1800-2017 §A.2.4, §6.20.3): only the `param_assignment` of a
+/// value parameter writes unpacked dimensions after its name. A dimension
+/// after the name of a type parameter is reported where it is written, in
+/// a header, in a body and in a constant function, and the name is bound
+/// to no type that a later declaration could read.
+#[test]
+fn type_parameters_take_no_unpacked_dimensions() {
+    for (header, body) in [
+        (
+            "#(parameter type A[2] = int, parameter int W = $bits(A))",
+            "",
+        ),
+        ("#(parameter type T = int, A[2] = int)", ""),
+        ("#(type A[2] = int)", ""),
+        ("#(parameter int P = 1, type A[2] = int)", ""),
+        ("#((* keep = 1 *) parameter type A[2] = int)", ""),
+        ("#(parameter type T = int, (* keep = 1 *) A[2] = int)", ""),
+        ("#(localparam type A[2][3] = int)", ""),
+        ("#(parameter type A[] = int)", ""),
+        ("#(parameter type A[$] = int)", ""),
+        ("#(parameter type A[int] = int)", ""),
+        ("#(parameter type A[2] = enum { X, Y })", ""),
+        ("#(parameter type A[2])", ""),
+        ("#(parameter type T, A[2])", ""),
+        (
+            "#(parameter type A[2] = int)",
+            "localparam int W = $bits(A);",
+        ),
+        ("#(parameter type A[2] = int)", "A v;"),
+        (
+            "",
+            "localparam type A[2] = int; localparam int W = $bits(A);",
+        ),
+        ("", "parameter type T = int, A[2] = int;"),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find("A[").unwrap() + 1,
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("type parameter"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("dimension"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(
+            scope.get("A"),
+            Some(&Binding::Type(DataType::Error)),
+            "{source}"
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+        for name in ["X", "Y"] {
+            assert!(scope.get(name).is_none(), "{source}: {name}");
+        }
+    }
+
+    // A localparam still requires its default, reported at the name.
+    let (_, diagnostics, source) = header_reporting("#(localparam type A[2])", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{source}: {:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("default"), "{source}");
+    assert_eq!(errors[0].range.start.as_usize(), source.find("A[").unwrap());
+    assert!(errors[1].message.contains("dimension"), "{source}");
+    assert_eq!(
+        errors[1].range.start.as_usize(),
+        source.find("A[").unwrap() + 1
+    );
+
+    let (_, diagnostics, source) = header_reporting(
+        "",
+        "function automatic int f(); localparam type X[2] = int; return 0; endfunction \
+         localparam int R = f();",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("X[").unwrap() + 1
+    );
+    assert!(errors[0].message.contains("type parameter"));
+    assert!(errors[0].message.contains("dimension"));
+
+    // The dimensions of a value parameter are its own, after a type
+    // parameter too: one of the type the type parameter names, and one that
+    // writes a data type without a keyword.
+    let scope = scope_of_sv_params(
+        "parameter type T = byte, U = int, parameter T A[2] = '{1, 2}, B[3] = '{3, 4, 5}, \
+         shortint C[2] = '{6, 7}, parameter int W = $bits(A) + $bits(B) + $bits(C)",
+        "",
+        "localparam type L = logic [3:0]; localparam L D[2] = '{8, 9}; \
+         localparam int V = $bits(D);",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(vector(ElementType::Byte, Sign::Signed, &[])))
+    );
+    assert_eq!(scope.get("U"), Some(&Binding::Type(DataType::int())));
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16 + 24 + 32));
+    assert_eq!(eval_sv(&scope, "$size(B)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "C[1]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "V").to_i128(), Some(8));
+}
+
+/// The parameter port list of a Verilog-2005 module is a list of
+/// `parameter_declaration`s (IEEE 1364-2005 §12.2.1, §A.1.3), so its first
+/// element writes `parameter`; a name alone after it continues that
+/// declaration. A list that starts with a name is IEEE 1800's
+/// `list_of_param_assignments` (IEEE 1800-2017 §A.1.3), and read as
+/// Verilog-2005 it is reported at that name, once, with the names still
+/// bound.
+#[test]
+fn a_verilog_header_requires_its_first_parameter_keyword() {
+    for (header, body, at) in [
+        ("#(N=2, M=3)()", "", "N=2"),
+        ("#(N=2, parameter M=3)()", "", "N=2"),
+        ("#(N=2, M=3)(input [N-1:0] a, output [M-1:0] y)", "", "N=2"),
+        ("#(N=2, M=3)", "", "N=2"),
+        ("#((* keep *) N=2, M=3)()", "", "N=2"),
+        ("#(\\N =2, M=3)()", "", "\\N "),
+        (
+            "#(N=f(0), M=3)(input [N-1:0] a)",
+            "function integer f; input integer x; f = x + 2; endfunction",
+            "N=f",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting_in(Language::Verilog2005, header, body);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains("`parameter`"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains("SystemVerilog"),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{source}");
+        assert_eq!(eval(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval(&scope, "M").to_i128(), Some(3), "{source}");
+
+        // IEEE 1800 reads the same list without a keyword.
+        let (scope, diagnostics, source) =
+            header_reporting_in(Language::SystemVerilog, header, body);
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, "N").to_i128(), Some(2), "{source}");
+        assert_eq!(eval_sv(&scope, "M").to_i128(), Some(3), "{source}");
+    }
+
+    // With the keyword the list is valid in both, a name alone continuing it.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for header in [
+            "#(parameter N=2, M=3)()",
+            "#(parameter N=2, parameter M=3)()",
+            "#((* keep *) parameter N=2, M=3)(input [N-1:0] a)",
+            "#(parameter integer N=2, M=3)",
+            "#(parameter signed [3:0] N=2, M=3)()",
+        ] {
+            let (scope, diagnostics, source) = header_reporting_in(language, header, "");
+            assert!(
+                diagnostics.is_empty(),
+                "{language:?} {source}: {:?}",
+                diagnostics.messages()
+            );
+            assert_eq!(
+                eval(&scope, "N").to_i128(),
+                Some(2),
+                "{language:?} {source}"
+            );
+            assert_eq!(
+                eval(&scope, "M").to_i128(),
+                Some(3),
+                "{language:?} {source}"
+            );
+        }
+    }
+}
+
 /// What breaks a rule of a parameter port is reported where it is written:
 /// a default that reads a parameter declared after it, a port or a
 /// variable, neither of which a constant expression may read where the
