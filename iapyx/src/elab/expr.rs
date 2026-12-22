@@ -12,9 +12,10 @@ use iapyx_value::{Bit, Sign};
 
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, Code, Const, Element, Expr, ExprId, ExprKind, Loc, ObjectId, Section, Select,
-    TimeUnit, UnaryOp, VectorKind,
+    BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
+    Section, Select, Severity, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
 };
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, digits, MAX_WIDTH};
 use crate::typing::system::{dynamic_bit_stream_operand, BitQuery};
 
@@ -650,6 +651,177 @@ impl Elaborator<'_> {
         Const::Int {
             value: digits::fit(&bits, width),
             signed,
+        }
+    }
+
+    // ---- assignment types ----------------------------------------------
+
+    /// The declared type of an object as the typing layer reads it.
+    pub(crate) fn object_type(&self, object: ObjectId) -> DataType {
+        plan::data_type(self.design().r#type(self.design().object(object).ty))
+    }
+
+    /// The type a lowered expression holds where lowering knows it: the
+    /// declared type of an object, the element an index of an unpacked
+    /// array names, or the elements a slice of one of fixed size takes
+    /// (IEEE 1800 §7.6).
+    pub(crate) fn stored_type(&self, expr: ExprId) -> Option<DataType> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) => Some(self.object_type(*id)),
+            ExprKind::Select { base, select } => {
+                let DataType::Array(mut array) = self.stored_type(*base)? else {
+                    return None;
+                };
+                let ArrayDimension::Fixed(_) = array.dims.first()? else {
+                    return None;
+                };
+                let constant = |expr: &ExprId| self.design_constant(*expr);
+                let length = match select {
+                    Select::Bit(_) => return Some(array.element_type()),
+                    Select::Part { left, right } => constant(left)?
+                        .checked_sub(constant(right)?)?
+                        .checked_abs()?
+                        .checked_add(1)?,
+                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
+                };
+                array.dims[0] = ArrayDimension::Fixed(Range {
+                    left: 0,
+                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
+                });
+                Some(DataType::Array(array))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the expression is written in braces, or a branch of it is.
+    fn is_concatenation(&self, expr: ExprId) -> bool {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
+            ExprKind::Conditional {
+                then, otherwise, ..
+            } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
+            _ => false,
+        }
+    }
+
+    /// Whether the expression takes a slice of an unpacked array, which the
+    /// typing evaluator does not read, or an operand of it does.
+    fn has_array_slice(&self, expr: ExprId) -> bool {
+        let found = self.design().expr(expr);
+        let slice = match &found.kind {
+            ExprKind::Select {
+                base,
+                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
+            } => matches!(self.stored_type(*base), Some(DataType::Array(_))),
+            _ => false,
+        };
+        slice
+            || found
+                .operands()
+                .into_iter()
+                .any(|operand| self.has_array_slice(operand))
+    }
+
+    /// Whether an error was reported inside `loc`, held back for a call or
+    /// not.
+    fn reported_in(&self, loc: Loc) -> bool {
+        let within = |diagnostic: &Diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.loc.is_some_and(|at| loc.contains(at))
+        };
+        self.diagnostics.iter().any(within)
+            || self
+                .deferring
+                .as_ref()
+                .is_some_and(|deferred| deferred.iter().any(within))
+    }
+
+    /// A variable takes a value assignment-compatible with its type (IEEE
+    /// 1800 §6.22, §7.6), in a statement and in an initializer. The type of
+    /// the target is read from what lowering holds, and the type of the
+    /// value from the typing layer's evaluator in the scope of the target,
+    /// which also finds the type errors inside the value that lowering
+    /// does not. Only a known type of the value is compared.
+    pub(crate) fn check_assignment_type(
+        &mut self,
+        ctx: Ctx,
+        lhs: ExprId,
+        value: &SyntaxNode,
+        rhs: ExprId,
+    ) {
+        if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) {
+            return;
+        }
+        let Some(target) = self.stored_type(lhs) else {
+            return;
+        };
+        if target == DataType::Error {
+            return;
+        }
+        let loc = self.loc(value);
+        // The braces give the elements of an unpacked array (§10.10), which
+        // the lowered concatenation of bits does not hold.
+        if matches!(target, DataType::Array(_)) && self.is_concatenation(rhs) {
+            self.unsupported(
+                Section::SvAssignments,
+                loc,
+                "an unpacked array concatenation",
+            );
+            return;
+        }
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let queried = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, value, site);
+        // Lowering reports a name that resolves to nothing and a construct
+        // it does not read. A slice of an unpacked array is typed from what
+        // is lowered, and what the evaluator says of its expression is not
+        // an error of the source.
+        if let Err(found) = &queried {
+            if !self.has_array_slice(rhs) && !self.reported_in(loc) {
+                for diagnostic in found {
+                    // A call the evaluator reads as a constant function
+                    // reports what the callee declares; that is the
+                    // callee's, where the callee stands.
+                    if diagnostic.code == Code::Unsupported {
+                        continue;
+                    }
+                    if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
+                        self.error(Code::Assignment, at, diagnostic.message.clone());
+                    }
+                }
+            }
+        }
+        // Only a known type of the value is compared: a call the evaluator
+        // could not read has the type its function returns.
+        let source = match queried {
+            Ok(ty) => Some(ty),
+            Err(_) => match &self.design().expr(rhs).kind {
+                ExprKind::Call {
+                    callee: Callee::Function(id),
+                    ..
+                } => match self.design().subroutine(*id).kind {
+                    SubroutineKind::Function { returns: Some(id) } => Some(self.object_type(id)),
+                    _ => None,
+                },
+                _ => self.stored_type(rhs),
+            },
+        };
+        let Some(source) = source else {
+            return;
+        };
+        if target.incompatible_assignment_from(&source) {
+            self.error(
+                Code::Assignment,
+                loc,
+                format!(
+                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
+                    value.text()
+                ),
+            );
         }
     }
 }

@@ -36,6 +36,29 @@ The entry format and the release steps are in
   A type error inside such an initializer is reported, and an unpacked
   array concatenation as one is not elaborated yet.
 
+- A blocking and a nonblocking assignment and a variable initializer, at
+  the module level, in a named block and in the header of a `for`, take a
+  value assignment-compatible with the type of the target (IEEE 1800
+  §6.22, §7.6), where a mismatch was read without a diagnostic. A scalar
+  into an unpacked array, an unpacked array into a scalar and arrays of
+  different lengths are errors at the value, in a statement and in an
+  initializer. A slice of an unpacked array of fixed size has the type of
+  the elements it takes. The value is typed by the typing layer's
+  evaluator in the scope of the assignment, which also reports a type
+  error inside the value that lowering does not, such as a select of a
+  `real` or an unpacked array as an operand of a concatenation; a call
+  the evaluator cannot read has the type its function returns. An
+  unpacked array concatenation (§10.10), braces assigned to an unpacked
+  array, is reported as not elaborated yet instead of being lowered as a
+  concatenation of bits. With the pinned references, both refuse each
+  mismatch above and read an element of an array into a scalar as
+  elaboration does. Icarus Verilog 13.0 refuses a slice of an unpacked
+  array and an assignment of a whole one, Verilator reads a slice of two
+  elements into a scalar and an unpacked array as an operand of a
+  concatenation, and Icarus Verilog 13.0 stops with an internal error on
+  an unpacked array concatenation where Verilator reads it;
+  `docs/elaboration-coverage.md` records each.
+
 - The default value of an input argument of a task or a function is read
   (IEEE 1800 §13.5.4), where it was reported as not elaborated yet. The
   default is lowered once per declaration, in the scope of the subroutine,
@@ -211,6 +234,19 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A signed constant of 127 bits whose sign bit is set, such as
+  `127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF` (-1), no longer aborts a debug
+  build where the typing layer reads it as a number: `$size(a,
+  127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)` is reported as `the dimension
+  shall be a positive constant`, where the conversion of the constant to a
+  signed integer panicked with `attempt to subtract with overflow`. The
+  typing layer and the elaborator now read a signed constant through one
+  conversion, the one the elaborator already used for a packed range bound
+  such as `[127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0]`: the sign bit fills
+  the bits above the value (IEEE 1364-2005 §5.5.1), at every width from no
+  bit, which reads 0, to 128, where the top bit is the sign. An unsigned
+  constant is read as before in each: by its 128 bits in the typing layer,
+  and only up to `i128::MAX` by the elaborator.
 - A comma that ends the list of arguments of a call in a constant
   expression is an argument the call leaves out, as a statement reads it
   (IEEE 1800 A.6.10), where the typing layer counted none and accepted

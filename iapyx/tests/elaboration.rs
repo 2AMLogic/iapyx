@@ -11926,6 +11926,300 @@ fn declaration_initialization_is_distinct_from_an_initial_block() {
     assert_eq!(found.design.stmt_text(user), "n = 7;");
 }
 
+/// A variable initializer takes a value assignment-compatible with the
+/// variable's type (IEEE 1800 §6.22, §7.6): a scalar into an unpacked
+/// array, an array into a scalar and arrays of different lengths are
+/// errors at the value, where a module-level initializer and an
+/// initializer of a named block stand. A legal counterpart reports
+/// nothing, and a slice of an unpacked array has the type of the elements
+/// it takes.
+#[test]
+fn an_initializer_whose_value_does_not_fit_its_variable_is_reported() {
+    for (declarations, compatible) in [
+        ("int a[2] = 1;", false),
+        ("int a[2]; int b = a;", false),
+        ("int a[2]; int b[3] = a;", false),
+        ("int a[2]; int b[2] = a;", true),
+        ("int a[2][2]; int b = a[0];", false),
+        ("int a[2][2]; int b[2] = a[0];", true),
+        ("int a[2]; int b = a[0];", true),
+        ("int a = 1; logic [7:0] b = a; real r = a; int c = r;", true),
+        ("int a[3]; int b[2] = a[0:1];", true),
+        ("int a[3]; int b[3] = a[0:1];", false),
+        ("int a[3]; int b = a[0:1];", false),
+        ("int a[3]; int n; int b[2] = a[n +: 2];", true),
+        ("int m[2][3]; int b[2] = m[1][0:1];", true),
+        ("int m[2][3]; int b[1][3] = m[0:0];", true),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  initial begin : blk\n    {declarations}\n  end\nendmodule\n"
+        ));
+        if compatible {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{declarations}");
+        } else {
+            assert_eq!(
+                found.diagnostics.len(),
+                1,
+                "{declarations}: {}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+        }
+        let found = systemverilog(&format!("module top;\n  {declarations}\nendmodule\n"));
+        if compatible {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{declarations}");
+        } else {
+            assert_eq!(
+                found.diagnostics.len(),
+                1,
+                "{declarations}: {}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, Code::Assignment);
+            assert!(found.render().contains("top.sv:2:"), "{}", found.render());
+        }
+    }
+    let found = systemverilog("module top;\n  real v = 1.0;\n  int a = v[0];\nendmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:12: `real` has no bits to select".to_owned()],
+        "{}",
+        found.render()
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Assignment);
+    let found = systemverilog("module top;\n  int w[3];\n  int a3[3] = w[0:1];\nendmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:15: `w[0:1]` is a value of type `int $ [0:1]`, and the target has type \
+             `int $ [0:2]`"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog("module top;\n  int d[2] = 1;\nendmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:2:14: `1` is a value of type `logic signed [31:0]`, and the target has type \
+             `int $ [0:1]`"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+    // The design is held with its error, the initializer included.
+    assert!(found.has_errors());
+}
+
+/// A blocking and a nonblocking assignment take a value
+/// assignment-compatible with the target, as an initializer does, and the
+/// initializer of a `for` header's declaration too. An error inside the
+/// value is reported at it: a select of a `real` has no bits to read, and
+/// an unpacked array is no operand of a concatenation. Braces give the
+/// elements of an unpacked array (IEEE 1800 §10.10), which is not read
+/// yet. The statements of a task are checked as a call reaches it.
+#[test]
+fn a_statement_assignment_whose_value_does_not_fit_its_target_is_reported() {
+    for (declarations, target, value, compatible) in [
+        ("int a[2]; int d[2];", "d", "1", false),
+        ("int a[2]; int b; int d;", "d", "a", false),
+        ("int a[2]; int d[3];", "d", "a", false),
+        ("int a[2]; int d[2];", "d", "a", true),
+        ("int a[2]; int d;", "d", "a[0]", true),
+        ("int a[2]; int d[2];", "d[0]", "1", true),
+        ("int a[2]; int d[2];", "d[0:1]", "a", true),
+        ("int a[3]; int d[2];", "d", "a[0:1]", true),
+        ("int a[3]; int d[3];", "d", "a[0:1]", false),
+        ("int a[3]; int d;", "d", "a[0:1]", false),
+        ("int a[3]; int d[2];", "d[0:1]", "1", false),
+        ("int a[3]; int d[3];", "d[0:1]", "a", false),
+        ("int a = 1; real r; logic [7:0] v; int d;", "r", "a", true),
+        ("int a = 1; real r; logic [7:0] v; int d;", "v", "a", true),
+        ("int a = 1; real r; logic [7:0] v; int d;", "d", "r", true),
+        (
+            "int a = 1; real r; logic [7:0] v; int d;",
+            "v[3:0]",
+            "a",
+            true,
+        ),
+        ("event e; int a;", "e", "a", false),
+        ("logic [3:0] a, b;", "{a, b}", "8'h12", true),
+    ] {
+        for operator in ["=", "<="] {
+            let found = systemverilog(&format!(
+                "module top;\n  {declarations}\n  initial {target} {operator} {value};\nendmodule\n"
+            ));
+            if compatible {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{target} {operator} {value}: {}",
+                    found.render()
+                );
+            } else {
+                assert_eq!(
+                    found.diagnostics.len(),
+                    1,
+                    "{target} {operator} {value}: {}",
+                    found.render()
+                );
+                assert_eq!(found.diagnostics[0].code, Code::Assignment);
+                assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+            }
+        }
+    }
+    for (declarations, target, value, code, column, message) in [
+        (
+            "real v = 1.0; int x;",
+            "x",
+            "v[0]",
+            Code::Assignment,
+            16,
+            "`real` has no bits to select",
+        ),
+        (
+            "real v = 1.0; int x;",
+            "x",
+            "1 + v[0]",
+            Code::Assignment,
+            20,
+            "`real` has no bits to select",
+        ),
+        (
+            "int a[4]; int x;",
+            "x",
+            "{a, 1}",
+            Code::Assignment,
+            16,
+            "an operand of a concatenation shall be integral, and this is a int $ [0:3]",
+        ),
+        (
+            "int a[2];",
+            "a",
+            "{32'd1, 32'd2}",
+            Code::Unsupported,
+            15,
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated \
+             yet",
+        ),
+        (
+            "int a[2];",
+            "a",
+            "{32'd1, 32'd2, 32'd3}",
+            Code::Unsupported,
+            15,
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated \
+             yet",
+        ),
+        (
+            "int w[2]; int n; int a[2];",
+            "a",
+            "n ? {1, 2} : w",
+            Code::Unsupported,
+            15,
+            "an unpacked array concatenation (IEEE 1800 clause 10, §11.4.1) is not elaborated \
+             yet",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}\n  initial {target} = {value};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{target} = {value}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, code);
+        // The statement is held as it is written.
+        let body = found
+            .design
+            .processes_of(instance(&found, "top"))
+            .find_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural {
+                    construct: Construct::Initial,
+                    body,
+                } => Some(*body),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            found
+                .design
+                .stmt_text(body)
+                .contains(&format!("{target} = {value};")),
+            "{}",
+            found.design.stmt_text(body)
+        );
+    }
+    // The initializer of a `for` header is the blocking assignment it
+    // stands for, and is checked as one.
+    let found = systemverilog(
+        "module top;\n  real r = 1.0;\n  initial for (int i = r[0]; i < 2; i++) ;\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:25: `real` has no bits to select".to_owned()],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(
+        "module top;\n  int a[2];\n  initial for (int i = 0; i < 2; i++) ;\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    // A value a call names is typed by what the function returns, and the
+    // declarations of the callee are reported where the callee stands.
+    let mismatch = "is a value of type `int`, and the target has type `int $ [0:1]`";
+    for (call, declarations) in [
+        ("f()", "function automatic int f(); return 1; endfunction"),
+        (
+            "g()",
+            "function automatic int g(input int a = 1, input int b = a + 1); return b; \
+             endfunction",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}\n  int d[2];\n  initial d = {call};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:4:15: `{call}` {mismatch}")],
+            "{}",
+            found.render()
+        );
+        let found = systemverilog(&format!(
+            "module top;\n  {declarations}\n  int d;\n  initial d = {call};\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+    // A task nothing calls keeps the diagnostics of its body until a call
+    // reaches it.
+    let task = "real v = 1.0; int x;\n  task automatic t;\n    x = v[0];\n  endtask\n";
+    let found = systemverilog(&format!(
+        "module top;\n  {task}  initial $display(\"hi\");\nendmodule\n"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let found = systemverilog(&format!("module top;\n  {task}  initial t();\nendmodule\n"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:10: `real` has no bits to select".to_owned()],
+        "{}",
+        found.render()
+    );
+}
+
 /// The default of an input port (IEEE 1800 §23.2.2.4) is the value the port
 /// takes in an instance that leaves it unconnected: a continuous assignment
 /// drives a net port, as a net declaration assignment does, and a variable
