@@ -19521,7 +19521,9 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
         ("pick(4, .b(8))", 48),
         ("pick(,8)", 28),
         ("pick(.b())", 23),
-        ("from_default(7)", 6),
+        // The default of `b` names the argument `P` declared before it,
+        // not the parameter of the scope (IEEE 1800-2017 §23.9).
+        ("from_default(7)", 7),
     ] {
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
@@ -19550,6 +19552,69 @@ fn calls_bind_actuals_to_formals_in_both_typing_modes() {
         );
         assert!(!diagnostics.errors().is_empty(), "{call}");
     }
+}
+
+/// A name in a default value that an argument declared before the default
+/// and the declaring scope both know is the argument: a default is written
+/// in the function, where the local item is the one used (IEEE 1800-2017
+/// §23.9), whatever the scope declares by the name: a parameter, a variable,
+/// an array, a type or a function. The other names are read where the
+/// function was declared (§13.5.3). An argument declared after the default
+/// is not declared yet where the default stands (§6.5), so there the name is
+/// the scope's. A call that is typed and a call that is evaluated read the
+/// default alike.
+#[test]
+fn a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope() {
+    let scope = scope_of_sv(
+        "localparam P = 6; int V; int A [0:7]; typedef byte T; localparam L = 9; \
+         function automatic int G(input int x); return x + 1; endfunction \
+         function automatic int over_parameter(input int P=2, input int b=P); return b; endfunction \
+         function automatic int over_variable(input int V=2, input int b=V); return b; endfunction \
+         function automatic int over_array(input int A=2, input int b=A); return b; endfunction \
+         function automatic int over_type(input int T=2, input int b=$bits(T)); return b; endfunction \
+         function automatic int over_function(input int G=2, input int b=G(1)); return b; endfunction \
+         function automatic int later(input int a=L, input int L=1); return a; endfunction",
+    );
+    for (call, result) in [
+        ("over_parameter(7)", 7),
+        ("over_parameter()", 2),
+        ("over_parameter(.P(7))", 7),
+        ("over_parameter(7, 3)", 3),
+        // The scope's `V` has no constant value and its `A` is no `int`:
+        // read for the default, each would refuse the call.
+        ("over_variable(7)", 7),
+        ("over_array(7)", 7),
+        // The type of the scope is a byte, and the argument an `int`.
+        ("over_type(7)", 32),
+        ("later()", 9),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::int(),
+            "{call}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
+    }
+    // An argument hides a function of its name, so the default calls no
+    // function, as in the body of `over_function`.
+    let not_a_function = "`G` is a value of type `int`, not a function";
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "over_function()", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "over_function()", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), [not_a_function]);
+    // A call that gives the argument reads no default.
+    assert_eq!(eval_sv(&scope, "over_function(3, 4)").to_i128(), Some(4));
 }
 
 #[test]

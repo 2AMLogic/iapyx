@@ -215,27 +215,24 @@ impl Resolver for Locals<'_> {
     }
 }
 
-/// The scope of a default value: the scope where the function was declared
-/// (IEEE 1800-2017 §13.5.3), and under it the arguments a call has bound so
-/// far. A default names an argument declared before it, as `input int b =
-/// a + 1` does, and lowering reads it among the arguments too. A name the
-/// declaring scope knows keeps that reading, which
-/// `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
-/// holds.
+/// The scope of a default value: the arguments a call has bound so far, and
+/// outside them the scope where the function was declared. A default is
+/// written in the function, so a name in it is the argument declared before
+/// it when there is one, whatever the declaring scope declares by that name:
+/// the local item is the one used (IEEE 1800-2017 §23.9). Every other name
+/// is read where the function was declared and never where it is called
+/// (§13.5.3). Lowering reads a default the same way, in the scope of the
+/// subroutine.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
 }
 
 impl BoundArguments<'_> {
-    /// The argument `name` is, when the declaring scope does not know the
+    /// The argument `name` is, when one declared before the default has the
     /// name.
     fn argument(&self, name: &str) -> Option<&Binding> {
-        let binding = self.bound.get(identifier_key(name))?;
-        self.parent
-            .lookup_type(&[name])
-            .is_none()
-            .then_some(binding)
+        self.bound.get(identifier_key(name))
     }
 }
 
@@ -277,8 +274,13 @@ impl Resolver for BoundArguments<'_> {
         self.argument(name).is_none() && self.parent.is_hierarchical_receiver(name)
     }
 
+    /// An argument hides a function of its name, so a call of the name in a
+    /// default calls nothing.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        self.parent.function(path)
+        match path.first().and_then(|name| self.argument(name)) {
+            Some(_) => None,
+            None => self.parent.function(path),
+        }
     }
 
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
@@ -937,9 +939,9 @@ impl<'a> Evaluator<'a> {
             let key = identifier_key(port_name);
             let ctx = Context::of_target(&port_type);
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
-            // The default of a port is read where the function was declared,
-            // above the arguments bound before it, a pattern at its top in
-            // the type of the port (§10.9).
+            // The default of a port is read among the arguments bound before
+            // it, and outside them where the function was declared, a
+            // pattern at its top in the type of the port (§10.9).
             let default_scope = BoundArguments {
                 parent: declaring_scope,
                 bound: &variables,

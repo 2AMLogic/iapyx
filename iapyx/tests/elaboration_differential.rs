@@ -12765,6 +12765,143 @@ fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
     }
 }
 
+/// A default value names an argument declared before it by a name the
+/// module declares too (IEEE 1800-2017 §13.5.3, §23.9): the name is the
+/// argument, the local item of the function. Verilator 5.054 runs each
+/// call so. Icarus Verilog 13.0 compiles it and stops with a fault of
+/// `vvp` as it runs, so no value of Icarus Verilog compares. Both refuse
+/// the function in a constant call, each naming the argument `P` as a
+/// variable, where the constant evaluator gives the call the value
+/// Verilator prints for it at run time. A default that names an argument
+/// declared after it reads the name of the module here and in Icarus
+/// Verilog (§6.5), and the argument in Verilator. The disagreements are
+/// recorded in `elaboration-coverage.md`.
+#[test]
+fn a_default_names_an_argument_declared_before_it_where_the_module_declares_the_name_too() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-module-name");
+    const EARLIER: &str =
+        "function automatic int from_default(input int P = 2, input int b = P); return b; endfunction";
+    const LATER: &str =
+        "function automatic int later(input int a = b, input int b = 1); return a; endfunction";
+    // The declaration of the module, the function, the call and the object
+    // the default names here; then what Verilator prints, and what Icarus
+    // Verilog prints where its run ends.
+    let cases: [(&str, &str, &str, &str, &str, Option<&str>); 3] = [
+        (
+            "localparam P = 6;",
+            EARLIER,
+            "from_default(7)",
+            "top.from_default.P",
+            "r=7",
+            None,
+        ),
+        (
+            "int P [0:7];",
+            EARLIER,
+            "from_default(7)",
+            "top.from_default.P",
+            "r=7",
+            None,
+        ),
+        (
+            "localparam b = 9;",
+            LATER,
+            "later()",
+            "top.b",
+            "r=1",
+            Some("r=9"),
+        ),
+    ];
+    for (index, (declaration, function, call, named, verilator, icarus)) in
+        cases.into_iter().enumerate()
+    {
+        let source = format!(
+            "module top;\n  {declaration}\n  {function}\n  int r;\n  initial begin\n    \
+             r = {call};\n    $display(\"r=%0d\", r);\n  end\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+        // The one default of the function that is a name.
+        let names: Vec<String> = found
+            .design
+            .subroutines()
+            .iter()
+            .flat_map(|subroutine| &subroutine.arguments)
+            .filter_map(
+                |argument| match &found.design.expr(argument.default?).kind {
+                    iapyx::design::ExprKind::Ref(object) => Some(found.design.object_path(*object)),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(names, [named], "{declaration}");
+        let path = work.path().join(format!("run{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, wanted) = match *simulator {
+                "iverilog" => (run_iverilog(&path, work.path(), index), icarus),
+                _ => (run_verilator(&path, work.path(), index), Some(verilator)),
+            };
+            let as_recorded = match (wanted, &outcome) {
+                (Some(wanted), Ok(output)) => lines(output) == [wanted],
+                // Icarus Verilog compiles the program, and `vvp` stops.
+                (None, Err(error)) => error.contains("vvp did not end cleanly"),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `{declaration}` with `{call}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+    // The function in a constant call: both references refuse it, each
+    // reading `P` as the argument, a variable. The constant evaluator reads
+    // the argument too, with the value the call gave it.
+    let source = format!(
+        "module top;\n  localparam P = 6;\n  {EARLIER}\n  \
+         localparam int Q = from_default(7);\n  initial $display(\"q=%0d\", Q);\nendmodule\n"
+    );
+    let parsed = Language::SystemVerilog.parse(&source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let Some(Found::Object(object)) = found.design.find("top.Q") else {
+        panic!("`top.Q` is not an object");
+    };
+    let ObjKind::Param { value, .. } = &found.design.object(object).kind else {
+        panic!("`top.Q` is not a parameter");
+    };
+    assert_eq!(
+        value.as_ref(),
+        Some(&iapyx::design::Const::int(7, 32, true))
+    );
+    let path = work.path().join("constant.sv");
+    fs::write(&path, &source).expect("the source");
+    for (simulator, _, version) in &references {
+        let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+        let (accepted, stderr) =
+            reference_stderr(simulator, &flags, &path, &work.path().join("constant.vvp"));
+        let refusal = if *simulator == "iverilog" {
+            "A reference to a net or variable (`P') is not allowed in a constant expression"
+        } else {
+            "variable isn't const: 'P'"
+        };
+        assert!(
+            !accepted && stderr.contains(refusal),
+            "{simulator} {version} reads the constant call otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {stderr}"
+        );
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does

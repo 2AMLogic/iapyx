@@ -79,11 +79,12 @@ impl Access {
     }
 }
 
-/// A statically referenced call and the defaults it uses.
+/// A statically referenced call and the defaults it uses, each with the
+/// position of its port.
 struct ReferencedCall {
     function: ast::FunctionDecl,
     node: SyntaxNode,
-    defaults: Vec<SyntaxNode>,
+    defaults: Vec<(usize, SyntaxNode)>,
     access: Access,
 }
 
@@ -151,9 +152,10 @@ pub(super) fn constant_expression(
 
 /// Check a constant expression's operand that is typed but not run. Its
 /// reads shall be constant, as in an evaluated one, and so shall the
-/// defaults of the calls in it, which are read in their declaration scope
-/// though no call runs (IEEE 1800-2017 §11.4.7, §13.5.3). Returns the
-/// functions it references so the caller can check their bodies.
+/// defaults of the calls in it, which are read among the arguments before
+/// them and in their declaration scope though no call runs (IEEE 1800-2017
+/// §11.4.7, §13.5.3, §23.9). Returns the functions it references so the
+/// caller can check their bodies.
 pub(super) fn skipped_operand(
     node: &SyntaxNode,
     site: &dyn Resolver,
@@ -287,7 +289,7 @@ fn referenced_bodies(
                 .drain(..)
                 .map(|callee| (callee, declaring_scope, body.clone())),
         );
-        for default in call.defaults {
+        for (index, default) in call.defaults {
             let key = (
                 default.clone(),
                 call.access,
@@ -295,9 +297,18 @@ fn referenced_bodies(
             );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
+                // A default names the arguments declared before it, each a
+                // local that hides the name in the declaring scope, as the
+                // evaluator and lowering read it (§23.9).
+                let earlier = call
+                    .function
+                    .ports()
+                    .take(index)
+                    .filter_map(|port| Some((port.name()?.to_owned(), Local::Port)))
+                    .collect();
                 walk(
                     vec![Visit::Node(default, call.access)],
-                    Vec::new(),
+                    earlier,
                     lexical.resolver(),
                     WalkSite::FunctionBody(
                         caller
@@ -890,9 +901,10 @@ fn record_call(
         let defaults = ports
             .iter()
             .zip(actuals)
-            .filter_map(|(port, actual)| {
+            .enumerate()
+            .filter_map(|(index, (port, actual))| {
                 if actual.is_none() {
-                    port.default_value()
+                    Some((index, port.default_value()?))
                 } else {
                     None
                 }

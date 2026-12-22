@@ -512,10 +512,33 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   none, with the name of the function, in the scope of the subroutine, so
   inside the body the name is the variable and a call of it still names
   the function; a function declared `void` has none. The default value
-  of an input argument (IEEE 1800 §13.5.4) is lowered once per
+  of an input argument (IEEE 1800 §13.5.3) is lowered once per
   declaration, in the scope of the subroutine and as the body is, so it
   names an argument, a variable of the body and the objects of the
   instance as a statement of the body does; `Argument::default` holds it.
+  One rule decides a name in a default that an argument and the scope
+  that declares the subroutine both know, as `P` in `localparam P = 6;`
+  with `function automatic int f(input int P = 2, input int b = P)`: the
+  name is the argument when the argument is declared before the default,
+  and the name of the scope otherwise. A default is written in the
+  subroutine, and of a name referenced there §23.9 says that "if it is
+  declared locally, then the local item shall be used"; an argument
+  declared after the default is not declared yet where the default
+  stands (§6.5). §13.5.3 has the default "evaluated in the scope
+  containing the subroutine declaration each time a call using the
+  default is made", read here as placing the names the subroutine does
+  not declare where it is declared and not where it is called, as the
+  example of that clause shows, and as giving the argument the value the
+  call bound. Taken alone, that sentence would give the name of the
+  scope, which neither pinned reference reads;
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records what each does. Every reader of a default follows the rule:
+  lowering, the constant evaluator for a call it runs and for one it
+  only types, and its check of a call that is typed but not run. So
+  `f(7)` is 7 in a constant expression and names `top.f.P` in the
+  design, and a call is typed by the type of the argument whatever the
+  scope declares by the name; an argument hides a function of its name
+  too.
   A default on an `output`, an `inout` or a `ref` argument is not read. A
   variable or an event the body declares is an object of the scope of the
   subroutine, `top.f.c` for a `c` declared in `f`. An initializer of a

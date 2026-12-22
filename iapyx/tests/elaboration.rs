@@ -27502,6 +27502,165 @@ fn a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_use
     assert_eq!(design.stmt_text(stmts[7]), "r8 = f(5, 6, 3);");
 }
 
+/// A name in a default value that an argument declared before the default
+/// and the module both declare is the argument, for every reader of the
+/// default: a default is written in the subroutine, where the local item
+/// is the one used (IEEE 1800-2017 §23.9), and the names the subroutine
+/// does not declare are read where it was declared (§13.5.3). Lowering
+/// names the argument, a constant call has the value the call gave that
+/// argument, a call is typed by the type of the argument, and a call that
+/// is typed but not run checks the default among the arguments. An
+/// argument declared after the default is not declared yet where the
+/// default stands (§6.5), and the name is the module's for each reader.
+#[test]
+fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module() {
+    // The value: `Q` is 7, the argument the call gave, and the default
+    // lowering holds for `b` names that argument.
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam P = 6;\n",
+        "  function automatic int from_default(input int P = 2, input int b = P);\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  localparam int Q = from_default(7);\n",
+        "  if (Q == 7) begin : reads_argument leaf u(); end\n",
+        "  if (Q == 6) begin : reads_module leaf u(); end\n",
+        "  int r;\n",
+        "  initial r = from_default(7);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (from_default, _) = subroutine(&found, "from_default");
+    assert_eq!(
+        path_of(&found, from_default.arguments[1].default.unwrap()),
+        "top.from_default.P"
+    );
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(7, 32, true)));
+    assert!(found.design.find("top.reads_argument.u").is_some());
+    assert!(found.design.find("top.reads_module.u").is_none());
+
+    // The type: the module's `P` is an array, which is no value of an
+    // `int` argument, and each call is typed by the argument `P`: in a
+    // statement, and in the initializer of a variable of the module and of
+    // a task.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int P [0:7];\n",
+        "  function automatic int f(input int P = 2, input int b = P);\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  int x;\n",
+        "  int y = f(7);\n",
+        "  task automatic t();\n",
+        "    int z = f(7);\n",
+        "    x = z;\n",
+        "  endtask\n",
+        "  initial begin x = f(7); t(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (f, _) = subroutine(&found, "f");
+    assert_eq!(path_of(&found, f.arguments[1].default.unwrap()), "top.f.P");
+
+    // A call that is typed but not run: the module's `P` is a variable,
+    // which a constant expression does not read, and the default reads
+    // the argument, so the call is legal.
+    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+        let found = systemverilog(&format!(
+            "module leaf; endmodule module top; int P; \
+             function automatic int f(input int P = 2, input int b = P); return b; endfunction \
+             localparam S = {left} {operator} f(7); \
+             if (S == {expected}) begin : valid leaf u(); end endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        assert_eq!(
+            top_parameter(&found, "S"),
+            Some(Const::int(expected, 1, false)),
+            "{operator}"
+        );
+        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
+    }
+
+    // The value a call that is not run would have selects the arm of a
+    // conditional whose reads are checked: 7, the argument, so the arm
+    // that reads a variable is checked only against 6.
+    for (value, legal) in [(7, true), (6, false)] {
+        let found = systemverilog(&format!(
+            "module top; localparam P = 6; logic signal; \
+             function automatic int f(input int P = 2, input int b = P); return b; endfunction \
+             localparam S = 0 && (f(7) == {value} ? 1 : signal); endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        if legal {
+            assert!(found.diagnostics.is_empty(), "{value}: {}", found.render());
+            assert_eq!(top_parameter(&found, "S"), Some(Const::int(0, 1, false)));
+        } else {
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("`signal` is a variable")),
+                "{value}: {}",
+                found.render()
+            );
+        }
+    }
+
+    // An argument hides a function of the module as well, so the default
+    // calls nothing: in a constant call, in one that is not run and in one
+    // a process makes.
+    for (call, reported) in [
+        (
+            "localparam int Q = f();",
+            "`g` is a value of type `int`, not a function",
+        ),
+        (
+            "localparam int Q = 0 && f();",
+            "`g` is a value of type `int`, not a function",
+        ),
+        (
+            "int r; initial r = f();",
+            "`g` names a variable and cannot be called",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; function automatic int g(input int x); return x + 1; endfunction \
+             function automatic int f(input int g = 1, input int b = g(2)); return b; endfunction \
+             {call} endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            !errors.is_empty() && errors.iter().all(|error| error.contains(reported)),
+            "{call}: {}",
+            found.render()
+        );
+    }
+
+    // An argument declared after the default: the name is the module's,
+    // in lowering and in a constant call.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam b = 9;\n",
+        "  function automatic int f(input int a = b, input int b = 1);\n",
+        "    return a;\n",
+        "  endfunction\n",
+        "  localparam int Q = f();\n",
+        "  int r;\n",
+        "  initial r = f();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (f, _) = subroutine(&found, "f");
+    assert_eq!(path_of(&found, f.arguments[0].default.unwrap()), "top.b");
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(9, 32, true)));
+}
+
 /// A default is a subroutine's, and a subroutine is declared in each
 /// instance: the default of an instance names the parameters and the
 /// variables of that instance.
@@ -28723,12 +28882,11 @@ fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
     );
 }
 
-/// A call that leaves an argument out reads a name of its default that
-/// the declaring scope does not know among the arguments bound before it,
-/// as lowering does: `b = a + 1` names the argument `a` (IEEE 1800-2017
-/// §13.5.3). The call in an initializer and in the width of an initializer
-/// slice read it so, and an argument the call supplies is still checked
-/// against its port.
+/// A call that leaves an argument out reads a name of its default among
+/// the arguments bound before it, as lowering does: `b = a + 1` names the
+/// argument `a` (IEEE 1800-2017 §13.5.3, §23.9). The call in an
+/// initializer and in the width of an initializer slice read it so, and
+/// an argument the call supplies is still checked against its port.
 #[test]
 fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
     let read = |declarations: &str| {

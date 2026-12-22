@@ -262,6 +262,22 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A name in a default value of an argument that an earlier argument and
+  the scope that declares the function both know is the argument for
+  every reader of the default (IEEE 1800-2017 §23.9, §13.5.3). For
+  `localparam P = 6;` with `function automatic int from_default(input int
+  P = 2, input int b = P)`, `localparam int Q = from_default(7);` is 7,
+  the argument the lowered default of `b` names, where the constant
+  evaluator read the parameter and gave 6. A call is typed by the type of
+  the argument: `x = f(7);` beside `int P [0:7];` was refused with a
+  mismatch of types for `b` and elaborates. A call that is typed but not
+  run, `0 && f(7)` beside `int P;`, was refused as a read of a variable
+  and is legal. An argument hides a function of its name in a default,
+  as lowering reads it. An argument declared after the default still
+  leaves the name to the scope (§6.5). Verilator 5.054 runs the calls of
+  a process as iapyx reads them and Icarus Verilog 13.0 stops in `vvp`;
+  both refuse the constant call, and `docs/elaboration-coverage.md`
+  records each.
 - A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
   for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
   type that is no scope, where the name after it was read in the class of
