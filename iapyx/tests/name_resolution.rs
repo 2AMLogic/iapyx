@@ -25106,6 +25106,179 @@ fn an_override_read_through_a_type_parameter_names_what_each_instantiation_selec
 }
 
 #[test]
+fn a_type_read_through_a_type_parameter_is_read_in_the_instances_a_bind_names() {
+    // A directive that names target instances binds into those alone (IEEE
+    // 1800 §23.11), so the type its override names through a type parameter
+    // of the target is the one `TD` names in the class those instances give
+    // the parameter (§6.20.3). An instance the directive does not name has
+    // no such override: what `TD` is in the class it gives the parameter is
+    // not read, is no error and is no site of the name. In each form that
+    // names an instance. Before, every instance of the target was read, so a
+    // value in the class of another instance refused a valid override.
+    let program = |d: &str, in_top: &str, at_unit: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\n\
+             class C; typedef rec TD; endclass\n\
+             class D; {d} TD; endclass\n\
+             class E; static int TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; m a(); m #(D) b(); m #(E) c(); {in_top} endmodule\n\
+             {at_unit}\n"
+        )
+    };
+    let typedef =
+        |design: &Design, class: &str| Target::Symbol(design.symbols_of(body(design, class))["TD"]);
+    let sites = |design: &Design| -> Vec<_> {
+        reference(design, "T::TD")
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target))
+            .collect()
+    };
+    let directive = |target: &str| format!("bind {target} child #(.U(T::TD)) u();");
+    // The instance named gives a class whose `TD` is a type; `TD` is a
+    // variable in the classes of the two others.
+    for (in_top, at_unit) in [
+        (directive("a") + " int y = a.u.v.a;", String::new()),
+        ("int y = a.u.v.a;".to_owned(), directive("top.a")),
+        ("int y = a.u.v.a;".to_owned(), directive("m: top.a")),
+    ] {
+        let design = resolve(&program("static int", &in_top, &at_unit));
+        clean(&design);
+        assert!(has_instance(&design, "top.a.u"), "{in_top} {at_unit}");
+        assert!(!has_instance(&design, "top.b.u"), "{in_top} {at_unit}");
+        assert_eq!(target(&design, "T::TD"), typedef(&design, "C"));
+        assert!(sites(&design).is_empty(), "{in_top} {at_unit}");
+        // The bound instance has the type its target names.
+        let fields = design
+            .symbol(design.symbols_of(design.unit())["rec"])
+            .members
+            .unwrap();
+        assert_eq!(
+            target(&design, "a.u.v.a"),
+            Target::Member(design.symbols_of(fields)["a"])
+        );
+    }
+    // The converse: the instance named gives a class whose `TD` is a
+    // variable, and the override is refused there whatever the others give.
+    for (in_top, at_unit) in [
+        (directive("c"), String::new()),
+        (String::new(), directive("top.c")),
+        (String::new(), directive("m: top.c")),
+    ] {
+        let design = resolve(&program("typedef int", &in_top, &at_unit));
+        one_error(&design, &["`T::TD` is a variable, not a type"]);
+        assert_eq!(reference(&design, "T::TD").target, None);
+        assert!(sites(&design).is_empty(), "{in_top} {at_unit}");
+    }
+    error_at(
+        &program("typedef int", &directive("c"), ""),
+        7,
+        "TD))",
+        &["`T::TD` is a variable, not a type"],
+    );
+    // The sites of the name are the instances the directive lists: the two
+    // whose classes name different types, and not the third.
+    let design = resolve(&program("typedef int", "", &directive("m: top.a, top.b")));
+    clean(&design);
+    assert_eq!(
+        sites(&design),
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.b"), Some(typedef(&design, "D"))),
+        ]
+    );
+    // A listed instance whose class names a variable is refused beside one
+    // whose class names a type, and has no target there.
+    let design = resolve(&program("typedef int", "", &directive("m: top.a, top.c")));
+    one_error(&design, &["`T::TD` is a variable, not a type"]);
+    assert_eq!(
+        sites(&design),
+        [
+            (instance_at(&design, "top.a"), Some(typedef(&design, "C"))),
+            (instance_at(&design, "top.c"), None),
+        ]
+    );
+}
+
+#[test]
+fn a_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names() {
+    // Any name the instantiation of such a directive reads through a type
+    // parameter of the target is read in the instances it names alone
+    // (IEEE 1800 §23.11): a port connected to a static property the class
+    // of another instance lacks.
+    let program = |target: &str| {
+        format!(
+            "class C; static int P; endclass\n\
+             class D; endclass\n\
+             module child(input int p); endmodule\n\
+             module m #(type T = C); endmodule\n\
+             module top; m a(); m #(D) b(); bind {target} child u(.p(T::P)); endmodule\n"
+        )
+    };
+    let design = resolve(&program("a"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.symbols_of(body(&design, "C"))["P"])
+    );
+    assert!(reference(&design, "T::P").sites.is_empty());
+    error_at(
+        &program("b"),
+        5,
+        "P));",
+        &["`P` is not declared in class `D` (T::P)"],
+    );
+}
+
+#[test]
+fn a_value_named_through_a_type_parameter_is_no_target_of_the_override() {
+    // An override that names a value is refused (IEEE 1800 §6.20.3) and
+    // keeps no target, as one written through the class is, `.U(C::P)`. A
+    // name through a type parameter is refused in the instantiations whose
+    // class gives a value and names the type in the others: each site
+    // records what the name is there. Before, the variable was published
+    // as the target of the refused override.
+    let program = |actual: &str, instantiations: &str| {
+        format!(
+            "class C; static int P; endclass\n\
+             class D; typedef int P; endclass\n\
+             module child #(type U = int); endmodule\n\
+             module m #(type T = C); child #(.U({actual})) u(); endmodule\n\
+             module top; {instantiations} endmodule\n"
+        )
+    };
+    for actual in ["C::P", "T::P"] {
+        let design = resolve(&program(actual, "m a(), a2();"));
+        one_error(&design, &[&format!("`{actual}` is a variable, not a type")]);
+        let written = reference(&design, actual);
+        assert_eq!(written.target, None, "{actual}");
+        assert!(written.sites.is_empty(), "{actual}");
+    }
+    let typedef = |design: &Design| Target::Symbol(design.symbols_of(body(design, "D"))["P"]);
+    // The first instance is the valid one, then the invalid one: the name
+    // has the target of its first site.
+    for (instantiations, valid) in [("m #(D) a(); m b();", 0), ("m a(); m #(D) b();", 1)] {
+        let design = resolve(&program("T::P", instantiations));
+        one_error(&design, &["`T::P` is a variable, not a type"]);
+        let written = reference(&design, "T::P");
+        let mut expected = [
+            (instance_at(&design, "top.a"), None),
+            (instance_at(&design, "top.b"), None),
+        ];
+        expected[valid].1 = Some(typedef(&design));
+        let sites: Vec<_> = written
+            .sites
+            .iter()
+            .map(|site| (site.instance, site.target))
+            .collect();
+        assert_eq!(sites, expected, "{instantiations}");
+        assert_eq!(written.target, expected[0].1, "{instantiations}");
+    }
+}
+
+#[test]
 fn a_nested_type_actual_checks_the_class_given_to_the_child() {
     one_error_at(
         &nested_type_actual::program("Ty", "Value"),

@@ -202,6 +202,10 @@ pub(in crate::names) struct DependentScope {
     /// The members read after the value a call returns, `T::make().x`, read
     /// once the method each specialization selects is known.
     pub(super) tail: Option<ResultTail>,
+    /// The instances of the element the path is read in, when the
+    /// instantiation of a `bind` directive that names target instances
+    /// writes it: the path is read in those alone (§23.11).
+    pub(super) sites: Option<Vec<InstanceId>>,
 }
 
 impl Builder {
@@ -641,11 +645,13 @@ impl Builder {
     /// (§8.25, §6.20.3), as the path is read from a class named by its
     /// name. A report is made once for each distinct diagnostic, as the
     /// specializations that give the same class say the same; a type that
-    /// is no scope is reported at the parameter. The path an override gives
-    /// a type parameter of an instantiation is checked to name a type there.
-    /// A generic class's path keeps the first successful target. A module's
-    /// path keeps the first instance's target and records each site when
-    /// targets differ.
+    /// is no scope is reported at the parameter. A path the instantiation of
+    /// a `bind` directive writes for the target instances it names is read
+    /// in those instances alone (§23.11). The path an override gives a type
+    /// parameter of an instantiation is checked to name a type there, and
+    /// what is not a type is no target of it. A generic class's path keeps
+    /// the first successful target. A module's path keeps the first
+    /// instance's target and records each site when targets differ.
     fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
         let mut targets = HashMap::new();
         for (path, held) in std::mem::take(&mut self.dependent_scopes) {
@@ -656,6 +662,14 @@ impl Builder {
             self.used_specializations(held.scope, found, |instance, enclosing| {
                 readings.push((instance, enclosing.clone()));
             });
+            // The instantiation of a directive that names target instances
+            // is in no other instance of the element (§23.11): what another
+            // instantiation gives the parameter is not read.
+            if let Some(bound) = &held.sites {
+                readings.retain(|(instance, _)| {
+                    instance.is_some_and(|instance| bound.contains(&instance))
+                });
+            }
             // A package and the compilation unit have no instance or
             // specialization, and a type parameter declared in one cannot
             // be overridden (§6.20.1): read its default.
@@ -736,20 +750,23 @@ impl Builder {
                     }
                     // An override gives a type parameter a type (§6.20.3):
                     // what the reading itself reports of the path stands
-                    // alone.
-                    if let Some(shape) = type_actual
-                        .as_ref()
-                        .filter(|_| self.diagnostics.len() == before)
-                    {
-                        self.check_type_actual(
-                            &held,
-                            resolved.target,
-                            &resolved.scope_arguments,
-                            shape,
-                            enclosing,
-                        );
+                    // alone. What is not a type is no target of the
+                    // override in this reading, as where one is written
+                    // (`checked_type`).
+                    let mut named = resolved.target;
+                    if let Some(shape) = &type_actual {
+                        if self.diagnostics.len() == before {
+                            self.check_type_actual(
+                                &held,
+                                named,
+                                &resolved.scope_arguments,
+                                shape,
+                                enclosing,
+                            );
+                        }
+                        named = named.filter(|&target| self.require_type(target).is_ok());
                     }
-                    (resolved.target, resolved.instance)
+                    (named, resolved.instance)
                 } else {
                     if let Some(message) =
                         self.not_a_scope(held.prefix, held.alias, &actual, &held.text)

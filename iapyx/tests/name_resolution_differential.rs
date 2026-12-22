@@ -12199,7 +12199,13 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
 /// through the parameter, a member the class lacks and a type that is no
 /// scope, `Parameter type pin value isn't a type`, and a member the type
 /// lacks. Icarus Verilog 13.0 reads no class. Before, the resolver reported
-/// the override as unsupported.
+/// the override as unsupported. A directive that names a target instance
+/// binds into that instance alone (§23.11), so the override is read in the
+/// class that instance gives the parameter: a value in the class of
+/// another instance is no error, and one in its own class is. Verilator
+/// 5.054 reads nothing of such a directive, as
+/// `bind_disagreements_with_verilator_follow_the_standard` records, and
+/// accepts both; the resolver follows the standard.
 #[test]
 fn types_named_through_a_type_parameter_agree_with_verilator() {
     let classes = concat!(
@@ -12225,13 +12231,32 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
             "typedef struct packed {{int a;}} rec;\ntypedef struct packed {{int b;}} other;\nclass C; typedef {class} TD; endclass\nmodule child #(type U = {default}); U v; int x; initial x = v.a; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); endmodule\nbind m child #(.U(T::TD)) u();\n"
         )
     };
-    let cases: [(&str, String, &[&str], &[&str]); 12] = [
+    // A directive that names one of two instances of its target, of which
+    // the class of `b` alone names a variable (§23.11).
+    let bound_into = |instance: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; static int TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); m #(D) b(); bind {instance} child #(.U(T::TD)) u(); endmodule\n"
+        )
+    };
+    let cases: [(&str, String, &[&str], &[&str]); 14] = [
         ("a_bound_instance", bound("rec", "other"), &[], &[]),
         (
             "a_bound_instance_whose_type_lacks_the_member",
             bound("other", "rec"),
             &[lacks],
             &["`v` is a variable and has no member `a` where `U` is `other` (v.a)"],
+        ),
+        (
+            "an_instance_bound_beside_one_whose_class_names_a_value",
+            bound_into("a"),
+            &[],
+            &[],
+        ),
+        (
+            "an_instance_bound_whose_class_names_a_value",
+            bound_into("b"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
         ),
         (
             "the_default",

@@ -13935,6 +13935,16 @@ impl Builder {
         alias: Option<SymbolId>,
         bindings: ClassBindings,
     ) {
+        // The instantiation of a directive that names target instances is
+        // read in those instances of the target alone (§23.11).
+        let sites = match &self.bind_sites {
+            Some((element, instances))
+                if self.in_bind == InBind::Target && self.element_of(scope) == Some(*element) =>
+            {
+                Some(instances.clone())
+            }
+            _ => None,
+        };
         self.dependent_scopes
             .entry(source_loc(file, node))
             .or_insert_with(|| DependentScope {
@@ -13951,6 +13961,7 @@ impl Builder {
                 text: text.to_owned(),
                 arguments: None,
                 tail: None,
+                sites,
             });
     }
 
