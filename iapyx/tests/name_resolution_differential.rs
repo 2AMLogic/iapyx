@@ -11893,3 +11893,251 @@ fn an_abstract_class_constructed_in_its_class_follows_the_standard() {
     ];
     check_with_verilator("abstract-class-construction-disagreements", programs);
 }
+
+#[test]
+fn names_after_a_type_parameter_agree_with_verilator() {
+    // The names written after `::` after a type parameter of a generic
+    // class, or of a module, are read from the class each specialization or
+    // instantiation used gives the parameter (IEEE 1800 §8.25, §6.20.3), as
+    // they are after the name of a class: `T::new` constructs an object of
+    // that class (§8.8), which shall not be abstract (§8.21, §8.26.5) and
+    // whose constructor is called under §8.18; a class parameter, a static
+    // member, a nested class and a member inherited from a base are reached
+    // (§8.25.1), a member that is not static is reported (§8.10), and one
+    // the class lacks. Verilator 5.054 reads and refuses the same programs.
+    // Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let typed_interface = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_type_parameter",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_without_an_argument_list",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new; endfunction endclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_in_the_default_specialization",
+            "class C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_with_a_named_argument",
+            "class C; int x; function new(int y); x = y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.y(2)); $display(item.x); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_type_parameter",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(V) b = new; initial b.make(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "an_interface_class_given_to_the_type_parameter",
+            "interface class I; endclass\nclass C; endclass\nclass Box #(type T = C); T item; function void make(); item = T::new(); endfunction endclass\nmodule top; Box#(I) b = new; initial b.make(); endmodule\n",
+            &[refused],
+            &[&typed_interface("T::new")],
+        ),
+        (
+            "two_specializations_one_of_which_gives_a_virtual_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_protected_in_the_class_given",
+            "class C; protected function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'protected' within this context"],
+            &[
+                "`new` is `protected` in the class `C`, so it is read in that class and in a class derived from it, and this name is written in the class `Box` (T::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_type_parameter",
+            "class Box #(type T = int);\n  function void make(); T item; item = T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)",
+            ],
+        ),
+        (
+            "a_class_parameter_after_the_type_parameter",
+            "class C; parameter P = 3; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_type_parameter",
+            "class C; static int S = 1; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::S; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_type_of_a_static_property_uses_the_actual_class_arguments",
+            "class A; int a; endclass\nclass B; int b; endclass\nclass C #(type U = A); static U obj; endclass\nclass Box #(type T = C#(B));\n  function int read(); return T::obj.b; endfunction\nendclass\nmodule top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_array_of_class_handles_cannot_qualify_a_constructor",
+            "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = T::new(); endfunction\nendclass\nmodule top; Box#(A) box = new; initial box.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "a_static_method_after_the_type_parameter",
+            "class C; static function int f(); return 4; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::f(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            "class C; class N; static int q = 2; endclass endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::N::q; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            "class Base; static int s = 1; endclass\nclass C extends Base; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::s; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass\ntypedef C D;\nclass Box #(type T = C);\n  function void make(); int a; a = T::S; endfunction\nendclass\nmodule top; Box#(D) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterized_class_given_as_a_specialization",
+            "class C #(int P = 1); static int s; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; Box#(C#(2)) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_default_specialization_of_a_parameterized_class",
+            "class C #(int P = 1); static int s; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; a = T::s; endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_type_parameter",
+            "class C; function int g(); return 5; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::g(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)",
+            ],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            "class C; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::zzz; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            "class C; parameter P = 3; endclass\nclass D; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::P; endfunction\nendclass\nmodule top; Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end endmodule\n",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (T::P)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            "class C; local static int l = 1; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::l; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (T::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            "class C; static function int f(int y); return y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::f(.zzz(1)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_typed_constructor_call_through_a_type_parameter_of_a_module",
+            "virtual class V; endclass\nclass C; endclass\nmodule m #(type T = C); T item; initial item = T::new(); endmodule\nmodule top; m#(C) a(); m#(V) b(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("T::new")],
+        ),
+        (
+            "a_type_parameter_of_a_module",
+            "class C; parameter P = 3; endclass\nmodule m #(type T = C); int a; initial a = T::P; endmodule\nmodule top; m#(C) u(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            "class C; endclass\nclass Box #(type T = C);\n  function void make(); T item; item = T::zzz(); endfunction\nendclass\nmodule top; endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-scope", programs);
+}
+
+#[test]
+fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
+    // After the name of a class, `::` reaches a member that is not static
+    // only through an implicit object of the class (IEEE 1800 §8.10), and
+    // the names of an enum are read through the type after `::` (§6.19):
+    // as the class is the one each specialization gives the type parameter
+    // (§8.25). Verilator 5.054 reads a property that is not static after a
+    // type parameter and refuses the name of an enum, `dotted expressions
+    // in parameters`.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static",
+            "class C; int x; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::x; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)",
+            ],
+        ),
+        (
+            "a_nested_class_property_that_is_not_static",
+            "class C; class N; int q = 2; endclass endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::N::q; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`q` is a property of the class `N` that is not static, so it is read through an object, not after `::` outside the class (T::N::q)",
+            ],
+        ),
+        (
+            "an_enum_given_to_the_type_parameter",
+            "typedef enum { RED, BLUE } E;\nclass Box #(type T = E);\n  function void make(); int a; a = T::RED; endfunction\nendclass\nmodule top; Box#(E) b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-scope-disagreements", programs);
+}
