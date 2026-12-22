@@ -890,15 +890,33 @@ impl Builder {
             target,
             scope_arguments.clone(),
         );
-        if read.is_some() && self.held_type(held, shape, enclosing).is_none() {
-            self.error(
+        let mut array_at = None;
+        if read.is_none()
+            || self
+                .held_type_at(held, shape, enclosing, &mut array_at)
+                .is_some()
+        {
+            return;
+        }
+        match array_at.and_then(|index| held.parsed.segments.get(index)) {
+            // The scope of an array's element cannot qualify the path: the
+            // override names no type, which is said at the qualifier.
+            Some(qualifier) => self.error(
+                held.file,
+                qualifier.node.text_range(),
+                format!(
+                    "`{}` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
+                    qualifier.text, held.text
+                ),
+            ),
+            None => self.error(
                 held.file,
                 range,
                 format!(
                     "a type read through a type parameter is not supported yet ({})",
                     held.text
                 ),
-            );
+            ),
         }
     }
 
@@ -916,6 +934,20 @@ impl Builder {
         held: &DependentScope,
         shape: &ArrayShape,
         enclosing: &ClassBindings,
+    ) -> Option<TypeRef> {
+        self.held_type_at(held, shape, enclosing, &mut None)
+    }
+
+    /// [`Self::held_type`], which also gives `array_at` the index in the path
+    /// of the name before a `::` that is a typedef or a type parameter of an
+    /// array type, when that is why the path names no type: the scope of an
+    /// array's element cannot qualify the path.
+    fn held_type_at(
+        &self,
+        held: &DependentScope,
+        shape: &ArrayShape,
+        enclosing: &ClassBindings,
+        array_at: &mut Option<usize>,
     ) -> Option<TypeRef> {
         let prefix = TypeRef {
             shape: Default::default(),
@@ -935,6 +967,10 @@ impl Builder {
                 return None;
             }
             if let Some(symbol) = selected.take() {
+                if self.array_qualifier(symbol, &arguments) {
+                    *array_at = Some(held.start + index);
+                    return None;
+                }
                 let reference = match &self.symbols[symbol].kind {
                     SymbolKind::Typedef { .. } => self.named_types.get(&symbol).cloned()?,
                     _ => TypeRef {
@@ -995,6 +1031,20 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// Whether the typedef or the type parameter `symbol`, read in the
+    /// specialization `arguments` of the class that declares it, is an array
+    /// type. Type substitution retains the dimensions each typedef on the way
+    /// declares, and the scope of an array's element cannot qualify a path.
+    fn array_qualifier(&self, symbol: SymbolId, arguments: &ClassBindings) -> bool {
+        let reference = TypeRef {
+            shape: Default::default(),
+            name: TypeName::Symbol(symbol),
+            arguments: Vec::new(),
+        };
+        let actual = self.substituted(&reference, arguments, 0);
+        !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty()
     }
 
     /// The named arguments of a call held at a type parameter. The formal a

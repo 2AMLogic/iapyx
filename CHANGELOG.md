@@ -212,7 +212,9 @@ The entry format and the release steps are in
 - A module type override such as `.U(T::Via::TD)` now resolves `TD` in the
   class specialization named by the typedef `Via`. A class type parameter
   can supply the specialization in the same way. Each child receives the
-  type selected in its own instance (IEEE 1800 §6.20.3, §8.25.1).
+  type selected in its own instance (IEEE 1800 §6.20.3, §8.25.1). An alias
+  of an array of a specialization is reported where it is written, as an
+  array type that is no scope, and gives the child no type (§8.23).
 - A comma before the `)` that closes a parameter port list, as in
   `module m #(parameter N = 2,)();`, is a syntax error at the `)`, where
   the parser read the header without a diagnostic in Verilog-2005 and in

@@ -55,6 +55,30 @@ pub fn default_specialization(child_probe: &str) -> String {
     )
 }
 
+/// The top of a design whose child reads a member of `B` through the override.
+const READS_B: &str = "int value = a.u.v.b;";
+
+/// `Via` is declared by `typedefs` as an array of a specialization, whose
+/// element's scope cannot qualify `T::Via::TD`.
+pub fn array_typedef(typedefs: &str) -> String {
+    through_class(
+        &format!("class C; {typedefs} endclass"),
+        "T::Via::TD",
+        "",
+        &format!("m a(); {READS_B}"),
+    )
+}
+
+/// The class type parameter `Y` is given an array of a specialization.
+pub fn array_parameter() -> String {
+    through_class(
+        "typedef Box#(B) Arr[2]; class C #(type Y = Box#(B)); endclass",
+        "T::Y::TD",
+        "",
+        &format!("m #(C#(Arr)) a(); {READS_B}"),
+    )
+}
+
 pub fn bare_class() -> String {
     through_class(
         "class C; class Inner #(type X = int); typedef X TD; endclass endclass",

@@ -24980,6 +24980,42 @@ fn a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier
 }
 
 #[test]
+fn a_dependent_type_override_refuses_an_array_alias_before_the_scope_operator() {
+    use nested_type_actual::{array_parameter, array_typedef};
+
+    // The scope of an array's element qualifies no path (IEEE 1800 §8.23):
+    // the alias is reported where it is written, and the override gives the
+    // child no type, so `v` has no member of the element's class.
+    for (program, qualifier) in [
+        (array_typedef("typedef Box#(B) Via[2];"), "Via"),
+        (array_typedef("typedef Box#(B) Via[$];"), "Via"),
+        (
+            array_typedef("typedef Box#(B) Arr[2]; typedef Arr Via;"),
+            "Via",
+        ),
+        (array_parameter(), "Y"),
+    ] {
+        let column =
+            |line: usize, at: &str| program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+        let path = format!("T::{qualifier}::TD");
+        assert_eq!(
+            rendered(&resolve(&program)),
+            [
+                format!(
+                    "t.sv:6:{}: error: `{qualifier}` is an array type, which is not a scope; `::` needs a package, a type or a class ({path})",
+                    column(6, &format!("{qualifier}::TD"))
+                ),
+                format!(
+                    "t.sv:7:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                    column(7, "b;")
+                ),
+            ],
+            "{program}"
+        );
+    }
+}
+
+#[test]
 fn a_value_read_through_a_type_parameter_is_not_a_type_actual() {
     // An override gives a type parameter a type (IEEE 1800 §6.20.3): a static
     // variable or a class parameter named through a type parameter of the
