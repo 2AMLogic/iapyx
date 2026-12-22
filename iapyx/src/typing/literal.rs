@@ -33,6 +33,8 @@ pub enum LiteralError {
     TooWide(u32),
     /// A digit that is not one of the base.
     BadDigit,
+    /// A decimal number with more than one `x` or `z` digit.
+    ExtraUnknown,
     /// A size that is no 32-bit number, as it is written.
     BadSize(String),
     /// A base that is none of `b`, `o`, `d` and `h`, as it is written.
@@ -47,6 +49,9 @@ impl LiteralError {
                 format!("a number may not be {width} bits wide: the widest is {MAX_WIDTH}")
             }
             LiteralError::BadDigit => "a digit is not one of the number's base".to_owned(),
+            LiteralError::ExtraUnknown => {
+                "a decimal number may not have more than one `x` or `z` digit".to_owned()
+            }
             LiteralError::BadSize(size) => format!("`{size}` is not a number size"),
             LiteralError::BadBase(base) => format!("`{base}` is not a number base"),
         }
@@ -79,15 +84,17 @@ pub fn based(
     if invalid {
         return Err(LiteralError::BadDigit);
     }
-    if base == 10 {
-        // A decimal x or z is valid only when every digit denotes it.
-        let first = bits[0];
-        if !first.is_known()
-            && !digits
-                .chars()
-                .all(|ch| ch == '_' || Bit::from_char(ch) == Some(first))
-        {
+    if base == 10 && !bits[0].is_known() {
+        // A decimal x or z is the one digit of its number: the grammar
+        // writes it alone, with underscores after it (IEEE 1364-2005 Annex
+        // A.8.7; IEEE 1800-2017 Annex A.8.7). Beside a decimal digit it is
+        // no digit of the base, and a second x or z is one too many.
+        let written = || digits.chars().filter(|ch| *ch != '_');
+        if !written().all(|ch| matches!(Bit::from_char(ch), Some(Bit::X | Bit::Z))) {
             return Err(LiteralError::BadDigit);
+        }
+        if written().count() > 1 {
+            return Err(LiteralError::ExtraUnknown);
         }
     }
     let needed = u32::try_from(bits.len()).unwrap_or(u32::MAX);
@@ -262,6 +269,10 @@ mod tests {
         );
         assert_eq!(based(Some(8), 2, false, "12"), Err(LiteralError::BadDigit));
         assert_eq!(based(Some(8), 10, false, "1x"), Err(LiteralError::BadDigit));
+        assert_eq!(
+            based(Some(8), 10, false, "zz"),
+            Err(LiteralError::ExtraUnknown)
+        );
         assert_eq!(based(Some(8), 16, false, ""), Err(LiteralError::BadDigit));
     }
 
@@ -340,6 +351,10 @@ mod tests {
         assert!(LiteralError::TooWide(9).message().contains('9'));
         assert!(!LiteralError::BadDigit.message().is_empty());
         assert_eq!(
+            LiteralError::ExtraUnknown.message(),
+            "a decimal number may not have more than one `x` or `z` digit"
+        );
+        assert_eq!(
             LiteralError::BadSize("4_294_967_296".to_owned()).message(),
             "`4_294_967_296` is not a number size"
         );
@@ -393,12 +408,38 @@ mod tests {
             number("4_294_967_296'd1"),
             Err(LiteralError::BadSize("4_294_967_296".to_owned()))
         );
-        // A decimal number is digits, or `x` digits, or `z` digits, and the
-        // value of a based number has a digit (IEEE 1364-2005 §2.5.1).
+        // A decimal number is digits, or one `x` digit, or one `z` digit,
+        // and the value of a based number has a digit (IEEE 1364-2005
+        // §2.5.1 and Annex A.8.7).
         for text in ["8'd1x", "8'dx1", "8'd1z", "8'h_"] {
             assert_eq!(number(text), Err(LiteralError::BadDigit), "{text}");
         }
-        assert_eq!(read("8'dx"), (None, Sign::Unsigned));
-        assert_eq!(read("8'dz_z"), (None, Sign::Unsigned));
+        // The grammar writes the one `x` or `z` digit with underscores
+        // after it (Annex A.8.7 of IEEE 1364-2005 and of IEEE 1800-2017):
+        // a second one is refused, in either case and as `?`, whatever the
+        // size and the sign.
+        for text in [
+            "8'dzz", "8'dz_z", "8'dxx", "8'd?z", "8'dZz", "8'd??", "8'dxz", "'dzz", "8'sdzz",
+        ] {
+            assert_eq!(number(text), Err(LiteralError::ExtraUnknown), "{text}");
+        }
+        for (text, value, sign) in [
+            ("8'dx", "xxxxxxxx", Sign::Unsigned),
+            ("8'dX", "xxxxxxxx", Sign::Unsigned),
+            ("8'dx__", "xxxxxxxx", Sign::Unsigned),
+            ("8'dz", "zzzzzzzz", Sign::Unsigned),
+            ("8'dZ", "zzzzzzzz", Sign::Unsigned),
+            ("8'dz_", "zzzzzzzz", Sign::Unsigned),
+            ("8'd?", "zzzzzzzz", Sign::Unsigned),
+            ("'dz", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", Sign::Unsigned),
+            ("8'sdx", "xxxxxxxx", Sign::Signed),
+        ] {
+            let read = number(text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+            assert_eq!(
+                (read.value.to_string().as_str(), read.sign),
+                (value, sign),
+                "{text}"
+            );
+        }
     }
 }
