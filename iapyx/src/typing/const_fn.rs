@@ -205,6 +205,14 @@ impl Resolver for Locals<'_> {
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.parent.declaring_scope().unwrap_or(self.parent))
     }
+
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
+        )
+    }
 }
 
 /// The scope of a default value: the scope where the function was declared
@@ -305,6 +313,14 @@ impl Resolver for BoundArguments<'_> {
     /// declared, never among these arguments (IEEE 1800-2017 §13.4.1).
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.parent.declaring_scope().unwrap_or(self.parent))
+    }
+
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
+        )
     }
 }
 

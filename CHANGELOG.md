@@ -26,7 +26,10 @@ The entry format and the release steps are in
   Verilog-2005, the `=` is a syntax
   error, as Icarus Verilog refuses it where Verilator reads it. An
   initializer can call a function declared later or recursively call its
-  owning function. Automatic initializer calls become reachable with
+  owning function. A call in an initializer reads the default and the
+  return type of its function in the scope that declares it, so a function
+  a generate block declares names a parameter of the block. Automatic
+  initializer calls become reachable with
   their subroutine, and their diagnostics are reported then. Static
   initializer diagnostics are reported independently of calls, as are
   those of the variables, parameters, arguments and return variable such

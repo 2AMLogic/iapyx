@@ -330,9 +330,12 @@ impl Scopes<'_, '_> {
         }
     }
 
-    /// Functions visible to this resolver in a constant expression belong
-    /// to the enclosing module instance. Their arguments and type-query
-    /// operands can also read names local to a generate block at the site.
+    /// A function a constant expression calls belongs to the enclosing
+    /// module instance. One a generate block declares is called where a
+    /// value is read at run time, and reads the names of its block (IEEE
+    /// 1800-2017 §27.2), so each scope around the site is viewed as a
+    /// declaring scope. Arguments and type-query operands can also read
+    /// names local to a generate block at the site.
     fn with_evaluator<T>(
         self,
         id: ScopeId,
@@ -340,8 +343,11 @@ impl Scopes<'_, '_> {
         diagnostics: &mut Diagnostics,
         evaluate: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
+        // The site and the generate blocks around it, innermost first.
+        let mut blocks = Vec::new();
         let mut module = id;
         while let Some(parent) = self.with_scope(module, Scope::lexical_parent) {
+            blocks.push(module);
             module = parent;
         }
         let time_scale = self.with_scope(module, |scope| {
@@ -373,13 +379,15 @@ impl Scopes<'_, '_> {
             evaluation,
             declared_in: None,
         };
-        let site = ScopeView {
-            scopes: self,
-            id,
-            declared_in: Some(&declared),
-            ..declared
-        };
-        site.with_evaluator(diagnostics, evaluate)
+        declared.within(&blocks, |declared| {
+            let site = ScopeView {
+                scopes: self,
+                id,
+                declared_in: Some(declared),
+                ..*declared
+            };
+            site.with_evaluator(diagnostics, evaluate)
+        })
     }
 
     /// The value a name denotes in the scope `id`, by the resolver alone:
@@ -503,7 +511,26 @@ struct ScopeView<'a, 'b> {
     file: usize,
     time_scale: TimeScale,
     evaluation: &'a Evaluation<'a>,
+    /// The scopes a function visible here may be declared in, innermost
+    /// first: this scope without what the site adds to it, then each scope
+    /// around it, out to the module, which has `None`.
     declared_in: Option<&'a ScopeView<'a, 'b>>,
+}
+
+impl<'b> ScopeView<'_, 'b> {
+    /// Reads under this declaring scope and those of `blocks`, the generate
+    /// blocks inside it, innermost first: `read` is given the innermost.
+    fn within<T>(&self, blocks: &[ScopeId], read: impl FnOnce(&ScopeView<'_, 'b>) -> T) -> T {
+        let Some((&id, blocks)) = blocks.split_last() else {
+            return read(self);
+        };
+        ScopeView {
+            id,
+            declared_in: Some(self),
+            ..*self
+        }
+        .within(blocks, read)
+    }
 }
 
 impl ScopeView<'_, '_> {
@@ -531,14 +558,19 @@ impl ScopeView<'_, '_> {
     /// In call position the enclosing function is visible through its
     /// return variable. Other procedural declarations still shadow it.
     fn callable_declaration(&self, name: &str) -> Option<Declaration> {
+        self.callable(name).map(|(_, declaration)| declaration)
+    }
+
+    /// [`Self::callable_declaration`] with the scope that declares it.
+    fn callable(&self, name: &str) -> Option<(ScopeId, Declaration)> {
         let name = simple_name(name);
-        match self.scopes.declaration(self.id, &name)?.1 {
-            Declaration::FunctionResult(_) => self
-                .scopes
-                .plan
-                .declaration_at(self.id, &name, self.scopes.reference)
-                .map(|(_, declaration)| declaration),
-            declaration => Some(declaration),
+        match self.scopes.declaration(self.id, &name)? {
+            (_, Declaration::FunctionResult(_)) => {
+                self.scopes
+                    .plan
+                    .declaration_at(self.id, &name, self.scopes.reference)
+            }
+            declared => Some(declared),
         }
     }
 
@@ -720,8 +752,40 @@ impl Resolver for ScopeView<'_, '_> {
         }
     }
 
+    /// The module, the outermost of the scopes around this one.
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        self.declared_in.map(|scope| scope as &dyn Resolver)
+        let mut module = self.declared_in?;
+        while let Some(outer) = module.declared_in {
+            module = outer;
+        }
+        Some(module)
+    }
+
+    /// The scope whose items declare `function`: the module, or a generate
+    /// block at or around the site.
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        let id = match function.name().and_then(|name| self.callable(name)) {
+            Some((
+                id,
+                Declaration::Function {
+                    function: found, ..
+                },
+            )) if found == *function => id,
+            _ => return self.declaring_scope(),
+        };
+        let mut around = self.declared_in;
+        while let Some(scope) = around {
+            if scope.id == id {
+                return Some(scope);
+            }
+            around = scope.declared_in;
+        }
+        // This scope declares it, or none around it does.
+        if self.id == id {
+            None
+        } else {
+            self.declaring_scope()
+        }
     }
 
     fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {

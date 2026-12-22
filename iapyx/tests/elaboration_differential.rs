@@ -12765,6 +12765,90 @@ fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
     }
 }
 
+/// A call in a local initializer reads the default and the return range of
+/// a function a generate block declares in the block (IEEE 1800 §13.4.1,
+/// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
+/// not declare. The default is 7, and the return range keeps 7 bits of 200.
+#[test]
+fn a_local_initializer_call_reads_a_function_of_its_generate_block() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-function-initializer");
+    let path = work.path().join("top.sv");
+    let default = "function automatic int f(input int a = K); return a; endfunction";
+    let range = "function automatic [K-1:0] f(input int a); return a; endfunction";
+    for (index, (function, declaration, display, expected, icarus_reads)) in [
+        (
+            default,
+            "int x = f();",
+            r#"$display("x=%0d", x);"#,
+            "x=7",
+            true,
+        ),
+        (
+            default,
+            "int x = f(.a());",
+            r#"$display("x=%0d", x);"#,
+            "x=7",
+            true,
+        ),
+        (
+            range,
+            "int x = f(200);",
+            r#"$display("x=%0d", x);"#,
+            "x=72",
+            true,
+        ),
+        (
+            default,
+            "int arr[8]; int x[2] = arr[0 +: $bits(f())/16];",
+            r#"$display("n=%0d", $size(x));"#,
+            "n=2",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;
+               if (1) begin : g
+                 localparam int K = 7;
+                 {function}
+                 task automatic t();
+                   {declaration}
+                   {display}
+                 endtask
+                 initial t();
+               end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            // Icarus Verilog does not read a slice of an unpacked array.
+            let printed = match *simulator {
+                "iverilog" if icarus_reads => run_iverilog(&path, work.path(), index),
+                "iverilog" => continue,
+                _ => run_verilator(&path, work.path(), index),
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version}, {declaration}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                [expected],
+                "{simulator} {version}, {declaration}"
+            );
+        }
+    }
+}
+
 /// Separate formal declarations and declaration assignments agree with the
 /// references on both legal types and conflicting types.
 #[test]

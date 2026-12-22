@@ -28796,6 +28796,110 @@ fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
     }
 }
 
+/// A call in an initializer reads the default and the return type of its
+/// function where the function was declared (IEEE 1800-2017 §13.4.1,
+/// §13.5.3): one a generate block declares names a parameter of the block
+/// (§27.2), which the module does not declare, or declares as another
+/// thing, and which a block inside it may hide. One the module declares
+/// reads the module's, whatever the block of the call declares. An
+/// argument the call supplies is still checked against its port.
+#[test]
+fn an_initializer_call_reads_its_function_in_the_scope_that_declares_it() {
+    // The task is in `top.g.h`; each case gives the items of the module, of
+    // `g` and of `h` above it.
+    let read = |module: &str, outer: &str, inner: &str, declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  if (1) begin : g\n    {outer}\n    if (1) begin : h\n      \
+             {inner}\n      task automatic t();\n        int arr[8];\n        {declarations}\n        \
+             $display(\"x=%0d\", x);\n      endtask\n      initial t();\n    end\n  end\nendmodule\n"
+        ))
+    };
+    let default = "localparam int K = 7; \
+                   function automatic int f(input int a = K); return a; endfunction";
+    let range = "localparam int K = 7; \
+                 function automatic [K-1:0] f(input int a); return a; endfunction";
+    let of_module = "localparam int K = 2; \
+                     function automatic [K-1:0] f(input int a = K); return a; endfunction";
+    let seven = "int y[7] = arr[0 +: $bits(f(1))]; int x = y[0];";
+    let two = "int y[2] = arr[0 +: $bits(f(1))]; int x = y[0];";
+    for (module, outer, inner, declarations, expected) in [
+        // The block of the call declares the function.
+        ("", "", default, "int x = f();", None),
+        ("", "", default, "int x = f(.a());", None),
+        ("", "", default, "int x = f(K);", None),
+        (
+            "",
+            "",
+            default,
+            "int y[2] = arr[0 +: $bits(f())/16]; int x = y[0];",
+            None,
+        ),
+        ("int K[2];", "", default, "int x = f();", None),
+        ("", "", range, "int x = f(1);", None),
+        ("localparam int K = 2;", "", range, seven, None),
+        (
+            "localparam int K = 2;",
+            "",
+            range,
+            two,
+            Some(Code::Assignment),
+        ),
+        // A block around the block of the call declares it.
+        (
+            "",
+            default,
+            "localparam string K = \"inner\";",
+            "int x = f();",
+            None,
+        ),
+        ("", range, "localparam int K = 2;", seven, None),
+        (
+            "",
+            range,
+            "localparam int K = 2;",
+            two,
+            Some(Code::Assignment),
+        ),
+        // The module declares it, and the block of the call hides `K`.
+        (
+            of_module,
+            "",
+            "localparam int K = 7;",
+            "int y[2] = arr[0 +: $bits(f())]; int x = y[0];",
+            None,
+        ),
+        (
+            of_module,
+            "",
+            "localparam int K = 7;",
+            "int y[7] = arr[0 +: $bits(f())]; int x = y[0];",
+            Some(Code::Assignment),
+        ),
+    ] {
+        let found = read(module, outer, inner, declarations);
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes,
+            expected.as_slice(),
+            "{module} / {outer} / {inner} / {declarations}: {}",
+            found.render()
+        );
+    }
+    for declarations in ["int x = f(arr);", "int x = f(.a(arr));"] {
+        let found = read("", "", default, declarations);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:9:19: the argument `a` of `f` is a value of type `int $ [0:7]`, and the \
+                 port has type `int`"
+                    .to_owned()
+            ],
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A slice keeps the bounds it writes, which an array query of it reads
 /// (IEEE 1800 §7.4.6, §20.7): a lower bound that is not 0, and a slice of
 /// a descending array.
