@@ -178,6 +178,7 @@ pub(in crate::names) struct DependentNew {
 /// §6.20.3), or names it after the receiver class, `Box::T::new` in `Box`
 /// (§8.25.1). Which class the names after `::` are read in is known once
 /// the specializations used by the design are.
+#[derive(Clone)]
 pub(in crate::names) struct DependentScope {
     /// The name of the type parameter.
     pub(super) range: TextRange,
@@ -669,7 +670,9 @@ impl Builder {
                 self.module_type_actuals
                     .values()
                     .find_map(|(_, actual)| match actual {
-                        TypeActual::Held { path: held, shape } if *held == path => {
+                        TypeActual::Held { path: held, shape }
+                            if super::source_loc(held.file, &held.node) == path =>
+                        {
                             Some(shape.clone())
                         }
                         _ => None,
@@ -1769,10 +1772,9 @@ impl Builder {
                             TypeActual::Read(ty) => self.substituted(ty, &enclosing, 0),
                             // A path through a type parameter of that scope
                             // names its type in the instantiation (§6.20.3).
-                            TypeActual::Held { path, shape } => self
-                                .dependent_scopes
-                                .get(path)
-                                .and_then(|held| self.held_type(held, shape, &enclosing))?,
+                            TypeActual::Held { path, shape } => {
+                                self.held_type(path, shape, &enclosing)?
+                            }
                         })
                     })
                 };

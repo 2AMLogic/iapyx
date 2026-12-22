@@ -408,6 +408,8 @@ use iapyx::names::Design;
 use iapyx_syntax::Language;
 
 mod differential_common;
+#[path = "common/nested_type_actual.rs"]
+mod nested_type_actual;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
@@ -12199,7 +12201,7 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
         "Parameter type pin value isn't a type",
         "Member 'a' not found in structure",
     );
-    let cases: [(&str, String, &[&str], &[&str]); 8] = [
+    let cases: [(&str, String, &[&str], &[&str]); 10] = [
         (
             "the_default",
             program(".U(T::TD)", "m a();", "a.u.v.a"),
@@ -12219,6 +12221,13 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
             &[],
         ),
         ("by_position", program("T::TD", "m a();", "a.u.v.a"), &[], &[]),
+        (
+            "a_nested_value_given_as_a_type",
+            nested_type_actual::program("Ty", "Value"),
+            &[refused],
+            &["`U::P` is a variable, not a type"],
+        ),
+        ("a_nested_type", nested_type_actual::program("Value", "Ty"), &[], &[]),
         (
             "a_member_the_type_lacks",
             program(".U(T::TD)", "m #(D) b();", "b.u.v.a"),

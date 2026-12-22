@@ -2,6 +2,9 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+#[path = "common/nested_type_actual.rs"]
+mod nested_type_actual;
+
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -25037,6 +25040,34 @@ fn a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instan
             "module top; m #(D) b(); int y; initial y = b.u.h.P; endmodule\n",
         )),
         &["`h` is a variable and has no member `P` (b.u.h.P)"],
+    );
+}
+
+#[test]
+fn a_nested_type_actual_checks_the_class_given_to_the_child() {
+    one_error_at(
+        &nested_type_actual::program("Ty", "Value"),
+        5,
+        "P))",
+        &["`U::P` is a variable, not a type".to_owned()],
+    );
+    clean(&resolve(&nested_type_actual::program("Value", "Ty")));
+}
+
+#[test]
+fn a_nested_value_reference_reads_the_class_given_to_the_child() {
+    let design = resolve(concat!(
+        "class Empty; endclass\n",
+        "class N; static int P; endclass\n",
+        "class C; typedef N TD; endclass\n",
+        "module child #(type U = Empty); int x; initial x = U::P; endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "U::P"),
+        Target::Symbol(design.symbols_of(body(&design, "N"))["P"])
     );
 }
 

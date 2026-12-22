@@ -396,6 +396,7 @@ impl ReceiverSelects {
 }
 
 /// The remainder of a result chain after a (possibly deferred) lookup.
+#[derive(Clone)]
 struct ResultTail {
     text: String,
     steps: Vec<ResultStep>,
@@ -9743,16 +9744,18 @@ impl Builder {
         let at = source_loc(file, argument);
         let actual = match &ty {
             Some(ty) => TypeActual::Read(ty.clone()),
-            None => TypeActual::Held {
-                path: self
+            None => {
+                let (_, held) = self
                     .dependent_scopes
-                    .keys()
-                    .find(|path| at.contains(**path))
-                    .copied()?,
-                shape: Self::type_data(argument)
-                    .map(|node| ArrayShape::of_node(scope, &node))
-                    .unwrap_or_default(),
-            },
+                    .iter()
+                    .find(|(path, _)| at.contains(**path))?;
+                TypeActual::Held {
+                    path: Box::new(held.clone()),
+                    shape: Self::type_data(argument)
+                        .map(|node| ArrayShape::of_node(scope, &node))
+                        .unwrap_or_default(),
+                }
+            }
         };
         self.module_type_actuals.insert(at, (scope, actual));
         ty

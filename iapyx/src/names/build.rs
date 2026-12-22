@@ -159,16 +159,14 @@ impl ClassArgument {
 
 /// The type an override gives a type parameter of an element (IEEE 1800
 /// §6.20.3).
-#[derive(Clone, Debug, PartialEq)]
 pub(super) enum TypeActual {
     /// A type the third pass read where the override is written.
     Read(TypeRef),
     /// A path held at a type parameter of the element the override is
-    /// written in, `T::TD`, by where the path is, with the dimensions
-    /// written around it: each instantiation of that element gives it its
-    /// type, which the plan reads there.
+    /// written in, `T::TD`, with the dimensions written around it. Keep
+    /// the path available to the plan while deferred references are checked.
     Held {
-        path: crate::design::Loc,
+        path: Box<resolve::DependentScope>,
         shape: ArrayShape,
     },
 }
