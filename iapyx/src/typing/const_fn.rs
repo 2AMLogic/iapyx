@@ -530,16 +530,24 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let args = Self::arguments(call);
-        self.call_at(call.syntax(), function, &args, want)
+        self.call_at(
+            call.syntax(),
+            function,
+            &args,
+            Self::trailing_comma(call),
+            want,
+        )
     }
 
     /// [`Self::call_function`] of a call written at `node`: the call itself,
     /// or the name of a function called as a statement by its name alone.
+    /// `trailing_comma` is the comma that ends the list of `args`.
     pub(crate) fn call_at(
         &mut self,
         node: &SyntaxNode,
         function: &ast::FunctionDecl,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
         want: bool,
     ) -> Evaluated {
         let range = node.text_range();
@@ -553,7 +561,9 @@ impl Evaluator<'_> {
         let Some(name) = function.name() else {
             return self.error(range, "the function has no name");
         };
-        let Some(variables) = self.bind_arguments(function, name, args, range, want) else {
+        let Some(variables) =
+            self.bind_arguments(function, name, args, trailing_comma, range, want)
+        else {
             return Self::poison();
         };
         if !want {
@@ -778,16 +788,19 @@ impl Evaluator<'_> {
 
     /// Match positional and named actuals to their ports before reading any
     /// values. Omitted arguments use their declaration-scope defaults (§13.5).
+    /// A comma that ends the list, `trailing_comma`, is an argument the call
+    /// leaves out.
     fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
         name: &str,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
         range: TextRange,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let actuals = validate::match_arguments(name, &ports, args, range)
+        let actuals = validate::match_arguments(name, &ports, args, trailing_comma, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
@@ -1530,7 +1543,7 @@ impl Frame {
                                 "`foreach` names no array",
                             );
                         };
-                        let names = loop_variable_slots(&node);
+                        let names = foreach.loop_variable_slots();
                         self.foreach_header(evaluator, &array, &names, mode)?;
                         if let Some(body) = foreach.body() {
                             pending.push(Visit::Node(body.syntax().clone()));
@@ -1553,7 +1566,15 @@ impl Frame {
                         .and_then(|call| call.callee())
                         .or_else(|| node.child_node(PATH_EXPR).and_then(ast::PathExpr::cast));
                     let args = call.as_ref().map(Evaluator::arguments).unwrap_or_default();
-                    if self.check_call_statement(evaluator, mode, &node, callee, &args)? {
+                    let trailing_comma = call.as_ref().and_then(Evaluator::trailing_comma);
+                    if self.check_call_statement(
+                        evaluator,
+                        mode,
+                        &node,
+                        callee,
+                        &args,
+                        trailing_comma,
+                    )? {
                         continue;
                     }
                 }
@@ -1925,6 +1946,7 @@ impl Frame {
                         call.syntax(),
                         callee.clone(),
                         &Evaluator::arguments(&call),
+                        Evaluator::trailing_comma(&call),
                     )? {
                         return Ok(Flow::Next);
                     }
@@ -1942,7 +1964,13 @@ impl Frame {
                         return Err(());
                     }
                     // A function called by its name alone takes no argument.
-                    if self.call_statement(evaluator, callee.syntax(), Some(callee.clone()), &[])? {
+                    if self.call_statement(
+                        evaluator,
+                        callee.syntax(),
+                        Some(callee.clone()),
+                        &[],
+                        None,
+                    )? {
                         return Ok(Flow::Next);
                     }
                 }
@@ -1978,6 +2006,7 @@ impl Frame {
                         call.syntax(),
                         callee.clone(),
                         &Evaluator::arguments(&call),
+                        Evaluator::trailing_comma(&call),
                     )? {
                         return Ok(Flow::Next);
                     }
@@ -2277,7 +2306,7 @@ impl Frame {
         let Some(path) = statement.array() else {
             return fail(evaluator, range, "`foreach` names no array");
         };
-        let names = loop_variable_slots(statement.syntax());
+        let names = statement.loop_variable_slots();
         let (ty, dimensions) = self.foreach_header(evaluator, &path, &names, FrameMode::Execute)?;
         let mut slots = Vec::new();
         let mut holds_none = false;
@@ -3041,6 +3070,7 @@ impl Frame {
         at: &SyntaxNode,
         callee: Option<ast::PathExpr>,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
     ) -> Result<bool, ()> {
         if !at.language().is_systemverilog() {
             return Ok(false);
@@ -3051,7 +3081,9 @@ impl Frame {
         // A callee that reports an error where it runs ends where it stands,
         // and its own caller gives no value: both end this function too.
         let errors = evaluator.diags.error_count();
-        let evaluated = self.read(evaluator, |inner| inner.call_at(at, &function, args, true));
+        let evaluated = self.read(evaluator, |inner| {
+            inner.call_at(at, &function, args, trailing_comma, true)
+        });
         if evaluated.ty == DataType::Error || evaluator.diags.error_count() != errors {
             return Err(());
         }
@@ -3068,6 +3100,7 @@ impl Frame {
         at: &SyntaxNode,
         callee: Option<ast::PathExpr>,
         args: &[ast::Arg],
+        trailing_comma: Option<TextRange>,
     ) -> Result<bool, ()> {
         let Some(function) = self.called_function(evaluator, callee) else {
             return Ok(false);
@@ -3081,7 +3114,7 @@ impl Frame {
             );
         }
         let evaluated = self.read_for_check(evaluator, mode, |inner| {
-            inner.call_at(at, &function, args, false)
+            inner.call_at(at, &function, args, trailing_comma, false)
         });
         if evaluated.ty == DataType::Error {
             return Err(());
@@ -4387,34 +4420,6 @@ fn unpacked_dimensions(ty: &DataType) -> Vec<&ArrayDimension> {
         base = &array.element;
     }
     dimensions
-}
-
-/// The slots between the brackets of the header of a `foreach`, in order:
-/// the name written in each, or `None` for an empty one, which skips its
-/// dimension.
-fn loop_variable_slots(syntax: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
-    let mut slots = Vec::new();
-    // Whether the next name opens a slot of its own.
-    let mut open = true;
-    let mut header = false;
-    for element in syntax.children_with_tokens() {
-        match element.kind() {
-            SyntaxKind::LBRACKET if !header => header = true,
-            SyntaxKind::RBRACKET if header => break,
-            SyntaxKind::NAME if header => {
-                slots.push(element.into_node());
-                open = false;
-            }
-            SyntaxKind::COMMA if header => {
-                if open {
-                    slots.push(None);
-                }
-                open = true;
-            }
-            _ => {}
-        }
-    }
-    slots
 }
 
 /// One dimension a loop variable of a `foreach` iterates.

@@ -172,7 +172,7 @@ pub(super) fn typed_call_tree(
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     for node in std::iter::once(node.clone()).chain(node.descendants()) {
-        let (function, args, at) = match node.kind() {
+        let (function, args, trailing_comma, at) = match node.kind() {
             CALL => {
                 let call = ast::Call::from_syntax(node);
                 let Some(callee) = call.callee() else {
@@ -186,6 +186,7 @@ pub(super) fn typed_call_tree(
                 (
                     function,
                     super::Evaluator::arguments(&call),
+                    super::Evaluator::trailing_comma(&call),
                     call.syntax().clone(),
                 )
             }
@@ -193,13 +194,20 @@ pub(super) fn typed_call_tree(
                 let Some((function, path)) = function_called_by_name(&node, &[], site) else {
                     continue;
                 };
-                (function, Vec::new(), path)
+                (function, Vec::new(), None, path)
             }
             _ => continue,
         };
         // The executing function has already checked its own body.
         if active.is_none() || function.name() != active {
-            record_call(function, &args, &at, Access::Names, Some(&mut calls))?;
+            record_call(
+                function,
+                &args,
+                trailing_comma,
+                &at,
+                Access::Names,
+                Some(&mut calls),
+            )?;
         }
     }
     referenced_bodies(calls, site, None)
@@ -414,7 +422,7 @@ fn walk(
             // kind is checked as a path below.
             TASK_ENABLE if node.child_node(CALL).is_none() => {
                 if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
-                    record_call(function, &[], &path, access, calls.as_deref_mut())?;
+                    record_call(function, &[], None, &path, access, calls.as_deref_mut())?;
                     continue;
                 }
             }
@@ -474,10 +482,7 @@ fn walk(
                 // and all before the scope they opened is left.
                 let foreach = ast::ForeachStmt::from_syntax(node.clone());
                 let mut names: Vec<String> = Vec::new();
-                for variable in super::loop_variable_slots(foreach.syntax())
-                    .into_iter()
-                    .flatten()
-                {
+                for variable in foreach.loop_variable_slots().into_iter().flatten() {
                     let name = variable.text().to_owned();
                     if names
                         .iter()
@@ -641,6 +646,7 @@ fn call_children(
     };
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
+    let trailing_comma = super::Evaluator::trailing_comma(&call);
     if callee.segments().nth(1).is_some() {
         let access = path_access(callee.syntax(), access, scope);
         // A method that writes the string it is called on assigns to what
@@ -695,7 +701,14 @@ fn call_children(
             };
             (callee.syntax().text_range(), message)
         })?;
-        record_call(function, &args, call.syntax(), access, calls)?;
+        record_call(
+            function,
+            &args,
+            trailing_comma,
+            call.syntax(),
+            access,
+            calls,
+        )?;
     }
 
     let type_query = callee.is_system()
@@ -743,6 +756,7 @@ fn function_called_by_name(
 fn record_call(
     function: ast::FunctionDecl,
     args: &[ast::Arg],
+    trailing_comma: Option<TextRange>,
     node: &SyntaxNode,
     access: Access,
     calls: Option<&mut Vec<ReferencedCall>>,
@@ -752,6 +766,7 @@ fn record_call(
         function.name().unwrap_or_default(),
         &ports,
         args,
+        trailing_comma,
         node.text_range(),
     )?;
     if let Some(calls) = calls {
@@ -926,17 +941,21 @@ fn enum_type_query(node: &SyntaxNode, root: &str, scope: &dyn Resolver) -> bool 
 }
 
 /// Place actual arguments in declaration order. An empty slot may
-/// use the corresponding formal's default when the call is bound.
+/// use the corresponding formal's default when the call is bound. A comma
+/// that ends the list, at `trailing_comma`, is a positional argument the
+/// call leaves out after its last one, and counts as one.
 pub(super) fn match_arguments<'a>(
     name: &str,
     ports: &[ast::TfPort],
     args: &'a [ast::Arg],
+    trailing_comma: Option<TextRange>,
     range: TextRange,
 ) -> Result<Vec<Option<&'a ast::Arg>>, (TextRange, String)> {
     let required = ports
         .iter()
         .filter(|port| port.default_value().is_none())
         .count();
+    let count = args.len() + usize::from(trailing_comma.is_some());
     let arguments = |count: usize| {
         if required == ports.len() {
             format!("{count} argument{}", if count == 1 { "" } else { "s" })
@@ -944,21 +963,17 @@ pub(super) fn match_arguments<'a>(
             format!("{required} to {count} arguments")
         }
     };
-    if args.len() < required || args.len() > ports.len() {
+    if count < required || count > ports.len() {
         return Err((
             range,
-            if args.len() > ports.len() {
+            if count > ports.len() {
                 format!(
                     "`{name}` takes at most {} argument{}",
                     ports.len(),
                     if ports.len() == 1 { "" } else { "s" }
                 )
             } else {
-                format!(
-                    "`{name}` takes {}, not {}",
-                    arguments(ports.len()),
-                    args.len()
-                )
+                format!("`{name}` takes {}, not {}", arguments(ports.len()), count)
             },
         ));
     }
@@ -993,6 +1008,15 @@ pub(super) fn match_arguments<'a>(
                 ),
             ));
         }
+    }
+    // The slot after the last positional argument is left out, and takes
+    // the default of its port below; after a named argument, the comma is
+    // a positional argument where none may stand.
+    if let Some(at) = trailing_comma.filter(|_| named) {
+        return Err((
+            at,
+            "a positional argument cannot follow a named argument".into(),
+        ));
     }
     for (port, actual) in ports.iter().zip(&mut actuals) {
         *actual = actual.filter(|argument| match argument.expr() {

@@ -2332,15 +2332,26 @@ impl ArgList {
         self.0.child_nodes(ARG).flat_map(all_exprs)
     }
 
-    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
-    /// The parser holds that comma as a token alone, without an `ARG` node.
-    pub fn has_trailing_comma(&self) -> bool {
-        self.0
+    /// The comma that ends the list, `(a, b,)`: an item the list leaves
+    /// out after its last one. The parser holds that comma as a token
+    /// alone, without an `ARG` node.
+    pub fn trailing_comma(&self) -> Option<SyntaxToken> {
+        let last = self
+            .0
             .children_with_tokens()
             .filter(|element| !element.is_trivia())
             .take_while(|element| element.kind() != SyntaxKind::RPAREN)
-            .last()
-            .is_some_and(|element| element.kind() == SyntaxKind::COMMA)
+            .last()?;
+        if last.kind() != SyntaxKind::COMMA {
+            return None;
+        }
+        last.into_token()
+    }
+
+    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
+    /// The parser holds that comma as a token alone, without an `ARG` node.
+    pub fn has_trailing_comma(&self) -> bool {
+        self.trailing_comma().is_some()
     }
 }
 
@@ -3352,6 +3363,35 @@ impl ForeachStmt {
             .child_nodes(NAME)
             .map(|name| self.0.text_at(name.text_range()))
             .collect()
+    }
+
+    /// The slots between the brackets of the header, in order: the name
+    /// written in each, or `None` for an empty one, which skips its
+    /// dimension (IEEE 1800 §12.7.3). The brackets of a select of the array
+    /// are inside the node of the array, not among the children of the loop.
+    pub fn loop_variable_slots(&self) -> Vec<Option<SyntaxNode>> {
+        let mut slots = Vec::new();
+        // Whether the next name opens a slot of its own.
+        let mut open = true;
+        let mut header = false;
+        for element in self.0.children_with_tokens() {
+            match element.kind() {
+                LBRACKET if !header => header = true,
+                RBRACKET if header => break,
+                NAME if header => {
+                    slots.push(element.into_node());
+                    open = false;
+                }
+                COMMA if header => {
+                    if open {
+                        slots.push(None);
+                    }
+                    open = true;
+                }
+                _ => {}
+            }
+        }
+        slots
     }
 
     /// The body of the loop.
