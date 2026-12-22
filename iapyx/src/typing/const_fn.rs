@@ -34,7 +34,7 @@ use crate::typing::methods::{
     ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
-use crate::typing::scope::{identifier_key, Binding, Resolver};
+use crate::typing::scope::{identifier_key, Binding, FunctionScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -88,7 +88,8 @@ pub(super) type CheckedBodyDeclarations =
     HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
 /// The bindings of a function body.
-struct Frame {
+struct Frame<'a> {
+    declaring_scope: FunctionScope<'a>,
     /// The function's name, which holds its result.
     name: String,
     /// Shared with the evaluators that read the body, so that a pop of a
@@ -246,7 +247,7 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
     true
 }
 
-impl Evaluator<'_> {
+impl<'a> Evaluator<'a> {
     /// Check constant reads after evaluation, permitting type-query operands
     /// to name variables. The evaluator itself checks conditional operands in
     /// their selected or unevaluated contexts.
@@ -477,11 +478,12 @@ impl Evaluator<'_> {
             .ok_or(())
     }
 
-    fn typing_frame(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> Option<Frame> {
+    fn typing_frame(&mut self, function: &ast::FunctionDecl, mode: FrameMode) -> Option<Frame<'a>> {
         function.name()?;
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let port_types = self.port_types(function, &ports)?;
+        let port_types = self.port_types(function, &ports, declaring_scope)?;
         let variables = ports
             .iter()
             .zip(port_types)
@@ -551,7 +553,8 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let range = node.text_range();
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
         let return_type = self
             .in_scope(declaring_scope)
             .function_return_type(function);
@@ -616,7 +619,8 @@ impl Evaluator<'_> {
         if let Err(error) = validate::ports(function) {
             return self.invalid_function_body(error);
         }
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
             Err(error) => return self.invalid_function_body(error),
@@ -803,8 +807,9 @@ impl Evaluator<'_> {
         let actuals = validate::match_arguments(name, &ports, args, trailing_comma, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
-        let port_types = self.port_types(function, &ports)?;
+        let lexical = FunctionScope::new(self.scope, function);
+        let declaring_scope = lexical.resolver();
+        let port_types = self.port_types(function, &ports, declaring_scope)?;
         let mut variables = BTreeMap::new();
         for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
             let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
@@ -890,8 +895,8 @@ impl Evaluator<'_> {
         &mut self,
         function: &ast::FunctionDecl,
         ports: &[ast::TfPort],
+        declaring_scope: &dyn Resolver,
     ) -> Option<Vec<Option<DataType>>> {
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         // What the body declares, by name: a port with no type of its own
         // has the type of its declaration in the body, as `input n;
         // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
@@ -994,7 +999,7 @@ impl Evaluator<'_> {
         disable_targets: validate::DisableTargets,
         mode: FrameMode,
         parameters: ResolvedParameters,
-    ) -> Option<Frame> {
+    ) -> Option<Frame<'a>> {
         let name = function.name()?;
         let modified_locals = (mode == FrameMode::CheckSkipped
             && self.folding_skipped_predicates())
@@ -1013,6 +1018,7 @@ impl Evaluator<'_> {
             }
         }
         let mut frame = Frame {
+            declaring_scope: FunctionScope::new(self.scope, function),
             name: name.to_owned(),
             bindings: RefCell::new(
                 variables
@@ -1177,7 +1183,7 @@ fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
         .collect()
 }
 
-impl Frame {
+impl Frame<'_> {
     fn knows_initial_value(&self, name: &str) -> bool {
         self.modified_locals
             .as_ref()
@@ -1339,9 +1345,8 @@ impl Frame {
     ) -> T {
         // The body reads its free names where the function was declared, not
         // among the locals of the function that called it.
-        let declared_in = evaluator.scope.declaring_scope().unwrap_or(evaluator.scope);
         let locals = Locals {
-            parent: declared_in,
+            parent: self.declaring_scope.resolver(),
             bindings: &self.bindings,
             read_values: true,
             constant_function: self.constant_function,

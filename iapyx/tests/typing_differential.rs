@@ -937,7 +937,18 @@ const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } q
 
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
-    let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
+    module_with_ports("", fixture, cases)
+}
+
+/// [`module`] for a module whose header lists `ports` (IEEE 1800-2017
+/// §23.2.2), whose types the cases read.
+fn module_with_ports(ports: &str, fixture: &Fixture<'_>, cases: &[Case]) -> String {
+    let mut source = String::from("`timescale 1ns/1ps\n");
+    if ports.is_empty() {
+        source.push_str("module top;\n");
+    } else {
+        source.push_str(&format!("module top({ports});\n"));
+    }
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
@@ -1047,6 +1058,10 @@ fn read_module(
     .expect("a module declaration");
     let mut expressions = BTreeMap::new();
     let mut reported = Vec::new();
+    // The ports of the header are the scope's before the items of the body.
+    scope.add_ports(&module, &mut diagnostics);
+    reported.extend(diagnostics.messages());
+    diagnostics = Diagnostics::new();
     for item in module.items() {
         if let ast::Item::Param(decl) = &item {
             for assign in decl.assignments() {
@@ -2292,6 +2307,81 @@ fn names_declared_afresh_in_a_function_match_both_references() {
     }
     eprintln!(
         "{comparisons} comparisons of names a scope does not declare twice, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// The ports of a module's header in parameter initializers (IEEE
+/// 1364-2005 §12.3.3; IEEE 1800-2017 §6.19, §23.2.2): the names of an enum
+/// written as a port's type are constants of the enum's type in the module,
+/// and the type of a port answers `$bits` and the array query functions.
+/// Both references read them alike. Neither reads a method of an enum
+/// called on one of its names in a constant expression, as `A.next()`, and
+/// Icarus Verilog 13.0 stops on an assertion there.
+const PORT_TYPES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam integer W = 2 * $bits(y);",
+    functions: "function automatic integer width(); width = W; endfunction
+        function automatic logic [7:0] seven(); return W - 1; endfunction",
+};
+
+/// The header the cases of the ports read.
+const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [width()-1:0] d, \
+    input logic [3:0][2:0] m, input byte n = seven(), output logic [3:0] y, wire b, c, \
+    output logic [7:0] z, tri e, f";
+
+#[test]
+fn ports_of_a_header_match_both_references() {
+    let needs_both = "the run compares the ports of a module's header with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "A",
+        "B",
+        "C",
+        "$bits(p)",
+        "$size(d)",
+        "$left(d)",
+        "$right(d)",
+        "$high(d)",
+        "$low(d)",
+        "$bits(m)",
+        "$bits(n)",
+        "$bits(B)",
+        "B == 5",
+        "C == 6",
+        "$bits(y)",
+        "$bits(b)",
+        "$bits(c)",
+        "$bits(z)",
+        "$bits(e)",
+        "$bits(f)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "ports");
+    let source = module_with_ports(PORT_HEADER, &PORT_TYPES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "ports", &source)),
+        ("verilator", run_verilator(&dir, "ports", &source)),
+    ] {
+        let (found, count) = compare(name, &PORT_TYPES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the ports of a module's header, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

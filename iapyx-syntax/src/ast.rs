@@ -1277,6 +1277,21 @@ impl PortDecl {
         has_signed_keyword(&self.0)
     }
 
+    /// Whether the port has explicit interface syntax, `interface b` or
+    /// `bus.modport b` (IEEE 1800-2017 §25). Resolving the unqualified
+    /// name in `bus b` requires looking it up as a possible data type.
+    pub fn is_interface_port(&self) -> bool {
+        self.direction().is_none()
+            && (self.0.first_token_text() == Some("interface") || self.0.child_node(NAME).is_some())
+    }
+
+    /// Whether the port is written `direction . name ( [expr] )`, which
+    /// names the port apart from the object it binds (IEEE 1800-2017
+    /// §23.2.2.1, §23.2.2.2): the dot follows the direction keyword directly.
+    pub fn is_explicit_port(&self) -> bool {
+        self.direction().is_some() && self.0.children_with_tokens().any(|part| part.kind() == DOT)
+    }
+
     /// The names declared.
     pub fn names(&self) -> Vec<DeclItem> {
         self.0

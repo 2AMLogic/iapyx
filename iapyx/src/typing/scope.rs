@@ -8,6 +8,7 @@
 //! a flat scope, a constant function's locals or a package's items, is.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use iapyx_syntax::ast::{AstNode, FunctionDecl};
@@ -233,6 +234,12 @@ pub trait Resolver {
         TimeScale::DEFAULT
     }
 
+    /// Declarations visible at this function when the module is still being
+    /// built (for example, during evaluation of a port header).
+    fn bindings_at_function(&self, _function: &FunctionDecl) -> Option<Rc<MapScope>> {
+        None
+    }
+
     /// The scope a function called from here was declared in, when this is
     /// the body of a constant function: a callee reads its free names there,
     /// never among the caller's locals (IEEE 1800-2017 §13.4.1). `None` for a
@@ -287,12 +294,69 @@ impl Resolver for &dyn Resolver {
         (**self).enter_constant_function(function)
     }
 
+    fn bindings_at_function(&self, function: &FunctionDecl) -> Option<Rc<MapScope>> {
+        (**self).bindings_at_function(function)
+    }
+
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         (**self).declaring_scope()
     }
 
     fn time_scale(&self) -> TimeScale {
         (**self).time_scale()
+    }
+}
+
+/// The module supplies forward function declarations. While reading its
+/// header, ordinary names come from the bindings at each callee instead.
+pub(super) struct FunctionScope<'a> {
+    module: &'a dyn Resolver,
+    lexical: Option<FunctionBindings<'a>>,
+}
+
+struct FunctionBindings<'a> {
+    module: &'a dyn Resolver,
+    names: Rc<MapScope>,
+}
+
+impl<'a> FunctionScope<'a> {
+    pub(super) fn new(site: &'a dyn Resolver, function: &FunctionDecl) -> Self {
+        let module = site.declaring_scope().unwrap_or(site);
+        let lexical = module
+            .bindings_at_function(function)
+            .map(|names| FunctionBindings { module, names });
+        Self { module, lexical }
+    }
+
+    pub(super) fn resolver(&self) -> &dyn Resolver {
+        match &self.lexical {
+            Some(bindings) => bindings,
+            None => self.module,
+        }
+    }
+}
+
+impl Resolver for FunctionBindings<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        self.names
+            .lookup(path)
+            .or_else(|| self.module.function(path).map(Binding::Function))
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.names.is_net(name)
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.names.is_const_variable(name)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.names.time_scale()
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.module)
     }
 }
 

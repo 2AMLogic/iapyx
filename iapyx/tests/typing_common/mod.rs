@@ -25,8 +25,29 @@ pub fn scope_of_sv(decls: &str) -> MapScope {
     fixture(decls, Language::SystemVerilog).scope
 }
 
+/// [`scope_of`] for a module whose header lists `ports` (IEEE 1364-2005
+/// §12.3.3): the ports are declared in the scope before the items of the body.
+pub fn scope_of_ports(ports: &str, decls: &str) -> MapScope {
+    fixture_with_ports(ports, decls, Language::Verilog2005).scope
+}
+
+/// [`scope_of_sv`] for a module whose header lists `ports` (IEEE 1800-2017
+/// §23.2.2): the ports are declared in the scope before the items of the body.
+pub fn scope_of_sv_ports(ports: &str, decls: &str) -> MapScope {
+    fixture_with_ports(ports, decls, Language::SystemVerilog).scope
+}
+
 fn fixture(decls: &str, language: Language) -> Fixture {
-    let parse = language.parse(&format!("module m;\n{decls}\nendmodule\n"));
+    fixture_with_ports("", decls, language)
+}
+
+fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> Fixture {
+    let source = if ports.is_empty() {
+        format!("module m;\n{decls}\nendmodule\n")
+    } else {
+        format!("module m({ports});\n{decls}\nendmodule\n")
+    };
+    let parse = language.parse(&source);
     assert!(
         parse.is_ok(),
         "the declarations do not parse:\n{}",
@@ -34,6 +55,7 @@ fn fixture(decls: &str, language: Language) -> Fixture {
     );
     let mut scope = MapScope::new();
     let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&module_decl(&parse), &mut diagnostics);
     for item in module_items(&parse) {
         scope.add_item(&item, &mut diagnostics);
     }
@@ -43,6 +65,16 @@ fn fixture(decls: &str, language: Language) -> Fixture {
         diagnostics.render("fixture.v", parse.source(), parse.line_index())
     );
     Fixture { scope, language }
+}
+
+pub(super) fn module_decl(parse: &iapyx_syntax::Parse) -> ast::ModuleDecl {
+    ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration")
 }
 
 /// The type `Evaluator::type_of_declaration` gives the declaration `text`,
@@ -55,13 +87,7 @@ pub fn declared_in(scope: &MapScope, language: Language, text: &str) -> DataType
 }
 
 pub(super) fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
-    let module = ast::ModuleDecl::cast(
-        parse
-            .syntax()
-            .child_node(SyntaxKind::MODULE_DECL)
-            .expect("a module"),
-    )
-    .expect("a module declaration");
+    let module = module_decl(parse);
     // The items of the body and its timeunit declarations, in source order.
     module
         .syntax()
