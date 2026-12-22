@@ -119,10 +119,14 @@ impl ArrayShape {
 
     /// A simple built-in typedef writes the type directly in its declaration.
     pub(super) fn of_node(scope: ScopeId, node: &SyntaxNode) -> Self {
+        Self::of_packed(scope, node.child_nodes(DIMENSION).collect())
+    }
+
+    /// The packed dimensions written after a type in `scope`, in the order
+    /// they are written.
+    pub(super) fn of_packed(scope: ScopeId, dimensions: Vec<SyntaxNode>) -> Self {
         Self {
-            packed: node
-                .child_nodes(DIMENSION)
-                .collect::<Vec<_>>()
+            packed: dimensions
                 .into_iter()
                 .rev()
                 .map(|node| PackedDimension::Written { scope, node })
@@ -159,6 +163,14 @@ pub(super) enum TypeName {
 }
 
 impl TypeRef {
+    pub(super) fn unknown() -> Self {
+        Self {
+            shape: ArrayShape::default(),
+            name: TypeName::Unknown,
+            arguments: Vec::new(),
+        }
+    }
+
     pub(super) fn symbol(&self) -> Option<SymbolId> {
         match self.name {
             TypeName::Symbol(symbol) => Some(symbol),
@@ -386,8 +398,9 @@ pub(crate) struct Builder {
     pub(super) union_members: BTreeSet<ScopeId>,
     /// The member scope of each aggregate type written in place where a
     /// type parameter is given its type (IEEE 1800 §8.25), by where it is
-    /// written, so that a type read again declares its members once.
-    pub(super) inline_aggregates: HashMap<(FileId, TextRange), Option<ScopeId>>,
+    /// written and the scope reading it. Each bind target declares its
+    /// own members, once even if the type is read again (§23.11).
+    pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
     /// Each name a forward typedef declares, which stays one symbol
     /// whether a definition completes it (IEEE 1800 §6.18): every
     /// declaration of the type in the scope, each forward declaration and
