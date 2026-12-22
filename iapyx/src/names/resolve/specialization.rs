@@ -167,13 +167,16 @@ pub(in crate::names) struct DependentNew {
     pub(super) text: String,
 }
 
-/// A path whose first name is a type parameter that a specialization or an
+/// A path that names a type parameter that a specialization or an
 /// instantiation gives its type, `T::new` and `T::P` (IEEE 1800 §8.25,
-/// §6.20.3). Which class the names after `::` are read in is known once the
-/// specializations used by the design are.
+/// §6.20.3), or names it after the receiver class, `Box::T::new` in `Box`
+/// (§8.25.1). Which class the names after `::` are read in is known once
+/// the specializations used by the design are.
 pub(in crate::names) struct DependentScope {
     /// The name of the type parameter.
     pub(super) range: TextRange,
+    /// The segment of the path that names the type parameter.
+    pub(super) start: usize,
     pub(super) scope: ScopeId,
     pub(super) file: FileId,
     pub(super) node: SyntaxNode,
@@ -623,10 +626,12 @@ impl Builder {
                 let (resolved, descended) = if let Some((members, bindings)) = scope {
                     let cursor = super::Cursor::Scope(members, None);
                     self.type_parameter_qualifier =
-                        Some(Use::at(held.file, &held.parsed.segments[0].node));
-                    let resolved = self.follow(
+                        Some(Use::at(held.file, &held.parsed.segments[held.start].node));
+                    let resolved = self.follow_from(
+                        held.start + 1,
                         (cursor, None),
                         &held.parsed,
+                        &held.node,
                         held.file,
                         &held.text,
                         held.usage,
@@ -662,25 +667,10 @@ impl Builder {
                     }
                     (resolved.target, resolved.instance)
                 } else {
-                    let given = if array {
-                        Some("an array type".to_owned())
-                    } else {
-                        enclosing
-                            .iter()
-                            .find(|(parameter, _)| *parameter == held.parameter)
-                            .and_then(|(_, given)| given.as_type())
-                            .and_then(|given| self.spelled_type(given))
-                            .map(|given| format!("`{given}`"))
-                    };
-                    if let Some(given) = given {
-                        self.error(
-                            held.file,
-                            held.range,
-                            format!(
-                                "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({})",
-                                self.symbols[held.parameter].name, held.text
-                            ),
-                        );
+                    if let Some(message) =
+                        self.not_a_scope(held.parameter, &actual, enclosing, &held.text)
+                    {
+                        self.error(held.file, held.range, message);
                     }
                     (None, None)
                 };

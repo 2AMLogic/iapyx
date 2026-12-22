@@ -10912,6 +10912,7 @@ impl Builder {
             this.follow(
                 cursor,
                 parsed,
+                node,
                 file,
                 text,
                 usage,
@@ -10963,8 +10964,38 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
+        start: PathStart,
+        parsed: &Path,
+        node: &SyntaxNode,
+        file: FileId,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+        scope_arguments: ClassBindings,
+    ) -> Resolved {
+        self.follow_from(
+            1,
+            start,
+            parsed,
+            node,
+            file,
+            text,
+            usage,
+            read_in,
+            scope_arguments,
+        )
+    }
+
+    /// `follow`, reading from the name after `parsed.segments[first - 1]`,
+    /// which names a type parameter whose class each specialization gives
+    /// (§8.25): `first` is 1 otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn follow_from(
+        &mut self,
+        first: usize,
         (head, upward_owner): PathStart,
         parsed: &Path,
+        node: &SyntaxNode,
         file: FileId,
         text: &str,
         usage: PathUse,
@@ -10986,10 +11017,13 @@ impl Builder {
         let mut through = None;
         let mut array = None;
         let mut iterations: Vec<Iteration> = Vec::new();
+        // Whether the name the cursor is at is a type parameter the receiver
+        // class named in its current specialization, `Box::T` in `Box`.
+        let mut receiver_parameter = false;
         let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
-        for index in 1..parsed.segments.len() {
+        for index in first..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
             };
@@ -11072,6 +11106,7 @@ impl Builder {
                 }
             }
             let link = parsed.links[index - 1];
+            let mut current_specialization = false;
             if let (true, Link::Member, Cursor::Symbol(symbol)) = (specialized, link, &current) {
                 let symbol = *symbol;
                 // A direct member read on an unbound type parameter already
@@ -11132,17 +11167,81 @@ impl Builder {
             }
             let stepped = match link {
                 Link::Scope => {
+                    // A type parameter the path reaches after `::`.
+                    let reached = match &current {
+                        Cursor::Symbol(symbol)
+                            if matches!(
+                                self.symbols[*symbol].kind,
+                                SymbolKind::TypeParam { .. }
+                            ) =>
+                        {
+                            Some(*symbol)
+                        }
+                        _ => None,
+                    };
+                    // A type parameter the receiver class names in its
+                    // current specialization, `Box::T::new` in `Box`
+                    // (§8.25.1), is the class each specialization gives it,
+                    // none in the one written: the path is held and read in
+                    // each, as a path naming the parameter first is.
+                    if receiver_parameter && self.wildcard_uses.is_none() {
+                        if let Some(parameter) = reached {
+                            self.dependent_scopes
+                                .entry(source_loc(file, node))
+                                .or_insert_with(|| DependentScope {
+                                    range: previous.node.text_range(),
+                                    start: index - 1,
+                                    scope: read_in.scope,
+                                    file,
+                                    node: node.clone(),
+                                    parsed: parsed.clone(),
+                                    usage,
+                                    parameter,
+                                    text: text.to_owned(),
+                                    arguments: None,
+                                    tail: None,
+                                });
+                            return Resolved::single(None, last_instance);
+                        }
+                    }
                     self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
-                    let parameter =
-                        self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
+                    let parameter = reached.is_some()
+                        || self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
                     // A bare qualifier naming the receiver class denotes
                     // the current specialization, including its bases.
                     explicit_scope_assignment |= previous.assignment.is_some();
-                    let current_specialization = !parameter
+                    current_specialization = !parameter
                         && !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
                             && self.scopes[scope].element.is_some_and(|class| self.written_in_class(read_in.scope, file, &previous.node, class)));
+                    // A type parameter reached after a specialization that
+                    // gives it a type that is no scope, `Box#(int)::T`, is
+                    // reported at the parameter as one read in each
+                    // specialization is.
+                    if let Some(symbol) = reached {
+                        let reference = TypeRef {
+                            shape: Default::default(),
+                            name: TypeName::Symbol(symbol),
+                            arguments: Vec::new(),
+                        };
+                        // Type substitution retains the dimensions on typedefs.
+                        // The scope of an array's element cannot qualify the path.
+                        let actual = self.substituted(&reference, &scope_arguments, 0);
+                        let array =
+                            !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+                        if array || self.denoted(&actual, &[]).is_none() {
+                            if let Some(message) = self.not_a_scope(
+                                symbol,
+                                &actual,
+                                &scope_arguments,
+                                &parsed.to_string(),
+                            ) {
+                                self.error(file, previous.node.text_range(), message);
+                                return Resolved::single(None, last_instance);
+                            }
+                        }
+                    }
                     let qualifier = self.scope_qualifier(
                         current.clone(),
                         previous,
@@ -11301,6 +11400,10 @@ impl Builder {
             } else {
                 Vec::new()
             };
+            // The next name is read after a type parameter the receiver
+            // class named in its current specialization, `Box::T` in `Box`.
+            receiver_parameter = current_specialization
+                && matches!(&stepped, Some(Cursor::Symbol(symbol)) if matches!(self.symbols[*symbol].kind, SymbolKind::TypeParam { .. }));
             cursor = stepped;
         }
         // The last name's own index selects an element too (§23.6).
@@ -13580,6 +13683,7 @@ impl Builder {
                         .entry(source_loc(file, node))
                         .or_insert_with(|| DependentScope {
                             range: first.node.text_range(),
+                            start: 0,
                             scope,
                             file,
                             node: node.clone(),
@@ -13639,6 +13743,32 @@ impl Builder {
                 None
             }
         }
+    }
+
+    /// The diagnostic of `::` written after the type parameter `parameter`
+    /// which the arguments `enclosing` give a type that is no scope, `text`
+    /// being the path; `None` when the type given cannot be named.
+    fn not_a_scope(
+        &self,
+        parameter: SymbolId,
+        actual: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+        text: &str,
+    ) -> Option<String> {
+        let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
+            Some("an array type".to_owned())
+        } else {
+            enclosing
+                .iter()
+                .find(|(bound, _)| *bound == parameter)
+                .and_then(|(_, given)| given.as_type())
+                .and_then(|given| self.spelled_type(given))
+                .map(|given| format!("`{given}`"))
+        }?;
+        Some(format!(
+            "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({text})",
+            self.symbols[parameter].name
+        ))
     }
 
     /// The classes a name at `node`, written in `scope`, is written in:
@@ -14179,6 +14309,24 @@ impl Builder {
                         }
                     }
                     (scope, None)
+                }
+                SymbolKind::TypeParam { .. } => {
+                    // A type parameter reached after the name of its class
+                    // is the type the specialization written gives it,
+                    // `Box#(V)::T` (§8.25.1), and a type that is no scope
+                    // is left to the step that reads the name after it.
+                    let reference = TypeRef {
+                        shape: Default::default(),
+                        name: TypeName::Symbol(symbol),
+                        arguments: Vec::new(),
+                    };
+                    match self.denoted(&reference, arguments) {
+                        Some((class, bindings)) => {
+                            *arguments = bindings;
+                            (class, None)
+                        }
+                        None => return cursor,
+                    }
                 }
                 _ => return cursor,
             },

@@ -24969,3 +24969,441 @@ fn a_named_argument_held_at_a_type_parameter_never_binds_to_a_local() {
         }
     }
 }
+
+#[test]
+fn a_type_parameter_is_reached_after_a_specialization_of_its_class() {
+    // A type parameter reached after the name of its class, `Box#(C)::T`,
+    // is the type the specialization written gives it (IEEE 1800 §8.25,
+    // §8.25.1), whichever specialization the design uses: `Box#(C)::T::new`
+    // constructs an object of `C` (§8.8), which shall not be abstract
+    // (§8.21, §8.26.5) and whose constructor is called under §8.18. Before,
+    // the parameter was reported as no scope.
+    let make = |body: &str, top: &str| through_type_parameter("C", body, top);
+    clean(&resolve(&make(
+        "item = Box#(C)::T::new();",
+        "Box#(V) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "item = Box#(C)::T::new;",
+        "Box#(V) b = new; initial b.make();",
+    )));
+    error_at(
+        &make(
+            "item = Box#(V)::T::new();",
+            "Box#(C) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#(V)::T::new",
+            "V",
+            "Box#(V)::T::new",
+            false,
+        )],
+    );
+    // `Box#()` is the default specialization.
+    error_at(
+        &through_type_parameter(
+            "V",
+            "item = Box#()::T::new();",
+            "Box#(C) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#()::T::new",
+            "V",
+            "Box#()::T::new",
+            false,
+        )],
+    );
+    // Outside the class.
+    let outside = |given: &str| {
+        format!(
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(V) b = new; V v; initial v = Box#({given})::T::new(); endmodule\n"
+        )
+    };
+    clean(&resolve(&outside("C")));
+    error_at(
+        &outside("V"),
+        4,
+        "new()",
+        &[&typed_construction(
+            "Box#(V)::T::new",
+            "V",
+            "Box#(V)::T::new",
+            false,
+        )],
+    );
+    // A type written through the specialization is the class it gives, and a
+    // member of a value so declared is read in it.
+    let declared = |member: &str| {
+        format!(
+            "class C; int x; endclass\nclass D; int y; endclass\nclass Box #(type T = C);\n  function void f(); Box#(D)::T v; v.{member} = 1; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&declared("y")));
+    one_error(&resolve(&declared("x")), &["has no member `x`", "(v.x)"]);
+    // A constructor declared `local` or `protected` in the class the
+    // specialization gives is called under §8.18: written outside that
+    // class, it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (Box#(C)::T::new)"
+            )],
+        );
+    }
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+    // A class parameter, a static property and a static method are reached
+    // in the class the specialization gives, not in another the design uses.
+    let members = |body: &str| {
+        format!(
+            "class C; parameter P = 3; static int S = 1; local static int l = 2;\n  static function int f(int y); return y; endfunction\n  function int g(); return 5; endfunction\nendclass\nclass D; endclass\nclass Box #(type T = C);\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; Box#(D) b = new; initial b.make(); endmodule\n"
+        )
+    };
+    let design = resolve(&members(
+        "int a; a = Box#(C)::T::P; a = Box#(C)::T::S; a = Box#(C)::T::f(1);",
+    ));
+    clean(&design);
+    let c = design.symbols_of(body(&design, "C"));
+    assert_eq!(target(&design, "Box#(C)::T::P"), Target::Symbol(c["P"]));
+    assert_eq!(target(&design, "Box#(C)::T::S"), Target::Symbol(c["S"]));
+    // A member the class the specialization gives lacks, and one no class
+    // declares.
+    error_at(
+        &members("int a; a = Box#(D)::T::P;"),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (Box#(D)::T::P)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::zzz;"),
+        8,
+        "zzz;",
+        &["`zzz` is not declared in class `C` (Box#(C)::T::zzz)"],
+    );
+    // A method that is not static, a member declared `local` and a named
+    // argument the static method does not declare (§8.10, §8.18).
+    error_at(
+        &members("int a; a = Box#(C)::T::g();"),
+        8,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (Box#(C)::T::g)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::l;"),
+        8,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box#(C)::T::l)"],
+    );
+    error_at(
+        &members("int a; a = Box#(C)::T::f(.zzz(1));"),
+        8,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+}
+
+#[test]
+fn a_type_parameter_reached_after_the_receiver_class_is_read_in_each_specialization() {
+    // Inside the class, a bare qualifier naming the receiver class denotes
+    // the current specialization (IEEE 1800 §8.25.1): which class `Box::T`
+    // is depends on the specialization, so the names after it are read in
+    // each specialization the design uses, as they are after `T` alone
+    // (§8.25).
+    let make = |body: &str, top: &str| through_type_parameter("C", body, top);
+    clean(&resolve(&make(
+        "item = Box::T::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "item = Box::T::new;",
+        "Box b = new; initial b.make();",
+    )));
+    error_at(
+        &make(
+            "item = Box::T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // The default specialization gives an abstract class.
+    error_at(
+        &through_type_parameter(
+            "V",
+            "item = Box::T::new();",
+            "Box b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "item = Box::T::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(6).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("Box::T::new", "V", "Box::T::new", false)
+        ),
+        format!(
+            "t.sv:7:{column}: error: {}",
+            typed_construction("Box::T::new", "I", "Box::T::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A specialization that gives a class that may be constructed does not
+    // hide one that gives an abstract class.
+    error_at(
+        &make(
+            "item = Box::T::new();",
+            "Box#(C) a = new; Box#(V) b = new; initial begin a.make(); b.make(); end",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "item = Box::T::zzz();",
+        "initial $display(1);",
+    )));
+    // In the initializer of a property of the class.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C);\n  T item = Box::T::new;\n  function void make(); endfunction\nendclass\nmodule top; Box#(V) b = new; endmodule\n",
+        4,
+        "new;",
+        &[&typed_construction("Box::T::new", "V", "Box::T::new", false)],
+    );
+    // The name of the call is the path, written without white space.
+    error_at(
+        &make(
+            "item = Box::T::new ();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new ()",
+        &[&typed_construction(
+            "Box::T::new",
+            "V",
+            "Box::T::new",
+            false,
+        )],
+    );
+    // A member the class of one specialization lacks is reported naming
+    // that class, and the reference keeps the first successful target.
+    let program = |uses: &str| {
+        format!(
+            "class C; endclass\nclass D; static int P; endclass\nclass Box #(type T = C);\n  function int read(); return Box::T::P; endfunction endclass\nmodule top; {uses} endmodule\n"
+        )
+    };
+    let design = resolve(&program("Box#(C) c = new; Box#(D) d = new;"));
+    one_error(&design, &["`P` is not declared in class `C` (Box::T::P)"]);
+    assert_eq!(
+        reference(&design, "Box::T::P").target,
+        Some(Target::Symbol(design.symbols_of(body(&design, "D"))["P"]))
+    );
+    clean(&resolve(&program("Box#(D) d = new;")));
+    error_at(
+        &program("Box#(C) c = new;"),
+        4,
+        "P;",
+        &["`P` is not declared in class `C` (Box::T::P)"],
+    );
+    // A named argument of a static method, and a member after a call.
+    error_at(
+        "class C; static function int f(int y); return y; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = Box::T::f(.zzz(1)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        3,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    let call = |member: &str| {
+        resolve(&format!(
+            "class C; int x; static function C make(); return null; endfunction endclass\nclass Box #(type T = C);\n  function void make(); $display(Box::T::make().{member}); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+        ))
+    };
+    clean(&call("x"));
+    one_error(
+        &call("zzz"),
+        &["has no member `zzz`", "(Box::T::make().zzz)"],
+    );
+    // A type written through the parameter is the class each specialization
+    // gives, so a member of a value so declared is read in it.
+    let declared = |given: &str| {
+        format!(
+            "class C; int x; endclass\nclass D; int y; endclass\nclass Box #(type T = C);\n  function void f(); Box::T v; v.x = 1; endfunction\nendclass\nmodule top; Box#({given}) b = new; initial b.f(); endmodule\n"
+        )
+    };
+    let design = resolve(&declared("C"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v.x"),
+        Target::Member(design.symbols_of(body(&design, "C"))["x"])
+    );
+    one_error(
+        &resolve(&declared("D")),
+        &["has no member `x` where `T` is `D`", "(v.x)"],
+    );
+    // A class nested in the receiver class reads the parameter in each
+    // specialization of the class that declares it.
+    let nested = |given: &str| {
+        format!(
+            "class C; static int S; endclass\nclass D; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#({given})::N n = new; initial n.f(); endmodule\n"
+        )
+    };
+    clean(&resolve(&nested("C")));
+    error_at(
+        &nested("D"),
+        4,
+        "S;",
+        &["`S` is not declared in class `D` (Box::T::S)"],
+    );
+}
+
+#[test]
+fn a_type_parameter_is_reached_after_a_scope_naming_a_package_a_typedef_or_a_derived_class() {
+    // The name before the parameter is read as any scope qualifier is:
+    // through a package, whose type parameter cannot be overridden (§6.20.1);
+    // through a typedef, which names a specialization (§8.25.1); through a
+    // class derived from the class that declares the parameter, which
+    // inherits it; and through the class that declares a nested class.
+    let package = |default: &str, body: &str| {
+        format!(
+            "virtual class V; endclass\nclass C; static int P; endclass\npackage p; parameter type T = {default}; endpackage\nmodule top; {body} endmodule\n"
+        )
+    };
+    error_at(
+        &package("V", "V v; initial v = p::T::new();"),
+        4,
+        "new()",
+        &[&typed_construction("p::T::new", "V", "p::T::new", false)],
+    );
+    let design = resolve(&package("C", "int a; initial a = p::T::P;"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::T::P"),
+        Target::Symbol(design.symbols_of(body(&design, "C"))["P"])
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\ntypedef Box#(V) B;\nmodule top; V v; initial v = B::T::new(); endmodule\n",
+        5,
+        "new()",
+        &[&typed_construction("B::T::new", "V", "B::T::new", false)],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nclass D extends Box#(V); endclass\nmodule top; V v; initial v = D::T::new(); endmodule\n",
+        5,
+        "new()",
+        &[&typed_construction("D::T::new", "V", "D::T::new", false)],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Outer; class Inner #(type T = C); endclass endclass\nmodule top; V v; initial v = Outer::Inner#(V)::T::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction(
+            "Outer::Inner#(V)::T::new",
+            "V",
+            "Outer::Inner#(V)::T::new",
+            false
+        )],
+    );
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\npackage pk; class Box #(type T = C); endclass endpackage\nmodule top; V v; initial v = pk::Box#(V)::T::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction(
+            "pk::Box#(V)::T::new",
+            "V",
+            "pk::Box#(V)::T::new",
+            false
+        )],
+    );
+    // The class given through a typedef, and as a specialization of a
+    // parameterized class (§8.25.1).
+    clean(&resolve(
+        "class PC #(int P = 1); static int s; endclass\nclass Box #(type T = PC#(1));\n  function void make(); int a; a = Box#(PC#(2))::T::P; a = Box#(PC#(2))::T::s; endfunction\nendclass\nmodule top; Box#(PC#(2)) b = new; initial b.make(); endmodule\n",
+    ));
+}
+
+#[test]
+fn a_type_reached_after_a_class_name_may_be_no_scope() {
+    // A type that is no class is reported at the parameter, naming the
+    // type, as it is after a type parameter alone.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = Box#(int)::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::T::new)"],
+    );
+    // Read in each specialization of the receiver class.
+    error_at(
+        "class Box #(type T = int);\n  function void make(); T item; item = Box::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box::T::new)"],
+    );
+    // An array of class handles.
+    let array = "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = Box#(A)::T::new(); endfunction\nendclass\nmodule top; Box#(A) b = new; initial b.make(); endmodule\n";
+    error_at(
+        array,
+        4,
+        "T::new",
+        &["`T` is an array type, which is not a scope; `::` needs a package, a type or a class (Box#(A)::T::new)"],
+    );
+    assert_eq!(reference(&resolve(array), "Box#(A)::T::new").target, None);
+}
+
+#[test]
+fn a_type_parameter_is_not_reached_after_the_unadorned_name_outside_the_class() {
+    // Outside the class, the unadorned name of a parameterized class is not
+    // a prefix of `::` (IEEE 1800 §8.25.1): reported once, at the class
+    // name, with the specialization to write.
+    error_at(
+        "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(C) b = new; V v; initial v = Box::T::new(); endmodule\n",
+        4,
+        "Box::T",
+        &["`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::T::new)"],
+    );
+}

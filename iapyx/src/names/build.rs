@@ -359,8 +359,9 @@ pub(crate) struct Builder {
     /// A `new` assigned through a dotted path whose names are held for the
     /// specializations of a generic class, read once they resolve there.
     pub(super) held_news: Vec<(ScopeId, FileId, SyntaxNode)>,
-    /// Paths whose first name is a type parameter of a generic class or of
-    /// an element with a type parameter, `T::new` and `T::P` (§8.25,
+    /// Paths that name a type parameter of a generic class or of an
+    /// element with a type parameter, `T::new` and `T::P`, or name it after
+    /// the receiver class, `Box::T::new` in `Box` (§8.25, §8.25.1,
     /// §6.20.3), read in each specialization or instantiation used.
     pub(super) dependent_scopes: BTreeMap<crate::design::Loc, resolve::DependentScope>,
     /// The type parameter a held path is being read after, while it is.
