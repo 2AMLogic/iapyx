@@ -5,9 +5,10 @@ how each status is known. The sections follow the clauses of IEEE
 1364-2005 and IEEE 1800 that define them; a section Verilog-2005 already
 had is read for both languages, and one of IEEE 1800 only when the text is
 read as SystemVerilog. The representation the constructs elaborate into
-is in [elaborated-design.md](elaborated-design.md). The two evaluators
-that read a constant expression are compared across the 74 probes in the
-2 remaining construct families in [constant-evaluators.md](constant-evaluators.md).
+is in [elaborated-design.md](elaborated-design.md). A constant expression
+is read by one evaluator, the typing layer's, over the scope of the
+instance; the section on the constant evaluators below records the reader
+it replaced.
 
 The pinned suite's elaboration tests have per-tool results in
 [elaboration-conformance.md](elaboration-conformance.md), with each iapyx
@@ -114,6 +115,14 @@ table, under a heading that names the row: `What is not elaborated` and
 - a method of a string the typing layer reads, as `atoi` (§6.16), and a system function written in another case, in its words (§5.6.3), are read as a constant function reads them.
 - A name in a constant expression is the typing layer's reading of it, in the scope the expression stands in (IEEE 1800-2017 §6.20.2, §23.9): a parameter, a loop index or a type parameter gives its value, and a name the scope does not know, a net or a variable is rejected in the typing layer's words, as is a system task read as a value (§21.1).
 - An instance, a generate block, an event or a genvar outside its loop (§27.4) names no value at all.
+- Two readings stay elaboration's own.
+- A type parameter read as a value hands its data type on, so that the parameter or the operator that cannot take it reports it (§6.20.3).
+- Read on its own as a parameter initializer or an instance override, it is reported by the elaborator under its name, `` `T` is a type parameter and is not a value ``;
+- the typing evaluator alone gives no value and no diagnostic for it at the top of an expression.
+- As an operand of an operator, in a concatenation or in a select index, the words are the typing layer's and name the type it stands for, `` `int` is a type, not a value `` where `T` is `int`.
+- A name that is no value at all, read on its own, is reported by the elaborator as what it names, `` `u` does not name a parameter or a loop index variable in this scope ``;
+- where the typing evaluator reads it, in a concatenation, in an argument, in a select index and inside a constant function, the words are that layer's, `` `u` is not a name this scope knows ``, an open difference in words.
+- Icarus Verilog 13.0 and Verilator 5.054 reject a type parameter, an instance and a generate block each read as a parameter (measured on 2026-12-22).
 - A hierarchical name stays an error of the design at the name, reported by elaboration and, where the typing evaluator reaches it, by it with the same words, and a name a package qualifies stays a construct not read yet (the row of the parameters says where).
 - The typing layer's evaluator reads selects of named constants (§11.5.1).
 - A concatenation, a replication and the select after them are read by the typing layer's evaluator wherever elaboration reads a constant, in a parameter initializer, a range bound, a generate condition, an instance override, a defparam value and a probe, so both layers give the family one value (IEEE 1800 §11.4.12, §11.5.1).
@@ -161,6 +170,7 @@ table, under a heading that names the row: `What is not elaborated` and
 
 - `tests/elaboration_coverage.rs::typing`
 - `tests/elaboration.rs::a_name_in_a_constant_expression_is_read_by_the_typing_layer`
+- `tests/elaboration.rs::a_select_reports_a_name_that_has_no_value_or_type`
 - `tests/elaboration.rs::a_hierarchical_name_the_typing_evaluator_reaches_is_reported_as_one`
 - `tests/elaboration.rs::string_methods_are_read_in_a_range_bound_a_generate_condition_and_an_instance_override`
 - `tests/elaboration.rs::a_display_probe_reads_a_method_argument_where_the_call_stands`
@@ -1140,10 +1150,6 @@ range bound, a generate condition, an instance override, a defparam value, a
 declaration bound and a `$display` probe alike; [#521](https://github.com/2AMLogic/iapyx/issues/521)
 removed the pass-through that still took a call of a constant function on its
 own, so that evaluator reads a call, bare or inside another construct.
-[constant-evaluators.md](constant-evaluators.md) measured, for every
-entry point of the retired reader and every construct family, whether the two
-gave the same value, named the layer each difference left at fault with its
-clause, and lists the issues that retired the elaborator's copy.
 
 ## Where the references disagree
 
@@ -1181,7 +1187,7 @@ where the standard leaves room, Icarus Verilog 13.0.
 | An implicit generate name collides with a declaration, e.g. `genblk1` | adds leading zeroes, e.g. `genblk01` | rejects: `Variable has same name as generate block` | adds leading zeroes | IEEE 1800 §27.6 specifies adding a zero to the front of the number until the name is unique |
 | An unsized based literal wider than 32 bits, `'h1_0000_0000` | evaluates to 4294967296 | evaluates to 0 | evaluates to 4294967296 | IEEE 1800 §5.7.1 sets 32 bits as a minimum |
 | Unsized based decimals `'d4294967296`, `'d4_294_967_297`, `'d8589934593`, `'d18446744073709551615`, and `'sd4294967296` | the unsigned literals keep their values in 33, 33, 34 and 64 bits; the signed literal is 4294967296 in 34 bits | the same unsigned values and widths; the signed literal is -4294967296 in 33 bits | as Verilator 5.054 | IEEE 1800-2017 §5.7.1 gives an unsized based number a minimum width of 32 bits and the `s` marks its signedness. The shared typing reader preserves the magnitude bits in each base. Measured on 2026-12-19 using untyped parameters and `%0d` and `$bits`; see [A literal wider than 32 bits](typing-coverage.md#a-literal-wider-than-32-bits). The regressions are `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits` and `tests/elaboration.rs::number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`. |
-| An unsized decimal literal past 32 bits in a constant expression: `2147483648`, `4294967296`, `4294967296 + 1`, `9999999999999999999999999` and `$clog2(4294967296)` | 33, 34, 34 and 85 bits that keep the value (2147483648, 4294967296, 4294967297 and 9999999999999999999999999); `$clog2` 32 | 32 bits and -2147483648; 33 bits and -4294967296; 33 bits and -4294967295; 84 bits and -9342813113834066795298817; `$clog2` 32 | 32 signed bits each: -2147483648, 0, 1 and 1241513983; `$clog2` 0 | IEEE 1364-2005 §5.4.1, Table 5-22: an unsized constant number has the bit length of an integer, and §4.8.1 reads a simple decimal number as signed. Both constant evaluators read it through the typing layer ([constant-evaluators.md](constant-evaluators.md)). Measured on 2026-12-19; the regression is `elab::plan::tests::an_unsized_decimal_literal_is_32_signed_bits_whatever_its_value` |
+| An unsized decimal literal past 32 bits in a constant expression: `2147483648`, `4294967296`, `4294967296 + 1`, `9999999999999999999999999` and `$clog2(4294967296)` | 33, 34, 34 and 85 bits that keep the value (2147483648, 4294967296, 4294967297 and 9999999999999999999999999); `$clog2` 32 | 32 bits and -2147483648; 33 bits and -4294967296; 33 bits and -4294967295; 84 bits and -9342813113834066795298817; `$clog2` 32 | 32 signed bits each: -2147483648, 0, 1 and 1241513983; `$clog2` 0 | IEEE 1364-2005 §5.4.1, Table 5-22: an unsized constant number has the bit length of an integer, and §4.8.1 reads a simple decimal number as signed. A constant expression reads it through the typing layer's evaluator (the row of the expressions says where). Measured on 2026-12-19; the regression is `elab::plan::tests::an_unsized_decimal_literal_is_32_signed_bits_whatever_its_value` |
 | Unsized decimal literals in 64-bit parameters and nets (`dec.v`) and process assignments (`lits.v`). In `dec.v`, declare `localparam [63:0] P = 2147483648, Q = 4294967296; wire [63:0] w = 2147483648, v = 4294967296;` and print the values with `$display("%0d %0d %0d %0d", P, Q, w, v)`. In `lits.v`, assign `2147483648` and `8589934592` to `reg [63:0] r, s;` and print `$display("%0d %0d %0d %0d", r, s, $bits(2147483648), $bits(8589934592))`. End each initial block with `$finish;`. | `dec.v` prints `2147483648 4294967296 2147483648 4294967296`. `lits.v` prints `2147483648 8589934592 33 35`. | `dec.v` prints `18446744071562067968 18446744069414584320 18446744071562067968 18446744069414584320`. `lits.v` prints `18446744071562067968 18446744065119617024 32 34`. In signed decimal, the 64-bit values for `P`, `Q` and `s` are -2147483648, -4294967296 and -8589934592. | `P == w` and `Q == v`. In signed decimal, `P` and `r` hold -2147483648, and `Q` and `s` hold 0. | IEEE 1364-2005 §5.4.1, Table 5-22. The lowering pass and both constant evaluators use the typing layer's 32-bit signed decimal reader. Measured on 2026-12-20 with Icarus Verilog 13.0 and Verilator 5.054. With `tools/oracle` on `PATH`, run `iverilog -g2005 -o "$f.out" "$f.v" && vvp -n "$f.out"` and `verilator --binary -Wno-fatal --top-module top "$f.v" --Mdir "obj_$f" && "obj_$f/Vtop"` for `f=dec` and `f=lits`. The regression is `tests/elaboration.rs::an_unsized_decimal_past_32_bits_gives_one_value_in_a_parameter_a_net_assignment_and_a_process_expression`. |
 | A time literal in a scope that declares no scale of time: `parameter P = 1ns`, printed with `%0d` | 0: its default precision is one second | 1000: its default scale is `1ps / 1ps` | 1: the default scale is `1ns / 1ps` | IEEE 1800-2017 §3.14.2 and §5.8 leave the scale of a scope that declares none to the tool. Where the scope declares `1ns / 1ps`, `%0d` prints the same in all three for `parameter P = 1ns`, `1.5ns`, `2.5ps` and `10ns`: 1, 2, 0 and 10. iapyx reads the literal as the typing layer does, a real in the unit of the scale rounded to its precision, so a parameter of no written type takes a real type (1, 1.5, 0.003 and 10); the references give it an integer type, which Verilator 5.054 reports as 64 bits for `$bits(P)` and Icarus Verilog 13.0 as 1. Measured on 2026-12-19; the regression is `elab::plan::tests::a_time_literal_is_read_in_the_scale_of_time_of_its_module` |
 | The predicate `4294967296` of a conditional, written inline or named by a parameter | selects the first arm in both forms | selects the first arm in both forms | selects the second arm in both forms | The shared literal reader keeps the low 32 bits, so the predicate is zero inline, through a parameter, and in a constant function. The regression is `tests/elaboration.rs::a_wide_decimal_predicate_selects_the_same_arm_named_or_inline`. |
