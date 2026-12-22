@@ -25634,3 +25634,235 @@ fn a_qualified_inherited_type_parameter_follows_forwarded_arguments() {
         );
     }
 }
+
+#[test]
+fn a_type_parameter_of_the_compilation_unit_qualifies_a_path() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), and the unit is instantiated nowhere, so nothing gives the
+    // parameter another type: a path whose first name is `T`, `T::P` and
+    // `T::new`, is read from the class its default names, as a path whose
+    // first name is a type parameter of a package is (§6.20.1), and as the
+    // path is read after the name of a class: a typed constructor call
+    // constructs an object of that class (§8.8), which shall not be
+    // abstract (§8.21, §8.26.5) and whose constructor is called under
+    // §8.18; a class parameter, a static property, a nested class, a
+    // typedef and a member inherited from a base are reached (§8.25.1), a
+    // member that is not static is reported (§8.10), and one the class
+    // lacks, and one declared `local` (§8.18). Before, the parameter was
+    // reported as no scope for `::`.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  typedef int TD; class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+    );
+    let top = |items: &str| {
+        format!("{classes}parameter type T = C;\nmodule top;\n  {items}\nendmodule\n")
+    };
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, a typedef used as a type and a static
+    // member inherited from a base class.
+    clean(&resolve(&top(
+        "T::TD d; int a; initial begin a = T::P; a = T::S; a = T::f(1); a = T::N::q; a = T::s; d = 1; end",
+    )));
+    let design = resolve(&top("int a; initial a = T::P;"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "T::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    // The same path through the unit named before the parameter.
+    clean(&resolve(&top("int a; initial a = $unit::T::P;")));
+    // A typed constructor call, with and without an argument list, and
+    // the member of the object it constructs.
+    clean(&resolve(&top(
+        "T item; initial begin item = T::new(); item = T::new; $display(item.x); end",
+    )));
+    // A local parameter of the unit is read the same way.
+    clean(&resolve(&format!(
+        "{classes}localparam type T = C;\nmodule top; int a; initial a = T::P; endmodule\n"
+    )));
+    // The class the default names, through a typedef of it.
+    clean(&resolve(&format!(
+        "{classes}typedef C D;\nparameter type T = D;\nmodule top; int a; initial a = T::S; endmodule\n"
+    )));
+    // An enum, whose names are read after `::` as the type's are (§6.19).
+    clean(&resolve(
+        "typedef enum { RED, BLUE } E;\nparameter type T = E;\nmodule top; int a; initial a = T::RED; endmodule\n",
+    ));
+    // A member the class does not declare.
+    error_at(
+        &top("int a; initial a = T::zzz;"),
+        10,
+        "zzz",
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &top("int a; initial a = T::x;"),
+        10,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (T::x)"],
+    );
+    error_at(
+        &top("int a; initial a = T::g();"),
+        10,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (T::g)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &top("int a; initial a = T::l;"),
+        10,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &top("int a; initial a = T::f(.zzz(1));"),
+        10,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // A member of the result of a static method, read in the type its
+    // header declares (§13.4.1), and one that type lacks.
+    let make = |member: &str| {
+        resolve(&format!(
+            "class R; int good; endclass\n\
+             class C; static function R make(); return null; endfunction endclass\n\
+             parameter type T = C;\n\
+             module top; int a; initial a = T::make().{member}; endmodule\n"
+        ))
+    };
+    clean(&make("good"));
+    one_error(&make("missing"), &["has no member `missing`"]);
+    // An abstract class: the construction is reported at the `new`, for a
+    // virtual class and for an interface class.
+    for (class, name, interface) in [
+        ("virtual class V; endclass", "V", false),
+        ("interface class I; endclass", "I", true),
+    ] {
+        error_at(
+            &format!(
+                "{class}\nparameter type T = {name};\nmodule top; T item; initial item = T::new(); endmodule\n"
+            ),
+            3,
+            "new()",
+            &[&typed_construction("T::new", name, "T::new", interface)],
+        );
+    }
+    // A constructor declared `local` in the class the default names is
+    // called under §8.18.
+    error_at(
+        "class C; local function new(); endfunction endclass\nparameter type T = C;\nmodule top; T item; initial item = T::new(); endmodule\n",
+        3,
+        "new()",
+        &["`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in module `top` (T::new)"],
+    );
+    // A type that is no scope is reported at the parameter, naming the type.
+    error_at(
+        "parameter type T = int;\nmodule top; T item; initial item = T::new(); endmodule\n",
+        2,
+        "T::new",
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::new)"],
+    );
+    // A value parameter is no scope either.
+    error_at(
+        "parameter P = 3;\nmodule top; int a; initial a = P::x; endmodule\n",
+        2,
+        "P::x",
+        &["`P` is a parameter; `::` needs a package, a type or a class (P::x)"],
+    );
+    // The names of the unit are used after their declaration only (§3.12.1).
+    one_error(
+        &resolve("class C; static int P = 3; endclass\nmodule top; int a; initial a = T::P; endmodule\nparameter type T = C;\n"),
+        &["`T` is used before its declaration: the type parameter is declared at 3:16"],
+    );
+}
+
+#[test]
+fn a_type_parameter_of_the_compilation_unit_qualifies_a_path_in_each_scope_it_is_written_in() {
+    // The path is read where it is written: in a function of the unit, in
+    // an interface, in a program, in a class, in each instantiation of a
+    // module with a type parameter and in each specialization of a generic
+    // class the design uses, and once where the scope has no instantiation
+    // of its own, as the class the default names is the same everywhere.
+    let unit = "class C; parameter P = 3; endclass\nparameter type T = C;\n";
+    let read = |member: &str| {
+        format!("{unit}function int f(); return T::{member}; endfunction\nmodule top; initial $display(f()); endmodule\n")
+    };
+    clean(&resolve(&read("P")));
+    one_error(
+        &resolve(&read("zzz")),
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+    for (element, instantiation) in [
+        ("module m; int a; initial a = T::P; endmodule", "m u();"),
+        (
+            "interface i; int a; initial a = T::P; endinterface",
+            "i u();",
+        ),
+        ("program pg; int a; initial a = T::P; endprogram", "pg p();"),
+        (
+            "module m #(type U = int); int a; initial a = T::P; endmodule",
+            "m#(int) u(); m#(C) v();",
+        ),
+    ] {
+        clean(&resolve(&format!(
+            "{unit}{element}\nmodule top; {instantiation} endmodule\n"
+        )));
+        let missing = element.replace("T::P", "T::zzz");
+        one_error(
+            &resolve(&format!(
+                "{unit}{missing}\nmodule top; {instantiation} endmodule\n"
+            )),
+            &["`zzz` is not declared in class `C` (T::zzz)"],
+        );
+    }
+    // In a class, and in each specialization of a generic class the design
+    // uses.
+    clean(&resolve(&format!(
+        "{unit}class D; function int f(); return T::P; endfunction endclass\nmodule top; initial $display(1); endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{unit}class G #(type U = int); function int f(); return T::P; endfunction endclass\nmodule top; G#(int) a = new; G#(C) b = new; initial $display(1); endmodule\n"
+    )));
+    one_error(
+        &resolve(&format!(
+            "{unit}class G #(type U = int); function int f(); return T::zzz; endfunction endclass\nmodule top; G#(int) a = new; G#(C) b = new; initial $display(1); endmodule\n"
+        )),
+        &["`zzz` is not declared in class `C` (T::zzz)"],
+    );
+}
+
+#[test]
+fn a_type_parameter_that_names_no_type_qualifies_no_path() {
+    // A type parameter read from its default names no type when its
+    // declaration gives none, in the compilation unit, in a package or in
+    // the body of a module: `::` after it reaches nothing, which is
+    // reported at the parameter. Icarus Verilog 13.0 and Verilator 5.054
+    // refuse the declaration itself, which the resolver does not read.
+    let reported = "`T` is a type parameter that names no type, which is not a scope; `::` needs a package, a type or a class (T::P)";
+    error_at(
+        "class C; static int P = 3; endclass\nparameter type T;\nmodule top; int a; initial a = T::P; endmodule\n",
+        3,
+        "T::P",
+        &[reported],
+    );
+    error_at(
+        "package p; parameter type T; function int f(); return T::P; endfunction endpackage\nmodule top; initial $display(p::f()); endmodule\n",
+        1,
+        "T::P",
+        &[reported],
+    );
+    error_at(
+        "module top; parameter type T; int a; initial a = T::P; endmodule\n",
+        1,
+        "T::P",
+        &[reported],
+    );
+}

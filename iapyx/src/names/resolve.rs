@@ -13720,7 +13720,9 @@ impl Builder {
     /// What the name after `::` is read in. A type parameter of a generic
     /// class, or of an element with a type parameter, is the class each
     /// specialization or instantiation gives it (IEEE 1800 §8.25, §6.20.3):
-    /// the path is held until those are known and read in each of them.
+    /// the path is held until those are known and read in each of them. A
+    /// type parameter of the compilation unit is held too and read from
+    /// the type its default names, as one of a package is.
     fn scope_link(
         &mut self,
         scope: ScopeId,
@@ -13768,8 +13770,7 @@ impl Builder {
                     Some(Cursor::Symbol(symbol))
                 }
                 SymbolKind::TypeParam { .. }
-                    if self.wildcard_uses.is_none()
-                        && self.scopes[self.symbols[symbol].scope].element.is_some() =>
+                    if self.wildcard_uses.is_none() && self.parameter_path_is_held(symbol) =>
                 {
                     self.dependent_scopes
                         .entry(source_loc(file, node))
@@ -13838,6 +13839,16 @@ impl Builder {
         }
     }
 
+    /// Whether a path whose first name is the type parameter `symbol` is
+    /// held to be read where the parameter is given a type: in an element,
+    /// whose specializations or instantiations give it one, or at the
+    /// compilation unit, which is instantiated nowhere and whose parameter
+    /// keeps the type its default names (A.1.1, A.1.2).
+    fn parameter_path_is_held(&self, symbol: SymbolId) -> bool {
+        let scope = self.symbols[symbol].scope;
+        self.scopes[scope].element.is_some() || scope == self.unit
+    }
+
     fn scope_parameter(&self, cursor: &Cursor) -> Option<SymbolId> {
         match *cursor {
             Cursor::Symbol(id) if matches!(self.symbols[id].kind, SymbolKind::TypeParam { .. }) => {
@@ -13851,17 +13862,25 @@ impl Builder {
     /// whose resolved type `actual` is no scope, `text`
     /// being the path; `None` when the type given cannot be named.
     fn not_a_scope(&self, parameter: SymbolId, actual: &TypeRef, text: &str) -> Option<String> {
+        let name = &self.symbols[parameter].name;
         let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
             "an array type".to_owned()
         } else {
             if actual.symbol() == Some(parameter) {
                 return None;
             }
-            format!("`{}`", self.spelled_type(actual)?)
+            let given = self.spelled_type(actual)?;
+            // A declaration that gives the parameter no type leaves it
+            // an empty one, which names no scope either.
+            if given.is_empty() {
+                return Some(format!(
+                    "`{name}` is a type parameter that names no type, which is not a scope; `::` needs a package, a type or a class ({text})"
+                ));
+            }
+            format!("`{given}`")
         };
         Some(format!(
-            "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({text})",
-            self.symbols[parameter].name
+            "`{name}` is {given}, which is not a scope; `::` needs a package, a type or a class ({text})"
         ))
     }
 
