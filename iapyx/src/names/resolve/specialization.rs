@@ -166,6 +166,25 @@ pub(in crate::names) struct DependentNew {
     pub(super) text: String,
 }
 
+/// A path whose first name is a type parameter that a specialization or an
+/// instantiation gives its type, `T::new` and `T::P` (IEEE 1800 §8.25,
+/// §6.20.3). Which class the names after `::` are read in is known once the
+/// specializations used by the design are.
+pub(in crate::names) struct DependentScope {
+    /// The name of the type parameter.
+    pub(super) range: TextRange,
+    pub(super) scope: ScopeId,
+    pub(super) file: FileId,
+    pub(super) parsed: super::Path,
+    pub(super) usage: super::PathUse,
+    /// The type parameter.
+    pub(super) parameter: SymbolId,
+    pub(super) text: String,
+    /// The argument list of a call, whose named arguments name the formals
+    /// of the method each specialization selects.
+    pub(super) arguments: Option<SyntaxNode>,
+}
+
 impl Builder {
     pub(super) fn in_generic_class(&self, scope: ScopeId) -> bool {
         self.lexical_classes(scope)
@@ -186,7 +205,10 @@ impl Builder {
 
     pub(super) fn check_specialized_receivers(&mut self) {
         let members = std::mem::take(&mut self.scoped_members);
-        if members.is_empty() && self.dependent_members.is_empty() && self.dependent_news.is_empty()
+        if members.is_empty()
+            && self.dependent_members.is_empty()
+            && self.dependent_news.is_empty()
+            && self.dependent_scopes.is_empty()
         {
             return;
         }
@@ -537,6 +559,105 @@ impl Builder {
             }
             for problem in reported {
                 self.error(new.file, new.range, problem);
+            }
+        }
+        self.check_dependent_scopes(found);
+    }
+
+    /// Read each path held at a type parameter in every specialization of
+    /// the generic class, or instantiation of the element, it is written in
+    /// that the design uses: from the class the parameter is given there
+    /// (§8.25, §6.20.3), as the path is read from a class named by its
+    /// name. A report is made once for each distinct diagnostic, as the
+    /// specializations that give the same class say the same; a type that
+    /// is no scope is reported at the parameter. The path is one reference,
+    /// which resolves to what its last name denotes in the first of them
+    /// that resolves.
+    fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
+        let mut targets = Vec::new();
+        for (at, held) in std::mem::take(&mut self.dependent_scopes) {
+            let mut reported: Vec<crate::names::Diagnostic> = Vec::new();
+            let mut target = None;
+            let mut readings = Vec::new();
+            self.used_specializations(held.scope, found, |_, enclosing| {
+                readings.push(enclosing.clone());
+            });
+            for enclosing in &readings {
+                let before = self.diagnostics.len();
+                let reference = TypeRef {
+                    shape: Default::default(),
+                    name: TypeName::Symbol(held.parameter),
+                    arguments: Vec::new(),
+                };
+                if let Some((members, _)) = self.denoted(&reference, enclosing) {
+                    let cursor = super::Cursor::Scope(members, None);
+                    self.type_parameter_qualifier = Some(at);
+                    let resolved = self.follow(
+                        (cursor, None),
+                        &held.parsed,
+                        held.file,
+                        &held.text,
+                        held.usage,
+                        super::ReadIn {
+                            scope: held.scope,
+                            sites: &[],
+                            iterations: &[],
+                        },
+                    );
+                    self.type_parameter_qualifier = None;
+                    if let Some(arguments) = &held.arguments {
+                        let callees = super::Callees::from_receivers(&resolved.calls);
+                        self.named_arguments(held.scope, held.file, arguments, &callees);
+                    }
+                    if target.is_none() {
+                        target = Some(resolved.target);
+                    }
+                } else if let Some(given) = enclosing
+                    .iter()
+                    .find(|(parameter, _)| *parameter == held.parameter)
+                    .and_then(|(_, given)| given.as_type())
+                    .and_then(|given| self.spelled_type(given))
+                {
+                    self.error(
+                        held.file,
+                        held.range,
+                        format!(
+                            "`{}` is `{given}`, which is not a scope; `::` needs a package, a type or a class ({})",
+                            self.symbols[held.parameter].name, held.text
+                        ),
+                    );
+                }
+                // Each specialization that reads the path says the same of a
+                // class it shares with another: the report is made once.
+                for diagnostic in self.diagnostics.drain(before..) {
+                    if !reported.contains(&diagnostic) {
+                        reported.push(diagnostic);
+                    }
+                }
+            }
+            self.diagnostics.append(&mut reported);
+            if let Some(target) = target.flatten() {
+                targets.push((held.range, target));
+            }
+        }
+        // The path is one reference: the smallest path containing the name
+        // of the parameter. A declared type is the typing's, read once.
+        for (range, target) in targets {
+            let reference = self
+                .references
+                .iter()
+                .enumerate()
+                .filter(|(_, reference)| {
+                    let node = reference.node.text_range();
+                    reference.node.kind() == PATH_EXPR
+                        && node.contains(range.start)
+                        && range.end <= node.end
+                        && !self.typed.contains(&reference.node)
+                })
+                .map(|(index, reference)| (index, reference.node.text_range().len()))
+                .min_by_key(|(_, len)| *len);
+            if let Some((index, _)) = reference {
+                self.references[index].target = Some(target);
             }
         }
     }

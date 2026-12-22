@@ -15,7 +15,7 @@ use std::fmt;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
-pub(super) use specialization::{DependentMember, DependentNew, ScopedMember};
+pub(super) use specialization::{DependentMember, DependentNew, DependentScope, ScopedMember};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -7158,6 +7158,14 @@ impl Builder {
                         self.system_type_operand(scope, file, &inner);
                     }
                     let written = callee.as_ref().map(compact);
+                    // A path held at a type parameter, `T::new(.y(1))`, has
+                    // its named arguments read in each specialization, after
+                    // the name it calls resolves there.
+                    let scoped = callee
+                        .as_ref()
+                        .and_then(|path| path.child_nodes(PATH_NAME).next())
+                        .map(|first| Use::at(file, &first))
+                        .filter(|at| self.dependent_scopes.contains_key(at));
                     let held = match callee
                         .and_then(|path| path.child_nodes(PATH_NAME).last())
                         .map(|last| Use::at(file, &last))
@@ -7166,28 +7174,34 @@ impl Builder {
                         Some(at) => self.held_ending_at(&at).map(|held| (held, true)),
                         None => None,
                     };
-                    match held.map(|(at, through)| (self.dependent_members.get_mut(&at), through)) {
-                        // A method called through a member held for the
-                        // specializations of a generic class has its named
-                        // arguments read in each of them.
-                        Some((
-                            Some(DependentMember {
-                                tail: Some(held), ..
-                            }),
-                            true,
-                        )) => {
-                            held.text = written.unwrap_or_default();
-                            if let Some(step) = held.steps.last_mut() {
-                                step.arguments = Some(inner.clone());
+                    match scoped.map(|at| self.dependent_scopes.get_mut(&at)) {
+                        Some(Some(held)) => held.arguments = Some(inner.clone()),
+                        Some(None) => {}
+                        None => match held
+                            .map(|(at, through)| (self.dependent_members.get_mut(&at), through))
+                        {
+                            // A method called through a member held for the
+                            // specializations of a generic class has its named
+                            // arguments read in each of them.
+                            Some((
+                                Some(DependentMember {
+                                    tail: Some(held), ..
+                                }),
+                                true,
+                            )) => {
+                                held.text = written.unwrap_or_default();
+                                if let Some(step) = held.steps.last_mut() {
+                                    step.arguments = Some(inner.clone());
+                                }
                             }
-                        }
-                        Some((Some(member), false)) => member.arguments = Some(inner.clone()),
-                        _ => self.named_arguments(
-                            scope,
-                            file,
-                            &inner,
-                            &Callees::from_receivers(&receivers),
-                        ),
+                            Some((Some(member), false)) => member.arguments = Some(inner.clone()),
+                            _ => self.named_arguments(
+                                scope,
+                                file,
+                                &inner,
+                                &Callees::from_receivers(&receivers),
+                            ),
+                        },
                     }
                 }
                 self.walk(scope, file, &inner);
@@ -10832,7 +10846,7 @@ impl Builder {
                 return Resolved::single(None, None);
             }
             _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, &text, first))
+                Head::Lexical(self.scope_link(scope, file, &text, first, parsed, usage))
             }
             _ => self.head(scope, file, &text, first, site),
         };
@@ -11106,7 +11120,11 @@ impl Builder {
                         (!current_specialization).then_some(scope_arguments.as_slice()),
                     );
                     if let Some(class) = class {
-                        if self.wildcard_uses.is_none() && !current_specialization {
+                        // A type parameter names a class in each
+                        // specialization, none in the one written.
+                        let parameter =
+                            self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
+                        if self.wildcard_uses.is_none() && !current_specialization && !parameter {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
                                 self.class_type_uses.insert(
                                     source_loc(file, &previous.node),
@@ -13474,13 +13492,18 @@ impl Builder {
             .map(|(id, _)| id)
     }
 
-    /// What the name after `::` is read in.
+    /// What the name after `::` is read in. A type parameter of a generic
+    /// class, or of an element with a type parameter, is the class each
+    /// specialization or instantiation gives it (IEEE 1800 §8.25, §6.20.3):
+    /// the path is held until those are known and read in each of them.
     fn scope_link(
         &mut self,
         scope: ScopeId,
         file: FileId,
         text: &str,
         first: &Segment,
+        parsed: &Path,
+        usage: PathUse,
     ) -> Option<Cursor> {
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
@@ -13504,6 +13527,25 @@ impl Builder {
                 // `::` (§19.5, §19.6, §8.23).
                 SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
                     Some(Cursor::Symbol(symbol))
+                }
+                SymbolKind::TypeParam { .. }
+                    if self.wildcard_uses.is_none()
+                        && self.scopes[self.symbols[symbol].scope].element.is_some() =>
+                {
+                    let at = Use::at(file, &first.node);
+                    self.dependent_scopes
+                        .entry(at)
+                        .or_insert_with(|| DependentScope {
+                            range: first.node.text_range(),
+                            scope,
+                            file,
+                            parsed: parsed.clone(),
+                            usage,
+                            parameter: symbol,
+                            text: text.to_owned(),
+                            arguments: None,
+                        });
+                    None
                 }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
@@ -13629,6 +13671,11 @@ impl Builder {
         let Cursor::Scope(scope, _) = cursor else {
             return;
         };
+        if self.type_parameter_qualifier == Some(Use::at(file, &qualifier.node)) {
+            // What a type parameter is given is a specialization, which
+            // `::` takes as it is (§8.25.1).
+            return;
+        }
         if self.scopes[*scope].kind != ScopeKind::Class || qualifier.keyword.is_some() {
             return;
         }
