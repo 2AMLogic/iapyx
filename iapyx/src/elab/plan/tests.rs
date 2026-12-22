@@ -424,6 +424,78 @@ fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
     assert_eq!(sign("X"), (16, false));
 }
 
+/// `Value::to_i128` reads a signed value with its sign at every width, as
+/// the typing layer reads it, and an unsigned value only while it fits an
+/// `i128`: a width past 128, an unknown bit and an unsigned value with its
+/// top bit set give no number.
+#[test]
+fn a_constant_is_read_with_its_sign_at_every_width() {
+    use iapyx_value::{Sign, Vec4};
+
+    let signed =
+        |width: u32, value: i128| Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed);
+    for width in [1, 31, 32, 63, 64, 65, 126, 127, 128] {
+        assert_eq!(
+            signed(width, -1).to_i128(),
+            Some(-1),
+            "signed, {width} bits"
+        );
+    }
+    for width in [0, 1, 126, 127, 128] {
+        assert_eq!(signed(width, 0).to_i128(), Some(0), "signed, {width} bits");
+    }
+    assert_eq!(signed(127, -(1 << 126)).to_i128(), Some(-(1 << 126)));
+    assert_eq!(signed(128, i128::MIN).to_i128(), Some(i128::MIN));
+    assert_eq!(signed(128, i128::MAX).to_i128(), Some(i128::MAX));
+    assert_eq!(Value::uint(8, 0xFF).to_i128(), Some(0xFF));
+    assert_eq!(
+        Value::uint(127, i128::MAX as u128).to_i128(),
+        Some(i128::MAX)
+    );
+    assert_eq!(Value::uint(128, 1 << 127).to_i128(), None);
+    assert_eq!(Value::uint(0, 0).to_i128(), Some(0));
+    for width in [1, 127, 128, 129] {
+        assert_eq!(
+            Value::Int(Vec4::unknown(width), Sign::Signed).to_i128(),
+            None,
+            "unknown, {width} bits"
+        );
+    }
+    assert_eq!(signed(129, -1).to_i128(), None);
+    assert_eq!(Value::uint(129, 1).to_i128(), None);
+}
+
+/// A signed constant that is a packed range bound is read with its sign at
+/// every width (IEEE 1364-2005 §5.5.1): -1 as eight bits or as 127 makes
+/// the range `[-1:0]`.
+#[test]
+fn a_signed_packed_range_bound_is_read_with_its_sign() {
+    use super::param::ResolvedType;
+
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [8'shFF:0] Q = 2'b10;\n",
+        "  localparam [127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0] P = 2'b10;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let scope = design.find("top").unwrap();
+    for name in ["Q", "P"] {
+        match &design.parameter(scope, name).unwrap().ty {
+            ResolvedType::Integral {
+                range: Some((-1, 0)),
+                width: 2,
+                ..
+            } => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
 /// A value that is not two-state prints with `%0d` as Icarus Verilog 13.0
 /// and Verilator 5.054 print it: `x` when every bit is `x`, `X` when some
 /// are, `z` when every bit is `z` and `Z` when some are and none is `x`, so
