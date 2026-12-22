@@ -10,7 +10,7 @@ use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::evaluator::SkippedReads;
 use crate::typing::methods::{dotted_method_name, writing_method, ArrayMethod, EnumMethod};
-use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
+use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -234,6 +234,7 @@ fn referenced_bodies(
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
     while let Some((call, scope, caller)) = pending.pop() {
+        let lexical = FunctionScope::new(scope, &call.function);
         let mut callees = Vec::new();
         let needs_body_values = call.access.reads_value() && call.access != Access::UntakenRead;
         let body = caller.as_ref().and_then(|(reads, path)| {
@@ -266,7 +267,7 @@ fn referenced_bodies(
             ports(&call.function)?;
             function_body(
                 &call.function,
-                declaring_scope,
+                lexical.resolver(),
                 Some(&mut callees),
                 if let Some((reads, path)) = &body {
                     Some((*reads, Some(path.as_slice())))
@@ -297,7 +298,7 @@ fn referenced_bodies(
                 walk(
                     vec![Visit::Node(default, call.access)],
                     Vec::new(),
-                    declaring_scope,
+                    lexical.resolver(),
                     WalkSite::FunctionBody(
                         caller
                             .as_ref()
