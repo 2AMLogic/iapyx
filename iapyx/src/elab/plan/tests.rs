@@ -2069,12 +2069,18 @@ fn multidimensional_packed_parameters_report_their_source_location() {
     let design = design(concat!(
         "module top;\n",
         "  localparam logic [1:0][3:0] P = 8'ha5;\n",
+        "  localparam logic [1:0][3:0] Q = '{4'ha, 4'h5};\n",
         "endmodule\n",
     ));
     let diagnostics = design.render_diagnostics();
     assert!(
         diagnostics
             .contains("top.sv:2:31: error: not supported yet: a multidimensional packed parameter"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics
+            .contains("top.sv:3:31: error: not supported yet: a multidimensional packed parameter"),
         "{diagnostics}"
     );
     assert_eq!(
@@ -2950,11 +2956,11 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 3 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 3 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3, 4, 5}; endmodule\n",
-            "top.sv:1:46: error: an assignment pattern of 5 elements for an array parameter of 4",
+            "top.sv:1:46: error: the assignment pattern has 5 values, and `logic [31:0] $ [3:0]` has 4 elements",
         ),
         (
             "module leaf #(parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}); endmodule\nmodule top; leaf #(.p(5)) a(); endmodule\n",
@@ -2991,35 +2997,35 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     for (source, expected) in [
         (
             "module top; parameter [31:0] p = '{1, 2, 3, 4}; endmodule\n",
-            "top.sv:1:34: error: an assignment pattern of 4 values for a packed parameter of 32 bits",
+            "top.sv:1:34: error: the assignment pattern has 4 values, and `logic [31:0]` has 32 elements",
         ),
         (
             "module top; localparam int A[3] = '{0: 1, 2: 2}; endmodule\n",
-            "top.sv:1:35: error: the assignment pattern gives no value to element `1` and has no `default`",
+            "top.sv:1:35: error: the assignment pattern gives no value to element `1` of `int $ [0:2]` and has no `default`",
         ),
         (
             "module top; localparam int A[2] = '{0: 1, 0: 2}; endmodule\n",
-            "top.sv:1:43: error: two entries of the assignment pattern give element `0` its value",
+            "top.sv:1:43: error: two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{2: 1, default: 0}; endmodule\n",
-            "top.sv:1:37: error: the index `2` of an entry of an assignment pattern is outside the declared range `[0:1]`",
+            "top.sv:1:37: error: the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
         ),
         (
             "module top; localparam int A[2] = '{default: 1, default: 2}; endmodule\n",
-            "top.sv:1:49: error: an assignment pattern has a `default` entry already",
+            "top.sv:1:49: error: the assignment pattern has a `default` entry already",
         ),
         (
             "module top; localparam unsigned U = '{1, 0}; endmodule\n",
-            "top.sv:1:37: error: the parameter `U` of `top` takes no assignment pattern",
+            "top.sv:1:37: error: not supported yet in a constant expression: an assignment pattern",
         ),
         (
             "module top; localparam real R = '{1.5}; endmodule\n",
-            "top.sv:1:33: error: the parameter `R` of `top` takes no assignment pattern",
+            "top.sv:1:33: error: not supported yet in a constant expression: an assignment pattern for a value of type `real`",
         ),
         (
             "module top; localparam logic V = '{1}; endmodule\n",
-            "top.sv:1:34: error: the parameter `V` of `top` takes no assignment pattern",
+            "top.sv:1:34: error: not supported yet in a constant expression: an assignment pattern for a value of type `logic`",
         ),
         (
             "module top; localparam int A[1] = '{0: 1, default: 2 + MISSING}; endmodule\n",
@@ -3036,7 +3042,7 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
     let rendered = one("module top; localparam int A[2] = '{1, 1, default: 0}; endmodule\n");
     assert!(
         rendered.contains(
-            "not supported yet: an assignment pattern that mixes values with no key and entries with a key"
+            "not supported yet in a constant expression: an assignment pattern that mixes values with no key and entries with a key"
         ),
         "{rendered}"
     );

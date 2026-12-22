@@ -790,8 +790,9 @@ pub(in crate::elab) fn data_type(ty: &Type) -> DataType {
     }
 }
 
-/// The type a parameter took in the instance, as typing reads it.
-fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
+/// The assignment context supplied by a parameter declaration, before its
+/// initializer has a value (IEEE 1800-2017 §6.20.2, §10.9).
+pub(in crate::elab::plan) fn declared_parameter_type(ty: &ResolvedType) -> Option<DataType> {
     Some(match ty {
         ResolvedType::Integral {
             sign,
@@ -806,33 +807,38 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
                 .map(|&(left, right)| Range::new(left, right))
                 .collect(),
         }),
-        ResolvedType::Signing(sign) => match value {
-            Value::Int(bits, _) => DataType::vector(bits.width(), *sign),
-            _ => return None,
-        },
         ResolvedType::Real => DataType::real(),
         ResolvedType::String => DataType::String,
         ResolvedType::Array {
             left,
             right,
             element,
-        } => {
-            let Value::Array { elements, .. } = value else {
-                return None;
-            };
-            DataType::Array(ArrayType {
-                element: Box::new(parameter_type(elements.first()?, element)?),
-                dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
-            })
-        }
-        ResolvedType::Inferred { two_state } => match value {
-            Value::Int(bits, sign) => DataType::vector_of(bits.width(), *sign, *two_state),
-            Value::Real(_) => DataType::real(),
-            Value::Str(_) => DataType::String,
-            Value::Array { .. } | Value::Type(_) | Value::Error => return None,
-        },
-        ResolvedType::Type | ResolvedType::Error => return None,
+        } => DataType::Array(ArrayType {
+            element: Box::new(declared_parameter_type(element)?),
+            dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
+        }),
+        ResolvedType::Signing(_)
+        | ResolvedType::Inferred { .. }
+        | ResolvedType::Type
+        | ResolvedType::Error => return None,
     })
+}
+
+/// The type a parameter took in the instance, as typing reads it.
+fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
+    match ty {
+        ResolvedType::Signing(sign) => match value {
+            Value::Int(bits, _) => Some(DataType::vector(bits.width(), *sign)),
+            _ => None,
+        },
+        ResolvedType::Inferred { two_state } => match value {
+            Value::Int(bits, sign) => Some(DataType::vector_of(bits.width(), *sign, *two_state)),
+            Value::Real(_) => Some(DataType::real()),
+            Value::Str(_) => Some(DataType::String),
+            Value::Array { .. } | Value::Type(_) | Value::Error => None,
+        },
+        _ => declared_parameter_type(ty),
+    }
 }
 
 /// A value of elaboration as typing holds it.

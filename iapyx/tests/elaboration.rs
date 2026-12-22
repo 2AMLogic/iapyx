@@ -3869,6 +3869,37 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
 }
 
 #[test]
+fn a_type_key_gives_parameters_and_constant_function_locals_the_same_elements() {
+    let found = systemverilog(
+        r#"module leaf #(parameter int A[1:0] = '{int: 7}); endmodule
+module top;
+  localparam int A[1:0] = '{int: 7};
+  function automatic int f(input int i);
+    int a[1:0] = '{int: 7};
+    return a[i];
+  endfunction
+  localparam int F[1:0] = '{f(1), f(0)};
+  localparam W = 9;
+  leaf u();
+  leaf #(.A('{0: 3, int: W, default: 0})) v();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, values) in [
+        ("top.A", [7, 7]),
+        ("top.F", [7, 7]),
+        ("top.u.A", [7, 7]),
+        ("top.v.A", [9, 3]),
+    ] {
+        let expected = Const::Array(values.map(|n| Const::int(n, 32, true)).to_vec());
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, path)).kind else {
+            panic!("{path} is a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{path}");
+    }
+}
+
+#[test]
 fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
     let found = systemverilog(
         r#"module top;
@@ -21729,28 +21760,13 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
     use iapyx::typing::{Diagnostics, Evaluator};
 
     let declarations = "localparam P = 8; ";
-    for (expression, message, initializer) in [
-        (
-            "P matches 8",
-            "a `matches` expression is not supported yet",
-            None,
-        ),
-        (
-            // A parameter initializer is read by the parameter's own reader
-            // of patterns, which says the parameter takes none.
-            "'{1, 2}",
-            "an assignment pattern is not supported yet",
-            Some(
-                "the parameter `B` of `top` takes no assignment pattern: a pattern gives values to \
-                 the elements of an unpacked array, a packed array, a vector or an integer atom \
-                 type",
-            ),
-        ),
+    for (expression, message) in [
+        ("P matches 8", "a `matches` expression is not supported yet"),
+        ("'{1, 2}", "an assignment pattern is not supported yet"),
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
              expression )` by `==` or `!=`",
-            None,
         ),
     ] {
         // The typing layer's own words for the expression.
@@ -21767,36 +21783,31 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         // An unsupported construct is reported under the section of the
         // expression that writes it.
         let elaborated = match message.strip_suffix(" is not supported yet") {
-            Some(what) => format!(
-                "{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
-            ),
+            Some(what) => {
+                format!("{what} (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet")
+            }
             None => message.to_owned(),
         };
 
         // The words elaboration gives, where a constant stands alone.
-        let mut places = vec![
-            (format!("wire [{expression}:0] w;"), "a range bound", elaborated.clone()),
+        for (item, statement) in [
+            (format!("wire [{expression}:0] w;"), "a range bound"),
             (
                 format!("generate if ({expression}) begin : g wire w1; end endgenerate"),
                 "a generate condition",
-                elaborated.clone(),
             ),
-        ];
-        places.push((
-            format!("localparam B = {expression};"),
-            "a parameter initializer",
-            initializer.unwrap_or(&elaborated).to_owned(),
-        ));
-        for (item, statement, expected) in places {
-            let found = systemverilog(&format!(
-                "module top;\n  {declarations}{item}\nendmodule\n"
-            ));
+            (
+                format!("localparam B = {expression};"),
+                "a parameter initializer",
+            ),
+        ] {
+            let found = systemverilog(&format!("module top;\n  {declarations}{item}\nendmodule\n"));
             let reported = problems(&found, Severity::Error);
             let [diagnostic] = reported.as_slice() else {
                 panic!("{statement} `{expression}`: {}", found.render())
             };
             assert!(
-                diagnostic.ends_with(&expected),
+                diagnostic.ends_with(&elaborated),
                 "{statement} `{expression}`: {diagnostic}"
             );
             let [at] = found.diagnostics.as_slice() else {

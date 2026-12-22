@@ -11,6 +11,11 @@ The entry format and the release steps are in
 
 ### Added
 
+- An unpacked array parameter can use a type key in an assignment pattern.
+  For example, `localparam int A[1:0] = '{int: 7};` gives both elements 7.
+  The evaluator that reads patterns for locals in constant functions now
+  also reads parameter defaults and instance overrides (IEEE 1800-2017 §10.9).
+
 - A module type override that names its type through a type parameter of
   the instantiating module may write a parameter assignment on a nested
   class of the path, `child #(.U(T::Inner#(byte)::TD)) u();` in `module m

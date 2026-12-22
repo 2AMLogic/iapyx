@@ -2092,6 +2092,36 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Each element matches the `int` key (IEEE 1800-2017 §10.9.2). Neither
+/// pinned reference reads an array assignment pattern with a type key.
+#[test]
+fn a_type_key_initializes_an_array_parameter_where_the_references_refuse_it() {
+    let program = r#"module top;
+  localparam int A[1:0] = '{int: 7};
+  initial $display("%m %0d %0d", A[1], A[0]);
+endmodule"#;
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), ["top 7 7"]);
+    let work = Scratch::new("iapyx-elab", "array-parameter-type-key");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let (flags, reason): (&[&str], _) = if simulator == "iverilog" {
+            (&["-g2012"], "syntax error")
+        } else {
+            (
+                &["--lint-only"],
+                "Data-type key in array assignment pattern",
+            )
+        };
+        let (accepted, printed) =
+            reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+        assert!(
+            !accepted && printed.contains(reason),
+            "{simulator} {version}: {printed}"
+        );
+    }
+}
+
 /// An ANSI-style header may write a port as `direction .name(expr)`, which
 /// names the port apart from the object it binds (IEEE 1800 §23.2.2.1/2).
 /// Icarus Verilog 13.0 refuses the form with a syntax error in the port
