@@ -12141,3 +12141,356 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
     ];
     check_with_verilator("type-parameter-scope-disagreements", programs);
 }
+
+#[test]
+fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
+    // A type parameter reached after another scope qualifier, `Box#(C)::T::new`
+    // and `Box::T::new` in `Box`, is the class the specialization written
+    // gives it, or the class each specialization of the receiver class gives
+    // it (IEEE 1800 §8.25, §8.25.1), as a type parameter named first is: the
+    // names after `::` are read in that class as after its name (§8.8,
+    // §8.21, §8.26.5, §8.10, §8.18), and a type that is no scope is
+    // reported at the parameter. The qualifier is read as any scope
+    // qualifier is: a package, whose type parameter cannot be overridden
+    // (§6.20.1), a typedef of a specialization, and the class that declares
+    // a nested class. Verilator 5.054 reads and refuses the same programs.
+    // Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let classes = "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\n";
+    let through = |body: &str, top: &str| {
+        format!(
+            "{classes}class Box #(type T = C); T item; function void make(); {body} endfunction endclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let statics = "class C; parameter P = 3; static int S = 1; local static int l = 1; static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass\nclass D; static int d; endclass\n";
+    let members = |body: &str, top: &str| {
+        format!(
+            "{statics}class Box #(type T = C);\n  function void make(); int a; {body} endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let defaulted_member = |member: &str| {
+        format!(
+            "class C; int c; endclass\n\
+             class D; int d; endclass\n\
+             class Box #(type T=C, type V=T); endclass\n\
+             class Reader #(type U=C);\n\
+               function int f(); Box#(U)::V v = new; return v.{member}; endfunction\n\
+             endclass\n\
+             module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_specialization",
+            &through("C c; c = Box#(C)::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_by_the_specialization_written",
+            &through("V v; v = Box#(V)::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box#(V)::T::new")],
+        ),
+        (
+            "the_specialization_written_decides_whatever_the_design_uses",
+            &through("C c; c = Box#(C)::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "forwarding_the_receiver_parameter_to_a_constructor",
+            &through("item = Box#(T)::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box#(T)::T::new")],
+        ),
+        (
+            "a_static_property_of_the_forwarded_class",
+            &members("a = Box#(T)::T::d;", "Box#(D) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_only_the_default_class_declares",
+            &members("a = Box#(T)::T::S;", "Box#(D) b = new; initial b.make();"),
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box#(T)::T::S)"],
+        ),
+        (
+            "a_defaulted_parameter_inherits_the_forwarded_type",
+            &defaulted_member("d"),
+            &[],
+            &[],
+        ),
+        (
+            "a_defaulted_parameter_does_not_keep_the_original_members",
+            &defaulted_member("c"),
+            &["Member 'c' not found in class 'D'"],
+            &["has no member `c` where `U` is `D`"],
+        ),
+        (
+            "the_default_specialization_written",
+            &through("C c; c = Box#()::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_after_the_receiver_class",
+            &through("item = Box::T::new();", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_receiver_specialization",
+            &through("item = Box::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box::T::new")],
+        ),
+        (
+            "two_specializations_each_giving_an_abstract_class",
+            &through(
+                "item = Box::T::new();",
+                "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &[refused],
+            &[
+                &typed_virtual("Box::T::new"),
+                "`Box::T::new` constructs an object of the interface class `I`; an object of an interface class shall not be constructed (§8.26.5, §8.8) (Box::T::new)",
+            ],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box#(C)::T::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  function void make(); T item; item = Box#(C)::T::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_parameter",
+            "class Box #(type T = int);\n  function void make(); T item; item = Box#(int)::T::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::T::new)",
+            ],
+        ),
+        (
+            "an_array_of_class_handles_cannot_qualify_a_constructor",
+            "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = Box#(A)::T::new(); endfunction\nendclass\nmodule top; Box#(A) b = new; initial b.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
+            "a_class_parameter_after_a_specialization",
+            &members("a = Box#(C)::T::P;", "Box#(D) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_receiver_class",
+            &members("a = Box::T::S;", "Box#(C) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_given_lacks",
+            &members("a = Box#(C)::T::zzz;", "Box#(C) b = new; initial b.make();"),
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (Box#(C)::T::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            &members(
+                "a = Box::T::S;",
+                "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box::T::S)"],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            &members("a = Box::T::f(.zzz(1));", "Box#(C) b = new; initial b.make();"),
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_method_that_is_not_static_after_a_specialization",
+            &members("a = Box#(C)::T::g();", "Box#(C) b = new; initial b.make();"),
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (Box#(C)::T::g)",
+            ],
+        ),
+        (
+            "a_static_member_declared_local_after_the_receiver_class",
+            &members("a = Box::T::l;", "Box#(C) b = new; initial b.make();"),
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (Box::T::l)",
+            ],
+        ),
+        (
+            "a_type_parameter_of_a_package",
+            "virtual class V; endclass\nclass C; endclass\npackage p; parameter type T = V; endpackage\nmodule top; V v; initial v = p::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("p::T::new")],
+        ),
+        (
+            "a_typedef_of_a_specialization",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\ntypedef Box#(V) B;\nmodule top; V v; initial v = B::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("B::T::new")],
+        ),
+        (
+            "through_the_class_that_declares_a_nested_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Outer; class Inner #(type T = C); endclass endclass\nmodule top; V v; initial v = Outer::Inner#(V)::T::new(); endmodule\n",
+            &[refused],
+            &[&typed_virtual("Outer::Inner#(V)::T::new")],
+        ),
+        (
+            "a_nested_class_reaches_the_receiver_specialization",
+            "class C; static int S; endclass\nclass D; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#(D)::N n = new; initial n.f(); endmodule\n",
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box::T::S)"],
+        ),
+        (
+            "a_nested_class_reaching_a_class_that_declares_the_member",
+            "class C; static int S; endclass\nclass Box #(type T = C);\n  class N; function void f(); int a; a = Box::T::S; endfunction endclass\nendclass\nmodule top; Box#(C)::N n = new; initial n.f(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            &through("item = Box::T::zzz();", ""),
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("type-parameter-after-scope", programs);
+}
+
+#[test]
+fn qualified_type_parameter_declarations_use_the_written_specialization() {
+    // Both the omitted defaults and inherited type parameters belong to the
+    // explicitly written specialization (§8.25.1, §8.26).
+    let classes = "class C; int c; endclass\nclass D; int d; endclass\n";
+    for (tag, qualifier, receiver, present, absent, class) in [
+        (
+            "forwarded_default",
+            "Box#(T)::V",
+            "Box#(D,C)",
+            "d",
+            "c",
+            "D",
+        ),
+        ("concrete_default", "Box#(D)::V", "Box#(C)", "d", "c", "D"),
+        ("empty_assignment", "Box#()::T", "Box#(D)", "c", "d", "C"),
+        (
+            "empty_assignment_default",
+            "Box#()::V",
+            "Box#(D)",
+            "c",
+            "d",
+            "C",
+        ),
+    ] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T);\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; {receiver} b = new; initial $display(b.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            tag,
+            &[
+                ("selected_member", &program(present), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program(absent),
+                    &[&format!("Member '{absent}' not found in class '{class}'")],
+                    &[&format!("has no member `{absent}`")],
+                ),
+            ],
+        );
+    }
+
+    for parameter in ["T", "V"] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T); endclass\n\
+                 class Derived #(type W=C) extends Box#(W); endclass\n\
+                 class Reader #(type U=C);\n\
+                   function int f(); Derived#(U)::{parameter} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            &format!("inherited_{parameter}"),
+            &[
+                ("selected_member", &program("d"), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program("c"),
+                    &["Member 'c' not found in class 'D'"],
+                    &["has no member `c` where `U` is `D`"],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn names_after_a_type_parameter_and_a_class_name_follow_the_standard_where_verilator_differs() {
+    // After a specialization, `::` reaches a member that is not static only
+    // through an implicit object of the class (IEEE 1800 §8.10); outside the
+    // class, the unadorned name of a parameterized class is not a prefix of
+    // `::` (§8.25.1); and a class derived from the class that declares a
+    // parameter inherits it, so `D::T` is read as `D::s` is for a static
+    // property `D` inherits. Verilator 5.054 reads a property that is not
+    // static after the specialization, passes the unadorned name with a
+    // `NONSTD` warning, and refuses the parameter a derived class inherits.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static_after_a_specialization",
+            "class C; int x; endclass\nclass Box #(type T = C);\n  function void make(); int a; a = Box#(C)::T::x; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (Box#(C)::T::x)",
+            ],
+        ),
+        (
+            "a_type_parameter_inherited_through_a_derived_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nclass D extends Box#(V); endclass\nmodule top; V v; initial v = D::T::new(); endmodule\n",
+            &["Package/class for ':: reference' not found: 'T'"],
+            &[&typed_virtual("D::T::new")],
+        ),
+        (
+            "the_unadorned_name_outside_the_class",
+            "virtual class V; endclass\nclass C; endclass\nclass Box #(type T = C); endclass\nmodule top; Box#(C) b = new; C c; initial c = Box::T::new(); endmodule\n",
+            &[],
+            &[
+                "`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::T::new)",
+            ],
+        ),
+    ];
+    check_with_verilator("type-parameter-after-scope-disagreements", programs);
+}

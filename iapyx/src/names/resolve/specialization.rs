@@ -4,8 +4,8 @@
 
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
-    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, SymbolId, SymbolKind,
-    SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
+    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, Substitution,
+    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
@@ -105,6 +105,12 @@ pub(super) struct HandlePath {
     pub(super) arguments: ClassBindings,
 }
 
+/// Arguments written on a type qualifier, with the scope of their actuals.
+struct TypeArgumentScope<'a> {
+    bindings: &'a [(SymbolId, ClassArgument)],
+    outer: Option<&'a Self>,
+}
+
 pub(super) enum MemberPrefix {
     Class(ElementId, ClassBindings),
     Handles(HandlePath),
@@ -167,20 +173,24 @@ pub(in crate::names) struct DependentNew {
     pub(super) text: String,
 }
 
-/// A path whose first name is a type parameter that a specialization or an
+/// A path that names a type parameter that a specialization or an
 /// instantiation gives its type, `T::new` and `T::P` (IEEE 1800 §8.25,
-/// §6.20.3). Which class the names after `::` are read in is known once the
-/// specializations used by the design are.
+/// §6.20.3), or names it after the receiver class, `Box::T::new` in `Box`
+/// (§8.25.1). Which class the names after `::` are read in is known once
+/// the specializations used by the design are.
 pub(in crate::names) struct DependentScope {
     /// The name of the type parameter.
     pub(super) range: TextRange,
+    /// The segment to resume from once its type is known.
+    pub(super) start: usize,
     pub(super) scope: ScopeId,
     pub(super) file: FileId,
     pub(super) node: SyntaxNode,
     pub(super) parsed: super::Path,
     pub(super) usage: super::PathUse,
-    /// The type parameter.
-    pub(super) parameter: SymbolId,
+    /// The parameter itself or the first class qualifier with forwarded arguments.
+    pub(super) prefix: SymbolId,
+    pub(super) bindings: ClassBindings,
     pub(super) text: String,
     /// The argument list of a call, whose named arguments name the formals
     /// of the method each specialization selects.
@@ -274,9 +284,9 @@ impl Builder {
     /// The type parameters declared or inherited by the classes enclosing
     /// `scope`, or declared by the instantiated element enclosing it, that
     /// decide what members a value of the type `reference` has: a type
-    /// parameter, or a typedef of one, that `bindings` gives no type (IEEE
-    /// 1800 §6.20.3, §8.25). A class named with an argument that depends on
-    /// a parameter has the same members whatever the argument gives.
+    /// parameter that `bindings` gives no type, possibly reached through
+    /// a typedef or another parameter's default (IEEE 1800 §6.20.3, §8.25).
+    /// A class has the same members in each specialization.
     pub(super) fn type_parameters_read(
         &self,
         reference: &TypeRef,
@@ -284,19 +294,49 @@ impl Builder {
         scope: ScopeId,
         depth: usize,
     ) -> Vec<SymbolId> {
+        self.type_parameter_read(reference, bindings, None, scope, depth)
+            .into_iter()
+            .collect()
+    }
+
+    fn type_parameter_read(
+        &self,
+        reference: &TypeRef,
+        bindings: &[(SymbolId, ClassArgument)],
+        qualifier: Option<&TypeArgumentScope<'_>>,
+        scope: ScopeId,
+        depth: usize,
+    ) -> Option<SymbolId> {
         if depth > 32 {
-            return Vec::new();
+            return None;
         }
-        let TypeName::Symbol(named) = reference.name else {
-            return Vec::new();
+        let named = reference.symbol()?;
+        let written = TypeArgumentScope {
+            bindings: &reference.arguments,
+            outer: qualifier,
         };
+        let qualifier = (!written.bindings.is_empty())
+            .then_some(&written)
+            .or(qualifier);
         match &self.symbols[named].kind {
             SymbolKind::TypeParam { .. } => {
-                let given = reference
-                    .arguments
-                    .iter()
-                    .chain(bindings)
-                    .any(|(parameter, _)| *parameter == named);
+                // Defaults see the arguments on the qualifier. An explicit
+                // actual is read outside that qualifier, so Box#(T)::V
+                // (V=T) can forward the lexical T even inside Box.
+                for written in std::iter::successors(qualifier, |args| args.outer) {
+                    if let Some((_, arg)) = written.bindings.iter().find(|(id, _)| *id == named) {
+                        return self.type_parameter_read(
+                            arg.as_type()?,
+                            bindings,
+                            written.outer,
+                            scope,
+                            depth + 1,
+                        );
+                    }
+                }
+                if bindings.iter().any(|(parameter, _)| *parameter == named) {
+                    return None;
+                }
                 let declared = &self.scopes[self.symbols[named].scope];
                 let enclosing = match declared.kind {
                     ScopeKind::Class => declared.element.is_some_and(|owner| {
@@ -311,19 +351,15 @@ impl Builder {
                             && self.written_within(scope, self.symbols[named].scope)
                     }),
                 };
-                if given || !enclosing {
-                    Vec::new()
-                } else {
-                    vec![named]
+                if enclosing {
+                    return Some(named);
                 }
             }
-            SymbolKind::Typedef { .. } => {
-                self.named_types.get(&named).map_or_else(Vec::new, |own| {
-                    self.type_parameters_read(own, bindings, scope, depth + 1)
-                })
-            }
-            _ => Vec::new(),
+            SymbolKind::Typedef { .. } => {}
+            _ => return None,
         }
+        let declared = self.named_types.get(&named)?;
+        self.type_parameter_read(declared, bindings, qualifier, scope, depth + 1)
     }
 
     /// Whether `scope` is `within` or a scope nested in it.
@@ -384,7 +420,13 @@ impl Builder {
                     } else {
                         let mut bindings = bindings.clone();
                         for &inner in derived.iter().rev() {
-                            self.bind_class_bases(inner, &mut bindings, 0, true);
+                            self.bind_class_bases(
+                                inner,
+                                &mut bindings,
+                                0,
+                                true,
+                                Substitution::Concrete,
+                            );
                         }
                         read(None, &bindings);
                     }
@@ -598,9 +640,10 @@ impl Builder {
             });
             // A package has no instance or specialization, and its type
             // parameter cannot be overridden (§6.20.1): read its default.
-            let declared = &self.scopes[self.symbols[held.parameter].scope];
+            let prefix_symbol = &self.symbols[held.prefix];
             if readings.is_empty()
-                && declared
+                && matches!(prefix_symbol.kind, SymbolKind::TypeParam { .. })
+                && self.scopes[prefix_symbol.scope]
                     .element
                     .is_some_and(|element| self.elements[element].kind == ElementKind::Package)
             {
@@ -608,25 +651,25 @@ impl Builder {
             }
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
-            let parameter = TypeRef {
+            let prefix = TypeRef {
                 shape: Default::default(),
-                name: TypeName::Symbol(held.parameter),
-                arguments: Vec::new(),
+                name: TypeName::Symbol(held.prefix),
+                arguments: held.bindings,
             };
             for (instance, enclosing) in &readings {
                 let before = self.diagnostics.len();
                 // Type substitution retains the dimensions on typedefs.
                 // The scope of an array's element cannot qualify the path.
-                let actual = self.substituted(&parameter, enclosing, 0);
+                let actual = self.substituted(&prefix, enclosing, 0);
                 let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
                 let scope = (!array).then(|| self.denoted(&actual, &[])).flatten();
                 let (resolved, descended) = if let Some((members, bindings)) = scope {
                     let cursor = super::Cursor::Scope(members, None);
-                    self.type_parameter_qualifier =
-                        Some(Use::at(held.file, &held.parsed.segments[0].node));
-                    let resolved = self.follow(
+                    let resolved = self.follow_from(
+                        held.start + 1,
                         (cursor, None),
                         &held.parsed,
+                        &held.node,
                         held.file,
                         &held.text,
                         held.usage,
@@ -636,8 +679,8 @@ impl Builder {
                             iterations: &[],
                         },
                         bindings,
+                        Some(enclosing),
                     );
-                    self.type_parameter_qualifier = None;
                     // Members selected through the parameter are checked
                     // here, where both specializations are known.
                     for (at, member) in std::mem::take(&mut self.scoped_members) {
@@ -662,25 +705,8 @@ impl Builder {
                     }
                     (resolved.target, resolved.instance)
                 } else {
-                    let given = if array {
-                        Some("an array type".to_owned())
-                    } else {
-                        enclosing
-                            .iter()
-                            .find(|(parameter, _)| *parameter == held.parameter)
-                            .and_then(|(_, given)| given.as_type())
-                            .and_then(|given| self.spelled_type(given))
-                            .map(|given| format!("`{given}`"))
-                    };
-                    if let Some(given) = given {
-                        self.error(
-                            held.file,
-                            held.range,
-                            format!(
-                                "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({})",
-                                self.symbols[held.parameter].name, held.text
-                            ),
-                        );
+                    if let Some(message) = self.not_a_scope(held.prefix, &actual, &held.text) {
+                        self.error(held.file, held.range, message);
                     }
                     (None, None)
                 };
@@ -1620,7 +1646,7 @@ impl Builder {
         for &declared in classes.iter().rev() {
             self.bind_parameters(declared, given, enclosing, &mut bindings);
         }
-        self.bind_class_bases(class, &mut bindings, 0, true);
+        self.bind_class_bases(class, &mut bindings, 0, true, Substitution::Concrete);
         bindings
     }
 
@@ -1666,7 +1692,7 @@ impl Builder {
         for parameter in formals {
             let declaration = &self.symbols[parameter];
             let actual = if let Some((_, arg)) = given.iter().find(|(id, _)| *id == parameter) {
-                self.substituted_argument(parameter, arg, enclosing, 0)
+                self.substituted_argument(parameter, arg, enclosing, 0, Substitution::Concrete)
             } else {
                 let default = match &declaration.kind {
                     SymbolKind::TypeParam { .. } => self
@@ -1683,7 +1709,7 @@ impl Builder {
                         }),
                 };
                 let Some(default) = default else { continue };
-                self.substituted_argument(parameter, &default, bindings, 0)
+                self.substituted_argument(parameter, &default, bindings, 0, Substitution::Concrete)
             };
             bindings.push((parameter, actual));
         }
@@ -1915,9 +1941,24 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> ClassBindings {
+        self.substitute_bindings(bindings, enclosing, depth, Substitution::Concrete)
+    }
+
+    pub(super) fn substitute_bindings(
+        &self,
+        bindings: &[(SymbolId, ClassArgument)],
+        enclosing: &[(SymbolId, ClassArgument)],
+        depth: usize,
+        substitution: Substitution,
+    ) -> ClassBindings {
         bindings
             .iter()
-            .map(|(id, arg)| (*id, self.substituted_argument(*id, arg, enclosing, depth)))
+            .map(|(id, arg)| {
+                (
+                    *id,
+                    self.substituted_argument(*id, arg, enclosing, depth, substitution),
+                )
+            })
             .collect()
     }
 
@@ -1927,9 +1968,12 @@ impl Builder {
         arg: &ClassArgument,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassArgument {
         match arg {
-            ClassArgument::Type(ty) => ClassArgument::Type(self.substituted(ty, enclosing, depth)),
+            ClassArgument::Type(ty) => {
+                ClassArgument::Type(self.substitute_type(ty, enclosing, depth, substitution))
+            }
             ClassArgument::Value { scope, expr } => {
                 let reader = ArgumentScope {
                     builder: self,
