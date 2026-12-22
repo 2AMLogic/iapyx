@@ -12702,6 +12702,69 @@ fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
     }
 }
 
+/// A call in a local initializer that leaves an argument out reads the
+/// default among the arguments before it (IEEE 1800 §13.5.3): `b = a + 1`
+/// is 5 in `f(4)`, in the initializer and in the width of a slice.
+#[test]
+fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-initializer");
+    let path = work.path().join("top.sv");
+    for (index, (declaration, display, expected, icarus_reads)) in [
+        ("int x = f(4);", r#"$display("x=%0d", x);"#, "x=5", true),
+        ("int x = f(.a(4));", r#"$display("x=%0d", x);"#, "x=5", true),
+        (
+            "int arr[8]; int x[2] = arr[0 +: $bits(f(4))/16];",
+            r#"$display("n=%0d", $size(x));"#,
+            "n=2",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;
+               function automatic int f(input int a, input int b = a + 1);
+                 return b;
+               endfunction
+               task automatic t();
+                 {declaration}
+                 {display}
+               endtask
+               initial begin t(); $finish; end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "verilator" {
+                let output = run_verilator(&path, work.path(), index).expect("run the call");
+                assert_eq!(
+                    lines(&output),
+                    [expected],
+                    "{simulator} {version}, {declaration}"
+                );
+            } else if icarus_reads {
+                // Icarus Verilog compiles the call; it does not read a
+                // slice of an unpacked array.
+                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                assert!(accepted, "{simulator} {version}, {declaration}: {stderr}");
+            }
+        }
+    }
+}
+
 /// Separate formal declarations and declaration assignments agree with the
 /// references on both legal types and conflicting types.
 #[test]

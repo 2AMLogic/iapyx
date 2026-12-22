@@ -28723,6 +28723,79 @@ fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
     );
 }
 
+/// A call that leaves an argument out reads a name of its default that
+/// the declaring scope does not know among the arguments bound before it,
+/// as lowering does: `b = a + 1` names the argument `a` (IEEE 1800-2017
+/// §13.5.3). The call in an initializer and in the width of an initializer
+/// slice read it so, and an argument the call supplies is still checked
+/// against its port.
+#[test]
+fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
+    let read = |declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int f(input int a, input int b = a + 1);\n    \
+             return b;\n  endfunction\n  task automatic t();\n    int arr[8];\n    \
+             {declarations}\n    $display(\"x=%0d\", x);\n  endtask\n  initial t();\nendmodule\n"
+        ))
+    };
+    for declarations in [
+        "int x = f(4);",
+        "int x = f(.a(4));",
+        "int x = f(4, 9);",
+        "int y[2] = arr[0 +: $bits(f(4))/16]; int x = y[0];",
+        "int y[2] = arr[0 +: $bits(f(.a(4)))/16]; int x = y[0];",
+    ] {
+        let found = read(declarations);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+    // The width the call gives is 2, which an array of 3 does not take.
+    let found = read("int y[3] = arr[0 +: $bits(f(4))/16]; int x = y[0];");
+    let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::Assignment], "{}", found.render());
+    for declarations in ["int x = f(arr);", "int x = f(.a(arr));"] {
+        let found = read(declarations);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:7:15: the argument `a` of `f` is a value of type `int $ [0:7]`, and the \
+                 port has type `int`"
+                    .to_owned()
+            ],
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A constant call reads an omitted default among the bound arguments
+/// too, and with their values: `f(4)` is 5, the size of the array the
+/// initializer copies (IEEE 1800-2017 §13.5.3, §7.6).
+#[test]
+fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
+    for (size, expected) in [(5, None), (4, Some(Code::Assignment))] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(input int a, input int b = a + 1, input int c = b);
+                 return c;
+               endfunction
+               localparam int P = f(4);
+               task automatic t();
+                 int q[{size}];
+                 int r[P] = q;
+                 $display(r[0]);
+               endtask
+               initial t();
+             endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, expected.as_slice(), "{size}: {}", found.render());
+    }
+}
+
 /// A slice keeps the bounds it writes, which an array query of it reads
 /// (IEEE 1800 §7.4.6, §20.7): a lower bound that is not 0, and a slice of
 /// a descending array.
