@@ -49,7 +49,7 @@ pub use types::{
     Charge, Dim, Direction, Drive, Element, NetType, Scale, Strength, TimeScale, TimeUnit, Type,
 };
 
-pub use subroutine::{Argument, Subroutine, SubroutineKind};
+pub use subroutine::{Argument, Initializer, Subroutine, SubroutineKind};
 
 macro_rules! index_type {
     ($(#[$doc:meta])* $name:ident) => {
@@ -615,6 +615,11 @@ impl Builder {
         id
     }
 
+    /// Completes the type of an already declared object.
+    pub fn set_object_type(&mut self, id: ObjectId, ty: TypeId) {
+        self.design.objects[id.index()].ty = ty;
+    }
+
     pub fn add_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);
@@ -662,6 +667,7 @@ impl Builder {
             kind: SubroutineKind::Task,
             automatic: false,
             arguments: Vec::new(),
+            initializers: Vec::new(),
             body: None,
             loc: Loc::new(0, 0, 0),
         });
