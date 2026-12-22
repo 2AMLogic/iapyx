@@ -467,6 +467,8 @@ use std::process::Command;
 use iapyx::names::Design;
 use iapyx_syntax::Language;
 
+#[path = "common/array_base.rs"]
+mod array_base;
 #[path = "common/array_qualifier.rs"]
 mod array_qualifier;
 mod differential_common;
@@ -8932,6 +8934,95 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An `extends` and an `implements` clause take a class type (IEEE 1800
+/// §8.13, §8.26.2, A.1.2). A typedef that declares a dimension names an
+/// array of class handles (§6.18, §7.4), which is none, and so does a
+/// typedef of that typedef; the scalar typedef names the class. Verilator
+/// 5.054 separates the two in every row: it refuses the array at the name in
+/// the clause and elaborates the scalar. It reads a second typedef of the
+/// array as unsupported, where the standard has no rule against the form.
+///
+/// Icarus Verilog 13.0 separates them where it reads the program: by the
+/// simple name of the typedef, for a fixed-size array and for a second
+/// typedef. It reads no queue, dynamic array or associative array of a
+/// class, and reports that beside the clause. It refuses a typedef named
+/// through a class, a specialization and an interface class at syntax, and
+/// does not find a typedef named through a package, for the scalar as for
+/// the array, so it does not separate the two in those rows.
+#[test]
+fn a_typedef_of_an_array_of_a_class_in_extends_or_implements_matches_the_references() {
+    use array_base::{DIMENSIONS, FORMS};
+
+    let not_found = "Class for 'extends' not found: 'Via'";
+    let no_base = "Base type of D is not a class";
+    let syntax = "syntax error";
+    // The name of a probe, its program, the fragment of what Verilator and
+    // Icarus Verilog say of it, and the diagnostics of the resolver.
+    let mut probes: Vec<(String, String, String, &str, Vec<String>)> = Vec::new();
+    for form in &FORMS {
+        // What Verilator says of the array, and Icarus Verilog of the array
+        // and of the scalar, which Verilator elaborates in every form.
+        let (verilator, iverilog, iverilog_scalar) = match form.name {
+            "simple_name" => (not_found, no_base, ""),
+            "in_a_package" => (not_found, no_base, no_base),
+            "implements" => ("Class for 'implements' not found: 'Via'", syntax, syntax),
+            _ => (not_found, syntax, syntax),
+        };
+        // Verilator reports the array at the typedef in the clause.
+        let array = |name: String, program: String, verilator: &str, iverilog| {
+            let refused = format!(".sv:{}: {verilator}", form.typedef_at(&program));
+            let reported = form.reported("top.sv", &program);
+            (name, program, refused, iverilog, reported)
+        };
+        // Each kind of array by the simple name of the typedef, and a
+        // fixed-size array in the other forms.
+        let simple = form.name == "simple_name";
+        for dimension in &DIMENSIONS[..if simple { DIMENSIONS.len() } else { 1 }] {
+            let name = format!("{}{dimension}", form.name);
+            probes.push(array(name, form.typedef(dimension), verilator, iverilog));
+        }
+        let scalar = format!("{}_scalar", form.name);
+        probes.push((
+            scalar,
+            form.typedef(""),
+            String::new(),
+            iverilog_scalar,
+            Vec::new(),
+        ));
+        if simple {
+            probes.push(array(
+                "second_typedef".to_owned(),
+                form.second_typedef(DIMENSIONS[0]),
+                "Unsupported: TYPEDEF 'Via' in 'class extends'",
+                no_base,
+            ));
+            probes.push((
+                "second_typedef_scalar".to_owned(),
+                form.second_typedef(""),
+                String::new(),
+                "",
+                Vec::new(),
+            ));
+        }
+    }
+    let reported: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(.., reported)| reported.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&reported)
+        .map(|((name, program, verilator, iverilog, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog,
+            ours,
+        })
+        .collect();
+    check_typed("array-typedef-base", &programs);
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
