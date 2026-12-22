@@ -12787,7 +12787,7 @@ fn a_default_names_an_argument_declared_before_it_where_the_module_declares_the_
     // The declaration of the module, the function, the call and the object
     // the default names here; then what Verilator prints, and what Icarus
     // Verilog prints where its run ends.
-    let cases: [(&str, &str, &str, &str, &str, Option<&str>); 3] = [
+    let cases = [
         (
             "localparam P = 6;",
             EARLIER,
