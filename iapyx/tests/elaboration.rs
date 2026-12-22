@@ -27838,9 +27838,8 @@ fn a_static_initializer_reports_signature_type_errors_without_calls() {
                     "module top;\n  function {lifetime} {header};\n    int width = $bits({operand});\n    return width;\n  endfunction\n{call}endmodule\n"
                 ));
                 let column = column + lifetime.len() - "static".len();
-                let expected = format!(
-                    "top.sv:2:{column}: `MISSING` is not a name this scope knows"
-                );
+                let expected =
+                    format!("top.sv:2:{column}: `MISSING` is not a name this scope knows");
                 let expected = if lifetime == "static" || called {
                     vec![expected]
                 } else {

@@ -12480,7 +12480,8 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
             failures.push(format!("iapyx accepted an invalid type in `{header}`"));
             continue;
         };
-        let expected = format!("top.sv:2:{column}: error: `MISSING` is not a name this scope knows");
+        let expected =
+            format!("top.sv:2:{column}: error: `MISSING` is not a name this scope knows");
         assert!(rendered.contains(&expected), "{rendered}");
         let path = work.path().join(format!("invalid-type{index}.sv"));
         fs::write(&path, source).expect("the source");
