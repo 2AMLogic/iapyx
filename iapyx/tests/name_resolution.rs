@@ -24873,20 +24873,199 @@ fn a_package_type_parameter_qualifies_a_path() {
 }
 
 #[test]
-fn a_type_read_through_a_type_parameter_is_reported() {
-    for actual in ["T::P", "T::TD"] {
-        let design = resolve(&format!(
-            "class R; static int P; endclass\n\
-             class C; static int P; typedef R TD; endclass\n\
-             module child #(type U=R); endmodule\n\
-             module m #(type T=C); child #(.U({actual})) u(); endmodule\n\
-             module top; m a(); endmodule\n"
-        ));
-        one_error(
-            &design,
-            &["a type read through a type parameter is not supported yet"],
+fn a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation() {
+    // A type parameter of an element may be given a type named through a
+    // type parameter of the element that instantiates it, `child #(.U(T::TD))`
+    // in `m #(type T)` (IEEE 1800 §6.20.3): `U` is the type `TD` names in the
+    // class each instantiation of `m` gives `T`, so a member of a value of
+    // that type is read in each instance of `child` with the arguments its
+    // own instantiation gives (§23.3.2.1), as a type written through a
+    // typedef is. By name as by position, in the default of `m` and within
+    // a generate block of it. Before, the override was reported as
+    // unsupported.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let program = |body: &str, instantiations: &str, read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\n\
+             typedef struct packed {{int c; int d;}} t_t;\n\
+             class C; typedef s_t TD; endclass\n\
+             class D; typedef t_t TD; endclass\n\
+             module child #(type U = int); U v; endmodule\n\
+             module m #(type T = C); {body} endmodule\n\
+             module top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    let named = "child #(.U(T::TD)) u();";
+    for (body, instantiations, read, typedef, name) in [
+        (named, "m a();", "a.u.v.a", "s_t", "a"),
+        (named, "m a();", "a.u.v.b", "s_t", "b"),
+        (named, "m #(D) b();", "b.u.v.c", "t_t", "c"),
+        (named, "m #(D) b(); m a();", "a.u.v.a", "s_t", "a"),
+        (named, "m #(D) b(); m a();", "b.u.v.d", "t_t", "d"),
+        ("child #(T::TD) u();", "m #(D) b();", "b.u.v.c", "t_t", "c"),
+        (
+            "if (1) begin : g child #(.U(T::TD)) u(); end",
+            "m a();",
+            "a.g.u.v.b",
+            "s_t",
+            "b",
+        ),
+    ] {
+        let design = resolve(&program(body, instantiations, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            member(&design, typedef, name),
+            "{instantiations} {read}"
         );
     }
+    for (instantiations, read, lacking) in [
+        ("m a();", "a.u.v.c", "c"),
+        ("m #(D) b(); m a();", "b.u.v.a", "a"),
+    ] {
+        let program = program(named, instantiations, read);
+        member_reported(
+            &program,
+            7,
+            read,
+            lacking,
+            format!("`v` is a variable and has no member `{lacking}` ({read})"),
+        );
+    }
+}
+
+#[test]
+fn a_value_read_through_a_type_parameter_is_not_a_type_actual() {
+    // An override gives a type parameter a type (IEEE 1800 §6.20.3): a static
+    // variable or a class parameter named through a type parameter of the
+    // instantiating element is refused, naming the path and what its last
+    // name is, as the name through its class is; a member the class lacks is
+    // reported in the instantiations whose class lacks it, and a type that
+    // is no scope at the parameter. Each is reported once, however many
+    // instantiations read it.
+    let program = |class: &str, member: &str, given: &str| {
+        format!(
+            "class C; {class} endclass\n\
+             module child #(type U = int); endmodule\n\
+             module m #(type T = C); child #(.U(T::{member})) u(); endmodule\n\
+             module top; {given} endmodule\n"
+        )
+    };
+    let members = "static int P; parameter Q = 1;";
+    for (member, what) in [("P", "a variable"), ("Q", "a parameter")] {
+        one_error_at(
+            &program(members, member, "m a(), a2();"),
+            3,
+            &format!("{member}))"),
+            &[format!("`T::{member}` is {what}, not a type")],
+        );
+    }
+    error_at(
+        &program(members, "TD", "m #(C) a(), a2();"),
+        3,
+        "TD",
+        &["`TD` is not declared in class `C` (T::TD)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module child #(type U = int); endmodule\n",
+            "module m #(type T = int); child #(.U(T::TD)) u(); endmodule\n",
+            "module top; m a(); endmodule\n",
+        )),
+        &["`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::TD)"],
+    );
+}
+
+#[test]
+fn a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it() {
+    // A class parameter assignment and a type parameter default are not read
+    // in an instantiation that gives the parameter its type: a type named
+    // through a type parameter there is reported as unsupported.
+    one_error(
+        &resolve(concat!(
+            "class R; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class Box #(type U = R); endclass\n",
+            "class D #(type T = C); Box #(T::TD) b; endclass\n",
+            "module top; initial $display(1); endmodule\n",
+        )),
+        &["a type read through a type parameter is not supported yet (T::TD)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "class R; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class D #(type T = C, type V = T::TD); V v; endclass\n",
+            "module top; D d = new; endmodule\n",
+        )),
+        &["a type read through a type parameter is not supported yet (T::TD)"],
+    );
+}
+
+#[test]
+fn a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation() {
+    // The type named through the type parameter may be a class (IEEE 1800
+    // §6.20.3): a handle of the type given through it has the members of
+    // that class, in each instantiation of the element it is given to, and
+    // lacks the others.
+    let design = resolve(concat!(
+        "class R; static int P; endclass\n",
+        "class S; static int Q; endclass\n",
+        "class C; typedef R TD; endclass\n",
+        "class D; typedef S TD; endclass\n",
+        "module child #(type U = R); U h; endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); m #(D) b(); int y; initial y = a.u.h.P + b.u.h.Q; endmodule\n",
+    ));
+    clean(&design);
+    let property =
+        |class: &str, name: &str| Target::Member(design.symbols_of(body(&design, class))[name]);
+    assert_eq!(target(&design, "a.u.h.P"), property("R", "P"));
+    assert_eq!(target(&design, "b.u.h.Q"), property("S", "Q"));
+    one_error(
+        &resolve(concat!(
+            "class R; static int P; endclass\n",
+            "class S; static int Q; endclass\n",
+            "class C; typedef R TD; endclass\n",
+            "class D; typedef S TD; endclass\n",
+            "module child #(type U = R); U h; endmodule\n",
+            "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+            "module top; m #(D) b(); int y; initial y = b.u.h.P; endmodule\n",
+        )),
+        &["`h` is a variable and has no member `P` (b.u.h.P)"],
+    );
+}
+
+#[test]
+fn a_type_named_through_a_type_parameter_given_through_one_is_read_in_each_instantiation() {
+    // A type named through a type parameter that is itself given through a
+    // type parameter, `U::TD2` in `child` where `U` is given as `T::TD`
+    // (IEEE 1800 §6.20.3): each is read in the instantiation of the element
+    // that writes it, the inner one in the type the outer one gives there.
+    let member = |design: &Design, typedef: &str, name: &str| {
+        let item = design.symbols_of(design.unit())[typedef];
+        let fields = design.symbol(item).members.unwrap();
+        Target::Member(design.symbols_of(fields)[name])
+    };
+    let design = resolve(concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class N; typedef s_t TD2; endclass\n",
+        "class M; typedef t_t TD2; endclass\n",
+        "class C; typedef N TD; endclass\n",
+        "class D; typedef M TD; endclass\n",
+        "module grandchild #(type V = s_t); V w; endmodule\n",
+        "module child #(type U = N); grandchild #(.V(U::TD2)) g(); endmodule\n",
+        "module m #(type T = C); child #(.U(T::TD)) u(); endmodule\n",
+        "module top; m a(); m #(D) b(); int y; initial y = a.u.g.w.a + b.u.g.w.c; endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.g.w.a"), member(&design, "s_t", "a"));
+    assert_eq!(target(&design, "b.u.g.w.c"), member(&design, "t_t", "c"));
 }
 
 #[test]

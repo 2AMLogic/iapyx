@@ -5,7 +5,7 @@
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
     FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, Substitution,
-    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
+    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual, TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
@@ -637,9 +637,11 @@ impl Builder {
     /// (§8.25, §6.20.3), as the path is read from a class named by its
     /// name. A report is made once for each distinct diagnostic, as the
     /// specializations that give the same class say the same; a type that
-    /// is no scope is reported at the parameter. A generic class's path
-    /// keeps the first successful target. A module's path keeps the first
-    /// instance's target and records each site when targets differ.
+    /// is no scope is reported at the parameter. The path an override gives
+    /// a type parameter of an instantiation is checked to name a type there.
+    /// A generic class's path keeps the first successful target. A module's
+    /// path keeps the first instance's target and records each site when
+    /// targets differ.
     fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
         let mut targets = HashMap::new();
         for (path, held) in std::mem::take(&mut self.dependent_scopes) {
@@ -660,12 +662,24 @@ impl Builder {
             {
                 readings.push((None, ClassBindings::new()));
             }
+            // The dimensions an override writes around this path, when it is
+            // the type the override gives a type parameter of an
+            // instantiation (§6.20.3).
+            let type_actual =
+                self.module_type_actuals
+                    .values()
+                    .find_map(|(_, actual)| match actual {
+                        TypeActual::Held { path: held, shape } if *held == path => {
+                            Some(shape.clone())
+                        }
+                        _ => None,
+                    });
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
             let prefix = TypeRef {
                 shape: Default::default(),
                 name: TypeName::Symbol(held.prefix),
-                arguments: held.bindings,
+                arguments: held.bindings.clone(),
             };
             for (instance, enclosing) in &readings {
                 let before = self.diagnostics.len();
@@ -713,6 +727,21 @@ impl Builder {
                             descended: resolved.instance,
                         });
                         receivers.push(receiver);
+                    }
+                    // An override gives a type parameter a type (§6.20.3):
+                    // what the reading itself reports of the path stands
+                    // alone.
+                    if let Some(shape) = type_actual
+                        .as_ref()
+                        .filter(|_| self.diagnostics.len() == before)
+                    {
+                        self.check_type_actual(
+                            &held,
+                            resolved.target,
+                            &resolved.scope_arguments,
+                            shape,
+                            enclosing,
+                        );
                     }
                     (resolved.target, resolved.instance)
                 } else {
@@ -764,6 +793,153 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// What §6.20.3 says of the type an override gives a type parameter
+    /// through a path held at a type parameter, once the path is read in
+    /// one instantiation: it shall name a type, and what it names instead
+    /// is reported as it is where an override is written; the plan reads
+    /// the type there as [`Self::held_type`] does, and a form it does not
+    /// read is reported as unsupported. What the reading itself reports of
+    /// a path that names nothing stands alone.
+    fn check_type_actual(
+        &mut self,
+        held: &DependentScope,
+        target: Option<Target>,
+        scope_arguments: &ClassBindings,
+        shape: &ArrayShape,
+        enclosing: &ClassBindings,
+    ) {
+        let Some(target) = target else {
+            return;
+        };
+        let range = held
+            .parsed
+            .segments
+            .last()
+            .map_or(held.range, |segment| segment.node.text_range());
+        if let Err(what) = self.require_type(target) {
+            self.error(
+                held.file,
+                range,
+                format!("`{}` is {what}, not a type", held.text),
+            );
+            return;
+        }
+        let read = self.argument_type(
+            held.scope,
+            held.file,
+            &held.node,
+            None,
+            target,
+            scope_arguments.clone(),
+        );
+        if read.is_some() && self.held_type(held, shape, enclosing).is_none() {
+            self.error(
+                held.file,
+                range,
+                format!(
+                    "a type read through a type parameter is not supported yet ({})",
+                    held.text
+                ),
+            );
+        }
+    }
+
+    /// The type the path `held` names when the type parameters of the
+    /// element it is written in denote what `enclosing` gives (IEEE 1800
+    /// §6.20.3), with the dimensions `shape` the override writes around it:
+    /// the path is read from the type given its first name, as
+    /// [`Self::check_dependent_scopes`] reads it, through the classes its
+    /// names select, and is the type its last name selects in the last of
+    /// them, read against the specialization of the class that declares it
+    /// (§8.25.1). `None` when a name selects no type or no scope, which that
+    /// reading reports, or when the path writes a parameter assignment.
+    fn held_type(
+        &self,
+        held: &DependentScope,
+        shape: &ArrayShape,
+        enclosing: &ClassBindings,
+    ) -> Option<TypeRef> {
+        let prefix = TypeRef {
+            shape: Default::default(),
+            name: TypeName::Symbol(held.prefix),
+            arguments: held.bindings.clone(),
+        };
+        let actual = self.substituted(&prefix, enclosing, 0);
+        // Type substitution retains the dimensions on typedefs. The scope of
+        // an array's element cannot qualify the path.
+        let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+        let (mut scope, mut arguments) = self.denoted(&actual, &[]).filter(|_| !array)?;
+        // The typedef or the type parameter the name before selects.
+        let mut selected: Option<SymbolId> = None;
+        let names = &held.parsed.segments[held.start + 1..];
+        for (index, segment) in names.iter().enumerate() {
+            if index > 32 {
+                return None;
+            }
+            if let Some(symbol) = selected.take() {
+                let reference = match &self.symbols[symbol].kind {
+                    SymbolKind::Typedef { .. } => self.named_types.get(&symbol).cloned()?,
+                    _ => TypeRef {
+                        shape: Default::default(),
+                        name: TypeName::Symbol(symbol),
+                        arguments: Vec::new(),
+                    },
+                };
+                let (class, bindings) = self.denoted(&reference, &arguments)?;
+                (scope, arguments) = (class, bindings);
+            }
+            let class = self.scopes[scope]
+                .element
+                .filter(|&class| self.elements[class].kind == ElementKind::Class)?;
+            // A parameterized class is named with its specialization outside
+            // the class (§8.25.1).
+            let previous = index.checked_sub(1).map(|index| &names[index]);
+            if previous.is_some_and(|previous| {
+                previous.assignment.is_none()
+                    && !self.class_parameters(class).is_empty()
+                    && !self.written_in_class(held.scope, held.file, &previous.node, class)
+            }) {
+                return None;
+            }
+            if segment.assignment.is_some() {
+                return None;
+            }
+            let symbol = self.scopes[scope]
+                .symbols
+                .get(&segment.text)
+                .copied()
+                .or_else(|| self.tables().class_member(class, &segment.text))?;
+            let is_class = matches!(
+                &self.symbols[symbol].kind,
+                SymbolKind::Element(inner) if self.elements[*inner].kind == ElementKind::Class
+            );
+            if !is_class
+                && !matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
+                )
+            {
+                return None;
+            }
+            // What the qualifier's own defaults and its bases give the type
+            // parameters belongs to the specialization its name is read in.
+            self.bind_scope_type_defaults(class, &mut arguments);
+            self.bind_class_bases(class, &mut arguments, 0, false, Substitution::Forwarding);
+            if index + 1 == names.len() {
+                return Some(TypeRef {
+                    shape: shape.clone(),
+                    name: TypeName::Symbol(symbol),
+                    arguments,
+                });
+            }
+            match &self.symbols[symbol].kind {
+                SymbolKind::Element(inner) => scope = self.elements[*inner].scope,
+                _ => selected = Some(symbol),
+            }
+        }
+        None
     }
 
     /// The named arguments of a call held at a type parameter. The formal a
@@ -1582,14 +1758,22 @@ impl Builder {
                         .map(|ty| self.substituted(ty, &bindings, 0))
                 } else {
                     parameter.value_loc.and_then(|loc| {
-                        let (_, (written_in, ty)) = self
+                        let (_, (written_in, actual)) = self
                             .module_type_actuals
                             .iter()
                             .find(|(actual, _)| actual.contains(loc))?;
                         let parent = plan.scopes[site].parent?;
                         let enclosing =
                             self.plan_parameter_bindings(plan, *written_in, parent, cache);
-                        Some(self.substituted(ty, &enclosing, 0))
+                        Some(match actual {
+                            TypeActual::Read(ty) => self.substituted(ty, &enclosing, 0),
+                            // A path through a type parameter of that scope
+                            // names its type in the instantiation (§6.20.3).
+                            TypeActual::Held { path, shape } => self
+                                .dependent_scopes
+                                .get(path)
+                                .and_then(|held| self.held_type(held, shape, &enclosing))?,
+                        })
                     })
                 };
                 if let Some(ty) = actual {

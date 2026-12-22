@@ -24,7 +24,7 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    InBind, PendingTarget, PendingType, Placed, TypeName, TypeRef,
+    InBind, PendingTarget, PendingType, Placed, TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -36,6 +36,18 @@ use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
     Target, TextRange, ROOT,
 };
+
+/// What becomes of a type named through a type parameter of the element an
+/// override is written in, `T::TD`, which each instantiation of that element
+/// gives its type (IEEE 1800 §6.20.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldType {
+    /// An override of an instantiation keeps the path held, for the plan to
+    /// read it in each instantiation.
+    Keep,
+    /// Any other use reports it as unsupported.
+    Report,
+}
 
 /// A written specialization can forward a parameter whose enclosing
 /// specialization has not been selected yet (§8.25.1).
@@ -9702,7 +9714,7 @@ impl Builder {
             return;
         };
         if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg) {
+            if let Some(ty) = self.check_type_value(scope, file, &arg, HeldType::Report) {
                 self.class_type_uses
                     .insert(source_loc(file, &arg), (scope, ty));
             }
@@ -9716,17 +9728,34 @@ impl Builder {
     }
 
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
-    /// resolves dimensions and other nested expressions in the caller.
+    /// resolves dimensions and other nested expressions in the caller. A
+    /// type named through a type parameter of the element the override is
+    /// written in is kept held where the walk holds it: each instantiation
+    /// of the element gives it its type, which the plan reads there, and
+    /// nothing is returned for it here.
     fn module_type_actual(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeRef> {
-        let ty = self.check_type_value(scope, file, argument)?;
-        self.module_type_actuals
-            .insert(source_loc(file, argument), (scope, ty.clone()));
-        Some(ty)
+        let ty = self.check_type_value(scope, file, argument, HeldType::Keep);
+        let at = source_loc(file, argument);
+        let actual = match &ty {
+            Some(ty) => TypeActual::Read(ty.clone()),
+            None => TypeActual::Held {
+                path: self
+                    .dependent_scopes
+                    .keys()
+                    .find(|path| at.contains(**path))
+                    .copied()?,
+                shape: Self::type_data(argument)
+                    .map(|node| ArrayShape::of_node(scope, &node))
+                    .unwrap_or_default(),
+            },
+        };
+        self.module_type_actuals.insert(at, (scope, actual));
+        ty
     }
 
     /// The parameters of the header of a class, `class C #(...)`, in the
@@ -9863,7 +9892,7 @@ impl Builder {
             given.insert(parameter);
             if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
                 let reference = self
-                    .check_type_value(scope, file, &argument)
+                    .check_type_value(scope, file, &argument, HeldType::Report)
                     .unwrap_or(TypeRef {
                         shape: Default::default(),
                         name: TypeName::Unknown,
@@ -9893,7 +9922,8 @@ impl Builder {
             .collect();
         for parameter in parameters {
             let declared = self.symbols[parameter].node.clone();
-            if let Some(reference) = self.check_type_value(scope, file, &declared) {
+            if let Some(reference) = self.check_type_value(scope, file, &declared, HeldType::Report)
+            {
                 self.named_types.insert(parameter, reference);
             }
         }
@@ -10001,12 +10031,14 @@ impl Builder {
     /// data type or the expression given to a type parameter, the argument
     /// of a `.name(value)`. Returns the type reference including its
     /// specialization, or what [`Self::inline_type`] reads for a type
-    /// written in place.
+    /// written in place. A path held at a type parameter is reported, or
+    /// kept held for the instantiations of the element (`held`).
     fn check_type_value(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
+        held: HeldType,
     ) -> Option<TypeRef> {
         let data_type = Self::type_data(argument);
         let Some(actual) = self.type_actual(file, argument) else {
@@ -10018,15 +10050,17 @@ impl Builder {
         let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
         // Which type this names is known only per specialization, too late
         // to give it to a parameter.
-        if let Some(held) = self.dependent_scopes.remove(&source_loc(file, &actual)) {
-            self.error(
-                file,
-                held.range,
-                format!(
-                    "a type read through a type parameter is not supported yet ({})",
-                    held.text
-                ),
-            );
+        if held == HeldType::Report {
+            if let Some(held) = self.dependent_scopes.remove(&source_loc(file, &actual)) {
+                self.error(
+                    file,
+                    held.range,
+                    format!(
+                        "a type read through a type parameter is not supported yet ({})",
+                        held.text
+                    ),
+                );
+            }
         }
         let reference = self.checked_type(reference);
         let target = reference.target;

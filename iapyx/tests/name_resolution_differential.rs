@@ -384,6 +384,17 @@
 //! the resolver follows the standard. Before, the resolver reported the
 //! parameter as no scope for `::`.
 //!
+//! The programs with a type parameter of an element given a type named
+//! through a type parameter of the element that instantiates it (IEEE 1800
+//! §6.20.3), `child #(.U(T::TD))` in `m #(type T)`, have Verilator 5.054
+//! for their one reference as well, Icarus Verilog 13.0 reading no class:
+//! it reads `U` as the type `TD` names in the class each instantiation of
+//! `m` gives `T`, and refuses a value named through the parameter and a
+//! type that is no scope, `Parameter type pin value isn't a type`; the
+//! resolver agrees on each, which
+//! `types_named_through_a_type_parameter_agree_with_verilator` holds both
+//! to. Before, the resolver reported the override as unsupported.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -12158,6 +12169,88 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
         ),
     ];
     check_with_verilator("type-parameter-scope-disagreements", programs);
+}
+
+/// A type parameter of an element given a type named through a type
+/// parameter of the element that instantiates it, `child #(.U(T::TD))` in
+/// `m #(type T)` (IEEE 1800 §6.20.3): `U` is the type `TD` names in the
+/// class each instantiation of `m` gives `T`. Verilator 5.054 reads it by
+/// name as by position and in the default, and refuses a value named
+/// through the parameter, a member the class lacks and a type that is no
+/// scope, `Parameter type pin value isn't a type`, and a member the type
+/// lacks. Icarus Verilog 13.0 reads no class. Before, the resolver reported
+/// the override as unsupported.
+#[test]
+fn types_named_through_a_type_parameter_agree_with_verilator() {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C; static int P; typedef s_t TD; endclass\n",
+        "class D; typedef t_t TD; endclass\n",
+        "class E; endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |actual: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = C); child #({actual}) u(); endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    let (refused, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Member 'a' not found in structure",
+    );
+    let cases: [(&str, String, &[&str], &[&str]); 8] = [
+        (
+            "the_default",
+            program(".U(T::TD)", "m a();", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "another_class",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "each_instance_with_its_own_type",
+            program(".U(T::TD)", "m a(); m #(D) b();", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        ("by_position", program("T::TD", "m a();", "a.u.v.a"), &[], &[]),
+        (
+            "a_member_the_type_lacks",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+        (
+            "a_value",
+            program(".U(T::P)", "m a();", "0"),
+            &[refused],
+            &["`T::P` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_class_lacks",
+            program(".U(T::TD)", "m #(E) e();", "0"),
+            &[refused],
+            &["`TD` is not declared in class `E` (T::TD)"],
+        ),
+        (
+            "a_type_that_is_no_scope",
+            program(".U(T::TD)", "m #(int) i();", "0"),
+            &[refused],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::TD)",
+            ],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator("type-named-through-a-type-parameter", &programs);
 }
 
 #[test]

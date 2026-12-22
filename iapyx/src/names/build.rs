@@ -157,6 +157,22 @@ impl ClassArgument {
     }
 }
 
+/// The type an override gives a type parameter of an element (IEEE 1800
+/// §6.20.3).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum TypeActual {
+    /// A type the third pass read where the override is written.
+    Read(TypeRef),
+    /// A path held at a type parameter of the element the override is
+    /// written in, `T::TD`, by where the path is, with the dimensions
+    /// written around it: each instantiation of that element gives it its
+    /// type, which the plan reads there.
+    Held {
+        path: crate::design::Loc,
+        shape: ArrayShape,
+    },
+}
+
 /// The external name and local declaration at one position in an element header.
 #[derive(Clone, Copy)]
 pub(super) struct PortSlot {
@@ -338,7 +354,7 @@ pub(crate) struct Builder {
     pub(super) class_type_uses: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
     /// Type actuals of module parameters, kept in the scope where they are
     /// written because the constant elaborator cannot represent class types.
-    pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeRef)>,
+    pub(super) module_type_actuals: BTreeMap<crate::design::Loc, (ScopeId, TypeActual)>,
     /// Actual arguments at instances placed by a bind, whose hierarchy is
     /// absent from the elaboration plan. Names are resolved in the target.
     pub(super) bound_arguments: HashMap<InstanceId, ClassBindings>,
