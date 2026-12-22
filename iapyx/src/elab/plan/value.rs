@@ -69,26 +69,13 @@ impl Value {
         }
     }
 
-    /// The value as a known integer that fits in 128 bits, sign extended for
-    /// a signed value; `None` for `x` or `z` bits, a wider value or another
-    /// type.
+    /// The value as a known integer that fits in 128 bits, read as two's
+    /// complement for a signed value; `None` for `x` or `z` bits, a wider
+    /// value, an unsigned value above `i128::MAX` or another type.
     pub fn to_i128(&self) -> Option<i128> {
         match self {
-            Value::Int(bits, sign) => {
-                let unsigned = bits.to_u128()?;
-                let width = bits.width();
-                if *sign == Sign::Signed && width == 128 {
-                    // The sign bit is the top bit of the 128: reinterpret.
-                    return Some(unsigned as i128);
-                }
-                let raw = i128::try_from(unsigned).ok()?;
-                if *sign == Sign::Signed && width > 0 && width < 128 && raw >> (width - 1) & 1 == 1
-                {
-                    Some((unsigned | (!0u128 << width)) as i128)
-                } else {
-                    Some(raw)
-                }
-            }
+            Value::Int(bits, Sign::Signed) => crate::typing::value::signed_i128(bits),
+            Value::Int(bits, _) => i128::try_from(bits.to_u128()?).ok(),
             Value::Real(_)
             | Value::Str(_)
             | Value::Type(_)
