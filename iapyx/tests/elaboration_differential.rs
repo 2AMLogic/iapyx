@@ -12134,6 +12134,955 @@ fn a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_i
     }
 }
 
+/// An initializer of a variable a task or a function declares, `int b = 0`,
+/// is the blocking assignment the declaration stands for, lowered in the
+/// scope of the subroutine and held with it. With the pinned references,
+/// both run the initializers alike: an `automatic` subroutine applies them
+/// at each call, reading its arguments and the variables of the instance,
+/// and a `static` one once, keeping what its variables hold between calls.
+/// Read as Verilog-2005, the `=` is a syntax error here and in Icarus
+/// Verilog, and Verilator reads it. A `static` initializer that reads a
+/// module variable Icarus Verilog reads as 0 and Verilator as the value of
+/// the variable, and one that reads an argument Verilator refuses and
+/// Icarus Verilog reads; elaboration lowers each in the scope of the
+/// subroutine. The disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn subroutine_variable_initializers_run_as_the_references_run_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "subroutine-initializers");
+    let source = concat!(
+        "module leaf(output wire q);\n",
+        "  assign q = 1'b1;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u(implicit_q);\n",
+        "  function automatic logic wired();\n",
+        "    logic x = implicit_q;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  initial #1 $display(\"implicit %0d\", wired());\n",
+        "  parameter W = 8;\n",
+        "  int m, r1, r2, r3, r4, r5, r6, q1, q2;\n",
+        "  function automatic int fa(input int a);\n",
+        "    int b = a * 10;\n",
+        "    int c = b + W;\n",
+        "    return c;\n",
+        "  endfunction\n",
+        "  function automatic int fv;\n",
+        "    int b = m + 1;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  function int fs;\n",
+        "    int count = 0;\n",
+        "    count = count + 1;\n",
+        "    return count;\n",
+        "  endfunction\n",
+        "  task automatic tt(input int n, output int o);\n",
+        "    int acc = 1;\n",
+        "    for (int i = 1; i <= n; i++) acc = acc * i;\n",
+        "    o = acc;\n",
+        "  endtask\n",
+        "  task automatic separate;\n",
+        "    output q;\n",
+        "    reg q = 1;\n",
+        "  endtask\n",
+        "  reg v;\n",
+        "  function automatic int forward();\n",
+        "    int x = later();\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  function automatic int later(input int n = 3);\n",
+        "    return n + 1;\n",
+        "  endfunction\n",
+        "  function automatic int recurse(input int n);\n",
+        "    int x = n == 0 ? 0 : recurse(n-1);\n",
+        "    return x + 1;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    m = 3;\n",
+        "    r1 = fa(3);\n",
+        "    r2 = fa(4);\n",
+        "    r3 = fv();\n",
+        "    r4 = fs();\n",
+        "    r5 = fs();\n",
+        "    r6 = fs();\n",
+        "    tt(3, q1);\n",
+        "    tt(5, q2);\n",
+        "    $display(\"fa %0d %0d fv %0d fs %0d %0d %0d tt %0d %0d\", r1, r2, r3, r4, r5, r6, q1, q2);\n",
+        "    $display(\"calls %0d %0d\", forward(), recurse(3));\n",
+        "    separate(v);\n",
+        "    $display(\"v=%b\", v);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let expected = [
+        "fa 38 48 fv 4 fs 1 2 3 tt 6 120",
+        "calls 4 4",
+        "implicit 1",
+        "v=1",
+    ];
+    let held: [(&str, Vec<(&str, &str)>); 9] = [
+        ("wired", vec![("top.wired.x", "implicit_q")]),
+        ("fa", vec![("top.fa.b", "a * 10"), ("top.fa.c", "b + W")]),
+        ("fv", vec![("top.fv.b", "m + 1")]),
+        ("fs", vec![("top.fs.count", "0")]),
+        ("tt", vec![("top.tt.acc", "1")]),
+        ("separate", vec![("top.separate.q", "1")]),
+        ("forward", vec![("top.forward.x", "later(3)")]),
+        ("later", vec![]),
+        (
+            "recurse",
+            vec![("top.recurse.x", "n == 0 ? 0 : recurse(n - 1)")],
+        ),
+    ];
+    let mut failures = Vec::new();
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    if found.has_errors() || !found.design.is_complete() {
+        failures.push(format!("the program: iapyx reports: {}", found.render()));
+    }
+    let mut lowered: Vec<(String, Vec<(String, String)>)> = found
+        .design
+        .subroutines()
+        .iter()
+        .map(|subroutine| {
+            (
+                subroutine.name.clone(),
+                subroutine
+                    .initializers
+                    .iter()
+                    .map(|initializer| {
+                        (
+                            found.design.object_path(initializer.object),
+                            found.design.expr_text(initializer.value),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    lowered.sort_by(|a, b| a.0.cmp(&b.0));
+    let lowered: Vec<(&str, Vec<(&str, &str)>)> = lowered
+        .iter()
+        .map(|(name, initializers)| {
+            (
+                name.as_str(),
+                initializers
+                    .iter()
+                    .map(|(object, value)| (object.as_str(), value.as_str()))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut wanted: Vec<(&str, Vec<(&str, &str)>)> = held.to_vec();
+    wanted.sort_by(|a, b| a.0.cmp(b.0));
+    if lowered != wanted {
+        failures.push(format!("the program: held {lowered:?}, wanted {wanted:?}"));
+    }
+    let path = work.path().join("program.sv");
+    fs::write(&path, source).expect("the source");
+    let mut wanted: Vec<String> = expected.iter().map(|line| line.to_string()).collect();
+    wanted.sort();
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 20),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 20),
+        }
+        .unwrap_or_else(|error| {
+            failures.push(format!("the program, {simulator}: {error}"));
+            String::new()
+        });
+        // `lines` sorts and drops the report a simulator prints.
+        if lines(&output) != wanted {
+            failures.push(format!(
+                "the program, {simulator} {version}: printed {output:?}, wanted {wanted:?}"
+            ));
+        }
+    }
+    // The separate declaration of an inout also initializes its formal.
+    // Icarus and Verilator differ on the order of initialization and copy-in.
+    let source = concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    inout q;\n",
+        "    reg q = 1;\n",
+        "  endtask\n",
+        "  reg v = 0;\n",
+        "  initial begin t(v); $display(\"inout=%b\", v); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    let task = &found.design.subroutines()[0];
+    assert_eq!(task.initializers.len(), 1);
+    assert_eq!(task.initializers[0].object, task.arguments[0].object);
+    let path = work.path().join("inout.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 25),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 25),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+        let expected = match *simulator {
+            "iverilog" => "inout=1",
+            _ => "inout=0",
+        };
+        assert_eq!(lines(&output), [expected], "{simulator} {version}");
+    }
+    // The return variable and a separately declared input take their own
+    // initializer too. The references differ on an input: Icarus prints the
+    // initializer and Verilator the actual.
+    let source = concat!(
+        "module top;\n",
+        "  function automatic f; reg f = 1; endfunction\n",
+        "  task automatic t; input q; reg q = 1; $display(\"q=%b\", q); endtask\n",
+        "  reg v = 0;\n",
+        "  initial begin $display(\"f=%b\", f()); t(v); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    for subroutine in found.design.subroutines() {
+        assert_eq!(subroutine.initializers.len(), 1, "{}", subroutine.name);
+    }
+    let path = work.path().join("input.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog_as("-g2012", &path, work.path(), 26),
+            _ => run_verilator_as(Some("1800-2017"), &path, work.path(), 26),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+        let expected = match *simulator {
+            "iverilog" => ["f=1", "q=1"],
+            _ => ["f=1", "q=0"],
+        };
+        assert_eq!(lines(&output), expected, "{simulator} {version}");
+    }
+    // Read as Verilog-2005, a variable declaration assignment in a task or
+    // a function is a syntax error at the `=` here and in Icarus Verilog,
+    // and Verilator reads it. The disagreement is recorded in
+    // `elaboration-coverage.md`.
+    let verilog = concat!(
+        "module top;\n",
+        "  reg [7:0] r;\n",
+        "  function [7:0] f;\n",
+        "    reg [7:0] a = 8'd3;\n",
+        "    f = a;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    r = f();\n",
+        "    $display(\"r=%0d\", r);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    let rendered = found.render();
+    assert!(found.has_errors(), "read as Verilog-2005: {rendered}");
+    assert!(
+        rendered.contains(
+            "a variable declaration assignment inside a task or a function requires SystemVerilog"
+        ),
+        "read as Verilog-2005: {rendered}"
+    );
+    let path = work.path().join("verilog.v");
+    fs::write(&path, verilog).expect("the source");
+    for (simulator, _, version) in &references {
+        if *simulator != "iverilog" {
+            let output = run_verilator_as(Some("1364-2005"), &path, work.path(), 21)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{simulator} {version} refuses an initializer read as 1364-2005: {error}"
+                    )
+                });
+            assert_eq!(
+                lines(&output),
+                ["r=3"],
+                "{simulator} {version} runs an initializer read as 1364-2005 otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {output:?}"
+            );
+            continue;
+        }
+        let printed = run_iverilog_as("-g2005", &path, work.path(), 21).unwrap_err();
+        assert!(
+            printed
+                .contains("Variable declaration assignments are only allowed at the module level"),
+            "{simulator} {version} reads an initializer as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    // A `static` initializer that reads a module variable: Icarus Verilog
+    // reads 0 and Verilator the value of the variable; elaboration lowers
+    // it in the scope of the subroutine, naming the variable of the instance.
+    let source = concat!(
+        "module top;\n",
+        "  integer m = 3;\n",
+        "  function int f;\n",
+        "    int c = m + 1;\n",
+        "    return c;\n",
+        "  endfunction\n",
+        "  initial $display(\"static %0d\", f());\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "iapyx refuses a `static` initializer that reads a module variable: {}",
+        found.render()
+    );
+    let path = work.path().join("module.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let output = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 22),
+            _ => run_verilator(&path, work.path(), 22),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+        let printed = match *simulator {
+            "iverilog" => "static 0",
+            _ => "static 4",
+        };
+        assert_eq!(
+            lines(&output),
+            [printed],
+            "{simulator} {version} reads a `static` initializer of a module variable otherwise \
+             than docs/elaboration-coverage.md records; make the record again: {output:?}"
+        );
+    }
+    // A `static` initializer that reads an argument: Verilator refuses it,
+    // and Icarus Verilog reads 0. Elaboration lowers it in the scope of
+    // the subroutine, naming the argument.
+    let source = concat!(
+        "module top;\n",
+        "  function int f(input int a);\n",
+        "    int b = a * 10;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  initial $display(\"arg %0d\", f(3));\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "iapyx refuses a `static` initializer that reads an argument: {}",
+        found.render()
+    );
+    let path = work.path().join("argument.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        match *simulator {
+            "iverilog" => {
+                let output = run_iverilog(&path, work.path(), 23)
+                    .unwrap_or_else(|error| panic!("{simulator} {version} refuses it: {error}"));
+                assert_eq!(
+                    lines(&output),
+                    ["arg 0"],
+                    "{simulator} {version} reads a `static` initializer of an argument otherwise \
+                     than docs/elaboration-coverage.md records; make the record again: {output:?}"
+                );
+            }
+            _ => assert!(
+                lint(simulator, &path).is_ok(),
+                "{simulator} {version} reads a `static` initializer of an argument otherwise than \
+                 docs/elaboration-coverage.md records; make the record again"
+            ),
+        }
+    }
+    // Static initializers run even if a call never reaches their subroutine.
+    let source = concat!(
+        "module top;\n",
+        "  function int unused();\n",
+        "    int x = missing;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        found.has_errors()
+            && found
+                .render()
+                .contains("top.sv:3:13: error: nothing declares `missing`"),
+        "{}",
+        found.render()
+    );
+    let path = work.path().join("uncalled-static.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => &["-g2012", "-s", "top"],
+            _ => &[
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ],
+        };
+        let (accepted, stderr) =
+            reference_stderr(simulator, flags, &path, &work.path().join("case24.vvp"));
+        assert!(
+            !accepted && stderr.contains("missing"),
+            "{simulator} {version}: {stderr}"
+        );
+    }
+    // A startup initializer's type query requires the argument or return
+    // type even if the function is never called.
+    for (index, (header, operand, column)) in [
+        ("int f(input logic [MISSING:0] data)", "data", 38),
+        ("logic [MISSING:0] f()", "f", 26),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  function static {header};\n    int width = $bits({operand});\n    return width;\n  endfunction\nendmodule\n"
+        );
+        let Err(rendered) = ours(&source, Language::SystemVerilog) else {
+            failures.push(format!("iapyx accepted an invalid type in `{header}`"));
+            continue;
+        };
+        let expected =
+            format!("top.sv:2:{column}: error: `MISSING` is not a name this scope knows");
+        assert!(rendered.contains(&expected), "{rendered}");
+        let path = work.path().join(format!("invalid-type{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join(format!("invalid-type{index}.vvp")),
+            );
+            assert!(
+                !accepted && stderr.contains("MISSING"),
+                "{simulator} {version}: {stderr}"
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,
+/// §7.6, §13.5). Icarus 13.0 rejects even the compatible array forms.
+#[test]
+fn subroutine_initializer_slice_expressions_match_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "initializer-slice-expressions");
+    let path = work.path().join("top.sv");
+    let call = |arguments| {
+        format!(
+        "function automatic int sum(input int a[2], input int b[2]); return a[0] + b[0]; endfunction
+         task automatic t(input bit n);
+           int w[4]; int b[2]; int x = sum({arguments}); $display(x);
+         endtask initial t(1);"
+    )
+    };
+    // An array query reads the bounds a slice writes (§20.7).
+    let query = |array, declaration| {
+        format!(
+            "task automatic q(); {array}; {declaration}; $display(res[0]); endtask initial q();"
+        )
+    };
+    for (items, compatible) in [
+        (call("w[0:1], b"), true),
+        (call("w[0:1], w"), false),
+        (call("n ? w[0:1] : 0, b"), false),
+        (
+            query("int arr[8]", "int res[2] = arr[0 +: $left(arr[2:4])]"),
+            true,
+        ),
+        (
+            query("int arr[8]", "int res[3] = arr[0 +: $right(arr[2:4]) + 1]"),
+            false,
+        ),
+        (
+            query("int arr[7:0]", "int res[4] = arr[0 +: $left(arr[4:2])]"),
+            true,
+        ),
+        (
+            query("int arr[8]", "int res[2] = arr[0 +: $left(arr[2 +: 3])]"),
+            true,
+        ),
+        (
+            query(
+                "int arr[8]",
+                "int res[3] = arr[0 +: $right(arr[2 +: 3]) + 1]",
+            ),
+            false,
+        ),
+        (
+            query("int arr[7:0]", "int res[4] = arr[0 +: $left(arr[4 -: 3])]"),
+            true,
+        ),
+        (
+            "function automatic bit f(input bit n);
+            int w[4]; int a[2] = w[0 +: $bits(f(n)) + 1]; return n;
+          endfunction initial $display(f(1));"
+                .to_owned(),
+            true,
+        ),
+    ] {
+        let source = format!("module top; {items} endmodule");
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert_eq!(
+            !found.has_errors(),
+            compatible,
+            "{items}: {}",
+            found.render()
+        );
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            assert_eq!(
+                accepted,
+                *simulator == "verilator" && compatible,
+                "{simulator} {version}: {items}: {stderr}"
+            );
+        }
+    }
+}
+
+/// A non-ANSI ref argument gets its type from its variable declaration
+/// (IEEE 1800 §13.3, §13.5.2). An initializer that reads it follows the
+/// unpacked array assignment rules (§7.6).
+#[test]
+fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "ref-argument-initializer");
+    let path = work.path().join("top.sv");
+    for (local, display, expected_error) in [
+        ("a[2]", r#"$display("copied=%0d,%0d", a[0], a[1]);"#, None),
+        ("a", "$display(a);", Some(Code::Assignment)),
+    ] {
+        let source = format!(
+            "module top;
+               task automatic t;
+                 ref q;
+                 int q[2];
+                 int {local} = q;
+                 {display}
+               endtask
+               int v[2];
+               initial begin v[0] = 3; v[1] = 7; t(v); $finish; end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes,
+            expected_error.as_slice(),
+            "{local}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "verilator" && expected_error.is_none() {
+                let output = run_verilator(&path, work.path(), 0).expect("run the array copy");
+                assert_eq!(lines(&output), ["copied=3,7"], "{simulator} {version}");
+            } else {
+                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                let reason = if *simulator == "iverilog" {
+                    "Reference ports not supported"
+                } else {
+                    "not assignment compatible"
+                };
+                assert!(
+                    !accepted && stderr.contains(reason),
+                    "{simulator} {version}, {local}: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// A call in a local initializer that leaves an argument out reads the
+/// default among the arguments before it (IEEE 1800 §13.5.3): `b = a + 1`
+/// is 5 in `f(4)`, in the initializer and in the width of a slice.
+#[test]
+fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-initializer");
+    let path = work.path().join("top.sv");
+    for (index, (declaration, display, expected, icarus_reads)) in [
+        ("int x = f(4);", r#"$display("x=%0d", x);"#, "x=5", true),
+        ("int x = f(.a(4));", r#"$display("x=%0d", x);"#, "x=5", true),
+        (
+            "int arr[8]; int x[2] = arr[0 +: $bits(f(4))/16];",
+            r#"$display("n=%0d", $size(x));"#,
+            "n=2",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;
+               function automatic int f(input int a, input int b = a + 1);
+                 return b;
+               endfunction
+               task automatic t();
+                 {declaration}
+                 {display}
+               endtask
+               initial begin t(); $finish; end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            if *simulator == "verilator" {
+                let output = run_verilator(&path, work.path(), index).expect("run the call");
+                assert_eq!(
+                    lines(&output),
+                    [expected],
+                    "{simulator} {version}, {declaration}"
+                );
+            } else if icarus_reads {
+                // Icarus Verilog compiles the call; it does not read a
+                // slice of an unpacked array.
+                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) =
+                    reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+                assert!(accepted, "{simulator} {version}, {declaration}: {stderr}");
+            }
+        }
+    }
+}
+
+/// A call in a local initializer reads the default and the return range of
+/// a function a generate block declares in the block (IEEE 1800 §13.4.1,
+/// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
+/// not declare. The default is 7, and the return range keeps 7 bits of 200.
+#[test]
+fn a_local_initializer_call_reads_a_function_of_its_generate_block() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-function-initializer");
+    let path = work.path().join("top.sv");
+    let default = "function automatic int f(input int a = K); return a; endfunction";
+    let range = "function automatic [K-1:0] f(input int a); return a; endfunction";
+    for (index, (function, declaration, display, expected, icarus_reads)) in [
+        (
+            default,
+            "int x = f();",
+            r#"$display("x=%0d", x);"#,
+            "x=7",
+            true,
+        ),
+        (
+            default,
+            "int x = f(.a());",
+            r#"$display("x=%0d", x);"#,
+            "x=7",
+            true,
+        ),
+        (
+            range,
+            "int x = f(200);",
+            r#"$display("x=%0d", x);"#,
+            "x=72",
+            true,
+        ),
+        (
+            default,
+            "int arr[8]; int x[2] = arr[0 +: $bits(f())/16];",
+            r#"$display("n=%0d", $size(x));"#,
+            "n=2",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;
+               if (1) begin : g
+                 localparam int K = 7;
+                 {function}
+                 task automatic t();
+                   {declaration}
+                   {display}
+                 endtask
+                 initial t();
+               end
+             endmodule"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            // Icarus Verilog does not read a slice of an unpacked array.
+            let printed = match *simulator {
+                "iverilog" if icarus_reads => run_iverilog(&path, work.path(), index),
+                "iverilog" => continue,
+                _ => run_verilator(&path, work.path(), index),
+            }
+            .unwrap_or_else(|error| panic!("{simulator} {version}, {declaration}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                [expected],
+                "{simulator} {version}, {declaration}"
+            );
+        }
+    }
+}
+
+/// Separate formal declarations and declaration assignments agree with the
+/// references on both legal types and conflicting types.
+#[test]
+fn subroutine_initializer_type_checks_agree_with_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "subroutine-initializer-types");
+    let source = concat!(
+        "module top;\n",
+        "  localparam W = 3;\n",
+        "  task static out_task;\n",
+        "    output [7:0] q; localparam W = 8; reg [W-1:0] q = 7;\n",
+        "    $display(\"output=%0d\", $bits(q));\n",
+        "  endtask\n",
+        "  task static io_task;\n",
+        "    inout [7:0] q; localparam W = 8; reg [W-1:0] q = 7;\n",
+        "    $display(\"inout=%0d\", $bits(q));\n",
+        "  endtask\n",
+        "  task automatic array_element();\n",
+        "    int a[2]; int b = a[0]; $display(\"element=%0d\", $bits(b));\n",
+        "  endtask\n",
+        "  reg [7:0] v;\n",
+        "  initial begin out_task(v); io_task(v); array_element(); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    for name in ["out_task", "io_task"] {
+        let task = found
+            .design
+            .subroutines()
+            .iter()
+            .find(|task| task.name == name)
+            .unwrap();
+        let object = found.design.object(task.arguments[0].object);
+        assert_eq!(found.design.r#type(object.ty).width(), Some(8));
+        assert_eq!(task.initializers[0].object, task.arguments[0].object);
+    }
+    let path = work.path().join("accepted.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["element=32", "inout=8", "output=8"],
+            "{simulator} {version}"
+        );
+    }
+    for (declarations, actual, code) in [
+        ("output int q; int q = 1;", "v", Code::Duplicate),
+        ("input reg q; reg q = 1;", "v[0]", Code::Duplicate),
+        ("inout reg q; reg q = 1;", "v[0]", Code::Duplicate),
+        ("output [7:0] q; reg [3:0] q = 1;", "v[7:0]", Code::Port),
+        ("int a[2] = 1;", "", Code::Assignment),
+        ("int a[2]; int b = a;", "", Code::Assignment),
+        ("int a[2]; int b[3] = a;", "", Code::Assignment),
+        ("real r = 1.0; int a = r[0];", "", Code::Assignment),
+        ("real r = 1.0; int a = r[1:0];", "", Code::Assignment),
+        (
+            "localparam K = 1; int w[4]; int a[3] = w[0:K];",
+            "",
+            Code::Assignment,
+        ),
+        ("int w[4]; int n; int a[2] = w[n:n+1];", "", Code::Range),
+        ("int w[4]; int n; int a[2] = w[0 +: n];", "", Code::Range),
+        ("int w[3]; int a[2] = w[1:0];", "", Code::Range),
+        (
+            "int w[3]; real r; int a[2] = w[r[0] +: 2];",
+            "",
+            Code::Range,
+        ),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : w[0:2];",
+            "",
+            Code::Assignment,
+        ),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : 0;",
+            "",
+            Code::Assignment,
+        ),
+        (
+            "int w[4]; bit n; int a[2] = n ? w[0:1] : $bits(n);",
+            "",
+            Code::Assignment,
+        ),
+    ] {
+        let source = format!("module top;\n  task automatic t;\n    {declarations}\n  endtask\n  int v; initial t({actual});\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.iter().any(|d| d.code == code),
+            "{declarations}: {}",
+            found.render()
+        );
+        let path = work.path().join("rejected.sv");
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) =
+                reference_stderr(simulator, flags, &path, &work.path().join("rejected.vvp"));
+            assert!(
+                !accepted,
+                "{simulator} {version} accepted {declarations}: {stderr}"
+            );
+        }
+    }
+    // The references disagree about these two declaration forms.
+    for (declarations, actual, accepted_by_icarus, code) in [
+        ("output var q; reg q = 1;", "v", true, Some(Code::Duplicate)),
+        ("int a[2]; int b[2] = a;", "", false, None),
+        ("int a[3]; int b[2] = a[0:1];", "", false, None),
+    ] {
+        let source = format!("module top;\n  task automatic t;\n    {declarations}\n    $display(\"called\");\n  endtask\n  reg v; initial t({actual});\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match code {
+            Some(code) => assert!(
+                found.diagnostics.iter().any(|d| d.code == code),
+                "{}",
+                found.render()
+            ),
+            None => assert!(!found.has_errors(), "{}", found.render()),
+        }
+        let path = work.path().join("disagreement.sv");
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join("disagreement.vvp"),
+            );
+            assert_eq!(
+                accepted,
+                if *simulator == "iverilog" {
+                    accepted_by_icarus
+                } else {
+                    !accepted_by_icarus
+                },
+                "{simulator} {version}: {declarations}: {stderr}"
+            );
+        }
+    }
+    // Braces give the elements of an unpacked array (§10.10). Verilator
+    // reads them; Icarus Verilog 13.0 reports an internal error and leaves
+    // the elements zero.
+    let source = concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    int a[2] = {32'd1, 32'd2}; $display(\"values=%0d,%0d\", a[0], a[1]);\n",
+        "  endtask\n",
+        "  initial t();\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .any(|d| d.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
+    let path = work.path().join("concatenation.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let (printed, expected) = match *simulator {
+            "iverilog" => (run_iverilog(&path, work.path(), 0), "values=0,0"),
+            _ => (run_verilator(&path, work.path(), 0), "values=1,2"),
+        };
+        let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&printed), [expected], "{simulator} {version}");
+    }
+}
+
 /// A call that does not fit the task or the function it names: the wrong
 /// number of arguments, an argument it does not have, an actual of an
 /// output argument that is no lvalue, a task or a function declared `void`
