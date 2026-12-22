@@ -346,14 +346,7 @@ impl Elaborator<'_> {
                         .child_node(ARG_LIST)
                         .and_then(|args| args.descendants().find(|arg| arg.kind() == EXPR))
                 })
-                .filter(|written| {
-                    written.kind() != DATA_TYPE
-                        && !written
-                            .descendants()
-                            .any(|node| node.kind() == ASSIGN_PATTERN)
-                        && !casts(written)
-                        && !calls_a_function(written)
-                })
+                .filter(lowers_expression)
                 .map(|expr| self.lower_expr(ctx, &expr));
             overrides.push(Override {
                 name,
@@ -867,25 +860,25 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
     })
 }
 
-/// Whether an expression casts, at its top or inside: its value is known
-/// to the hierarchy pass and read onto the parameter it overrides, so no
-/// expression is lowered for it.
-fn casts(written: &SyntaxNode) -> bool {
-    std::iter::once(written.clone())
-        .chain(written.descendants())
-        .any(|node| node.kind() == CAST_EXPR)
-}
-
-/// Whether an expression calls a function of the design, at its top or
-/// inside: its value is known to the hierarchy pass and read onto the
-/// parameter it overrides, so no expression is lowered for it.
-fn calls_a_function(written: &SyntaxNode) -> bool {
-    std::iter::once(written.clone())
-        .chain(written.descendants())
-        .filter(|node| node.kind() == CALL)
-        .any(|node| {
-            ast::Call::from_syntax(node.clone())
-                .callee()
-                .is_some_and(|callee| !callee.is_system())
-        })
+/// Whether the expression a parameter override writes is lowered into
+/// `Override::value`. A data type at the top, an assignment pattern below
+/// it, or a cast or a call of a function of the design, at the top or below
+/// it, stands in its place: the hierarchy pass reads the value it gives
+/// onto the parameter it overrides. The walk goes below a system call,
+/// whose arguments can call a function of the design.
+fn lowers_expression(written: &SyntaxNode) -> bool {
+    if written.kind() == DATA_TYPE {
+        return false;
+    }
+    let cast_or_call = |node: &SyntaxNode| match node.kind() {
+        CAST_EXPR => true,
+        CALL => ast::Call::from_syntax(node.clone())
+            .callee()
+            .is_some_and(|callee| !callee.is_system()),
+        _ => false,
+    };
+    !cast_or_call(written)
+        && !written
+            .descendants()
+            .any(|node| node.kind() == ASSIGN_PATTERN || cast_or_call(&node))
 }

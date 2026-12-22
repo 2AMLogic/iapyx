@@ -405,6 +405,172 @@ fn a_module_header_its_ports_and_parameters_read_through_the_typed_view() {
     assert!(dump(&parsed.syntax()).contains("PORT_DECL@"));
 }
 
+/// The parameter declarations a header's `#( ... )` list holds, one per
+/// element (IEEE 1800-2017 §A.1.3.1), and an attribute instance before an
+/// element or a declaration: it is no assignment of it, though its
+/// specification is written `name = expression` as an assignment is, and it
+/// does not hide the keyword that opens the declaration.
+#[test]
+fn a_header_parameter_list_keeps_its_declarations_apart_from_attributes() {
+    let parsed = iapyx_syntax::parse_systemverilog(
+        "module m #((* keep *) parameter J = 6, I = 7, localparam L = 1, parameter type T = logic)();\n\
+         endmodule\n",
+    );
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let list = module.header().unwrap().params().unwrap();
+    let names: Vec<_> = list
+        .assignments()
+        .map(|assign| assign.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["J", "I", "L", "T"].map(str::to_owned));
+    let declarations: Vec<_> = list.declarations().collect();
+    let text = |index: usize| declarations[index].syntax().text();
+    assert_eq!(text(0), "(* keep *) parameter J = 6");
+    assert_eq!(declarations[0].keyword(), Some("parameter"));
+    assert_eq!(text(1), "I = 7");
+    assert_eq!(declarations[1].keyword(), None);
+    assert_eq!(declarations[2].keyword(), Some("localparam"));
+    assert!(declarations[3].is_type());
+
+    let body = ok("module m;\n  (* keep, full_case = 1 *) parameter J = 6, I = 7;\nendmodule\n");
+    let module = ast::ModuleDecl::cast(body.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let Item::Param(decl) = module.items().next().unwrap() else {
+        panic!("a parameter declaration");
+    };
+    assert_eq!(decl.keyword(), Some("parameter"));
+    let names: Vec<_> = decl
+        .assignments()
+        .map(|assign| assign.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["J", "I"].map(str::to_owned));
+}
+
+/// The `=` of an attribute's specification does not end the declaration,
+/// so the words that follow the attribute are still read.
+#[test]
+fn an_attribute_with_a_value_does_not_hide_the_type_of_a_parameter() {
+    let parsed = iapyx_syntax::parse_systemverilog(
+        "module m #((* keep = 1 *) parameter type T = logic, (* keep = 1 *) parameter integer I = 1)();\nendmodule\n",
+    );
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let list = module.header().unwrap().params().unwrap();
+    let declarations: Vec<_> = list.declarations().collect();
+    assert!(declarations[0].is_type());
+    assert!(!declarations[1].is_type());
+    assert_eq!(declarations[1].param_type(), Some("integer"));
+}
+
+#[test]
+fn a_comma_before_the_close_of_a_parameter_port_list_is_an_error() {
+    // The `module_parameter_port_list` of IEEE 1364-2005 A.1.3 and the
+    // `parameter_port_list` of IEEE 1800-2017 A.1.3 put a comma between
+    // two elements and none after the last. Icarus Verilog 13.0 and
+    // Verilator 5.054 reject each of these headers, Verilator at the `)`.
+    let rejected: [(Language, &str, &[&str]); 7] = [
+        (
+            Language::Verilog2005,
+            "module m #(parameter N = 2,)(); endmodule",
+            &["N"],
+        ),
+        (
+            Language::Verilog2005,
+            "module m #(parameter A = 1, B = 2,)(); endmodule",
+            &["A", "B"],
+        ),
+        (
+            Language::Verilog2005,
+            "module m #(parameter N = 2 , )(); endmodule",
+            &["N"],
+        ),
+        (
+            Language::SystemVerilog,
+            "module m #(parameter int P = 1,)(); endmodule",
+            &["P"],
+        ),
+        (
+            Language::SystemVerilog,
+            "module m #(parameter A = 1, B = 2,)(); endmodule",
+            &["A", "B"],
+        ),
+        (
+            Language::SystemVerilog,
+            "interface i #(parameter int P = 1,)(); endinterface",
+            &["P"],
+        ),
+        (
+            Language::SystemVerilog,
+            "class C #(int N = 1,); endclass",
+            &["N"],
+        ),
+    ];
+    for (language, source, names) in rejected {
+        let parsed = language.parse(source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "expected one diagnostic in {source}:\n{}",
+                parsed.render("t.v")
+            );
+        };
+        assert_eq!(
+            diagnostic.message, "expected a parameter after `,`",
+            "{source}"
+        );
+        // The first `)` of each header closes its parameter port list.
+        assert_eq!(
+            diagnostic.range.start.as_usize(),
+            source.find(')').unwrap(),
+            "{source}"
+        );
+        assert_eq!(parsed.syntax().text_at(diagnostic.range), ")", "{source}");
+        // The parameters before the comma are read, and no element stands
+        // for the one the comma promised.
+        let root = parsed.syntax();
+        let read: Vec<_> = root
+            .descendants()
+            .filter(|node| node.kind() == PARAM_ASSIGN)
+            .map(|node| node.child_node(NAME).unwrap().text().to_string())
+            .collect();
+        assert_eq!(read, names, "{source}\n{}", dump(&root));
+        assert!(
+            root.descendant(ERROR).is_none(),
+            "{source}\n{}",
+            dump(&root)
+        );
+        assert_eq!(root.text(), source);
+    }
+
+    // Each header is reported: the report of one does not hide the next.
+    let source = "module a #(parameter N = 2,)(); endmodule\n\
+                  module b #(parameter N = 2,)(); endmodule\n";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(source);
+        let starts: Vec<_> = parsed
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.range.start.as_usize())
+            .collect();
+        let closes: Vec<_> = source.match_indices(",)").map(|(at, _)| at + 1).collect();
+        assert_eq!(starts, closes, "{}", parsed.render("t.v"));
+    }
+
+    // The empty list and a comma between two elements parse as before.
+    for source in [
+        "module m #()(); endmodule",
+        "module m #(parameter A = 1, B = 2)(); endmodule",
+        "module m #(parameter A = 1, parameter B = 2)(); endmodule",
+    ] {
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(source);
+            assert!(parsed.is_ok(), "{source}\n{}", parsed.render("t.v"));
+        }
+    }
+    let class = "class C #(); endclass class D #(int N = 1, type T = int); endclass";
+    let parsed = iapyx_syntax::parse_systemverilog(class);
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+}
+
 #[test]
 fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
     // IEEE 1364-2005 §12.3.3, §A.1.3: one direction declares several
