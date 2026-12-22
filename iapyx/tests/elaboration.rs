@@ -17246,6 +17246,198 @@ endmodule"#,
     }
 }
 
+/// A parameter declared `shortreal` keeps that element through elaboration
+/// (IEEE 1800-2017 §6.3.3, §6.20.2): the design lists it as `shortreal`,
+/// `type(x) == type(shortreal)` is true of it and its value is rounded to
+/// single precision, as a `shortreal` variable's is. The same for an
+/// element of an array, for a parameter whose type is a type parameter
+/// given `shortreal`, and for an instance override. A `real` parameter is
+/// not a `shortreal`, and a `realtime` parameter still matches `type(real)`
+/// and `type(realtime)` (§6.22.1). No reference separates the two types:
+/// Verilator 5.054 promotes `shortreal` to `real` and Icarus Verilog 13.0
+/// refuses an unpacked array parameter, so this is read from the standard.
+#[test]
+fn a_shortreal_parameter_keeps_its_element_type() {
+    let found = systemverilog(
+        r#"module child #(parameter shortreal P[2] = '{1.0, 2.0}, parameter shortreal Q = 1.0)();
+  if (type(P[0]) == type(shortreal)) begin : p_shortreal end else begin : p_other end
+  if (type(Q) == type(shortreal)) begin : q_shortreal end else begin : q_other end
+endmodule
+module top;
+  localparam shortreal A[2] = '{1.0, 2.0};
+  localparam shortreal S = 1.1;
+  parameter type T = shortreal;
+  localparam T X = 1.0;
+  localparam real R[2] = '{1.0, 2.0};
+  localparam realtime RT = 1.0;
+  if (type(A[0]) == type(shortreal)) begin : array_shortreal end else begin : array_other end
+  if (type(S) == type(shortreal)) begin : scalar_shortreal end else begin : scalar_other end
+  if (type(X) == type(shortreal)) begin : named_shortreal end else begin : named_other end
+  if (type(R[0]) == type(shortreal)) begin : real_is_shortreal end else begin : real_not_shortreal end
+  if (type(RT) == type(real)) begin : realtime_is_real end else begin : realtime_not_real end
+  if (type(RT) == type(realtime)) begin : realtime_is_realtime end else begin : realtime_not_realtime end
+  if (S == 1.1) begin : value_is_double end else begin : value_is_single end
+  if (S == shortreal'(1.1)) begin : value_is_shortreal end else begin : value_is_other end
+  child d();
+  child #(.P('{3.0, 4.0}), .Q(2.0)) o();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for scope in [
+        "top.array_shortreal",
+        "top.scalar_shortreal",
+        "top.named_shortreal",
+        "top.real_not_shortreal",
+        "top.realtime_is_real",
+        "top.realtime_is_realtime",
+        "top.value_is_single",
+        "top.value_is_shortreal",
+        "top.d.p_shortreal",
+        "top.d.q_shortreal",
+        "top.o.p_shortreal",
+        "top.o.q_shortreal",
+    ] {
+        assert!(
+            matches!(found.design.find(scope), Some(Found::Scope(_))),
+            "no block `{scope}`:\n{}",
+            found.render()
+        );
+    }
+    for scope in [
+        "top.array_other",
+        "top.scalar_other",
+        "top.named_other",
+        "top.real_is_shortreal",
+        "top.realtime_not_real",
+        "top.realtime_not_realtime",
+        "top.value_is_double",
+        "top.value_is_other",
+        "top.d.p_other",
+        "top.d.q_other",
+        "top.o.p_other",
+        "top.o.q_other",
+    ] {
+        assert!(
+            found.design.find(scope).is_none(),
+            "the block `{scope}` was elaborated:\n{}",
+            found.render()
+        );
+    }
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    for path in [
+        "top.A", "top.S", "top.X", "top.d.P", "top.d.Q", "top.o.P", "top.o.Q",
+    ] {
+        assert_eq!(ty(path).element, Element::ShortReal, "{path}");
+    }
+    assert_eq!(ty("top.A").to_string(), "shortreal [0:1]");
+    assert_eq!(ty("top.R").to_string(), "real [0:1]");
+    assert_eq!(ty("top.RT").to_string(), "realtime");
+    assert_eq!(real_at(&found, "top.S"), f64::from(1.1f32));
+    assert_eq!(real_at(&found, "top.o.Q"), 2.0);
+}
+
+/// A `shortreal` parameter rounds the value it is given once, to single
+/// precision, as the cast `shortreal'(...)` of that value does (IEEE
+/// 1800-2017 §6.12, §6.24.1): an integral value or a string is not rounded
+/// to a `real` on the way. `64'h0040_0000_4000_0001` is one above the
+/// midpoint of two `shortreal` values, 2**54 and 2**54 + 2**31, and so
+/// rounds up; a `real` drops its low bit and holds the midpoint, which
+/// rounds to the even one, 2**54. The string is below such a midpoint and
+/// a `real` rounds it up to one. The same for a negative value, an element
+/// of an array, a parameter typed by a type parameter, an instance override
+/// and a defparam value. An `x` or a `z` bit reads 0, as in a `real`
+/// parameter and in the cast.
+#[test]
+fn a_shortreal_parameter_rounds_an_integral_value_once() {
+    let found = systemverilog(
+        r#"module child #(parameter shortreal Q = 1.0, parameter shortreal P[2] = '{1.0, 2.0})();
+  localparam logic [63:0] I = 64'h0040_0000_4000_0001;
+  if (Q == shortreal'(I)) begin : q_same end else begin : q_different end
+  if (P[1] == shortreal'(I)) begin : p_same end else begin : p_different end
+endmodule
+module top;
+  localparam logic [63:0] I = 64'h0040_0000_4000_0001;
+  localparam longint N = -64'sh0040_0000_4000_0001;
+  localparam string S = "\x40\x01\x01\xbf\xff\xff\xff\xff";
+  localparam shortreal P = I;
+  localparam shortreal M = N;
+  localparam shortreal G = S;
+  localparam shortreal A[2] = '{I, N};
+  parameter type T = shortreal;
+  localparam T X = I;
+  localparam shortreal U = 4'b1x01, Z = 8'bz;
+  if (P == shortreal'(I)) begin : same end else begin : different end
+  if (M == shortreal'(N)) begin : negative_same end else begin : negative_different end
+  if (G == shortreal'(S)) begin : string_same end else begin : string_different end
+  if (A[0] == shortreal'(I) && A[1] == shortreal'(N)) begin : array_same end
+  else begin : array_different end
+  if (X == shortreal'(I)) begin : named_same end else begin : named_different end
+  if (U == shortreal'(4'b1x01) && Z == shortreal'(8'bz)) begin : unknown_same end
+  else begin : unknown_different end
+  child #(.Q(I), .P('{2.0, I})) o();
+  child d();
+  defparam d.Q = I;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for scope in [
+        "top.same",
+        "top.negative_same",
+        "top.string_same",
+        "top.array_same",
+        "top.named_same",
+        "top.unknown_same",
+        "top.o.q_same",
+        "top.o.p_same",
+        "top.d.q_same",
+    ] {
+        assert!(
+            matches!(found.design.find(scope), Some(Found::Scope(_))),
+            "no block `{scope}`:\n{}",
+            found.render()
+        );
+    }
+    for scope in [
+        "top.different",
+        "top.negative_different",
+        "top.string_different",
+        "top.array_different",
+        "top.named_different",
+        "top.unknown_different",
+        "top.o.q_different",
+        "top.o.p_different",
+        "top.d.q_different",
+    ] {
+        assert!(
+            found.design.find(scope).is_none(),
+            "the block `{scope}` was elaborated:\n{}",
+            found.render()
+        );
+    }
+    // 2**54 + 2**31, the `shortreal` above the midpoint.
+    let up = 18_014_400_656_965_632.0;
+    for (path, expected) in [
+        ("top.P", up),
+        ("top.M", -up),
+        ("top.X", up),
+        ("top.o.Q", up),
+        ("top.d.Q", up),
+        // 64'h4001_0180_0000_0000: the 24 high bits of the string's 63.
+        ("top.G", 4_611_969_142_671_540_224.0),
+        ("top.U", 9.0),
+        ("top.Z", 0.0),
+    ] {
+        assert_eq!(real_at(&found, path), expected, "{path}");
+    }
+}
+
 /// A string's entire unsigned magnitude is rounded to a real once, as
 /// Icarus Verilog 13.0 reads it, in a parameter initializer and a cast.
 #[test]
