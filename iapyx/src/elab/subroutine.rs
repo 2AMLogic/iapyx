@@ -539,7 +539,7 @@ impl Elaborator<'_> {
         };
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
-        let Some(source) = self.stored_type(value).or(queried) else {
+        let Some(source) = self.initializer_stored_type(value).or(queried) else {
             return;
         };
         if target.incompatible_assignment_from(&source) {
@@ -590,7 +590,7 @@ impl Elaborator<'_> {
         operands: &[ExprId],
         indexed: bool,
     ) {
-        let Some(DataType::Array(mut array)) = self.stored_type(base) else {
+        let Some(DataType::Array(mut array)) = self.initializer_stored_type(base) else {
             return;
         };
         let Some(ArrayDimension::Fixed(declared)) = array.dims.first() else {
@@ -679,20 +679,12 @@ impl Elaborator<'_> {
             .push((node.clone(), DataType::Array(array)));
     }
 
-    /// Whether the value is written in braces, or a branch of it is.
-    fn is_concatenation(&self, expr: ExprId) -> bool {
-        match &self.design().expr(expr).kind {
-            ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
-            ExprKind::Conditional {
-                then, otherwise, ..
-            } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
-            _ => false,
-        }
-    }
-
     /// The declared type of an object or function result, or the type of
     /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
-    fn stored_type(&self, expr: ExprId) -> Option<DataType> {
+    /// An initializer of a subroutine variable reads a slice as
+    /// `check_initializer_slice` validated it, where `stored_type` computes
+    /// one from the lowered bounds for a statement.
+    fn initializer_stored_type(&self, expr: ExprId) -> Option<DataType> {
         match &self.design().expr(expr).kind {
             ExprKind::Ref(id) => Some(plan::data_type(
                 self.design().r#type(self.design().object(*id).ty),
@@ -714,7 +706,7 @@ impl Elaborator<'_> {
             ExprKind::Select {
                 base,
                 select: Select::Bit(_),
-            } => Some(self.stored_type(*base)?.array()?.element_type()),
+            } => Some(self.initializer_stored_type(*base)?.array()?.element_type()),
             ExprKind::Select { .. } => {
                 let end = self.design().expr(expr).loc.end;
                 self.initializer_slices

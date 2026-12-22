@@ -695,7 +695,7 @@ impl Elaborator<'_> {
     }
 
     /// Whether the expression is written in braces, or a branch of it is.
-    fn is_concatenation(&self, expr: ExprId) -> bool {
+    pub(super) fn is_concatenation(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
             ExprKind::Conditional {
