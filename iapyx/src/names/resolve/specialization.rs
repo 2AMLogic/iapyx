@@ -2322,8 +2322,16 @@ impl Resolver for ArgumentScope<'_> {
                     .0
             }
             [package, name] => {
-                let (prefix, _) =
-                    lookup(&tables, self.scope, path::identifier_text(package), None).ok()?;
+                // A prefix the scope rules do not resolve is a package
+                // (§23.7.1).
+                let package = path::identifier_text(package);
+                let prefix = match lookup(&tables, self.scope, package, None) {
+                    Ok((prefix, _)) => prefix,
+                    Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
+                        *self.builder.packages.get(package)?
+                    }
+                    Err(_) => return None,
+                };
                 let SymbolKind::Element(package) = self.builder.symbols[prefix].kind else {
                     return None;
                 };

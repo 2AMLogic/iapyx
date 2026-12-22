@@ -350,6 +350,12 @@ pub(crate) struct Builder {
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
     /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
     pub(super) definitions: BTreeMap<String, SymbolId>,
+    /// The package name space, which unifies the packages of every
+    /// compilation unit and is apart from the name space of the
+    /// compilation-unit scope (IEEE 1800 §3.13): the search of a simple
+    /// name does not read it, and a declaration of `$unit` can share the
+    /// name of a package.
+    pub(super) packages: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
     /// Instantiated design elements whose callers can override a type.
     pub(super) modules_with_type_parameters: BTreeSet<ElementId>,
@@ -573,6 +579,7 @@ impl Builder {
             base_reported: HashMap::new(),
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
+            packages: BTreeMap::new(),
             targets: Vec::new(),
             modules_with_type_parameters: BTreeSet::new(),
             checked_parameters: BTreeSet::new(),
@@ -758,8 +765,13 @@ impl Builder {
         let definition = scope == self.unit
             && matches!(kind, SymbolKind::Element(id)
             if self.elements[id].kind.is_instantiated() || self.elements[id].kind == ElementKind::Primitive);
+        let package = scope == self.unit
+            && matches!(kind, SymbolKind::Element(id)
+            if self.elements[id].kind == ElementKind::Package);
         let names = if definition {
             &mut self.definitions
+        } else if package {
+            &mut self.packages
         } else if kind == SymbolKind::PortAlias {
             let element = self.scopes[scope]
                 .element
@@ -2309,8 +2321,7 @@ impl Builder {
             let Some(package) = item.package().map(str::to_owned) else {
                 continue;
             };
-            let package = resolve::element_named(self, &package)
-                .filter(|&element| self.elements[element].kind == ElementKind::Package);
+            let package = self.package_named(&package);
             if item.is_wildcard() {
                 let node = item.syntax().clone();
                 self.scopes[scope].wildcard_imports.push(WildcardImport {
@@ -3216,7 +3227,11 @@ mod tests {
         );
         let mut builder = Builder::collect(vec![SourceFile::systemverilog("t.sv", source)]);
         // Exercise member lookup even if base binding rejects cycles at declaration time.
-        let reader = resolve::element_named(&builder, "Reader").unwrap();
+        let reader = builder
+            .elements
+            .iter()
+            .position(|element| element.name == "Reader")
+            .unwrap();
         builder.elements[reader].base = Some(reader);
         builder.resolve();
 

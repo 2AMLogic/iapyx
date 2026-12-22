@@ -2323,7 +2323,7 @@ impl Builder {
         let found = if unit {
             None
         } else {
-            match self.lookup(scope, &first.text, Some(used)) {
+            match self.lookup_prefix(scope, &first.text, Some(used)) {
                 // Preserve the more specific diagnostic for the class that follows
                 // its method definition.
                 Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
@@ -2912,15 +2912,27 @@ impl Builder {
         let range = node.text_range();
         match miss {
             Miss::NotFound => {
-                let message = if self.in_bind == InBind::None {
+                // A package is in a name space of its own (§3.13): it is
+                // no declaration of `$unit`, and where nothing else has
+                // the name, the report says what the name is.
+                let package = self.package_named(name).map(|_| {
                     format!(
-                        "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
+                        "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
                     )
-                } else if self.in_bind == InBind::Instance {
+                });
+                let message = if self.in_bind == InBind::Instance {
                     format!("`{name}` is not declared: {BIND_TARGET}")
-                } else if self.scopes[self.unit].symbols.contains_key(name) {
+                } else if self.in_bind == InBind::Target
+                    && self.scopes[self.unit].symbols.contains_key(name)
+                {
                     format!(
                         "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"
+                    )
+                } else if let Some(package) = package {
+                    package
+                } else if self.in_bind == InBind::None {
+                    format!(
+                        "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
                     )
                 } else {
                     format!(
@@ -2997,8 +3009,45 @@ impl Builder {
         }
     }
 
+    /// The package named `name`. The package name space unifies the
+    /// packages of every compilation unit and is apart from the name space
+    /// of the compilation-unit scope (IEEE 1800 §3.13): a package is none
+    /// of the declarations of `$unit`, and the search of a simple name
+    /// does not find one.
+    pub(super) fn package_named(&self, name: &str) -> Option<ElementId> {
+        let &symbol = self.packages.get(name)?;
+        match self.symbols[symbol].kind {
+            SymbolKind::Element(package) => Some(package),
+            _ => None,
+        }
+    }
+
+    /// The name before `::` as seen from `scope` (IEEE 1800 §23.7.1): "If
+    /// the prefix name can be resolved using the normal scope resolution
+    /// rules, the `::` shall denote the class scope resolution operator.
+    /// Otherwise the `::` shall denote the package scope resolution
+    /// operator." What the scope rules find is the prefix, whatever it
+    /// declares; a name they do not resolve, as one declared after its use
+    /// is not (§6.5), is the package of that name. A name two wildcard
+    /// imports export is ambiguous to those rules, which is not a name
+    /// they do not find.
+    fn lookup_prefix(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<SymbolId, Miss> {
+        let found = self.lookup(scope, name, used);
+        match (&found, self.packages.get(name)) {
+            (Err(Miss::NotFound | Miss::DeclaredLater(_)), Some(&package)) => Ok(package),
+            _ => found,
+        }
+    }
+
     /// The package `name` names as seen from `scope`; an error when it
-    /// names none.
+    /// names none. An import or an export names a package by its grammar
+    /// (A.2.1.3), so the package name space is read first, whatever the
+    /// scope declares with the name.
     fn package(
         &mut self,
         scope: ScopeId,
@@ -3006,18 +3055,11 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
-        if let Some(package) =
-            element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
-        {
+        if let Some(package) = self.package_named(name) {
             return Some(package);
         }
         match self.lookup(scope, name, self.used(file, node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
-                SymbolKind::Element(element)
-                    if self.elements[element].kind == ElementKind::Package =>
-                {
-                    Some(element)
-                }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
                     self.error(
@@ -3784,7 +3826,15 @@ impl Builder {
         }
         let tables = self.tables();
         let (first, rest) = parsed.segments.split_first()?;
-        let mut found = lookup(&tables, scope, &first.text, None).ok()?.0;
+        // A name before `::` that the scope rules do not resolve is a
+        // package (§23.7.1); a checker named simply is no package.
+        let mut found = match lookup(&tables, scope, &first.text, None) {
+            Ok((symbol, _)) => symbol,
+            Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
+                *self.packages.get(&first.text)?
+            }
+            Err(_) => return None,
+        };
         for segment in rest {
             let SymbolKind::Element(owner) = self.symbols[found].kind else {
                 return None;
@@ -3868,12 +3918,19 @@ impl Builder {
             }
             let name = parsed.text();
             // A design element can only be a target scope.
-            let element = self.definitions.get(&name).copied().or_else(|| {
-                lookup(&self.tables(), scope, &name, None)
-                    .ok()
-                    .map(|(symbol, _)| symbol)
-                    .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
-            });
+            let element = self
+                .definitions
+                .get(&name)
+                .copied()
+                .or_else(|| {
+                    lookup(&self.tables(), scope, &name, None)
+                        .ok()
+                        .map(|(symbol, _)| symbol)
+                        .filter(|&symbol| {
+                            matches!(self.symbols[symbol].kind, SymbolKind::Element(_))
+                        })
+                })
+                .or_else(|| self.packages.get(&name).copied());
             if !simple || self.instance_in_scope(scope, &name) || element.is_none() {
                 self.binds[bind].form = BindForm::Instances {
                     scope: None,
@@ -3924,7 +3981,8 @@ impl Builder {
             None => {
                 let found = lookup(&self.tables(), scope, &name, None)
                     .ok()
-                    .map(|(symbol, _)| symbol);
+                    .map(|(symbol, _)| symbol)
+                    .or_else(|| self.packages.get(&name).copied());
                 let message = match found.map(|symbol| &self.symbols[symbol].kind) {
                     Some(SymbolKind::Element(element)) => {
                         let what = self.elements[*element].kind.with_article();
@@ -6307,6 +6365,7 @@ impl Builder {
     fn element_symbol(&self, element: ElementId) -> Option<SymbolId> {
         self.definitions
             .values()
+            .chain(self.packages.values())
             .chain(self.scopes[self.unit].symbols.values())
             .copied()
             .find(|&symbol| self.symbols[symbol].kind == SymbolKind::Element(element))
@@ -6321,8 +6380,8 @@ impl Builder {
 
     /// The design element named `name` that a configuration may name as a
     /// cell: a module, an interface, a program or a primitive of the
-    /// definitions name space, or one declared in the compilation unit
-    /// (§3.13, §33.2.1).
+    /// definitions name space, or one declared in the compilation unit or
+    /// in the package name space (§3.13, §33.2.1).
     fn cell_named(&self, name: &str) -> Option<SymbolId> {
         if let Some(&symbol) = self.definitions.get(name) {
             return Some(symbol);
@@ -6332,6 +6391,7 @@ impl Builder {
             .get(name)
             .copied()
             .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+            .or_else(|| self.packages.get(name).copied())
     }
 
     /// The symbol of the configuration named `name`.
@@ -9265,6 +9325,13 @@ impl Builder {
     /// the default value of an ANSI port included, is read as written.
     fn walk_header(&mut self, scope: ScopeId, file: FileId, header: &SyntaxNode) {
         for child in header.children() {
+            // An import of the header names a package by its grammar
+            // (A.2.1.3), as one of the body does: the imports of the scope
+            // are resolved on their own, and the package is no name the
+            // search of a simple name finds (§3.13).
+            if child.kind() == IMPORT_DECL {
+                continue;
+            }
             if child.kind() != PORT_LIST {
                 self.walk(scope, file, &child);
                 continue;
@@ -13734,6 +13801,16 @@ impl Builder {
                 Some(format!("{} ({text})", self.used_before(*symbol, file)))
             }
             _ if missing.is_empty() => None,
+            // The package name space is apart from the names a dotted
+            // name searches (§3.13, §23.6); a package is read with `::`.
+            _ if missing.len() == sites.len()
+                && self.in_bind != InBind::Instance
+                && self.package_named(name).is_some() =>
+            {
+                Some(format!(
+                    "`{name}` is a package; its names are read with `::` ({text})"
+                ))
+            }
             _ if missing.len() == sites.len() => {
                 Some(format!("`{name}` is not declared: {reason} ({text})"))
             }
@@ -13831,7 +13908,19 @@ impl Builder {
         text: &str,
     ) -> Option<Cursor> {
         let first = &parsed.segments[0];
-        match self.lookup(scope, &first.text, self.used(file, &first.node)) {
+        // What the scope rules resolve is the name before `::`, and what
+        // they do not is a package (§23.7.1). A declaration that is no
+        // scope is still what the name is there, so it hides a package
+        // of its name, which the report says.
+        let hidden = |this: &Self| {
+            this.package_named(&first.text).map_or_else(String::new, |_| {
+                format!(
+                    ", and this declaration hides package `{}`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1)",
+                    first.text
+                )
+            })
+        };
+        match self.lookup_prefix(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind.clone() {
                 SymbolKind::Typedef { .. }
                     if self.wildcard_uses.is_none()
@@ -13909,11 +13998,12 @@ impl Builder {
                 }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
+                    let hidden = hidden(self);
                     self.error(
                         file,
                         first.node.text_range(),
                         format!(
-                            "`{}` is {what}, not a package, a type or a class ({text})",
+                            "`{}` is {what}, not a package, a type or a class{hidden} ({text})",
                             first.text
                         ),
                     );
@@ -13921,11 +14011,12 @@ impl Builder {
                 }
                 _ => {
                     let what = self.symbols[symbol].kind.as_str();
+                    let hidden = hidden(self);
                     self.error(
                         file,
                         first.node.text_range(),
                         format!(
-                            "`{}` is {what}; `::` needs a package, a type or a class ({text})",
+                            "`{}` is {what}; `::` needs a package, a type or a class{hidden} ({text})",
                             first.text
                         ),
                     );
@@ -16282,18 +16373,6 @@ pub(crate) fn lookup_lexical(
     name: &str,
 ) -> Result<SymbolId, Miss> {
     lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
-}
-
-/// The design element named `name` at the compilation unit.
-pub(crate) fn element_named(builder: &Builder, name: &str) -> Option<ElementId> {
-    match builder.scopes[builder.unit]
-        .symbols
-        .get(name)
-        .map(|&symbol| builder.symbols[symbol].kind.clone())
-    {
-        Some(SymbolKind::Element(element)) => Some(element),
-        _ => None,
-    }
 }
 
 /// The packages whose wildcard import, in the scopes from `scope` out to
