@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #815**: refactor(typing): give the argument matcher the whole argument list
+- **PR #789**: fix: refuse mixed port connections through one shared matcher
+- **PR #803**: docs: record standards-committee material in the sources register
+- **PR #800**: fix: preserve the final class specialization in dependent type overrides
+- **PR #784**: fix(elab): read an instance's overrides from its own value list
+- **PR #802**: docs: retire the two-evaluator page and keep its live rules
+- **Issue #811** (closed): Pass the syntax argument list intact when checking and evaluating constant-function calls
+- **Issue #768** (closed): Match an instance's port connections with one matcher shared by elaboration and name resolution
+- **Issue #793** (closed): docs/sources.md: say whether standards-committee material needs a register row
+- **Issue #770** (closed): names: a specialized class named last in a dependent type override is read as its default specialization
+- **Issue #769** (closed): elab: a parameter value assignment nested in an override is read as an override of the instance
+- **Issue #729** (closed): Remove the finished-migration page docs/constant-evaluators.md, keeping its live statements in the coverage documents
 - **PR #726**: feat(elab): read initializers of variables a task or function declares
 - **PR #780**: fix(names): report a typedef of an array before the scope operator
 - **PR #795**: test: check name-resolution citations in the file they name
