@@ -12546,6 +12546,57 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,
+/// §7.6, §13.5). Icarus 13.0 rejects even the compatible array forms.
+#[test]
+fn subroutine_initializer_slice_expressions_match_verilator() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "initializer-slice-expressions");
+    let path = work.path().join("top.sv");
+    let call = |arguments| {
+        format!(
+        "function automatic int sum(input int a[2], input int b[2]); return a[0] + b[0]; endfunction
+         task automatic t(input bit n);
+           int w[4]; int b[2]; int x = sum({arguments}); $display(x);
+         endtask initial t(1);"
+    )
+    };
+    for (items, compatible) in [
+        (call("w[0:1], b"), true),
+        (call("w[0:1], w"), false),
+        (call("n ? w[0:1] : 0, b"), false),
+        (
+            "function automatic bit f(input bit n);
+            int w[4]; int a[2] = w[0 +: $bits(f(n)) + 1]; return n;
+          endfunction initial $display(f(1));"
+                .to_owned(),
+            true,
+        ),
+    ] {
+        let source = format!("module top; {items} endmodule");
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert_eq!(
+            !found.has_errors(),
+            compatible,
+            "{items}: {}",
+            found.render()
+        );
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+            let (accepted, stderr) =
+                reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
+            assert_eq!(
+                accepted,
+                *simulator == "verilator" && compatible,
+                "{simulator} {version}: {items}: {stderr}"
+            );
+        }
+    }
+}
+
 /// Separate formal declarations and declaration assignments agree with the
 /// references on both legal types and conflicting types.
 #[test]
@@ -12632,6 +12683,11 @@ fn subroutine_initializer_type_checks_agree_with_references() {
         ),
         (
             "int w[4]; int n; int a[2] = n ? w[0:1] : 0;",
+            "",
+            Code::Assignment,
+        ),
+        (
+            "int w[4]; bit n; int a[2] = n ? w[0:1] : $bits(n);",
             "",
             Code::Assignment,
         ),

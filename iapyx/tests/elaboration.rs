@@ -28143,6 +28143,84 @@ fn a_subroutine_initializer_checks_what_stands_around_a_slice() {
     assert!(found.diagnostics.is_empty(), "{}", found.render());
 }
 
+#[test]
+fn an_initializer_slice_preserves_the_types_of_other_arguments_and_branches() {
+    for (arguments, wrong) in [
+        ("w[0:1], w", Some("w")),
+        ("w, w[0:1]", Some("w")),
+        ("w[0:1], b", None),
+        ("n ? w[0:1] : 0, b", Some("n ? w[0:1] : 0")),
+        ("b, n ? b : w[2:3]", None),
+    ] {
+        let source = format!(
+            "module top;
+  function automatic int sum(input int a[2], input int b[2]);
+    return a[0] + b[0];
+  endfunction
+  task automatic t(input bit n);
+    int w[4]; int b[2]; int x = sum({arguments});
+  endtask
+  initial t(0);
+endmodule"
+        );
+        let found = systemverilog(&source);
+        if let Some(wrong) = wrong {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{arguments}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Assignment);
+            let loc = error.loc.unwrap();
+            assert_eq!(source[loc.start as usize..loc.end as usize].trim(), wrong);
+        } else {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{arguments}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_initializer_slice_checks_the_type_of_a_system_function_branch() {
+    for scalar in ["$bits(n)", "$signed(n)", "$clog2(3)"] {
+        let source = format!(
+            "module top; task automatic t(input bit n);
+                int w[4]; int a[2] = n ? w[0:1] : {scalar};
+             endtask initial t(1); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{scalar}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Assignment);
+    }
+}
+
+#[test]
+fn an_initializer_slice_width_can_compute_with_the_type_of_a_call() {
+    for (width, expected) in [
+        ("$bits(f(n)) + 1", None),
+        ("$bits(f(n)) + $bits(f)", None),
+        ("2 * ($bits(f(n)) + 1) - 2", None),
+        ("$bits(f(n)) + 2", Some(Code::Assignment)),
+        ("$bits(f(n)) + n", Some(Code::Range)),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; function automatic bit f(input bit n);
+                int w[4]; int a[2] = w[0 +: {width}]; return n;
+             endfunction initial $display(f(1)); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{width}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A call of its own function inside an initializer does not hide what
 /// else the value gets wrong.
 #[test]

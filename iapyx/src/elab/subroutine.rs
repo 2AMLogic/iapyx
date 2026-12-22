@@ -12,8 +12,8 @@ use super::decl::inherits_port_type;
 use super::decl::View;
 use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
-    Argument, Callee, Code, Const, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind,
-    Object, ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
+    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
     SubroutineKind,
 };
 use crate::elab::Diagnostic;
@@ -445,7 +445,7 @@ impl Elaborator<'_> {
         let inner = Ctx {
             scope: own,
             in_process: true,
-            initializer: true,
+            initializer: Some(id),
             ..ctx
         };
         let previous_calls = if record.automatic {
@@ -454,7 +454,6 @@ impl Elaborator<'_> {
         } else {
             None
         };
-        self.initializer_owner = Some(id);
         record.initializers = initializers
             .into_iter()
             .map(|initializer| {
@@ -463,12 +462,12 @@ impl Elaborator<'_> {
                 let quiet = reports == self.report_attempts;
                 self.check_initializer_type(
                     inner,
-                    id,
                     initializer.object,
                     &initializer.value,
                     value,
                     quiet,
                 );
+                self.initializer_slices.clear();
                 Initializer {
                     object: initializer.object,
                     value,
@@ -476,7 +475,6 @@ impl Elaborator<'_> {
                 }
             })
             .collect();
-        self.initializer_owner = None;
         self.builder.set_subroutine(id, record);
         let initializer_calls = if let Some(previous_calls) = previous_calls {
             let held = self.deferring.take().expect("deferring");
@@ -501,7 +499,6 @@ impl Elaborator<'_> {
     fn check_initializer_type(
         &mut self,
         ctx: Ctx,
-        owner: SubroutineId,
         object: ObjectId,
         node: &SyntaxNode,
         value: ExprId,
@@ -513,7 +510,6 @@ impl Elaborator<'_> {
         }
         let target = plan::data_type(target);
         let loc = self.loc(node);
-        self.check_slice_actuals(value);
         // The braces give the elements of an unpacked array (§10.10),
         // which the lowered concatenation of bits does not hold.
         if matches!(target, DataType::Array(_)) && self.is_concatenation(value) {
@@ -524,49 +520,26 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let queried = self.query_initializer(ctx, owner, node, value);
-        // What the evaluator does not support is not an error of the
-        // source. Nor does it read a slice of an unpacked array, which
-        // `check_initializer_slice` checks where it is lowered.
-        if let Err(found) = &queried {
-            if quiet {
-                let slices = self.array_slices(value);
-                for diagnostic in found {
-                    let loc = diagnostic.loc.unwrap_or(loc);
-                    let of_a_slice = slices.iter().any(|slice| {
-                        slice.unit == loc.unit && slice.start <= loc.start && slice.end == loc.end
-                    });
-                    if diagnostic.code != Code::Unsupported && !of_a_slice {
-                        self.error(Code::Assignment, loc, diagnostic.message.clone());
+        let queried = match self.initializer_query(ctx, node, |evaluator| evaluator.type_of(node)) {
+            Ok(ty) => Some(ty),
+            Err(found) => {
+                if quiet {
+                    for diagnostic in found {
+                        if diagnostic.code != Code::Unsupported {
+                            self.error(
+                                Code::Assignment,
+                                diagnostic.loc.unwrap_or(loc),
+                                diagnostic.message,
+                            );
+                        }
                     }
                 }
+                None
             }
-        }
-        // Each branch of a conditional is assigned to the whole of an
-        // unpacked array (§11.4.11), so each shall be compatible with it.
-        let mismatch = match target {
-            DataType::Array(_) => self
-                .branch_types(value)
-                .into_iter()
-                .find(|source| target.incompatible_assignment_from(source)),
-            _ => None,
         };
-        if matches!(target, DataType::Array(_)) && self.has_scalar_branch(value) {
-            self.error(
-                Code::Assignment,
-                loc,
-                format!(
-                    "`{}` has a branch that is not an array, and the target has type `{target}`",
-                    node.text()
-                ),
-            );
-            return;
-        }
-        // Only report an assignment mismatch for a known source type.
-        let Some(source) = mismatch
-            .or_else(|| self.source_type(value))
-            .or_else(|| queried.ok())
-        else {
+        // A resolved object or function has a declared type even if typing
+        // an operand encountered an unsupported construct.
+        let Some(source) = self.stored_type(value).or(queried) else {
             return;
         };
         if target.incompatible_assignment_from(&source) {
@@ -581,193 +554,33 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The type of the whole value of an initializer. Inside a function,
-    /// its name alone is the return variable and a call of it is the
-    /// function, and the query gives a name one reading. A value that calls
-    /// the function is read with the name as the function; one that reads
-    /// the return variable too is read both ways, and what only one reading
-    /// reports is not an error of the source.
-    fn query_initializer(
-        &self,
-        ctx: Ctx,
-        owner: SubroutineId,
-        node: &SyntaxNode,
-        value: ExprId,
-    ) -> Result<DataType, Vec<Diagnostic>> {
-        if !self.calls(value, owner) {
-            return self.initializer_type_query(ctx, node, None);
-        }
-        let subroutine = self.design().subroutine(owner);
-        let called = self.initializer_type_query(ctx, node, Some(&subroutine.name));
-        let reads_result = matches!(
-            subroutine.kind,
-            SubroutineKind::Function { returns: Some(id) } if self.reads(value, id)
-        );
-        if !reads_result {
-            return called;
-        }
-        match (self.initializer_type_query(ctx, node, None), called) {
-            (Err(mut found), Err(other)) => {
-                found.retain(|diagnostic| {
-                    other.iter().any(|same| {
-                        same.loc == diagnostic.loc && same.message == diagnostic.message
-                    })
-                });
-                Err(found)
-            }
-            (Ok(ty), _) | (_, Ok(ty)) => Ok(ty),
-        }
-    }
-
-    /// Whether the expression reads `object` by its name.
-    fn reads(&self, expr: ExprId, object: ObjectId) -> bool {
-        let found = self.design().expr(expr);
-        matches!(found.kind, ExprKind::Ref(id) if id == object)
-            || found
-                .operands()
-                .into_iter()
-                .any(|operand| self.reads(operand, object))
-    }
-
-    /// The type of an initializer as the typing layer reads it, with the
-    /// name `function` read as the function it declares.
-    fn initializer_type_query(
+    /// Query an initializer or one of its bounds in its lexical scope. Calls
+    /// and reads of a function's return variable have separate lookups (§13.4).
+    fn initializer_query<T>(
         &self,
         ctx: Ctx,
         node: &SyntaxNode,
-        function: Option<&str>,
-    ) -> Result<DataType, Vec<Diagnostic>> {
+        read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
+    ) -> Result<T, Vec<Diagnostic>> {
         let loc = self.loc(node);
         let site = plan::Site {
             reference: Some(loc),
             in_specparam: true,
-            declaration: &|name| {
-                if function.is_some_and(|own| identifier_key(own) == identifier_key(name)) {
-                    return None;
-                }
-                self.procedural_declaration(ctx, name, loc)
-            },
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
-        plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, node, site)
-    }
-
-    /// The type of a value that is an object, an element or a slice of one,
-    /// or a call of a function.
-    fn source_type(&self, value: ExprId) -> Option<DataType> {
-        match &self.design().expr(value).kind {
-            ExprKind::Call {
-                callee: Callee::Function(id),
-                ..
-            } => match self.design().subroutine(*id).kind {
-                SubroutineKind::Function { returns: Some(id) } => Some(plan::data_type(
-                    self.design().r#type(self.design().object(id).ty),
-                )),
-                _ => None,
-            },
-            _ => self.stored_type(value),
-        }
-    }
-
-    /// The known types of the branches of a conditional.
-    fn branch_types(&self, value: ExprId) -> Vec<DataType> {
-        match &self.design().expr(value).kind {
-            ExprKind::Conditional {
-                then, otherwise, ..
-            } => {
-                let mut types = self.branch_types(*then);
-                types.extend(self.branch_types(*otherwise));
-                types
-            }
-            _ => self.source_type(value).into_iter().collect(),
-        }
-    }
-
-    /// Whether a branch of a conditional is by its form no array: a
-    /// number, the result of an operator, or a select of what is none.
-    fn has_scalar_branch(&self, value: ExprId) -> bool {
-        let ExprKind::Conditional {
-            then, otherwise, ..
-        } = &self.design().expr(value).kind
-        else {
-            return false;
-        };
-        [*then, *otherwise]
-            .into_iter()
-            .any(|branch| match &self.design().expr(branch).kind {
-                ExprKind::Const(Const::Int { .. } | Const::Fill(_) | Const::Real(_))
-                | ExprKind::Unary { .. }
-                | ExprKind::Binary { .. } => true,
-                ExprKind::Select { base, .. } => self
-                    .stored_type(*base)
-                    .is_some_and(|ty| !matches!(ty, DataType::Array(_))),
-                _ => self.has_scalar_branch(branch),
-            })
-    }
-
-    /// A slice of an unpacked array passed to a formal argument shall be
-    /// compatible with it (IEEE 1800 §7.6, §13.5). The query of the whole
-    /// value does not read a slice, so it does not check this.
-    fn check_slice_actuals(&mut self, value: ExprId) {
-        let found = self.design().expr(value);
-        let operands = found.operands();
-        if let ExprKind::Call {
-            callee: Callee::Function(id),
-            args,
-        } = &found.kind
-        {
-            let mut wrong = Vec::new();
-            for (formal, actual) in self.design().subroutine(*id).arguments.iter().zip(args) {
-                let target =
-                    plan::data_type(self.design().r#type(self.design().object(formal.object).ty));
-                for slice in self.slice_branches(*actual) {
-                    let Some(source) = self.stored_type(slice) else {
-                        continue;
-                    };
-                    if target.incompatible_assignment_from(&source) {
-                        wrong.push((
-                            self.design().expr(slice).loc,
-                            format!(
-                                "the argument `{}` has type `{target}`, and the slice passed to \
-                                 it has type `{source}`",
-                                formal.name
-                            ),
-                        ));
-                    }
-                }
-            }
-            for (loc, message) in wrong {
-                self.error(Code::Assignment, loc, message);
-            }
-        }
-        for operand in operands {
-            self.check_slice_actuals(operand);
-        }
-    }
-
-    /// The slices of unpacked arrays that can be the value of `expr`: it,
-    /// or a branch of a conditional.
-    fn slice_branches(&self, expr: ExprId) -> Vec<ExprId> {
-        match &self.design().expr(expr).kind {
-            ExprKind::Conditional {
-                then, otherwise, ..
-            } => {
-                let mut slices = self.slice_branches(*then);
-                slices.extend(self.slice_branches(*otherwise));
-                slices
-            }
-            ExprKind::Select {
-                base,
-                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-            } if matches!(self.stored_type(*base), Some(DataType::Array(_))) => vec![expr],
-            _ => Vec::new(),
-        }
+        plan::query_expression_resolved(
+            self.hierarchy,
+            ctx.plan_scope,
+            site,
+            &self.initializer_slices,
+            read,
+        )
     }
 
     /// A slice of an unpacked array of fixed size has constant bounds in
     /// the direction of the array, or a constant positive width (IEEE 1800
-    /// §7.4.6). Holds each constant for `stored_type`. Reports what the
-    /// operands themselves get wrong too, which the query of the whole
-    /// value does not reach.
+    /// §7.4.6). Check the operands before supplying the resulting array
+    /// type to the enclosing expression.
     pub(super) fn check_initializer_slice(
         &mut self,
         ctx: Ctx,
@@ -777,7 +590,7 @@ impl Elaborator<'_> {
         operands: &[ExprId],
         indexed: bool,
     ) {
-        let Some(DataType::Array(array)) = self.stored_type(base) else {
+        let Some(DataType::Array(mut array)) = self.stored_type(base) else {
             return;
         };
         let Some(ArrayDimension::Fixed(declared)) = array.dims.first() else {
@@ -790,16 +603,7 @@ impl Elaborator<'_> {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
-            // A bound that calls the enclosing function reads its name as
-            // the function, as the whole initializer does.
-            let owner = self
-                .initializer_owner
-                .filter(|owner| self.calls(*operand, *owner));
-            let function = owner.map(|owner| self.design().subroutine(owner).name.clone());
-            let queried = match self.initializer_owner {
-                Some(owner) => self.query_initializer(ctx, owner, bound, *operand),
-                None => self.initializer_type_query(ctx, bound, None),
-            };
+            let queried = self.initializer_query(ctx, bound, |evaluator| evaluator.type_of(bound));
             if let Err(found) = queried {
                 let mut failed = false;
                 for diagnostic in found {
@@ -818,24 +622,15 @@ impl Elaborator<'_> {
                 continue;
             }
             let at = self.loc(bound);
-            let site = plan::Site {
-                reference: Some(at),
-                in_specparam: true,
-                declaration: &|name| {
-                    if function
-                        .as_ref()
-                        .is_some_and(|own| identifier_key(own) == identifier_key(name))
-                    {
-                        return None;
-                    }
-                    self.procedural_declaration(ctx, name, at)
-                },
-            };
-            let value =
-                plan::expression_resolved(self.hierarchy, ctx.plan_scope, bound, None, site)
-                    .value
-                    .to_i128()
-                    .or_else(|| self.bits_of_operand(*operand));
+            // A fixed-size type query needs only its operand's declared
+            // type. Value reads elsewhere in the bound must still be constant.
+            let value = self
+                .initializer_query(ctx, bound, |evaluator| {
+                    let value = evaluator.evaluate(bound, None)?.to_i128()?;
+                    evaluator.check_constant_expression(bound).then_some(value)
+                })
+                .ok()
+                .flatten();
             let Some(value) = value else {
                 self.error(
                     Code::Range,
@@ -847,7 +642,6 @@ impl Elaborator<'_> {
                 );
                 return;
             };
-            self.array_constants.insert(*operand, value);
             constants.push(value);
         }
         let wrong = match constants.as_slice() {
@@ -867,59 +661,22 @@ impl Elaborator<'_> {
                 loc,
                 format!("the slice `{}` {wrong}", node.text()),
             );
+            return;
         }
-    }
-
-    /// The value of `$bits` of an integral operand of known type. The
-    /// constant evaluator also checks the body of a function the operand
-    /// calls, and does not read a body that slices an unpacked array.
-    fn bits_of_operand(&self, expr: ExprId) -> Option<i128> {
-        let ExprKind::Call {
-            callee: Callee::System(name),
-            args,
-        } = &self.design().expr(expr).kind
-        else {
-            return None;
+        let last = match constants.as_slice() {
+            [width] => width - 1,
+            [left, right] => match i128::try_from(left.abs_diff(*right)) {
+                Ok(last) => last,
+                Err(_) => {
+                    self.error(Code::Range, loc, "the slice is too wide".to_owned());
+                    return;
+                }
+            },
+            _ => return,
         };
-        let [operand] = args.as_ref() else {
-            return None;
-        };
-        let ty = self.source_type(*operand).filter(DataType::is_integral)?;
-        if name.trim_start_matches('$') != "bits" {
-            return None;
-        }
-        ty.value_bits()?.try_into().ok()
-    }
-
-    /// Where the slices of unpacked arrays in an expression are.
-    fn array_slices(&self, expr: ExprId) -> Vec<Loc> {
-        let found = self.design().expr(expr);
-        let mut slices = Vec::new();
-        if let ExprKind::Select {
-            base,
-            select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-        } = &found.kind
-        {
-            if matches!(self.stored_type(*base), Some(DataType::Array(_))) {
-                slices.push(found.loc);
-            }
-        }
-        for operand in found.operands() {
-            slices.extend(self.array_slices(operand));
-        }
-        slices
-    }
-
-    /// Whether the expression calls `function`.
-    fn calls(&self, expr: ExprId, function: SubroutineId) -> bool {
-        let found = self.design().expr(expr);
-        matches!(
-            &found.kind,
-            ExprKind::Call { callee: Callee::Function(id), .. } if *id == function
-        ) || found
-            .operands()
-            .into_iter()
-            .any(|operand| self.calls(operand, function))
+        array.dims[0] = ArrayDimension::Fixed(Range::new(0, last));
+        self.initializer_slices
+            .push((node.clone(), DataType::Array(array)));
     }
 
     /// Whether the value is written in braces, or a branch of it is.
@@ -933,34 +690,38 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The type of an object, or of the elements or the slice a select of
-    /// an unpacked array of fixed size takes from one (§7.4.5, §7.4.6).
+    /// The declared type of an object or function result, or the type of
+    /// an element or validated slice of a fixed array (§7.4.5, §7.4.6).
     fn stored_type(&self, expr: ExprId) -> Option<DataType> {
         match &self.design().expr(expr).kind {
             ExprKind::Ref(id) => Some(plan::data_type(
                 self.design().r#type(self.design().object(*id).ty),
             )),
-            ExprKind::Select { base, select } => {
-                let DataType::Array(mut array) = self.stored_type(*base)? else {
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => {
+                let SubroutineKind::Function {
+                    returns: Some(result),
+                } = self.design().subroutine(*id).kind
+                else {
                     return None;
                 };
-                let ArrayDimension::Fixed(_) = array.dims.first()? else {
-                    return None;
-                };
-                let constant = |expr: &ExprId| self.design_constant(*expr);
-                let length = match select {
-                    Select::Bit(_) => return Some(array.element_type()),
-                    Select::Part { left, right } => constant(left)?
-                        .checked_sub(constant(right)?)?
-                        .checked_abs()?
-                        .checked_add(1)?,
-                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
-                };
-                array.dims[0] = ArrayDimension::Fixed(Range {
-                    left: 0,
-                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
-                });
-                Some(DataType::Array(array))
+                Some(plan::data_type(
+                    self.design().r#type(self.design().object(result).ty),
+                ))
+            }
+            ExprKind::Select {
+                base,
+                select: Select::Bit(_),
+            } => Some(self.stored_type(*base)?.array()?.element_type()),
+            ExprKind::Select { .. } => {
+                let end = self.design().expr(expr).loc.end;
+                self.initializer_slices
+                    .iter()
+                    .rev()
+                    .find(|(select, _)| select.text_range().end.as_u32() == end)
+                    .map(|(_, ty)| ty.clone())
             }
             _ => None,
         }

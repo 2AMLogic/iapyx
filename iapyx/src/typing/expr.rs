@@ -1433,6 +1433,12 @@ impl Evaluator<'_> {
             *holder = None;
             return self.named_method(ty, value, select, want);
         }
+        if !want && write_at.is_none() {
+            if let Some((_, slice_type)) = self.fixed_slices.iter().find(|(node, _)| node == select)
+            {
+                return Evaluated::new(slice_type.clone(), None);
+            }
+        }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {

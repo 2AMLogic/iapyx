@@ -371,7 +371,7 @@ impl Elaborator<'_> {
                     .children_with_tokens()
                     .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
                     .map(|token| token.kind());
-                if ctx.initializer {
+                if ctx.initializer.is_some() {
                     let up_or_down = token.is_some();
                     self.check_initializer_slice(ctx, node, base, &bounds, &operands, up_or_down);
                 }

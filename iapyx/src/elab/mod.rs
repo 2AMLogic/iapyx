@@ -118,8 +118,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
-    /// Check the slices of an initializer of a variable of a subroutine.
-    initializer: bool,
+    /// The enclosing subroutine while lowering a declaration initializer.
+    initializer: Option<SubroutineId>,
 }
 
 #[derive(Clone, Copy)]
@@ -222,8 +222,8 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
-    /// The subroutine whose initializers are being lowered.
-    initializer_owner: Option<SubroutineId>,
+    /// Validated fixed-array slices of the initializer currently being lowered.
+    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// The loops and the fork-join blocks a statement is in, innermost
@@ -299,7 +299,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
-        initializer_owner: None,
+        initializer_slices: Vec::new(),
         blocks: Vec::new(),
         jumps: Vec::new(),
         loop_variables: std::collections::HashSet::new(),
@@ -1188,7 +1188,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
-                        initializer: false,
+                        initializer: None,
                     },
                     None,
                 )
@@ -1273,7 +1273,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
-                    initializer: false,
+                    initializer: None,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
