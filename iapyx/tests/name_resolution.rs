@@ -25559,3 +25559,78 @@ fn defaulted_non_scope_type_is_reported_at_its_parameter() {
         error_at(&program, 2, "T::P", &["`T` is `int`, which is not a scope"]);
     }
 }
+
+#[test]
+fn a_qualified_type_parameter_uses_the_written_specialization_inside_its_class() {
+    for (qualifier, receiver, present, absent) in [
+        ("Box#(T)::V", "Box#(D,C)", "d", "c"),
+        ("Box#(D)::V", "Box#(C)", "d", "c"),
+        ("Box#()::T", "Box#(D)", "c", "d"),
+        ("Box#()::V", "Box#(D)", "c", "d"),
+        ("Box#(T)::Alias", "Box#(D,C)", "d", "c"),
+        ("Box#()::Alias", "Box#(D)", "c", "d"),
+        ("Box#()::Nested#()::Item", "Box#(D)", "c", "d"),
+        ("Box::V", "Box#(D,C)", "c", "d"),
+    ] {
+        let program = |member: &str| {
+            format!(
+                "class C; int c; endclass\n\
+                 class D; int d; endclass\n\
+                 class Box #(type T=C, type V=T);\n\
+                   typedef V Alias;\n\
+                   class Nested #(type Item=T); endclass\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; {receiver} b = new; initial $display(b.f()); endmodule"
+            )
+        };
+        let design = resolve(&program(present));
+        clean(&design);
+        let class = if present == "d" { "D" } else { "C" };
+        assert_eq!(
+            target(&design, &format!("v.{present}")),
+            Target::Member(design.symbols_of(body(&design, class))[present])
+        );
+        one_error(
+            &resolve(&program(absent)),
+            &[&format!("has no member `{absent}`")],
+        );
+    }
+}
+
+#[test]
+fn a_qualified_inherited_type_parameter_follows_forwarded_arguments() {
+    for qualifier in [
+        "Derived#(U)::T",
+        "Derived#(U)::V",
+        "Derived#(U)::W",
+        "Further#(U)::T",
+        "Further#(U)::V",
+        "Alias::V",
+    ] {
+        let program = |member: &str| {
+            format!(
+                "class C; int c; endclass\n\
+                 class D; int d; endclass\n\
+                 class Box #(type T=C, type V=T); endclass\n\
+                 class Derived #(type W=C) extends Box#(W); endclass\n\
+                 class Further #(type X=C) extends Derived#(X); endclass\n\
+                 class Reader #(type U=C);\n\
+                   typedef Derived#(U) Alias;\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+            )
+        };
+        let design = resolve(&program("d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, "v.d"),
+            Target::Member(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(
+            &resolve(&program("c")),
+            &["has no member `c` where `U` is `D`"],
+        );
+    }
+}

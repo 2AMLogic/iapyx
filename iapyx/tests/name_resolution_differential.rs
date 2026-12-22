@@ -12381,6 +12381,79 @@ fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
 }
 
 #[test]
+fn qualified_type_parameter_declarations_use_the_written_specialization() {
+    // Both the omitted defaults and inherited type parameters belong to the
+    // explicitly written specialization (§8.25.1, §8.26).
+    let classes = "class C; int c; endclass\nclass D; int d; endclass\n";
+    for (tag, qualifier, receiver, present, absent, class) in [
+        (
+            "forwarded_default",
+            "Box#(T)::V",
+            "Box#(D,C)",
+            "d",
+            "c",
+            "D",
+        ),
+        ("concrete_default", "Box#(D)::V", "Box#(C)", "d", "c", "D"),
+        ("empty_assignment", "Box#()::T", "Box#(D)", "c", "d", "C"),
+        (
+            "empty_assignment_default",
+            "Box#()::V",
+            "Box#(D)",
+            "c",
+            "d",
+            "C",
+        ),
+    ] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T);\n\
+                   function int f(); {qualifier} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; {receiver} b = new; initial $display(b.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            tag,
+            &[
+                ("selected_member", &program(present), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program(absent),
+                    &[&format!("Member '{absent}' not found in class '{class}'")],
+                    &[&format!("has no member `{absent}`")],
+                ),
+            ],
+        );
+    }
+
+    for parameter in ["T", "V"] {
+        let program = |member: &str| {
+            format!(
+                "{classes}class Box #(type T=C, type V=T); endclass\n\
+                 class Derived #(type W=C) extends Box#(W); endclass\n\
+                 class Reader #(type U=C);\n\
+                   function int f(); Derived#(U)::{parameter} v = new; return v.{member}; endfunction\n\
+                 endclass\n\
+                 module top; Reader#(D) r = new; initial $display(r.f()); endmodule"
+            )
+        };
+        check_with_verilator(
+            &format!("inherited_{parameter}"),
+            &[
+                ("selected_member", &program("d"), &[], &[]),
+                (
+                    "member_of_other_specialization",
+                    &program("c"),
+                    &["Member 'c' not found in class 'D'"],
+                    &["has no member `c` where `U` is `D`"],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
 fn names_after_a_type_parameter_and_a_class_name_follow_the_standard_where_verilator_differs() {
     // After a specialization, `::` reaches a member that is not static only
     // through an implicit object of the class (IEEE 1800 §8.10); outside the

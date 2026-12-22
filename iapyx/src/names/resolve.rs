@@ -37,6 +37,14 @@ use super::{
     Target, TextRange, ROOT,
 };
 
+/// A written specialization can forward a parameter whose enclosing
+/// specialization has not been selected yet (§8.25.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Substitution {
+    Concrete,
+    Forwarding,
+}
+
 /// Why a name was not found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
@@ -6727,12 +6735,18 @@ impl Builder {
                 let arguments = if enclosing.is_empty() {
                     reference.arguments.clone()
                 } else {
-                    self.substituted_bindings(&reference.arguments, enclosing, depth)
+                    self.substitute_bindings(
+                        &reference.arguments,
+                        enclosing,
+                        depth,
+                        Substitution::Forwarding,
+                    )
                 };
                 Some((*class, arguments))
             }
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped =
+                    self.typedef_scope(reference, enclosing, depth, Substitution::Forwarding);
                 let own = self.typedef_reference(named)?;
                 self.typedef_base(&own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
             }
@@ -11328,7 +11342,28 @@ impl Builder {
                                 return Resolved::single(None, last_instance);
                             }
                         }
-                        self.bind_base_parameters(class, &mut scope_arguments, 0);
+                        let selects_type = stepped.as_ref().is_some_and(|cursor| match cursor {
+                            Cursor::Symbol(id) => matches!(
+                                self.symbols[*id].kind,
+                                SymbolKind::TypeParam { .. } | SymbolKind::Typedef { .. }
+                            ),
+                            Cursor::Scope(scope, _) => self.scopes[*scope].kind == ScopeKind::Class,
+                            _ => false,
+                        });
+                        if selects_type {
+                            if !current_specialization {
+                                self.bind_scope_type_defaults(class, &mut scope_arguments);
+                                self.bind_class_bases(
+                                    class,
+                                    &mut scope_arguments,
+                                    0,
+                                    false,
+                                    Substitution::Forwarding,
+                                );
+                            }
+                        } else {
+                            self.bind_base_parameters(class, &mut scope_arguments, 0);
+                        }
                     }
                     stepped
                 }
@@ -13697,7 +13732,7 @@ impl Builder {
     ) -> Option<Cursor> {
         let first = &parsed.segments[0];
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
-            Ok(symbol) => match self.symbols[symbol].kind {
+            Ok(symbol) => match self.symbols[symbol].kind.clone() {
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Package =>
                 {
@@ -13714,6 +13749,19 @@ impl Builder {
                 SymbolKind::Typedef {
                     members: Some(members),
                 } => Some(Cursor::Scope(members, None)),
+                // A declaration can follow a class typedef before the pass
+                // has populated the typedef's cached member scope.
+                SymbolKind::Typedef { members: None }
+                    if self
+                        .named_types
+                        .get(&symbol)
+                        .cloned()
+                        .is_some_and(|reference| {
+                            self.typedef_base(&reference, &[], 0).is_some()
+                        }) =>
+                {
+                    Some(Cursor::Symbol(symbol))
+                }
                 // A covergroup type, a coverpoint or a cross is read after
                 // `::` (§19.5, §19.6, §8.23).
                 SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
@@ -14329,9 +14377,7 @@ impl Builder {
                 (scope, instance)
             }
             Cursor::Symbol(symbol) => match self.symbols[symbol].kind {
-                SymbolKind::Typedef {
-                    members: Some(scope),
-                } if self.scopes[scope].kind == ScopeKind::Class => {
+                SymbolKind::Typedef { members } => {
                     // A typedef can start the path or be a member of an earlier scope.
                     if let Some(reference) = self
                         .named_types
@@ -14344,13 +14390,20 @@ impl Builder {
                         let denoted = self
                             .typedef_base(&reference, arguments, 0)
                             .map(|(id, bindings)| (self.elements[id].scope, bindings))
-                            .or_else(|| self.denoted(&reference, arguments));
+                            .or_else(|| {
+                                members
+                                    .filter(|&scope| self.scopes[scope].kind == ScopeKind::Class)?;
+                                self.denoted(&reference, arguments)
+                            });
                         if let Some((class, bindings)) = denoted {
                             *arguments = bindings;
                             return Cursor::Scope(class, None);
                         }
                     }
-                    (scope, None)
+                    match members {
+                        Some(scope) if self.scopes[scope].kind == ScopeKind::Class => (scope, None),
+                        _ => return cursor,
+                    }
                 }
                 SymbolKind::TypeParam { .. } => {
                     // A type parameter reached after the name of its class
@@ -15004,17 +15057,34 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> Option<ClassBindings> {
         if reference.arguments.is_empty() {
             return None;
         }
-        Some(self.substituted_bindings(&reference.arguments, enclosing, depth + 1))
+        Some(self.substitute_bindings(&reference.arguments, enclosing, depth + 1, substitution))
+    }
+
+    /// Omitted type arguments on a written class qualifier belong to that
+    /// specialization, even when lookup is inside another use of the class.
+    fn bind_scope_type_defaults(&self, class: ElementId, bindings: &mut ClassBindings) {
+        for parameter in self.class_parameters(class) {
+            if bindings.iter().any(|(id, _)| *id == parameter)
+                || !matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. })
+            {
+                continue;
+            }
+            if let Some(default) = self.named_types.get(&parameter) {
+                let actual = self.substitute_type(default, bindings, 0, Substitution::Forwarding);
+                bindings.push((parameter, ClassArgument::Type(actual)));
+            }
+        }
     }
 
     /// Add the parameters of each base to the specialization of `element`,
     /// reading its arguments in the derived class (§8.26).
     fn bind_base_parameters(&self, element: ElementId, bindings: &mut ClassBindings, depth: usize) {
-        self.bind_class_bases(element, bindings, depth, false);
+        self.bind_class_bases(element, bindings, depth, false, Substitution::Concrete);
     }
 
     fn bind_class_bases(
@@ -15023,6 +15093,7 @@ impl Builder {
         bindings: &mut ClassBindings,
         depth: usize,
         include_defaults: bool,
+        substitution: Substitution,
     ) {
         // Each class is read once: the base of the one before it, and each
         // interface class an interface class extends after the first
@@ -15037,7 +15108,8 @@ impl Builder {
                 if !seen.insert(base) {
                     continue;
                 }
-                let inherited = self.substituted_bindings(&arguments, bindings, depth + 1);
+                let inherited =
+                    self.substitute_bindings(&arguments, bindings, depth + 1, substitution);
                 // A nested class can extend a different specialization of the
                 // same base as its outer class, including the default one.
                 let scope = self.elements[base].scope;
@@ -15046,6 +15118,9 @@ impl Builder {
                     self.bind_parameters(base, &inherited, &[], bindings);
                 } else {
                     bindings.extend(inherited);
+                    if substitution == Substitution::Forwarding {
+                        self.bind_scope_type_defaults(base, bindings);
+                    }
                 }
                 pending.push(base);
             }
@@ -15076,7 +15151,13 @@ impl Builder {
         let named = reference.symbol()?;
         match &self.symbols[named].kind {
             SymbolKind::Element(element) if self.elements[*element].kind == ElementKind::Class => {
-                let mut bindings = self.named_type_bindings(named, reference, enclosing, depth);
+                let mut bindings = self.named_type_bindings(
+                    named,
+                    reference,
+                    enclosing,
+                    depth,
+                    Substitution::Concrete,
+                );
                 // What a derived class gives its base's type parameters
                 // is read against what it is itself specialized with, so
                 // an inherited member's type is read in the base's
@@ -15092,7 +15173,8 @@ impl Builder {
                 Some((self.elements[*element].scope, Vec::new()))
             }
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped =
+                    self.typedef_scope(reference, enclosing, depth, Substitution::Concrete);
                 self.named_types.get(&named).and_then(|own| {
                     self.denoted_at(own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
                 })
@@ -15119,7 +15201,12 @@ impl Builder {
                 } else {
                     // A default is read in the specialization the qualifier
                     // writes (`C#(D)::U`, `U = T`), then the enclosing one.
-                    let scoped = self.qualified_bindings(reference, enclosing, depth);
+                    let scoped = self.qualified_bindings(
+                        reference,
+                        enclosing,
+                        depth,
+                        Substitution::Concrete,
+                    );
                     self.named_types
                         .get(&named)
                         .and_then(|default| self.denoted_at(default, &scoped, depth + 1))
@@ -15136,8 +15223,10 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassBindings {
-        let mut bindings = self.substituted_bindings(&reference.arguments, enclosing, depth + 1);
+        let mut bindings =
+            self.substitute_bindings(&reference.arguments, enclosing, depth + 1, substitution);
         bindings.extend_from_slice(enclosing);
         bindings
     }
@@ -15181,6 +15270,16 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> TypeRef {
+        self.substitute_type(reference, enclosing, depth, Substitution::Concrete)
+    }
+
+    fn substitute_type(
+        &self,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+        depth: usize,
+        substitution: Substitution,
+    ) -> TypeRef {
         if depth > 32 {
             return reference.clone();
         }
@@ -15201,12 +15300,12 @@ impl Builder {
         };
         let mut substituted = match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped = self.typedef_scope(reference, enclosing, depth, substitution);
                 let Some(own) = self.named_types.get(&named) else {
                     return reference.clone();
                 };
                 let enclosing = scoped.as_deref().unwrap_or(enclosing);
-                let mut ty = self.substituted(own, enclosing, depth + 1);
+                let mut ty = self.substitute_type(own, enclosing, depth + 1, substitution);
                 ty.shape
                     .unpacked
                     .extend(self.declared_dimensions(named, enclosing, depth + 1));
@@ -15219,27 +15318,37 @@ impl Builder {
                     .find(|(parameter, _)| *parameter == named)
                     .and_then(|(_, arg)| arg.as_type())
                 {
-                    let given = self.substituted(given, enclosing, depth + 1);
-                    self.substituted(&given, &[], depth + 1)
+                    let given = self.substitute_type(given, enclosing, depth + 1, substitution);
+                    self.substitute_type(&given, &[], depth + 1, substitution)
                 } else if let Some((_, given)) =
                     enclosing.iter().find(|(parameter, _)| *parameter == named)
                 {
                     let Some(ty) = given.as_type() else {
                         return reference.clone();
                     };
-                    self.substituted(ty, &[], depth + 1)
+                    self.substitute_type(ty, &[], depth + 1, substitution)
+                } else if substitution == Substitution::Forwarding {
+                    // The unbound parameter belongs to the enclosing use.
+                    // Reading its declaration default here would erase that dependency.
+                    return reference.clone();
                 } else {
-                    let scoped = self.qualified_bindings(reference, enclosing, depth);
+                    let scoped = self.qualified_bindings(reference, enclosing, depth, substitution);
                     let Some(default) = self.named_types.get(&named) else {
                         return reference.clone();
                     };
-                    self.substituted(default, &scoped, depth + 1)
+                    self.substitute_type(default, &scoped, depth + 1, substitution)
                 }
             }
             _ => TypeRef {
                 shape: Default::default(),
                 name: TypeName::Symbol(named),
-                arguments: self.named_type_bindings(named, reference, enclosing, depth + 1),
+                arguments: self.named_type_bindings(
+                    named,
+                    reference,
+                    enclosing,
+                    depth + 1,
+                    substitution,
+                ),
             },
         };
         substituted
@@ -15261,8 +15370,10 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassBindings {
-        let mut bindings = self.substituted_bindings(&reference.arguments, enclosing, depth);
+        let mut bindings =
+            self.substitute_bindings(&reference.arguments, enclosing, depth, substitution);
         if let SymbolKind::Element(class) = self.symbols[named].kind {
             if self.elements[class].kind == ElementKind::Class {
                 self.capture_outer_class_bindings(class, &mut bindings, enclosing);

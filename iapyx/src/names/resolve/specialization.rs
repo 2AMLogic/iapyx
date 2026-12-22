@@ -4,8 +4,8 @@
 
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
-    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, SymbolId, SymbolKind,
-    SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
+    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, Substitution,
+    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
@@ -420,7 +420,13 @@ impl Builder {
                     } else {
                         let mut bindings = bindings.clone();
                         for &inner in derived.iter().rev() {
-                            self.bind_class_bases(inner, &mut bindings, 0, true);
+                            self.bind_class_bases(
+                                inner,
+                                &mut bindings,
+                                0,
+                                true,
+                                Substitution::Concrete,
+                            );
                         }
                         read(None, &bindings);
                     }
@@ -1640,7 +1646,7 @@ impl Builder {
         for &declared in classes.iter().rev() {
             self.bind_parameters(declared, given, enclosing, &mut bindings);
         }
-        self.bind_class_bases(class, &mut bindings, 0, true);
+        self.bind_class_bases(class, &mut bindings, 0, true, Substitution::Concrete);
         bindings
     }
 
@@ -1686,7 +1692,7 @@ impl Builder {
         for parameter in formals {
             let declaration = &self.symbols[parameter];
             let actual = if let Some((_, arg)) = given.iter().find(|(id, _)| *id == parameter) {
-                self.substituted_argument(parameter, arg, enclosing, 0)
+                self.substituted_argument(parameter, arg, enclosing, 0, Substitution::Concrete)
             } else {
                 let default = match &declaration.kind {
                     SymbolKind::TypeParam { .. } => self
@@ -1703,7 +1709,7 @@ impl Builder {
                         }),
                 };
                 let Some(default) = default else { continue };
-                self.substituted_argument(parameter, &default, bindings, 0)
+                self.substituted_argument(parameter, &default, bindings, 0, Substitution::Concrete)
             };
             bindings.push((parameter, actual));
         }
@@ -1935,9 +1941,24 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> ClassBindings {
+        self.substitute_bindings(bindings, enclosing, depth, Substitution::Concrete)
+    }
+
+    pub(super) fn substitute_bindings(
+        &self,
+        bindings: &[(SymbolId, ClassArgument)],
+        enclosing: &[(SymbolId, ClassArgument)],
+        depth: usize,
+        substitution: Substitution,
+    ) -> ClassBindings {
         bindings
             .iter()
-            .map(|(id, arg)| (*id, self.substituted_argument(*id, arg, enclosing, depth)))
+            .map(|(id, arg)| {
+                (
+                    *id,
+                    self.substituted_argument(*id, arg, enclosing, depth, substitution),
+                )
+            })
             .collect()
     }
 
@@ -1947,9 +1968,12 @@ impl Builder {
         arg: &ClassArgument,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassArgument {
         match arg {
-            ClassArgument::Type(ty) => ClassArgument::Type(self.substituted(ty, enclosing, depth)),
+            ClassArgument::Type(ty) => {
+                ClassArgument::Type(self.substitute_type(ty, enclosing, depth, substitution))
+            }
             ClassArgument::Value { scope, expr } => {
                 let reader = ArgumentScope {
                     builder: self,
