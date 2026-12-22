@@ -176,26 +176,18 @@ fn is_date(text: &str) -> bool {
     (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
 }
 
+/// The entries of `workspace.members` of the root manifest, in file order.
 fn workspace_members(manifest: &str) -> Vec<String> {
-    let mut lines = manifest
-        .lines()
-        .skip_while(|line| !line.trim_start().starts_with("members"));
-    let mut list = String::new();
-    let mut closed = false;
-    for line in lines.by_ref() {
-        match line.split_once(']') {
-            Some((before, _)) => {
-                list.push_str(before);
-                closed = true;
-                break;
-            }
-            None => list.push_str(line),
-        }
-    }
-    assert!(closed, "Cargo.toml declares its workspace members");
-    list.split('"')
-        .skip(1)
-        .step_by(2)
+    let manifest = toml_edit::Document::parse(manifest)
+        .unwrap_or_else(|err| panic!("{CARGO_MANIFEST}: {err}"));
+    manifest
+        .get("workspace")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|workspace| workspace.get("members"))
+        .and_then(toml_edit::Item::as_array)
+        .expect("Cargo.toml declares its workspace members")
+        .iter()
+        .map(|member| member.as_str().expect("a workspace member is a string"))
         .map(String::from)
         .collect()
 }
@@ -473,33 +465,33 @@ fn results_problems(benchmarks: &str) -> Vec<String> {
     problems
 }
 
-/// The name of every `[[benchmark]]` entry of the benchmark table.
-fn benchmark_names(table: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut inside = false;
-    for line in table.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("[[benchmark]]") {
-            inside = true;
-        } else if trimmed.starts_with('[') {
-            inside = false;
-        } else if inside {
-            if let Some(name) = trimmed
-                .strip_prefix("name = \"")
-                .and_then(|rest| rest.strip_suffix('"'))
-            {
-                names.push(name.to_owned());
-            }
-        }
-    }
-    names
+/// The name of every `[[benchmark]]` entry of the benchmark table, in file
+/// order; `None` when the table is not valid TOML. An inline array of
+/// tables under the same key is the same list to `tools/bench/bench`, so
+/// it is read as one here.
+fn benchmark_names(table: &str) -> Option<Vec<String>> {
+    let table = toml_edit::Document::parse(table).ok()?;
+    let entries = table
+        .get("benchmark")
+        .cloned()
+        .and_then(|entries| entries.into_array_of_tables().ok());
+    Some(
+        entries
+            .iter()
+            .flatten()
+            .filter_map(|entry| entry.get("name").and_then(toml_edit::Item::as_str))
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// Every benchmark of the table has a section of its own and records for
 /// at least two designs, and every record's design names a benchmark the
 /// table knows.
 fn benchmark_problems(benchmarks: &str, table: &str) -> Vec<String> {
-    let names = benchmark_names(table);
+    let Some(names) = benchmark_names(table) else {
+        return vec![format!("{BENCHMARKS_TABLE}: not valid TOML")];
+    };
     let mut problems = Vec::new();
     if names.is_empty() {
         return vec![format!("no [[benchmark]] entry in {BENCHMARKS_TABLE}")];
@@ -1327,4 +1319,74 @@ fn workspace_members_are_read_from_the_members_array() {
     let many_lines = "[workspace]\nmembers = [\n    \"iapyx\",\n    \"iapyx-value\",\n]\nexclude = [\n    \".loom\",\n]\n";
     assert_eq!(workspace_members(one_line), ["iapyx"]);
     assert_eq!(workspace_members(many_lines), ["iapyx", "iapyx-value"]);
+    for manifest in [
+        "[workspace]\nmembers = [\n    \"iapyx\", # the engine (see [README])\n    \"iapyx-value\",\n]\n",
+        "[workspace]\nmembers = [\n    \"iapyx\", # the \"engine\"\n    \"iapyx-value\",\n]\n",
+        "[workspace]\nmembers = ['iapyx', 'iapyx-value']\n",
+    ] {
+        assert_eq!(
+            workspace_members(manifest),
+            ["iapyx", "iapyx-value"],
+            "{manifest}"
+        );
+    }
+    let another_key_first =
+        "[package.metadata]\nmembers-note = \"x\"\n\n[workspace]\nmembers = [\"iapyx\"]\n";
+    assert_eq!(workspace_members(another_key_first), ["iapyx"]);
+}
+
+#[test]
+#[should_panic(expected = "Cargo.toml declares its workspace members")]
+fn a_manifest_without_workspace_members_is_refused() {
+    workspace_members("[package]\nname = \"iapyx\"\n\n[package.metadata]\nmembers = [\"docs\"]\n");
+}
+
+#[test]
+fn benchmark_names_are_read_from_every_benchmark_entry() {
+    let table = "\
+[[benchmark]]
+name = \"rtl-run\" # one process
+
+[[benchmark]]
+name=\"gate-level-sdf\"
+
+[[benchmark]]
+name = 'regression'
+
+[[benchmark]]
+name = \"kept\"
+unsupported = { verilator = \"no SDF\" }
+
+[tool]
+name = \"not-a-benchmark\"
+";
+    assert_eq!(
+        benchmark_names(table).unwrap(),
+        ["rtl-run", "gate-level-sdf", "regression", "kept"]
+    );
+    let inline = "benchmark = [{ name = \"rtl-run\" }, { name = \"kept\" }]\n";
+    assert_eq!(benchmark_names(inline).unwrap(), ["rtl-run", "kept"]);
+}
+
+#[test]
+fn a_benchmark_named_with_a_trailing_comment_is_held_to_the_rule() {
+    let table = "[[benchmark]]\nname = \"solo\" # one process\n\n[[benchmark]]\nname = \"kept\"\n";
+    let md = "## Benchmark: kept\n\n## Results\n\n| Design | Stimulus |\n|---|---|\n| kept: a | x |\n| kept: b | y |\n";
+    assert_eq!(
+        benchmark_problems(md, table),
+        [
+            "solo has no `## Benchmark: solo` section in docs/benchmarks.md",
+            "solo has records for 0 design(s); a benchmark is published for at least 2",
+        ]
+    );
+}
+
+#[test]
+fn a_benchmark_table_that_is_not_toml_is_reported() {
+    let table = "[[benchmark]]\nname = \"solo\"\ndesigns = [\n";
+    let md = "## Benchmark: solo\n\n## Results\n\n| Design | Stimulus |\n|---|---|\n| solo: a | x |\n| solo: b | y |\n";
+    assert_eq!(
+        benchmark_problems(md, table),
+        ["tools/bench/benchmarks.toml: not valid TOML"]
+    );
 }
