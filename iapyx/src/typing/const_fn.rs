@@ -1530,7 +1530,7 @@ impl Frame {
                                 "`foreach` names no array",
                             );
                         };
-                        let names = loop_variable_slots(&node);
+                        let names = foreach.loop_variable_slots();
                         self.foreach_header(evaluator, &array, &names, mode)?;
                         if let Some(body) = foreach.body() {
                             pending.push(Visit::Node(body.syntax().clone()));
@@ -2277,7 +2277,7 @@ impl Frame {
         let Some(path) = statement.array() else {
             return fail(evaluator, range, "`foreach` names no array");
         };
-        let names = loop_variable_slots(statement.syntax());
+        let names = statement.loop_variable_slots();
         let (ty, dimensions) = self.foreach_header(evaluator, &path, &names, FrameMode::Execute)?;
         let mut slots = Vec::new();
         let mut holds_none = false;
@@ -4387,34 +4387,6 @@ fn unpacked_dimensions(ty: &DataType) -> Vec<&ArrayDimension> {
         base = &array.element;
     }
     dimensions
-}
-
-/// The slots between the brackets of the header of a `foreach`, in order:
-/// the name written in each, or `None` for an empty one, which skips its
-/// dimension.
-fn loop_variable_slots(syntax: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
-    let mut slots = Vec::new();
-    // Whether the next name opens a slot of its own.
-    let mut open = true;
-    let mut header = false;
-    for element in syntax.children_with_tokens() {
-        match element.kind() {
-            SyntaxKind::LBRACKET if !header => header = true,
-            SyntaxKind::RBRACKET if header => break,
-            SyntaxKind::NAME if header => {
-                slots.push(element.into_node());
-                open = false;
-            }
-            SyntaxKind::COMMA if header => {
-                if open {
-                    slots.push(None);
-                }
-                open = true;
-            }
-            _ => {}
-        }
-    }
-    slots
 }
 
 /// One dimension a loop variable of a `foreach` iterates.
