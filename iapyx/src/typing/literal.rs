@@ -2,7 +2,7 @@
 //! the unbased literals of IEEE 1800-2017 §5.7. A string literal is read by
 //! [`iapyx_syntax::string`], the one reader of its escapes.
 
-pub(crate) mod digits;
+mod digits;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
@@ -18,6 +18,10 @@ pub struct Literal {
     pub value: Vec4,
     pub width: u32,
     pub sign: Sign,
+    /// Whether the number writes more digits than its size keeps, so the
+    /// leftmost are dropped (IEEE 1364-2005 §2.5.1). A number without a
+    /// size has none to fall short of.
+    pub truncated: bool,
 }
 
 /// Why a number literal cannot be read.
@@ -29,6 +33,10 @@ pub enum LiteralError {
     TooWide(u32),
     /// A digit that is not one of the base.
     BadDigit,
+    /// A size that is no 32-bit number, as it is written.
+    BadSize(String),
+    /// A base that is none of `b`, `o`, `d` and `h`, as it is written.
+    BadBase(String),
 }
 
 impl LiteralError {
@@ -39,6 +47,8 @@ impl LiteralError {
                 format!("a number may not be {width} bits wide: the widest is {MAX_WIDTH}")
             }
             LiteralError::BadDigit => "a digit is not one of the number's base".to_owned(),
+            LiteralError::BadSize(size) => format!("`{size}` is not a number size"),
+            LiteralError::BadBase(base) => format!("`{base}` is not a number base"),
         }
     }
 }
@@ -89,6 +99,7 @@ pub fn based(
         value: digits::fit(&bits, width),
         width,
         sign,
+        truncated: needed > width,
     })
 }
 
@@ -138,6 +149,7 @@ pub fn decimal(text: &str) -> Result<Literal, LiteralError> {
         value: digits::fit(&bits, 32),
         width: 32,
         sign: Sign::Signed,
+        truncated: false,
     })
 }
 
@@ -148,11 +160,13 @@ pub fn real(text: &str) -> Option<f64> {
 }
 
 /// Decode an integral number once its context has selected the integer
-/// grammar (IEEE 1800-2017 Annex A.8.7).
-pub(super) fn integral_number(number: &ast::Number) -> Result<Literal, String> {
+/// grammar (IEEE 1800-2017 Annex A.8.7). The one reader of the size, the
+/// base and the digits a number writes: the constant evaluator and the
+/// lowering pass both call it, and each words and recovers from a refusal
+/// itself.
+pub(crate) fn integral_number(number: &ast::Number) -> Result<Literal, LiteralError> {
     let Some(base) = number.base() else {
-        return decimal(number.syntax().first_token_text().unwrap_or_default())
-            .map_err(|error| error.message());
+        return decimal(number.syntax().first_token_text().unwrap_or_default());
     };
     let signed = base.contains(['s', 'S']);
     let radix = match base.chars().next_back().map(|c| c.to_ascii_lowercase()) {
@@ -160,17 +174,17 @@ pub(super) fn integral_number(number: &ast::Number) -> Result<Literal, String> {
         Some('o') => 8,
         Some('d') => 10,
         Some('h') => 16,
-        _ => return Err(format!("`{base}` is not a number base")),
+        _ => return Err(LiteralError::BadBase(base.to_owned())),
     };
     let size = number
         .size()
         .map(|text| {
             text.replace('_', "")
                 .parse::<u32>()
-                .map_err(|_| format!("`{text}` is not a number size"))
+                .map_err(|_| LiteralError::BadSize(text.to_owned()))
         })
         .transpose()?;
-    based(size, radix, signed, number.digits().unwrap_or_default()).map_err(|error| error.message())
+    based(size, radix, signed, number.digits().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -252,6 +266,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sized_number_tells_when_it_writes_more_digits_than_its_size_keeps() {
+        let truncated = |size, base, digits| based(size, base, false, digits).unwrap().truncated;
+        assert!(truncated(Some(8), 16, "1FF"));
+        // A digit is a digit: the leftmost one dropped may be a zero.
+        assert!(truncated(Some(12), 16, "0Fx1"));
+        // A decimal number is as wide as its value needs.
+        assert!(truncated(Some(3), 10, "9"));
+        assert!(truncated(Some(8), 10, "0300"));
+        assert!(!truncated(Some(4), 10, "9"));
+        assert!(!truncated(Some(8), 10, "0255"));
+        assert!(!truncated(Some(8), 16, "FF"));
+        assert!(!truncated(Some(8), 2, "x"));
+        // Without a size there is none to fall short of.
+        assert!(!truncated(None, 16, "FFFFFFFFFF"));
+        assert!(!decimal("5000000000").unwrap().truncated);
+    }
+
+    #[test]
     fn unsized_numbers_are_at_least_32_bits() {
         let hex = based(None, 16, false, "1F").unwrap();
         assert_eq!((hex.width, hex.sign), (32, Sign::Unsigned));
@@ -307,6 +339,14 @@ mod tests {
         );
         assert!(LiteralError::TooWide(9).message().contains('9'));
         assert!(!LiteralError::BadDigit.message().is_empty());
+        assert_eq!(
+            LiteralError::BadSize("4_294_967_296".to_owned()).message(),
+            "`4_294_967_296` is not a number size"
+        );
+        assert_eq!(
+            LiteralError::BadBase("'q".to_owned()).message(),
+            "`'q` is not a number base"
+        );
         assert_eq!(MAX_WIDTH, 1_048_576);
     }
 
@@ -317,7 +357,7 @@ mod tests {
 
         use super::integral_number;
 
-        let read = |text: &str| {
+        let number = |text: &str| {
             let parse = Language::SystemVerilog
                 .parse(&format!("module m; localparam P = {text}; endmodule"));
             let number = parse
@@ -325,7 +365,10 @@ mod tests {
                 .descendants()
                 .find_map(iapyx_syntax::ast::Number::cast)
                 .expect("a number");
-            let read = integral_number(&number).unwrap();
+            integral_number(&number)
+        };
+        let read = |text: &str| {
+            let read = number(text).unwrap();
             (read.value.to_u128(), read.sign)
         };
         assert_eq!(read("3"), (Some(3), Sign::Signed));
@@ -337,5 +380,25 @@ mod tests {
         assert_eq!(read("4'h3"), (Some(3), Sign::Unsigned));
         assert_eq!(read("2'd5"), (Some(1), Sign::Unsigned));
         assert_eq!(read("2'b1?"), (None, Sign::Unsigned));
+        // Whether digits were dropped is the caller's to report.
+        assert!(number("2'd5").unwrap().truncated);
+        assert!(!number("2'd2").unwrap().truncated);
+        // A refusal says which rule refuses, and the caller words it.
+        assert_eq!(number("0'd1"), Err(LiteralError::ZeroSize));
+        assert_eq!(
+            number("1_048_577'd1"),
+            Err(LiteralError::TooWide(MAX_WIDTH + 1))
+        );
+        assert_eq!(
+            number("4_294_967_296'd1"),
+            Err(LiteralError::BadSize("4_294_967_296".to_owned()))
+        );
+        // A decimal number is digits, or `x` digits, or `z` digits, and the
+        // value of a based number has a digit (IEEE 1364-2005 §2.5.1).
+        for text in ["8'd1x", "8'dx1", "8'd1z", "8'h_"] {
+            assert_eq!(number(text), Err(LiteralError::BadDigit), "{text}");
+        }
+        assert_eq!(read("8'dx"), (None, Sign::Unsigned));
+        assert_eq!(read("8'dz_z"), (None, Sign::Unsigned));
     }
 }
