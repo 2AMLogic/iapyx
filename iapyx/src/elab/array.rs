@@ -247,7 +247,7 @@ impl Elaborator<'_> {
 
     /// Literals carry their own type. Other constant operands were evaluated
     /// in their original scope during expression lowering.
-    fn design_constant(&self, expr: ExprId) -> Option<i128> {
+    pub(super) fn design_constant(&self, expr: ExprId) -> Option<i128> {
         match &self.design().expr(expr).kind {
             ExprKind::Const(Const::Int { value, signed }) => plan::Value::Int(
                 value.clone(),

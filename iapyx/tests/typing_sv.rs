@@ -22976,6 +22976,11 @@ fn array_queries_report_what_breaks_a_rule_where_it_is_written() {
             "the dimension shall be a positive constant",
         ),
         (
+            "localparam int R = $size(D, 127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);",
+            "127'sh7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "the dimension shall be a positive constant",
+        ),
+        (
             "localparam int R = $bits(D);",
             "D",
             "`$bits` requires a fixed-size bit-stream type at elaboration, and this is a int $ []",
