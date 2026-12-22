@@ -299,6 +299,26 @@ The entry format and the release steps are in
   13.0 reads it, where Verilator 5.054 refuses the missing name. A port
   with no default is still reported under `.*`, and so is an implicit
   `.name` connection whose name is missing, the default written or not.
+- A constant function call that leaves out an argument whose default value
+  names an earlier argument, `localparam int Q = f(4);` for `function
+  automatic int f(input int a, input int b = a + 1)`, is refused at the
+  name in the default: `` `a` is a variable: a constant expression may only
+  read parameters, localparams, specparams, genvars and the members of
+  enums ``. The call was evaluated with what it bound to the argument, so
+  `Q` was 5. A default value of a constant function shall be a constant
+  expression (IEEE 1800-2017 §13.4.3), and an argument is a variable of the
+  function, none of the operands §11.2.1 gives one, whatever constant the
+  call bound to it. The call that names its argument, `f(.a(4))`, a later
+  default that reads an argument the call supplies, and the default of a
+  function another constant function calls are refused the same way. A
+  default that names a parameter, `b = K + 1`, is read as before, and so
+  is one that reads the type of an argument and not its value, `b =
+  $bits(a)`. The same function called where the call runs, `int x = f(4);`
+  in a task, and a call read for its type alone, `$bits(f(4))` there, are
+  read as before. Icarus Verilog 13.0 and Verilator 5.054 both refuse the
+  parameter; Verilator reads the default of a function another constant
+  function calls, which `docs/elaboration-coverage.md` records.
+
 - A decimal number that writes a second `x` or `z` digit, such as `8'dzz`,
   `8'dz_z`, `8'dxx` and `8'd?z`, is an error wherever it is written,
   reported at the literal as
@@ -312,6 +332,19 @@ The entry format and the release steps are in
   Icarus Verilog 13.0 refuses each of the four literals named first with a
   syntax error, and Verilator 5.054 reads each.
 
+- A field, a union member or an enum name declared twice in a type written
+  in place as the argument of a class type parameter is reported when a
+  class extends or implements a typedef of that specialization (IEEE
+  1800-2017 §7.2, §6.19, §8.26). For
+  `typedef C#(struct packed {int z; int z;}) td_t;` name resolution
+  reported the second `z` only while no class named `td_t` as its base:
+  with `class D extends td_t;` the program resolved with no diagnostic,
+  and the report that the range of `enum {Z[2]}` is not expanded was lost
+  the same way. Each is now reported once, where it is declared, however
+  many classes extend the typedef, through a chain of typedefs and for a
+  typedef declared in a module or in a class. Verilator 5.054 refuses the
+  duplicates at the same line and column; `docs/name-resolution-coverage.md`
+  records the probe.
 - In a constant function, converting an integral value to a `shortreal`
   variable, return value or argument now reads each `x` or `z` bit as
   zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it

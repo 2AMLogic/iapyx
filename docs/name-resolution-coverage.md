@@ -1162,6 +1162,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Any type can be supplied as a type parameter, an aggregate written in place included (§8.25): a struct or a union given to one, by name, by position, as the default, through a typedef or through a scope qualifier, declares its members in a scope of its own, as one written in a declaration does (§7.2, §7.3), and a member of a value of that type is read in it, through a field of a named type too.
 - The names inside it are read where it is written, and a member it does not declare is reported at the member.
 - The names of an enum given to one are declared in the scope the enum is written in (§6.19), and a value of that type has no member, as a value of a built-in type has none.
+- What declaring its members reports, a field or an enum name declared twice, is reported once, where it is declared, whichever reading of the type is the first: for `typedef C#(struct packed {int z; int z;}) B` that is the `extends` or the `implements` clause of a class naming `B`, read before the type of the typedef, and the second `z` is reported as it is when no class extends `B`, however many do.
 - A nested class uses the specialization of its outer class through a property, a typedef, or consecutive scope qualifiers (§8.23, §8.25.1), and as the base of an `extends` clause, `extends C#(D)::Inner` (§8.23, §8.25.1).
 - A typedef of a class type is another name of that class (§6.18), so a base named through one is the class it names (§8.26): by its simple name, through a chain of typedefs, as a nested class, through its package or an import, and through the specialization of a class the typedef is declared in, `extends Outer#(D)::B`.
 - A typedef of a specialization, `typedef C#(D) B`, gives the derived class that specialization: a member of a value whose type is `T` is read in `D`, and one only the default declares is reported.
@@ -1407,6 +1408,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_of_a_built_in_or_an_enum_type_given_to_a_type_parameter_has_no_member`
 - `tests/name_resolution.rs::a_member_of_a_value_of_a_type_parameter_is_read_in_the_aggregate_that_is_its_default`
 - `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_declares_its_members_once`
+- `tests/name_resolution.rs::an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`
 - `tests/name_resolution.rs::an_aggregate_given_to_a_type_parameter_of_a_module_is_read_once`
 - `tests/name_resolution.rs::a_member_read_through_a_class_handle_of_an_instance_is_read_in_the_specialization_of_that_instance`
 - `tests/name_resolution.rs::a_class_declared_in_the_element_is_read_through_its_instance`
@@ -2697,6 +2699,38 @@ an internal error. The resolver follows a class-typed field through two
 nested aggregate type arguments, reads a nested field of a default aggregate
 in the enclosing specialization, and reports `e.x.RED` when a typedef
 giving an inline enum to a class is also used as a base class.
+
+An aggregate that a typedef of a specialization gives a type parameter
+declares its members once (§7.2, §6.19), whether the typedef is the type of
+a variable or the base of one class or of two (§8.26). Before, the resolver
+reported nothing of those declarations once a class extended the typedef:
+the `extends` clause made the first reading of the type and kept nothing of
+what it reported. `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
+holds Verilator 5.054 and the resolver to these verdicts for
+`class C #(type X = int); X f; endclass` and `typedef C#(...) td_t;` on the
+second line, read through `td_t d;`, through `class D extends td_t;`, and
+through `D` with a second class `E extends td_t`. Each verdict is the same
+in the three. Icarus Verilog 13.0 reads no class.
+
+| Probe | Verilator 5.054 | Resolver |
+|---|---|---|
+| `struct packed {int z; int z;}` | Reject at 2:38, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:31 | One diagnostic at 2:38, the first declaration at 2:31 |
+| `union packed {int z; int z;}` | Reject at 2:37, `Duplicate declaration of MEMBERDTYPE 'z'`, the original at 2:30 | One diagnostic at 2:37, the first declaration at 2:30 |
+| `enum {Z, Z}` | Reject at 2:21, `Duplicate declaration of enum value: Z`, the original at 2:18 | One diagnostic at 2:21, the first declaration at 2:18 |
+| `enum {Z[2]}` | Accept | One diagnostic at 2:19, that expanding the range requires constant evaluation |
+| `struct packed {int z; int w;}`, read as `d.f.z` | Accept | Accept |
+
+They disagree on `enum {Z[2]}`, which declares `Z0` and `Z1` (§6.19.2):
+Verilator 5.054 expands the range, and the resolver reports that it does
+not, the gap the row of §6.19, §6.20 and §7 records. A base named through
+the specialization itself,
+`class D extends Outer#(struct packed {int z; int z;})::Base;`, has a
+resolver test alone, in
+`an_aggregate_a_base_typedef_gives_a_type_parameter_reports_its_declarations_once`:
+Verilator 5.054 exits on it with the internal error `Implicit enum/struct
+type created under unexpected node type`, with one field as with two. The
+resolver reports the second `z` once, at 2:50, and reads `d.f.z` when the
+struct declares `z` once.
 
 A member is read through `.` after an instance or a value, never after a
 name that denotes a type or a class (§6.18, §6.19, §7.2, §8.7, §23.6).

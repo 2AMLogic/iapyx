@@ -130,6 +130,15 @@
 //! typedef of a struct, where the resolver reads the class as it is
 //! written; the same test holds that program to its own verdict.
 //!
+//! An aggregate that a typedef of a specialization gives a type parameter
+//! declares its members once, whether the typedef is the type of a variable
+//! or the base of one class or of two (IEEE 1800 §7.2, §6.19, §8.26).
+//! Verilator 5.054 refuses a field or an enum name declared twice at its
+//! second declaration in each, where the resolver reports it once, which
+//! `aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator`
+//! holds both to. It expands the range of an enum name (§6.19.2), which the
+//! resolver reports it does not; the same test holds each to its verdict.
+//!
 //! The programs with `::` after the name of a class (IEEE 1800 §8.7,
 //! §8.10, §8.25.1) have Verilator 5.054 as their one reference as well. It
 //! warns of the unadorned name of a parameterized class before `::` and
@@ -5056,6 +5065,107 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A struct, a union or an enum that a typedef of a specialization gives a
+/// type parameter declares its members where it is written (IEEE 1800 §7.2,
+/// §6.19), whether the typedef is the type of a variable or the base of one
+/// class or of two (§8.26). Verilator 5.054 is the one reference, Icarus
+/// Verilog 13.0 reading no class. In each of the three it refuses a field
+/// or an enum name declared twice at the second declaration, where the
+/// resolver reports it once, and both read a field of a struct whose fields
+/// differ. They disagree on `enum {Z[2]}`, where each is held to its own
+/// verdict: Verilator expands the range (§6.19.2), which the resolver
+/// reports it does not, once in each of the three.
+#[test]
+fn aggregates_a_base_typedef_gives_a_type_parameter_agree_with_verilator() {
+    type Verdicts = (&'static [&'static str], &'static [&'static str]);
+    let readers = [
+        ("no_class_extends_the_typedef", "", "td_t"),
+        (
+            "one_class_extends_the_typedef",
+            "class D extends td_t; endclass\n",
+            "D",
+        ),
+        (
+            "two_classes_extend_the_typedef",
+            "class D extends td_t; endclass\nclass E extends td_t; endclass\n",
+            "D",
+        ),
+    ];
+    let arguments: [(&str, &str, &str, Verdicts); 5] = [
+        (
+            "a_struct_field_declared_twice",
+            "struct packed {int z; int z;}",
+            "d.f.z",
+            (
+                &[
+                    ":2:38: Duplicate declaration of MEMBERDTYPE 'z'",
+                    ":2:31: ... Location of original declaration",
+                ],
+                &["top.sv:2:38: error: `z` is already declared in this scope as a variable; the first declaration is at 2:31"],
+            ),
+        ),
+        (
+            "a_union_member_declared_twice",
+            "union packed {int z; int z;}",
+            "d.f.z",
+            (
+                &[
+                    ":2:37: Duplicate declaration of MEMBERDTYPE 'z'",
+                    ":2:30: ... Location of original declaration",
+                ],
+                &["top.sv:2:37: error: `z` is already declared in this scope as a variable; the first declaration is at 2:30"],
+            ),
+        ),
+        (
+            "an_enum_name_declared_twice",
+            "enum {Z, Z}",
+            "d.f",
+            (
+                &[
+                    ":2:21: Duplicate declaration of enum value: Z",
+                    ":2:18: ... Location of original declaration",
+                ],
+                &["top.sv:2:21: error: `Z` is already declared in this scope as an enum literal; the first declaration is at 2:18"],
+            ),
+        ),
+        // Verilator expands the range (§6.19.2); the resolver does not yet.
+        (
+            "an_enum_name_with_a_range",
+            "enum {Z[2]}",
+            "d.f",
+            (
+                &[],
+                &["top.sv:2:19: error: expanding the range of enum literal `Z` requires constant evaluation"],
+            ),
+        ),
+        (
+            "a_struct_whose_fields_differ",
+            "struct packed {int z; int w;}",
+            "d.f.z",
+            (&[], &[]),
+        ),
+    ];
+    let mut programs = Vec::new();
+    for (argument_name, argument, read, verdicts) in arguments {
+        for (reader, classes, handle) in readers {
+            programs.push((
+                format!("{argument_name}_where_{reader}"),
+                format!(
+                    "class C #(type X = int); X f; endclass\n\
+                     typedef C#({argument}) td_t;\n\
+                     {classes}module top; {handle} d; int y; initial y = {read}; endmodule\n"
+                ),
+                verdicts,
+            ));
+        }
+    }
+    let programs: Vec<_> = programs
+        .iter()
+        .map(|(name, program, (errors, ours))| (name.as_str(), program.as_str(), *errors, *ours))
+        .collect();
+    check_with_verilator("aggregates-through-a-base-typedef", &programs);
 }
 
 /// The out-of-block declaration of a parameterized class method may name
