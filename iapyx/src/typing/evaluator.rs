@@ -30,7 +30,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -477,6 +477,11 @@ impl SkippedReads {
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
+    /// Fixed-size slice types supplied by the elaboration of this expression.
+    pub(crate) fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The types of the arguments of the functions this expression calls,
+    /// where elaboration already holds them, by the key of each name.
+    pub(crate) lowered_formals: &'a [(SyntaxNode, BTreeMap<String, DataType>)],
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
     /// An optional constant fold may encounter a runtime system call.
@@ -536,6 +541,8 @@ impl<'a> Evaluator<'a> {
     ) -> Self {
         Self {
             scope,
+            fixed_slices: &[],
+            lowered_formals: &[],
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
@@ -683,6 +690,8 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
             scope,
+            fixed_slices: &[],
+            lowered_formals: &[],
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
