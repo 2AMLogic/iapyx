@@ -4653,6 +4653,37 @@ fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn a_mixed_ordered_connection_does_not_displace_a_wildcard_interface_actual() {
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p); endmodule\n",
+        "module top; bus p(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:14: error: positional and named port connections shall not be mixed in one instantiation of `leaf`",
+            "t.sv:4:14: error: `leaf` declares one port; ordered connection 2 (`x`) has no port",
+        ]
+    );
+
+    // Even when position two exists, the accepted wildcard supplies its interface.
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "module leaf(bus p, bus q); endmodule\n",
+        "module top; bus p(), q(); wire x;\n",
+        "  leaf u(.*, x);\n",
+        "endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:14:", "positional and named port connections"],
+    );
+}
+
+#[test]
 fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
     // "The port expressions listed for the module instance shall be in the
     // same order as the ports listed in the module declaration" (§23.3.2.1):
@@ -9623,6 +9654,32 @@ fn positional_and_named_checker_connections_are_not_mixed() {
     one_error(
         &design,
         &["positional and named port connections shall not be mixed in one instantiation of `c`"],
+    );
+}
+
+#[test]
+fn checker_and_bind_connections_report_independent_errors() {
+    let design = resolve(concat!(
+        "checker ck(input logic x); endchecker\n",
+        "module monitor(input logic v); endmodule\n",
+        "module leaf; logic x; endmodule\n",
+        "module top; logic x; leaf l();\n",
+        "  ck u(.x(x), x);\n",
+        "  ck w(.missing(x), .missing(x));\n",
+        "endmodule\n",
+        "bind leaf monitor m(.v(x), x);\n",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:5:15: error: positional and named port connections shall not be mixed in one instantiation of `ck`",
+            "t.sv:5:15: error: `ck` declares one port; ordered connection 2 (`x`) has no port",
+            "t.sv:6:9: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is not declared by `ck`",
+            "t.sv:6:22: error: port `missing` is connected more than once",
+            "t.sv:8:28: error: positional and named port connections shall not be mixed in one instantiation of `monitor`",
+            "t.sv:8:28: error: `monitor` declares one port; ordered connection 2 (`x`) has no port",
+        ]
     );
 }
 
