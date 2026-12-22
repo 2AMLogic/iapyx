@@ -37,18 +37,6 @@ use super::{
     Target, TextRange, ROOT,
 };
 
-/// What becomes of a type named through a type parameter of the element an
-/// override is written in, `T::TD`, which each instantiation of that element
-/// gives its type (IEEE 1800 §6.20.3).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeldType {
-    /// An override of an instantiation keeps the path held, for the plan to
-    /// read it in each instantiation.
-    Keep,
-    /// Any other use reports it as unsupported.
-    Report,
-}
-
 /// A written specialization can forward a parameter whose enclosing
 /// specialization has not been selected yet (§8.25.1).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2997,6 +2985,14 @@ impl Builder {
         }
     }
 
+    /// The package named `name`. The package name space unifies the
+    /// packages of every compilation unit, apart from the name space of the
+    /// compilation-unit scope (IEEE 1800 §3.13): a package is none of the
+    /// declarations of `$unit`, though it is kept with them.
+    fn package_named(&self, name: &str) -> Option<ElementId> {
+        element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
+    }
+
     /// The package `name` names as seen from `scope`; an error when it
     /// names none.
     fn package(
@@ -3006,9 +3002,7 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
-        if let Some(package) =
-            element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
-        {
+        if let Some(package) = self.package_named(name) {
             return Some(package);
         }
         match self.lookup(scope, name, self.used(file, node)) {
@@ -3248,6 +3242,15 @@ impl Builder {
                     self.class_symbol(id).ok_or(Miss::NotFound)
                 }
                 _ => {
+                    // A field whose type depends on a type parameter must
+                    // be checked when that parameter's type is known (§7.2).
+                    if let Some(held) = self
+                        .dependent_scopes
+                        .get_mut(&(source_loc(file, &pending.node), scope))
+                    {
+                        held.field_type =
+                            self.scopes[self.symbols[first].scope].kind == ScopeKind::Struct;
+                    }
                     self.typed.push(pending.node.clone());
                     self.references.push(Reference {
                         node: pending.node,
@@ -9757,7 +9760,7 @@ impl Builder {
             return;
         };
         if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg, HeldType::Report) {
+            if let Some(ty) = self.check_type_value(scope, file, &arg) {
                 self.class_type_uses
                     .insert(source_loc(file, &arg), (scope, ty));
             }
@@ -9783,24 +9786,9 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
-        let ty = self.check_type_value(scope, file, argument, HeldType::Keep);
-        let at = source_loc(file, argument);
-        let actual = match ty {
-            Some(ty) => TypeActual::Read(ty),
-            None => {
-                let (_, held) = self
-                    .dependent_scopes
-                    .iter()
-                    .find(|((path, read_in), _)| *read_in == scope && at.contains(*path))?;
-                TypeActual::Held {
-                    path: Box::new(held.clone()),
-                    shape: Self::type_data(argument)
-                        .map(|node| ArrayShape::of_node(scope, &node))
-                        .unwrap_or_default(),
-                }
-            }
-        };
-        self.module_type_actuals.insert((at, scope), actual.clone());
+        let actual = self.type_override(scope, file, argument)?;
+        self.module_type_actuals
+            .insert((source_loc(file, argument), scope), actual.clone());
         Some(actual)
     }
 
@@ -9938,12 +9926,8 @@ impl Builder {
             given.insert(parameter);
             if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
                 let reference = self
-                    .check_type_value(scope, file, &argument, HeldType::Report)
-                    .unwrap_or(TypeRef {
-                        shape: Default::default(),
-                        name: TypeName::Unknown,
-                        arguments: Vec::new(),
-                    });
+                    .check_type_value(scope, file, &argument)
+                    .unwrap_or_else(TypeRef::unknown);
                 arguments.push((parameter, ClassArgument::Type(reference)));
             } else if let Some(expr) = argument.child_node(EXPR) {
                 arguments.push((parameter, ClassArgument::Value { scope, expr }));
@@ -9968,8 +9952,7 @@ impl Builder {
             .collect();
         for parameter in parameters {
             let declared = self.symbols[parameter].node.clone();
-            if let Some(reference) = self.check_type_value(scope, file, &declared, HeldType::Report)
-            {
+            if let Some(reference) = self.check_type_value(scope, file, &declared) {
                 self.named_types.insert(parameter, reference);
             }
         }
@@ -10073,64 +10056,100 @@ impl Builder {
         })
     }
 
-    /// Checks the outer type of an override (§6.20.3): `argument` holds the
-    /// data type or the expression given to a type parameter, the argument
-    /// of a `.name(value)`. Returns the type reference including its
-    /// specialization, or what [`Self::inline_type`] reads for a type
-    /// written in place. A path held at a type parameter is reported, or
-    /// kept held for the instantiations of the element (`held`).
+    /// A type needed immediately, outside an instance parameter override.
     fn check_type_value(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
-        held: HeldType,
     ) -> Option<TypeRef> {
-        let data_type = Self::type_data(argument);
-        let Some(actual) = self.type_actual(file, argument) else {
-            return data_type.map(|node| self.inline_type(scope, file, node));
-        };
-        let class_type = data_type
-            .as_ref()
-            .and_then(|data_type| data_type.child_node(CLASS_TYPE));
-        let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
-        // Which type this names is known only per specialization, too late
-        // to give it to a parameter.
-        if held == HeldType::Report {
-            if let Some(held) = self
-                .dependent_scopes
-                .remove(&(source_loc(file, &actual), scope))
-            {
+        match self.type_override(scope, file, argument)? {
+            TypeActual::Read(ty) => Some(ty),
+            TypeActual::Held { path, .. } => {
+                self.dependent_scopes
+                    .remove(&(source_loc(file, &path.node), scope));
                 self.error(
                     file,
-                    held.range,
+                    path.range,
                     format!(
                         "a type read through a type parameter is not supported yet ({})",
-                        held.text
+                        path.text
                     ),
                 );
+                None
             }
         }
+    }
+
+    /// Reads the type given to a type parameter (§6.20.3). A name such as
+    /// `T::TD` is held until the enclosing instance gives `T` its type.
+    fn type_override(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeActual> {
+        let data_type = Self::type_data(argument);
+        let Some(actual) = self.type_actual(file, argument) else {
+            return data_type.map(|node| TypeActual::Read(self.inline_type(scope, file, node)));
+        };
+        let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
         let reference = self.checked_type(reference);
         let target = reference.target;
         self.typed.push(actual.clone());
         self.references.push(reference);
-        let parsed = path::parse(&actual);
-        let assignment = class_type
+        // A value or an unknown name already has a diagnostic. Interpret
+        // its selects as dimensions only if this path names (or may name) a type.
+        let location = (source_loc(file, &actual), scope);
+        if target.is_none() && !self.dependent_scopes.contains_key(&location) {
+            return None;
+        }
+        let last = path::parse(&actual).segments.pop();
+        let assignment = data_type
+            .as_ref()
+            .and_then(|node| node.child_node(CLASS_TYPE))
             .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
-            .or_else(|| parsed.segments.last()?.assignment.clone());
+            .or_else(|| last.as_ref()?.assignment.clone());
+
+        // A named type can be parsed as an expression. Its trailing selects
+        // must spell packed ranges just like dimensions on a data type (A.2.5).
+        let dimensions = match data_type {
+            Some(node) => node.child_nodes(DIMENSION).collect(),
+            None => last?.selects,
+        };
+        if let Some(invalid) = dimensions.iter().find(|dim| {
+            !dim.children_with_tokens()
+                .any(|child| child.kind() == COLON)
+        }) {
+            self.error(
+                file,
+                invalid.text_range(),
+                format!(
+                    "a packed dimension requires a range `[left:right]`, found `{}`",
+                    compact(invalid)
+                ),
+            );
+            // An explicit, invalid type still overrides the parameter's default.
+            return Some(TypeActual::Read(TypeRef::unknown()));
+        }
+        let shape = ArrayShape::of_packed(scope, dimensions);
+        let Some(target) = target else {
+            let path = self.dependent_scopes.get(&location)?;
+            return Some(TypeActual::Held {
+                path: Box::new(path.clone()),
+                shape,
+            });
+        };
         let mut ty = self.argument_type(
             scope,
             file,
             &actual,
             assignment.as_ref(),
-            target?,
+            target,
             scope_arguments,
         )?;
-        if let Some(node) = data_type {
-            ty.shape = ArrayShape::of_node(scope, &node);
-        }
-        Some(ty)
+        ty.shape = shape;
+        Some(TypeActual::Read(ty))
     }
 
     /// The type supplied by a named argument that resolved to a type,
@@ -10172,7 +10191,7 @@ impl Builder {
     /// declared. The named types of its fields are read with the
     /// declarations of every scope, or at once when those have been read.
     fn inline_type(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) -> TypeRef {
-        let at = (file, node.text_range());
+        let at = (source_loc(file, &node), scope);
         let members = match self.inline_aggregates.get(&at) {
             Some(&members) => members,
             None => {
@@ -13932,6 +13951,13 @@ impl Builder {
                     None
                 }
             },
+            // The lookup of a `bind` directive stops before the names of
+            // the compilation unit, which the directive does not see
+            // (§23.11), and a package is kept with them: it is no
+            // declaration of `$unit`, so the directive names it (§3.13).
+            Err(Miss::NotFound) if self.package_named(&first.text).is_some() => {
+                self.package_named(&first.text).map(Cursor::Package)
+            }
             Err(Miss::NotFound) if self.definitions.contains_key(&first.text) => {
                 // A definition is not a value; `::` cannot reach through it.
                 let SymbolKind::Element(element) = self.symbols[self.definitions[&first.text]].kind
@@ -14005,6 +14031,7 @@ impl Builder {
                 text: text.to_owned(),
                 arguments: None,
                 tail: None,
+                field_type: false,
                 sites,
             });
     }
