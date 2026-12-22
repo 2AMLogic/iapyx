@@ -234,9 +234,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   constant function: an unsized decimal is 32 signed bits whatever its
   value (IEEE 1364-2005 §5.4.1, Table 5-22), and a time literal is a real
   in the unit of the scale of time of its module (IEEE 1800 §5.8). The
-  lowering pass reads an unsized decimal through the typing layer's reader
-  too, so a process expression and a net declaration assignment hold the
-  32 signed bits a parameter holds. A
+  lowering pass reads an integer literal, sized or unsized, through the
+  typing layer's reader too, `typing::literal::integral_number`, so a
+  process expression and a net declaration assignment hold what a
+  parameter holds and refuse what it refuses: a decimal number that mixes
+  a digit with `x` or `z`, and a based number whose value has no digit
+  (IEEE 1364-2005 §2.5.1, Annex A.8.7). The reader says which rule refuses
+  a literal and whether digits were dropped, and each caller words that
+  itself: the lowering pass reports a size of zero and a literal wider
+  than 1048576 bits in its own words, holds a zero for a literal it
+  refuses, of no bits and of 1048576 bits for those two and of 32
+  otherwise, and warns of a literal with more digits than its size keeps,
+  which the constant evaluator does not. A
   string's escape
   sequences are read by one reader, `iapyx_syntax::string::unescape`,
   which the typing layer, expression elaboration, the plan's constant

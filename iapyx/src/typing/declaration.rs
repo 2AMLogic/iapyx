@@ -138,7 +138,7 @@ fn enum_name_number(bound: &SyntaxNode) -> Result<i128, (TextRange, String)> {
         );
         return Err((at, message));
     };
-    let literal = literal::integral_number(&number).map_err(|message| (at, message))?;
+    let literal = literal::integral_number(&number).map_err(|error| (at, error.message()))?;
     match index_number(&literal.value, literal.sign) {
         Ok(Some(number)) if number >= 0 => Ok(number),
         Ok(Some(_)) | Err(i128::MIN) => Err((

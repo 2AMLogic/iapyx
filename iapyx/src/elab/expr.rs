@@ -8,7 +8,7 @@ use iapyx_syntax::ast::{self, AstNode, Expr as Written};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
-use iapyx_value::{Bit, Sign};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
@@ -16,7 +16,7 @@ use crate::design::{
     Section, Select, Severity, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
-use crate::typing::literal::{self, digits, MAX_WIDTH};
+use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
 use crate::typing::system::{dynamic_bit_stream_operand, BitQuery};
 
 impl Elaborator<'_> {
@@ -529,7 +529,6 @@ impl Elaborator<'_> {
         let real = tokens.iter().find(|token| token.kind() == REAL_NUMBER);
         let unit = tokens.iter().find(|token| token.kind() == TIME_UNIT);
         let unbased = tokens.iter().find(|token| token.kind() == UNBASED);
-        let base = tokens.iter().find(|token| token.kind() == BASE);
         if let Some(unit) = unit {
             // A time literal, `1ns` or `2.1ms` (IEEE 1800 §5.8).
             let number = tokens
@@ -577,76 +576,48 @@ impl Elaborator<'_> {
             };
             return Const::Fill(bit);
         }
-        let Some(base) = base else {
-            let text = tokens
-                .iter()
-                .find(|token| token.kind() == INT_NUMBER)
-                .map_or("0", |token| token.text());
-            // An unsized decimal is 32 signed bits whatever its value, read
-            // by the typing layer's reader as the constant evaluators read
-            // it (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE 1800 §5.7.1).
-            return match literal::decimal(text) {
-                Ok(read) => Const::Int {
+        // An integer literal, sized or unsized, is read by the typing
+        // layer's reader, as the constant evaluators read it, so a net
+        // declaration assignment and a process expression hold what a
+        // parameter holds and refuse what it refuses: an unsized decimal
+        // is 32 signed bits whatever its value (IEEE 1364-2005 §5.4.1,
+        // Table 5-22; IEEE 1800 §5.7.1), and a based number takes its
+        // size, its base and its digits (IEEE 1364-2005 §2.5.1).
+        match literal::integral_number(&ast::Number::from_syntax(node.clone())) {
+            Ok(read) => {
+                if read.truncated {
+                    let mut warning = Diagnostic::error(
+                        Code::Literal,
+                        loc,
+                        "the literal has more digits than its size keeps".to_owned(),
+                    );
+                    warning.severity = Severity::Warning;
+                    self.report(warning);
+                }
+                Const::Int {
                     value: read.value,
                     signed: read.sign == Sign::Signed,
-                },
-                Err(error) => {
-                    self.error(Code::Literal, loc, error.message());
-                    Const::int(0, 32, true)
                 }
-            };
-        };
-        let text = base.text();
-        let signed = text.contains(['s', 'S']);
-        let radix = match text.as_bytes().last() {
-            Some(b'b' | b'B') => 2,
-            Some(b'o' | b'O') => 8,
-            Some(b'd' | b'D') => 10,
-            _ => 16,
-        };
-        let size = node
-            .child_text(NUMBER_SIZE)
-            .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX));
-        let text = node.child_text(NUMBER_VALUE).unwrap_or_default();
-        if matches!(size, Some(0)) {
-            self.error(
-                Code::Literal,
-                loc,
-                "an integer literal has size zero".to_owned(),
-            );
-        }
-        if matches!(size, Some(size) if size > MAX_WIDTH) {
-            self.error(
-                Code::Literal,
-                loc,
-                format!("an integer literal of more than {MAX_WIDTH} bits"),
-            );
-        }
-        let limit = size.unwrap_or(MAX_WIDTH).min(MAX_WIDTH);
-        let bits = digits::based(text, radix, limit, |ch| {
-            let message = if radix == 10 {
-                format!("`{ch}` is not a decimal digit")
-            } else if ch.is_ascii_hexdigit() {
-                format!("`{ch}` is not a digit of the literal's base")
-            } else {
-                format!("`{ch}` is not a digit of the literal")
-            };
-            self.error(Code::Literal, loc, message);
-        });
-        let needed = bits.len() as u32;
-        let width = size.unwrap_or(needed.max(32)).min(MAX_WIDTH);
-        if size.is_some_and(|size| size < needed) {
-            let mut warning = crate::design::Diagnostic::error(
-                Code::Literal,
-                loc,
-                "the literal has more digits than its size keeps".to_owned(),
-            );
-            warning.severity = crate::design::Severity::Warning;
-            self.report(warning);
-        }
-        Const::Int {
-            value: digits::fit(&bits, width),
-            signed,
+            }
+            Err(error) => {
+                // The zero a refused literal reads as has no bits when its
+                // size is zero, the widest a value may have when it is
+                // wider than that, and the 32 bits of an unsized number
+                // otherwise.
+                let (message, width) = match error {
+                    LiteralError::ZeroSize => ("an integer literal has size zero".to_owned(), 0),
+                    LiteralError::TooWide(_) | LiteralError::BadSize(_) => (
+                        format!("an integer literal of more than {MAX_WIDTH} bits"),
+                        MAX_WIDTH,
+                    ),
+                    LiteralError::BadDigit | LiteralError::BadBase(_) => (error.message(), 32),
+                };
+                self.error(Code::Literal, loc, message);
+                Const::Int {
+                    value: Vec4::zero(width),
+                    signed: false,
+                }
+            }
         }
     }
 

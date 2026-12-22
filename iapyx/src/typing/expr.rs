@@ -891,7 +891,7 @@ impl Evaluator<'_> {
                 state: OperandState::Literal,
                 ..self.integral(read.value, read.width, read.sign, ctx)
             },
-            Err(message) => self.error(node.text_range(), message),
+            Err(error) => self.error(node.text_range(), error.message()),
         }
     }
 
