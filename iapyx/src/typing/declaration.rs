@@ -2089,6 +2089,10 @@ impl Resolver for EnumScope<'_> {
         self.outer.enter_constant_function(function)
     }
 
+    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
+        self.outer.enter_queried_function(function);
+    }
+
     fn time_scale(&self) -> TimeScale {
         self.outer.time_scale()
     }

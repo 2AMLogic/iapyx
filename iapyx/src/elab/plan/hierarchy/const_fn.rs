@@ -800,11 +800,18 @@ impl Resolver for ScopeView<'_, '_> {
         }) {
             return Err(GENERATED_FUNCTION);
         }
+        self.enter_queried_function(function);
+        Ok(())
+    }
+
+    /// A type query calls nothing, so it may name a function a generate
+    /// block declares: §13.4.3 rules the functions a constant expression
+    /// calls. Elaboration reads the declaration either way.
+    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
         self.evaluation
             .ran
             .borrow_mut()
             .insert(loc(self.file, function.syntax().text_range()));
-        Ok(())
     }
 
     fn time_scale(&self) -> TimeScale {

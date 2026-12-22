@@ -9995,6 +9995,130 @@ fn a_constant_function_cannot_be_declared_inside_a_generate_block() {
     assert!(found.has_errors());
 }
 
+/// A type query calls nothing: `$bits(f())` reads the type `f` returns and
+/// runs none of it (IEEE 1800-2017 §20.6.2), and §11.2.1 has the query in a
+/// constant expression whatever its operand reads. The function is then no
+/// constant function, so §13.4.3 does not keep it out of a generate block.
+/// Icarus Verilog 13.0 and Verilator 5.054 elaborate both programs and print
+/// `w=1 b=7` for each.
+#[test]
+fn a_type_query_reads_a_function_declared_inside_a_generate_block() {
+    const FUNCTION: &str = "function automatic [6:0] f(input int a = 1); return a; endfunction";
+    let in_block = |items: &str| {
+        systemverilog(&format!(
+            "module top;\n  if (1) begin : g\n    {FUNCTION}\n    {items}\n  end\nendmodule\n"
+        ))
+    };
+    // A range of the block, and a range of a task the block declares.
+    for (items, variable) in [
+        (
+            "logic [$bits(f())-1:0] w;
+    initial begin w = f(); $display(\"w=%0d b=%0d\", w, $bits(w)); end",
+            "top.g.w",
+        ),
+        (
+            "task automatic t();
+      logic [$bits(f())-1:0] w;
+      w = f();
+      $display(\"w=%0d b=%0d\", w, $bits(w));
+    endtask
+    initial t();",
+            "top.g.t.w",
+        ),
+    ] {
+        let found = in_block(items);
+        assert!(found.diagnostics.is_empty(), "{items}\n{}", found.render());
+        assert!(found.design.is_complete(), "{items}");
+        let w = found.design.object(object(&found, variable));
+        assert_eq!(
+            found.design.r#type(w.ty).packed,
+            [Dim::new(6, 0)],
+            "{variable}"
+        );
+    }
+    // The query is one wherever it stands: in the value of a parameter, in
+    // the operand a conditional leaves or a logical operator skips, and
+    // around a call that is itself an argument. A type reference reads its
+    // operand for a type as well (§6.23).
+    for declaration in [
+        "localparam int P = $bits(f()); logic [P-1:0] w;",
+        "logic [(1 ? 7 : $bits(f()))-1:0] w;",
+        "logic [(0 && $bits(f())) + 6:0] w;",
+        "logic [$bits(f(f()))-1:0] w;",
+        "logic [(1 ? 7 : type(f())'(3))-1:0] w;",
+        "logic [(0 && type(f())'(3)) + 6:0] w;",
+    ] {
+        let found = in_block(declaration);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declaration}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, "top.g.w"));
+        assert_eq!(
+            found.design.r#type(w.ty).packed,
+            [Dim::new(6, 0)],
+            "{declaration}"
+        );
+    }
+}
+
+/// A call for a value is a constant function call, with a type query of the
+/// same function beside it or without one, and whether or not the operand
+/// that holds it is evaluated (IEEE 1800-2017 §13.4.3). A function a type
+/// query names is still checked, though it is not run.
+#[test]
+fn a_value_call_of_a_function_inside_a_generate_block_stays_an_error_beside_a_type_query() {
+    const RULE: &str = "a constant function may not be declared inside a generate block \
+                        (IEEE 1800 §13.4.3)";
+    for (declaration, at) in [
+        ("localparam int P = f();", "top.sv:5:24"),
+        ("localparam int P = $bits(f()) + f();", "top.sv:5:37"),
+        (
+            "localparam int P = 1 ? 7 : f() + $bits(f());",
+            "top.sv:5:32",
+        ),
+        ("localparam int P = 0 && (f() + $bits(f()));", "top.sv:5:30"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  if (1) begin : g
+    function automatic [6:0] f(input int a = 1); return a; endfunction
+    logic [$bits(f())-1:0] w;
+    {declaration}
+  end
+endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{at}: {RULE}")],
+            "{declaration}: {}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, "top.g.w"));
+        assert_eq!(found.design.r#type(w.ty).packed, [Dim::new(6, 0)]);
+    }
+
+    let found = systemverilog(
+        "module top;
+  if (1) begin : g
+    function automatic bit bad(); bit [MISSING:0] v; return 0; endfunction
+    logic [$bits(bad())-1:0] w;
+  end
+endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(
+            &errors,
+            "top.sv:3:40: `MISSING` is not a name this scope knows"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(!has(&errors, RULE), "{}", found.render());
+}
+
 #[test]
 fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
     let found = systemverilog(concat!(
