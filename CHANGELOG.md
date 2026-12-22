@@ -299,10 +299,44 @@ The entry format and the release steps are in
   13.0 reads it, where Verilator 5.054 refuses the missing name. A port
   with no default is still reported under `.*`, and so is an implicit
   `.name` connection whose name is missing, the default written or not.
+- A decimal number that writes a second `x` or `z` digit, such as `8'dzz`,
+  `8'dz_z`, `8'dxx` and `8'd?z`, is an error wherever it is written,
+  reported at the literal as
+  ``a decimal number may not have more than one `x` or `z` digit``. The
+  grammar writes one such digit, with underscores after it (IEEE 1364-2005
+  Annex A.8.7; IEEE 1800-2017 Annex A.8.7), so `8'dx`, `8'dz_` and `8'd?`
+  are read as before, and the rule is the same in either case, with `?`,
+  and whatever the size and the sign: `8'dZz`, `8'd??`, `'dzz` and `8'sdzz`
+  are errors too. Each was read as a number whose every bit is `x` or `z`.
+  `8'dxz`, which was already an error, is now reported in these words.
+  Icarus Verilog 13.0 refuses each of the four literals named first with a
+  syntax error, and Verilator 5.054 reads each.
+
 - In a constant function, converting an integral value to a `shortreal`
   variable, return value or argument now reads each `x` or `z` bit as
   zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
   previously gave NaN. The conversion rounds directly to binary32.
+- A typedef of an array of a class named by an `extends` or an
+  `implements` clause, as `Via` in `class D extends Via;` for
+  `typedef K Via[2];`, is reported at the clause as no class, in the words
+  of a typedef of any other type that is none, where the class of an
+  element was read as the base and `D` had the members of `K`. The clause
+  takes a class type (IEEE 1800-2017 §8.13, §8.26.2, A.1.2), and an array
+  of class handles is not one (§7.4), whether it is fixed-size, a queue, a
+  dynamic array or an associative array, whether the typedef the clause
+  names declares the dimension or a typedef on the way from it to the
+  class does, and whether the typedef is named by its simple name or
+  through a class, a package or a specialization. The clause gives the
+  class no base, so a member of the class of an element read through it,
+  `d.k`, is reported too; an interface class that extends such a typedef is
+  reported the same way. The scalar typedef, `typedef K Via;`, names the
+  class as before, and the array typedef is the type of a declaration as
+  before. Verilator 5.054 refuses each array form at the typedef in the
+  clause and accepts each scalar one. Icarus Verilog 13.0 agrees for a
+  typedef of a class without parameters named by its simple name; it reads
+  no typedef named through a class or a package, no parameterized class
+  and no interface class, so there it refuses the scalar as it refuses the
+  array and gives no verdict.
 
 - A type query of a function a generate block declares, `logic
   [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
@@ -538,3 +572,20 @@ The entry format and the release steps are in
   have, a connection past the last port, a port connected twice and mixed
   forms. Each layer keeps the wording and the position of its diagnostics,
   and a connection of a mixed list connects nothing.
+- An instance that writes `.*` more than once in its port connections, such
+  as `leaf u(.*, .*);` and `leaf u(.*, .a(p), .*);`, is refused with one
+  error at each `.*` after the first, by elaboration and by name resolution
+  alike, where both accepted the list and connected the ports from the last
+  `.*` written. IEEE 1800-2017 gives a list one: "The .* token shall appear
+  at most once in a list of port connections" (Annex A, footnote 29, on
+  `list_of_port_connections` and `list_of_checker_port_connections`), and
+  "The .* token can only appear at most once in the port list" (§23.3.2.4).
+  The first `.*` is now the one that connects, and a later one connects
+  nothing. Name resolution reports it in the instance of a module, an
+  interface, a program and a checker and in the instantiation of a `bind`.
+  Verilator 5.054 refuses each form at the same position, with `Duplicate
+  .* in an instance`, and Icarus Verilog 13.0 accepts each it reads,
+  measured with the pinned releases on 2026-12-22;
+  `docs/elaboration-coverage.md` and `docs/name-resolution-coverage.md`
+  record the disagreement. The rule is a fifth refusal of
+  `match_connections`, beside the four of the entry above.

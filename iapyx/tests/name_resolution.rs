@@ -2,6 +2,8 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+#[path = "common/array_base.rs"]
+mod array_base;
 #[path = "common/array_qualifier.rs"]
 mod array_qualifier;
 #[path = "common/nested_type_actual.rs"]
@@ -12511,6 +12513,97 @@ fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() 
 }
 
 #[test]
+fn a_wildcard_port_connection_is_written_at_most_once_in_each_instance() {
+    // "The .* token shall appear at most once in a list of port
+    // connections" (IEEE 1800-2017 Annex A, footnote 29, on
+    // `list_of_port_connections`, A.4.1.1, and on
+    // `list_of_checker_port_connections`, A.4.1.4), and "The .* token can
+    // only appear at most once in the port list" (§23.3.2.4). Each `.*`
+    // after the first is reported where it is written, and the first binds
+    // the ports as it does alone.
+    let again = |at: &str, element: &str| {
+        format!(
+            "t.sv:{at}: error: `.*` shall appear at most once in the port connections of an instance of `{element}`"
+        )
+    };
+    let leaf = "module leaf(input logic a, input logic b); endmodule\n";
+    let top =
+        |written: &str| format!("{leaf}module top;\n  logic a, b;\n  leaf {written};\nendmodule");
+    let design = resolve(&top("u(.*, .*)"));
+    assert_eq!(rendered(&design), [again("4:14", "leaf")]);
+    // The first `.*` is the one that binds: each port once, where it is
+    // written.
+    let bound: Vec<usize> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .map(|reference| reference.node.text_range().start.as_usize())
+        .collect();
+    let first = top("u(.*, .*)").find(".*").unwrap();
+    assert_eq!(bound, [first, first], "{}", design.render());
+
+    for (written, expected) in [
+        ("u(.*, .a(a), .*)", vec![again("4:21", "leaf")]),
+        ("u(.b, .*, .a, .*)", vec![again("4:22", "leaf")]),
+        (
+            "u(.*, .*, .*)",
+            vec![again("4:14", "leaf"), again("4:18", "leaf")],
+        ),
+        // Each instance of an instantiation has a list of its own.
+        ("u(.*), v(.*)", vec![]),
+        ("u(.*), v(.*, .*)", vec![again("4:21", "leaf")]),
+        // A list that mixes its forms as well is reported for both.
+        (
+            "u(a, .*, .*)",
+            vec![
+                "t.sv:4:13: error: positional and named port connections shall not be mixed in one instantiation of `leaf`".to_owned(),
+                again("4:17", "leaf"),
+            ],
+        ),
+    ] {
+        assert_eq!(rendered(&resolve(&top(written))), expected, "{written}");
+    }
+
+    // An interface, a program and a checker are instantiated with the same
+    // list, and a `bind` instantiates with it too.
+    for (declared, instance, element) in [
+        (
+            "interface bus(input logic a, input logic b); endinterface\n",
+            "bus u(.*, .*);",
+            "bus",
+        ),
+        (
+            "program prog(input logic a, input logic b); endprogram\n",
+            "prog u(.*, .*);",
+            "prog",
+        ),
+        (
+            "checker chk(logic a, logic b); endchecker\n",
+            "chk u(.*, .*);",
+            "chk",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{declared}module top;\n  logic a, b;\n  {instance}\nendmodule"
+        ));
+        let column = 2 + instance.rfind(".*").unwrap() + 1;
+        assert_eq!(
+            rendered(&design),
+            [again(&format!("4:{column}"), element)],
+            "{instance}"
+        );
+    }
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module target; logic a, b; endmodule\n",
+        "module top; target t(); endmodule\n",
+        "bind target leaf u(.*, .*);\n",
+    ));
+    assert_eq!(rendered(&design), [again("4:24", "leaf")]);
+}
+
+#[test]
 fn a_non_ansi_interface_port_is_an_interface_port_not_an_instance() {
     let design = resolve(concat!(
         "interface bus; logic s; endinterface\n",
@@ -18628,6 +18721,139 @@ fn a_typedef_of_a_type_that_is_not_a_class_cannot_be_extended() {
             &[&format!("`{name}` is not a class and cannot be extended")],
         );
     }
+}
+
+#[test]
+fn a_typedef_of_an_array_of_a_class_cannot_be_extended_or_implemented() {
+    use array_base::{DIMENSIONS, FORMS};
+
+    // `extends` and `implements` take a class type (§8.13, §8.26.2, A.1.2).
+    // A typedef that declares a dimension names an array of class handles
+    // (§6.18, §7.4), and so does a typedef of that typedef: the clause
+    // names no class, which is reported at the name it writes, and it
+    // gives the class no base, so a member of the class of an element is
+    // not a member of the class that writes the clause.
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            for program in [form.typedef(dimension), form.second_typedef(dimension)] {
+                let design = resolve(&program);
+                assert_eq!(
+                    rendered(&design),
+                    form.reported("t.sv", &program),
+                    "{}: {program}",
+                    form.name
+                );
+                if let Some(derived) = form.derived {
+                    assert_eq!(
+                        design.element_by_id(named_element(&design, derived)).base,
+                        None,
+                        "{program}"
+                    );
+                }
+            }
+        }
+        // The scalar typedef names the class, and so does a typedef of it.
+        for program in [form.typedef(""), form.second_typedef("")] {
+            let design = resolve(&program);
+            clean(&design);
+            let class = named_element(&design, form.class);
+            if let Some(derived) = form.derived {
+                assert_eq!(
+                    design.element_by_id(named_element(&design, derived)).base,
+                    Some(class),
+                    "{program}"
+                );
+            }
+            if form.reads_member {
+                assert_eq!(
+                    target(&design, "d.k"),
+                    Target::Member(design.symbols_of(design.element_by_id(class).scope)["k"]),
+                    "{program}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typedef_of_an_array_names_no_base_wherever_its_dimension_is_declared() {
+    let not_a_class =
+        |name: &str, verb: &str| format!("`{name}` is not a class and cannot be {verb}");
+    let class = "class K; int k; endclass\n";
+    // More than one dimension, a packed dimension, and a dimension that a
+    // typedef in the middle of a chain of typedefs declares.
+    for typedefs in [
+        "typedef K Via[2][3];",
+        "typedef K [1:0] Via;",
+        "typedef K A1; typedef A1 A2[2]; typedef A2 A3; typedef A3 Via;",
+    ] {
+        error_at(
+            &format!("{class}{typedefs}\nclass D extends Via; endclass\nmodule top; endmodule\n"),
+            3,
+            "Via",
+            &[&not_a_class("Via", "extended")],
+        );
+    }
+    // The typedef follows a forward typedef of the class it is an array of.
+    error_at(
+        "typedef class K;\ntypedef K Via[2];\nclass D extends Via; endclass\nclass K; int k; endclass\nmodule top; endmodule\n",
+        3,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // A forward typedef of the name is completed by the array typedef, and
+    // one the scalar typedef completes names the class.
+    let forward = |dimension: &str| {
+        format!("typedef Via;\n{class}typedef K Via{dimension};\nclass D extends Via; endclass\nmodule top; endmodule\n")
+    };
+    error_at(
+        &forward("[2]"),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    clean(&resolve(&forward("")));
+    // A nested class names a typedef of its outer class, and a class one
+    // that a module declares.
+    error_at(
+        &format!("{class}class Outer; typedef K B[2]; class Inner extends B; endclass endclass\nmodule top; endmodule\n"),
+        2,
+        "B;",
+        &[&not_a_class("B", "extended")],
+    );
+    error_at(
+        &format!(
+            "module top;\n{class}typedef K Via[2];\nclass D extends Via; endclass\nendmodule\n"
+        ),
+        4,
+        "Via",
+        &[&not_a_class("Via", "extended")],
+    );
+    // The typedef is named through a specialization of the class that
+    // declares it.
+    error_at(
+        &format!("{class}class C #(type T = int); typedef K Via[2]; endclass\nclass D extends C#(byte)::Via; endclass\nmodule top; endmodule\n"),
+        3,
+        "C#(byte)::Via",
+        &[&not_a_class("C::Via", "extended")],
+    );
+    // An `implements` name is read through the types the base inherits.
+    error_at(
+        "interface class IC; endclass\nclass Base; typedef IC Iface[2]; endclass\nclass D extends Base implements Iface; endclass\nmodule top; endmodule\n",
+        3,
+        "Iface",
+        &[&not_a_class("Iface", "implemented")],
+    );
+    // The array typedef is the type of a declaration as before, and an
+    // element of a value of that type has the members of its class.
+    let design = resolve(&format!(
+        "{class}typedef K Via[2];\nmodule top; Via arr; int v; initial v = arr[0].k; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "arr[0].k"),
+        Target::Member(symbol_of(&design, "K", "k"))
+    );
 }
 
 const SPECIALIZED_BASE: &str = "class D; int m; endclass\nclass E; int n; endclass\n";

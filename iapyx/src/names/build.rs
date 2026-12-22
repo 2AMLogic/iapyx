@@ -77,9 +77,10 @@ pub(super) struct TypeDeclaration {
 
 /// What a declaration of a type says the type is, for the rule that the
 /// definition conforms to the basic data type a forward declaration names
-/// (IEEE 1800 §6.18).
+/// (IEEE 1800 §6.18), and for the class type an `extends` or an
+/// `implements` clause takes (§8.13, §8.26.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Declared {
+pub(super) enum Declared {
     /// `class`, `interface class`, `enum`, `struct` or `union`.
     Basic(&'static str),
     /// A definition with a dimension, packed or unpacked: an array of
@@ -2102,8 +2103,10 @@ impl Builder {
     /// of its element, and one of a built-in type none of the basic data
     /// types. `None` when the type is not known here: a type parameter, the
     /// type of an expression, a name that did not resolve, an alias cycle
-    /// or a forward declaration nothing completes.
-    fn defined_as(&self, mut symbol: SymbolId) -> Option<Declared> {
+    /// or a forward declaration nothing completes. A typedef is followed
+    /// through the type the third pass has read for it, so one that pass
+    /// has not reached is not known here either.
+    pub(super) fn defined_as(&self, mut symbol: SymbolId) -> Option<Declared> {
         let mut visited = BTreeSet::new();
         while visited.insert(symbol) {
             let declaration = &self.symbols[symbol];

@@ -244,7 +244,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   typing layer's reader too, `typing::literal::integral_number`, so a
   process expression and a net declaration assignment hold what a
   parameter holds and refuse what it refuses: a decimal number that mixes
-  a digit with `x` or `z`, and a based number whose value has no digit
+  a digit with `x` or `z` or that writes a second `x` or `z` digit, where
+  the grammar writes one, and a based number whose value has no digit
   (IEEE 1364-2005 §2.5.1, Annex A.8.7). The reader says which rule refuses
   a literal and whether digits were dropped, and each caller words that
   itself: the lowering pass reports a size of zero and a literal wider
