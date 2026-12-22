@@ -562,7 +562,9 @@ or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
 `foreach` over a dynamic array, a queue or an associative array in a
-dimension that follows an empty loop variable,
+dimension that follows an empty loop variable, a method that writes a
+dynamic array, a queue or an associative array called without its
+parentheses, as `a.delete;`,
 a `case ... matches` statement in a constant function, a statement of a
 constant function that is a cast to `void` of anything but a call or a call
 of a system function, classes, interfaces, tagged unions, randomize, and
