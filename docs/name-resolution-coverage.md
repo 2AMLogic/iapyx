@@ -1404,6 +1404,7 @@ value has no member, and the verdict is the same.
 |---|---|---|---|
 | `leaf #(s_t) u()` and `u.v.a`, by position as by name, through a typedef of `s_t` and through an import of it | The member is read in `s_t`, the type the instantiation gives (§6.20.3, §23.6). | Accept | Accept |
 | `leaf u()` and `u.v.a` | The default of the parameter is read (§6.20.3). | Reject, `Variable u.v does not have a field named: a` | Reject, `Unsupported: Member call on object` |
+| `leaf #(.T(q[1])) u(); leaf d();` with `int q` and a default type of `other [1:0]` | A type override requires a data type (§6.20.3). The resolver diagnoses the variable select and leaves `u.v[0].fallback` unresolved. The sibling read `d.v[0].fallback` resolves to the field of `other`. | Rejects the override because `q[1]` is a value | Rejects the type parameter assignment, then reports an internal error on the select |
 | `leaf #(s_t) u(); leaf #(int) w();` and `w.v.a` | Each instance is read with its own arguments. | Reject, naming `w.v` | Reject, `Unsupported: Member call on object` |
 | `leaf #(s_t) u()` and `u.v.c` | A member the type lacks is reported at the member. | Reject, `Member c is not a member of struct type of v` | Reject, `Member 'c' not found in structure` |
 | `middle #(s_t) m();`, `leaf #(U) u()` in `middle #(type U = int)`, and `m.u.v.a` | A type parameter of the instance given a type parameter of the element that instantiates it is read in the outer instantiation's type. | Accept | Accept |
@@ -1436,8 +1437,9 @@ interface port have Verilator 5.054 for their one reference, Icarus Verilog
 | `leaf(ib p)` connected to `ib i()` and `p.v.a` | The default, through an interface port. | Reject, `Unsupported: Member call on object` |
 
 `iapyx/tests/name_resolution_differential.rs` runs these programs:
-`members_through_instances_with_type_arguments_match_the_references` holds
-both references and the resolver to the verdicts of the first table,
+`members_through_instances_with_type_arguments_match_the_references` and
+`a_variable_select_as_a_type_override_is_rejected_by_both_references` check
+the first table against both references and the resolver.
 `members_through_instances_of_classes_agree_with_verilator` holds Verilator
 5.054 to the verdicts of the second. Verilator accepts two accesses the
 resolver diagnoses under §8.18. One reads the local field `u.d.x` through a

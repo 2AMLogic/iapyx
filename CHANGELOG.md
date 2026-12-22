@@ -298,6 +298,11 @@ The entry format and the release steps are in
   declaration and gives no verdict. A class type and a name in a class
   scope given to a parameter are reported as not elaborated yet, as
   before.
+- Name resolution keeps a member read unresolved when an instance supplies
+  an invalid type override. For example, `leaf #(.T(q[1])) u()` with
+  `int q` reports the error at `q[1]`, and `u.v[0].fallback` no longer
+  binds to a field of the default type. An omitted or empty override still
+  selects the default (IEEE 1800-2017 §6.20.3).
 - A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
   for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
   type that is no scope, where the name after it was read in the class of

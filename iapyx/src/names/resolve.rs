@@ -5304,7 +5304,7 @@ impl Builder {
                         )
                     {
                         let read = self.config_read_in(scope, &selected, &argument);
-                        if let Some(actual) = self.type_actual(file, &argument) {
+                        if let Ok(Some(actual)) = self.type_actual_path(file, &argument) {
                             self.config_name(&read, &selected, file, &actual, |this, read_in| {
                                 let (reference, _) = this.type_reference(read_in, file, &actual);
                                 this.references.push(reference);
@@ -10342,8 +10342,13 @@ impl Builder {
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
         let data_type = Self::type_data(argument);
-        let Some(actual) = self.type_actual(file, argument) else {
-            return data_type.map(|node| TypeActual::Read(self.inline_type(scope, file, node)));
+        let actual = match self.type_actual_path(file, argument) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                return data_type.map(|node| TypeActual::Read(self.inline_type(scope, file, node)));
+            }
+            // A rejected expression still overrides the parameter's default.
+            Err(()) => return Some(TypeActual::Read(TypeRef::unknown())),
         };
         let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
         let reference = self.checked_type(reference);
@@ -10354,7 +10359,7 @@ impl Builder {
         // its selects as dimensions only if this path names (or may name) a type.
         let location = (source_loc(file, &actual), scope);
         if target.is_none() && !self.dependent_scopes.contains_key(&location) {
-            return None;
+            return Some(TypeActual::Read(TypeRef::unknown()));
         }
         let last = path::parse(&actual).segments.pop();
         let assignment = data_type
@@ -10396,14 +10401,17 @@ impl Builder {
                 assignments: HeldAssignments::new(),
             });
         };
-        let mut ty = self.argument_type(
+        let Some(mut ty) = self.argument_type(
             scope,
             file,
             &actual,
             assignment.as_ref(),
             target,
             scope_arguments,
-        )?;
+        ) else {
+            // A class without the requested specialization still occupies the override.
+            return Some(TypeActual::Read(TypeRef::unknown()));
+        };
         ty.shape = shape;
         Some(TypeActual::Read(ty))
     }
@@ -10517,9 +10525,14 @@ impl Builder {
             .map(|outer| outer.child_node(DATA_TYPE).unwrap_or(outer))
     }
 
-    /// The data type or the expression a type parameter is given, `argument`
-    /// holding one of them; a value that is neither is reported (§6.20.3).
-    fn type_actual(&mut self, file: FileId, argument: &SyntaxNode) -> Option<SyntaxNode> {
+    /// The path naming the type of an override, if it has one (§6.20.3).
+    /// An inline type or an unhandled expression has no path. An expression
+    /// known to be a value is diagnosed and returns an error.
+    fn type_actual_path(
+        &mut self,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Result<Option<SyntaxNode>, ()> {
         if let Some(data_type) = Self::type_data(argument) {
             let class_type = data_type.child_node(CLASS_TYPE);
             if class_type.as_ref().is_some_and(|class| {
@@ -10527,26 +10540,26 @@ impl Builder {
                     .first_token()
                     .is_some_and(|token| token.kind() == KW_virtual)
             }) {
-                return None;
+                return Ok(None);
             }
-            return DataType::cast(data_type)
+            return Ok(DataType::cast(data_type)
                 .and_then(|data_type| data_type.type_name())
                 .map(|named| named.syntax().clone())
-                .or_else(|| class_type.and_then(|class| class.child_node(PATH_EXPR)));
+                .or_else(|| class_type.and_then(|class| class.child_node(PATH_EXPR))));
         }
         let expression = argument
             .child_node(EXPR)
             .and_then(|expr| expr.children().next());
         match expression {
-            Some(node) if node.kind() == PATH_EXPR => Some(node),
-            Some(node) if matches!(node.kind(), TYPE_EXPR | MACRO_ITEM | ERROR) => None,
+            Some(node) if node.kind() == PATH_EXPR => Ok(Some(node)),
+            Some(node) if matches!(node.kind(), TYPE_EXPR | MACRO_ITEM | ERROR) => Ok(None),
             _ => {
                 self.error(
                     file,
                     argument.text_range(),
                     "a type parameter override requires a type".to_owned(),
                 );
-                None
+                Err(())
             }
         }
     }

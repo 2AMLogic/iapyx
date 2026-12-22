@@ -10951,6 +10951,30 @@ fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_r
     check_typed("type-parameter-packed-dimensions", &programs);
 }
 
+/// A bit-select of a variable is a value. Both references reject it at
+/// the type parameter override (§6.20.3).
+#[test]
+fn a_variable_select_as_a_type_override_is_rejected_by_both_references() {
+    check_typed(
+        "value-as-type-override",
+        &[Typed {
+            name: "variable_select",
+            program: concat!(
+                "typedef struct packed {int fallback;} other;\n",
+                "module leaf #(type T = other [1:0]); T v; endmodule\n",
+                "module top; int q; leaf #(.T(q[1])) u(); leaf d();\n",
+                "int bad = u.v[0].fallback; int good = d.v[0].fallback; endmodule\n",
+            ),
+            verilator: "Parameter type pin value isn't a type: Param 'T' of 'u'",
+            iverilog: "Type parameter `T` value `q['sd1]` is not a type",
+            ours: &[
+                "`q[1]` is a variable, not a type",
+                "`v` is a variable and has no member `fallback` (u.v[0].fallback)",
+            ],
+        }],
+    );
+}
+
 /// The instance gives U the class C, so U::TD names s_t (§6.20.3).
 /// Verilator 5.054 rejects the type override when a packed range follows it.
 #[test]
