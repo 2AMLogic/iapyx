@@ -23093,6 +23093,7 @@ fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
 #[test]
 fn an_invalid_type_override_leaves_the_default_field_unresolved() {
     let requires_type = "a type parameter override requires a type";
+    let missing_specialization = "`K` has no default specialization: parameter `A` has no default";
     for (assignment, diagnostic) in [
         (".T(q[1])", "`q[1]` is a variable, not a type"),
         (".T(q)", "`q` is a variable, not a type"),
@@ -23103,9 +23104,13 @@ fn an_invalid_type_override_leaves_the_default_field_unresolved() {
         (".T(nope)", "`nope` is not declared"),
         (".T(3)", requires_type),
         (".T(q + 1)", requires_type),
+        (".T(K)", missing_specialization),
+        ("K", missing_specialization),
+        (".T(K#())", missing_specialization),
     ] {
         let design = resolve(&format!(
-            "typedef struct packed {{int fallback;}} other;\n\
+            "class K #(type A); endclass\n\
+             typedef struct packed {{int fallback;}} other;\n\
              module leaf #(type T = other [1:0]); T v; endmodule\n\
              module top; int q; wire w; parameter W = 3;\n\
              function int f(); return 0; endfunction\n\
@@ -23115,7 +23120,7 @@ fn an_invalid_type_override_leaves_the_default_field_unresolved() {
         assert!(
             rendered(&design)
                 .iter()
-                .any(|line| line.starts_with("t.sv:5:") && line.contains(diagnostic)),
+                .any(|line| line.starts_with("t.sv:6:") && line.contains(diagnostic)),
             "{assignment}: {}",
             design.render()
         );

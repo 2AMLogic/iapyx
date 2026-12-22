@@ -10343,14 +10343,17 @@ impl Builder {
                 assignments: HeldAssignments::new(),
             });
         };
-        let mut ty = self.argument_type(
+        let Some(mut ty) = self.argument_type(
             scope,
             file,
             &actual,
             assignment.as_ref(),
             target,
             scope_arguments,
-        )?;
+        ) else {
+            // A class without the requested specialization still occupies the override.
+            return Some(TypeActual::Read(TypeRef::unknown()));
+        };
         ty.shape = shape;
         Some(TypeActual::Read(ty))
     }
