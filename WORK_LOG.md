@@ -12,6 +12,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #726**: feat(elab): read initializers of variables a task or function declares
+- **PR #780**: fix(names): report a typedef of an array before the scope operator
+- **PR #795**: test: check name-resolution citations in the file they name
+- **PR #786**: fix(names): read a bind's parameter overrides before the name walk
+- **PR #773**: feat(names): read a specialized nested class in a held type override
+- **PR #782**: fix(names): keep packages in their own name space
+- **Issue #772** (closed): names: a typedef of an array of a class qualifies `::` in a path that starts at a class (`C::Via::TD`)
+- **Issue #790** (closed): Check name-resolution test citations in the file they name and drop the test-directory scan
+- **Issue #781** (closed): names: reading a bound instance before its bind directive loses the overridden struct type
+- **Issue #747** (closed): names: resolve an explicitly specialized nested class in a dependent type override
+- **Issue #775** (closed): names: a package name is read as a simple name, and a variable of the same name hides it before `::`
 - **PR #761**: fix(names): keep packed dimensions given to a type parameter
 - **PR #774**: fix(names): resolve inline aggregate fields in each bind target
 - **PR #776**: fix(names): name a package before `::` in a bind directive
