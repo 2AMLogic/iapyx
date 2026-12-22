@@ -98,6 +98,9 @@ impl Elaborator<'_> {
             loc: self.loc(&name),
         });
         let rhs = self.lower_expr(ctx, value);
+        if variable {
+            self.check_assignment_type(ctx, target, value, rhs);
+        }
         let kind = if variable {
             let body = self.builder.add_stmt(crate::design::Stmt {
                 kind: crate::design::StmtKind::Assign {
@@ -146,6 +149,7 @@ impl Elaborator<'_> {
             loc: self.loc(&name),
         });
         let rhs = self.lower_expr(ctx, &value);
+        self.check_assignment_type(ctx, target, &value, rhs);
         Some(self.builder.add_stmt(crate::design::Stmt {
             kind: crate::design::StmtKind::Assign {
                 blocking: true,

@@ -175,6 +175,18 @@
 //! Icarus Verilog refuses, and a loop over the characters of a string are
 //! reported here as not elaborated yet. Read as 1364-2005, Icarus Verilog
 //! refuses the statement and Verilator reads it.
+//! A thirty-sixth holds the assignment compatibility of a statement and of
+//! a variable initializer (IEEE 1800 §6.22, §7.6): both references refuse
+//! a select of a `real`, a slice of two elements into an array of three, a
+//! scalar into an unpacked array, an array into a scalar and three values
+//! into an array of two, each an error here at the value, and both read an
+//! element of an array into a scalar. Icarus Verilog 13.0 refuses a slice
+//! of an unpacked array and an assignment of a whole one, Verilator reads
+//! each as elaboration does, and Verilator reads a slice of two elements
+//! into a scalar and an unpacked array as an operand of a concatenation,
+//! which elaboration refuses. An unpacked array concatenation (§10.10)
+//! Verilator reads, Icarus Verilog 13.0 stops with an internal error on,
+//! and elaboration reports as not elaborated yet.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -12346,4 +12358,220 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
             }
         }
     }
+}
+
+/// A variable takes a value assignment-compatible with its type (IEEE 1800
+/// §6.22, §7.6), in a blocking and a nonblocking assignment and in a
+/// variable initializer. With the pinned references, both refuse a select
+/// of a `real`, a slice of two elements into an array of three, a scalar
+/// into an unpacked array, an array into a scalar and three values into an
+/// array of two, and each is an error here at the value; both read an
+/// element of an array into a scalar, and so does elaboration. Icarus
+/// Verilog 13.0 refuses a slice of an unpacked array and an assignment of a
+/// whole one, where Verilator reads each as elaboration does; Verilator
+/// reads a slice of two elements into a scalar and an unpacked array as an
+/// operand of a concatenation, which elaboration refuses. An unpacked
+/// array concatenation (§10.10) Verilator reads, Icarus Verilog 13.0 stops
+/// with an internal error on, and elaboration reports as not elaborated
+/// yet. The disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn assignment_types_agree_with_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "assignment-types");
+    let lint: &[&str] = &[
+        "--lint-only",
+        "--timing",
+        "-Wno-fatal",
+        "--top-module",
+        "top",
+    ];
+    let mut failures = Vec::new();
+    // Both references refuse each program, and elaboration reports `code`.
+    let mut refused = Vec::new();
+    for (declarations, statement, code) in [
+        ("real v = 1.0; int a;", "a = v[0];", Code::Assignment),
+        ("real v = 1.0; int a;", "a <= v[0];", Code::Assignment),
+        ("int w[3]; int a3[3];", "a3 = w[0:1];", Code::Assignment),
+        ("int w[3]; int a3[3];", "a3 <= w[0:1];", Code::Assignment),
+        ("int a[2];", "a = {32'd1, 32'd2, 32'd3};", Code::Unsupported),
+        (
+            "int a[2];",
+            "a <= {32'd1, 32'd2, 32'd3};",
+            Code::Unsupported,
+        ),
+        ("int a[2]; int b;", "b = a;", Code::Assignment),
+        ("int a[2];", "a = 1;", Code::Assignment),
+    ] {
+        refused.push((
+            format!("module top;\n  {declarations}\n  initial {statement}\nendmodule\n"),
+            code,
+        ));
+    }
+    for (declarations, code) in [
+        ("real v = 1.0; int a = v[0];", Code::Assignment),
+        ("int w[3]; int a3[3] = w[0:1];", Code::Assignment),
+        ("int d[2] = 1;", Code::Assignment),
+    ] {
+        refused.push((format!("module top;\n  {declarations}\nendmodule\n"), code));
+    }
+    for (index, (source, code)) in refused.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == *code),
+            "{source}: {}",
+            found.render()
+        );
+        let path = work.path().join(format!("refused{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = if *simulator == "iverilog" {
+                &["-g2012", "-s", "top"]
+            } else {
+                lint
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join(format!("refused{index}.vvp")),
+            );
+            if accepted {
+                failures.push(format!("{simulator} {version} accepted {source}: {stderr}"));
+            }
+        }
+    }
+    // Both references read each program and print the same, and so does
+    // elaboration.
+    let source = concat!(
+        "module top;\n",
+        "  int a[2]; int b = a[0]; int c; int w[3];\n",
+        "  initial begin\n",
+        "    a[0] = 3; a[1] = 4; w[1] = a[0]; c = a[1] + w[1];\n",
+        "    $display(\"b=%0d c=%0d w=%0d,%0d,%0d\", b, c, w[0], w[1], w[2]);\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    if found.has_errors() || !found.design.is_complete() {
+        failures.push(format!("the program: iapyx reports: {}", found.render()));
+    }
+    let path = work.path().join("accepted.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        let printed = lines(&printed).join("\n");
+        if printed != "b=0 c=7 w=0,3,0" {
+            failures.push(format!("{simulator} {version} printed `{printed}`"));
+        }
+    }
+    // The references disagree on these: `icarus` and `verilator` say
+    // whether each reads the program; elaboration reads it or reports
+    // `code`.
+    let mut disagreements = Vec::new();
+    // A slice of an unpacked array of fixed size (IEEE 1800 §7.6).
+    for source in [
+        "module top;\n  int w[3]; int y2[2];\n  initial y2 = w[0:1];\nendmodule\n",
+        "module top;\n  int w[3]; int y2[2] = w[0:1];\nendmodule\n",
+    ] {
+        disagreements.push((source, false, true, None));
+    }
+    // A whole unpacked array of an equivalent type (IEEE 1800 §7.6).
+    for source in [
+        "module top;\n  int a[2]; int b[2];\n  initial b = a;\nendmodule\n",
+        "module top;\n  int a[2]; int b[2] = a;\nendmodule\n",
+    ] {
+        disagreements.push((source, false, true, None));
+    }
+    disagreements.extend([
+        // A slice of two elements into a scalar.
+        (
+            "module top;\n  int w[3]; int s;\n  initial s = w[0:1];\nendmodule\n",
+            false,
+            true,
+            Some(Code::Assignment),
+        ),
+        // An unpacked array as an operand of a concatenation (§11.4.12).
+        (
+            "module top;\n  int a[4]; int x;\n  initial x = {a, 1};\nendmodule\n",
+            false,
+            true,
+            Some(Code::Assignment),
+        ),
+        // An unpacked array concatenation (IEEE 1800 §10.10).
+        (
+            "module top;\n  int c[2] = {32'd1, 32'd2};\nendmodule\n",
+            false,
+            true,
+            Some(Code::Unsupported),
+        ),
+        (
+            "module top;\n  int c[2];\n  initial c = {32'd1, 32'd2};\nendmodule\n",
+            false,
+            true,
+            Some(Code::Unsupported),
+        ),
+    ]);
+    for (index, (source, icarus, verilator, code)) in disagreements.into_iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let read = code.is_none();
+        let accepted = !found.has_errors();
+        if accepted != read {
+            failures.push(format!("iapyx read {source}: {}", found.render()));
+        }
+        if let Some(code) = code {
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == code),
+                "{source}: {}",
+                found.render()
+            );
+        }
+        let path = work.path().join(format!("disagreement{index}.sv"));
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = if *simulator == "iverilog" {
+                &["-g2012", "-s", "top"]
+            } else {
+                lint
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join(format!("disagreement{index}.vvp")),
+            );
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            if accepted != expected {
+                failures.push(format!(
+                    "{simulator} {version} read {source} as {accepted}, wanted {expected}: {stderr}"
+                ));
+            }
+            // Icarus Verilog stops with an internal error on the braces.
+            if *simulator == "iverilog"
+                && source.contains("{32'd1")
+                && !stderr.contains("internal error")
+            {
+                failures.push(format!(
+                    "{simulator} {version} read {source} without its internal error: {stderr}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
