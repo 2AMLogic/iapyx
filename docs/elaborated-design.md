@@ -214,12 +214,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   module-body specparam. SystemVerilog also permits a signal
   reference such as `output reg y = a;`. An initializer on an input, an
   `inout` or an output net is an error at the initializer.
-- **Connections.** Connections bind by order or by name; `.name` stands
-  for `.name(name)` and `.name()` connects nothing; `.*` connects every
-  port left to the object of its name (IEEE 1800 clause 23). More
-  connections than ports, a port the module does not have, a port
-  connected twice, and something that cannot take a value connected to an
-  `output` or `inout` port are reported, as both references report them.
+- **Connections.** Connections bind by order or by name, and the two are
+  not mixed in one instantiation: the first connection written in the
+  other form than the first is an error (IEEE 1800 §23.3.2). `.name`
+  stands for `.name(name)` and `.name()` connects nothing; `.*` connects
+  every port left to the object of its name (IEEE 1800 clause 23). Mixed
+  forms, more connections than ports, a port the module does not have, a
+  port connected twice, and something that cannot take a value connected
+  to an `output` or `inout` port are reported, as both references report
+  them. Which port a connection reaches, and each of these refusals, are
+  read once for elaboration and for name resolution.
 - **Implicit nets.** A name nothing declares in a port expression or on
   the left of a continuous assignment is declared a scalar net of the
   `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE

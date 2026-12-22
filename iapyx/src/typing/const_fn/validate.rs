@@ -184,7 +184,7 @@ pub(super) fn typed_call_tree(
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     for node in std::iter::once(node.clone()).chain(node.descendants()) {
-        let (function, args, trailing_comma, at) = match node.kind() {
+        let (function, args, at) = match node.kind() {
             CALL => {
                 let call = ast::Call::from_syntax(node);
                 let Some(callee) = call.callee() else {
@@ -195,19 +195,14 @@ pub(super) fn typed_call_tree(
                 let Some(function) = evaluator.scope.function(&names) else {
                     continue;
                 };
-                (
-                    function,
-                    super::Evaluator::arguments(&call),
-                    super::Evaluator::trailing_comma(&call),
-                    call.syntax().clone(),
-                )
+                (function, call.args(), call.syntax().clone())
             }
             TASK_ENABLE => {
                 let Some((function, path)) = function_called_by_name(&node, &[], evaluator.scope)
                 else {
                     continue;
                 };
-                (function, Vec::new(), None, path)
+                (function, None, path)
             }
             _ => continue,
         };
@@ -215,8 +210,7 @@ pub(super) fn typed_call_tree(
         if active.is_none() || function.name() != active {
             record_call(
                 function,
-                &args,
-                trailing_comma,
+                args.as_ref(),
                 &at,
                 Access::Names,
                 Some(&mut calls),
@@ -513,7 +507,7 @@ fn walk(
             // kind is checked as a path below.
             TASK_ENABLE if node.child_node(CALL).is_none() => {
                 if let Some((function, path)) = function_called_by_name(&node, &locals, scope) {
-                    record_call(function, &[], None, &path, access, calls.as_deref_mut())?;
+                    record_call(function, None, &path, access, calls.as_deref_mut())?;
                     continue;
                 }
             }
@@ -807,8 +801,7 @@ fn call_children(
         return Ok(());
     };
     let name = callee.name().unwrap_or_default();
-    let args = super::Evaluator::arguments(&call);
-    let trailing_comma = super::Evaluator::trailing_comma(&call);
+    let args = call.args();
     if callee.segments().nth(1).is_some() {
         let access = path_access(callee.syntax(), access, scope);
         // A method that writes the string it is called on assigns to what
@@ -863,21 +856,14 @@ fn call_children(
             };
             (callee.syntax().text_range(), message)
         })?;
-        record_call(
-            function,
-            &args,
-            trailing_comma,
-            call.syntax(),
-            access,
-            calls,
-        )?;
+        record_call(function, args.as_ref(), call.syntax(), access, calls)?;
     }
 
     let type_query = callee.is_system()
         && name
             .strip_prefix('$')
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
-    for (index, arg) in args.into_iter().enumerate() {
+    for (index, arg) in args.iter().flat_map(ast::ArgList::args).enumerate() {
         let needs_value = access != Access::UntakenRead
             && site.skipped_reads().is_some_and(|(reads, path)| {
                 reads.needs_query_value(path, arg.syntax(), access.reads_value())
@@ -917,8 +903,7 @@ fn function_called_by_name(
 
 fn record_call(
     function: ast::FunctionDecl,
-    args: &[ast::Arg],
-    trailing_comma: Option<TextRange>,
+    args: Option<&ast::ArgList>,
     node: &SyntaxNode,
     access: Access,
     calls: Option<&mut Vec<ReferencedCall>>,
@@ -928,7 +913,6 @@ fn record_call(
         function.name().unwrap_or_default(),
         &ports,
         args,
-        trailing_comma,
         node.text_range(),
     )?;
     if let Some(calls) = calls {
@@ -1106,21 +1090,25 @@ fn enum_type_query(node: &SyntaxNode, root: &str, scope: &dyn Resolver) -> bool 
     false
 }
 
-/// Place actual arguments in declaration order. An empty slot may
-/// use the corresponding formal's default when the call is bound. A comma
-/// that ends the list, at `trailing_comma`, is a positional argument the
-/// call leaves out after its last one, and counts as one.
-pub(super) fn match_arguments<'a>(
+/// Place the actual arguments of the list `args`, as the call writes it, in
+/// declaration order: `None` for a call that writes no list, `f;`. An empty
+/// slot may use the corresponding formal's default when the call is bound.
+/// A comma that ends the list is a positional argument the call leaves out
+/// after its last one, and counts as one (IEEE 1800-2017 A.6.10); the list
+/// holds it as a token with no argument of its own, so the two are read
+/// here together.
+pub(super) fn match_arguments(
     name: &str,
     ports: &[ast::TfPort],
-    args: &'a [ast::Arg],
-    trailing_comma: Option<TextRange>,
+    args: Option<&ast::ArgList>,
     range: TextRange,
-) -> Result<Vec<Option<&'a ast::Arg>>, (TextRange, String)> {
+) -> Result<Vec<Option<ast::Arg>>, (TextRange, String)> {
     let required = ports
         .iter()
         .filter(|port| port.default_value().is_none())
         .count();
+    let trailing_comma = args.and_then(ast::ArgList::trailing_comma);
+    let args: Vec<ast::Arg> = args.map(|list| list.args().collect()).unwrap_or_default();
     let count = args.len() + usize::from(trailing_comma.is_some());
     let arguments = |count: usize| {
         if required == ports.len() {
@@ -1143,23 +1131,21 @@ pub(super) fn match_arguments<'a>(
             },
         ));
     }
-    let mut actuals = vec![None; ports.len()];
+    let mut actuals: Vec<Option<ast::Arg>> = vec![None; ports.len()];
     let mut named = false;
-    for (index, argument) in args.iter().enumerate() {
+    for (index, argument) in args.into_iter().enumerate() {
+        let at = argument.syntax().text_range();
         let index = if let Some(port_name) = argument.name() {
             named = true;
             let Some(index) = ports.iter().position(|port| {
                 port.name().map(identifier_key) == Some(identifier_key(port_name))
             }) else {
-                return Err((
-                    argument.syntax().text_range(),
-                    format!("`{name}` has no argument named `{port_name}`"),
-                ));
+                return Err((at, format!("`{name}` has no argument named `{port_name}`")));
             };
             index
         } else if named {
             return Err((
-                argument.syntax().text_range(),
+                at,
                 "a positional argument cannot follow a named argument".into(),
             ));
         } else {
@@ -1167,7 +1153,7 @@ pub(super) fn match_arguments<'a>(
         };
         if actuals[index].replace(argument).is_some() {
             return Err((
-                argument.syntax().text_range(),
+                at,
                 format!(
                     "the argument `{}` of `{name}` is supplied twice",
                     ports[index].name().unwrap_or_default()
@@ -1178,14 +1164,14 @@ pub(super) fn match_arguments<'a>(
     // The slot after the last positional argument is left out, and takes
     // the default of its port below; after a named argument, the comma is
     // a positional argument where none may stand.
-    if let Some(at) = trailing_comma.filter(|_| named) {
+    if let Some(comma) = trailing_comma.filter(|_| named) {
         return Err((
-            at,
+            comma.text_range(),
             "a positional argument cannot follow a named argument".into(),
         ));
     }
     for (port, actual) in ports.iter().zip(&mut actuals) {
-        *actual = actual.filter(|argument| match argument.expr() {
+        *actual = actual.take().filter(|argument| match argument.expr() {
             None => false,
             Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) => paren.inner().is_some(),
             Some(_) => true,

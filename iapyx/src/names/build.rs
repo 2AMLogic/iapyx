@@ -7,6 +7,7 @@
 //! The third resolves names; it is in `resolve`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -26,6 +27,7 @@ use super::{
     path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
+use crate::connections::Matches;
 use crate::elab::plan;
 use crate::typing::{ArrayDimension, Range};
 
@@ -378,6 +380,8 @@ pub(crate) struct Builder {
     pub(super) instance_children: HashMap<(InstanceId, SymbolId), InstanceId>,
     /// A slot can be reached by its external name or its local declaration.
     pub(super) port_slots: HashMap<SymbolId, PortSlot>,
+    /// Matching depends on the written instance and the header it instantiates.
+    pub(super) connection_matches: HashMap<(FileId, TextRange, ElementId), Rc<Matches>>,
     pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
@@ -618,6 +622,7 @@ impl Builder {
             sites_of: Vec::new(),
             instance_children: HashMap::new(),
             port_slots: HashMap::new(),
+            connection_matches: HashMap::new(),
             resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
