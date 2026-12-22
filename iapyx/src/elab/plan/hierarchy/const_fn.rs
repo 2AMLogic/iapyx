@@ -42,7 +42,7 @@ use crate::elab::plan::{block_names, loc, simple_name, Parameter, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
-use crate::typing::scope::{Binding, ConstantName, Resolver};
+use crate::typing::scope::{Binding, ConstantName, DelayCorner, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{Diagnostics, EvaluationContext, Evaluator, LookupSite, Value as Typed, SELF};
 
@@ -483,6 +483,7 @@ impl Scopes<'_, '_> {
 
 #[derive(Default)]
 struct Evaluation<'a> {
+    delay_corner: DelayCorner,
     lowered: Lowered<'a>,
     lookup_site: RefCell<Option<LookupSite>>,
     /// Whether the read met a parameter or a specparam whose value could not
@@ -637,6 +638,10 @@ pub(in crate::elab::plan) fn probe_variable_type(
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn delay_corner(&self) -> DelayCorner {
+        self.evaluation.delay_corner
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         let name = simple_name(name);
         match self.scopes.declaration(self.id, &name)?.1 {
@@ -1339,7 +1344,7 @@ pub(super) fn expression(
         allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
-    read(scopes, cx.scope, node, target)
+    read(scopes, cx.scope, node, target, DelayCorner::Typ)
 }
 
 /// [`in_width`] in the scopes being built.
@@ -1369,7 +1374,19 @@ pub(in crate::elab) fn expression_resolved(
     target: Option<&DataType>,
     site: Site<'_>,
 ) -> ExpressionResult {
-    read(Scopes::resolved(plan, &site), scope, node, target)
+    expression_at_corner(plan, scope, node, target, site, DelayCorner::Typ)
+}
+
+/// Read the complete expression at one delay corner, including nested triples.
+pub(in crate::elab) fn expression_at_corner(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    target: Option<&DataType>,
+    site: Site<'_>,
+    corner: DelayCorner,
+) -> ExpressionResult {
+    read(Scopes::resolved(plan, &site), scope, node, target, corner)
 }
 
 /// [`in_width`] in a finished plan, where the expression stands in `site`.
@@ -1455,9 +1472,10 @@ fn read(
     id: ScopeId,
     node: &SyntaxNode,
     target: Option<&DataType>,
+    corner: DelayCorner,
 ) -> ExpressionResult {
     dispatch(scopes, id, node, |_| {
-        read_typed(scopes, id, node, target, SELF)
+        read_typed(scopes, id, node, target, SELF, corner)
     })
 }
 
@@ -1541,6 +1559,7 @@ fn in_width(
             &top,
             Some(&DataType::vector(width, Sign::Unsigned)),
             SELF,
+            DelayCorner::Typ,
         ),
         _ => read_typed(
             scopes,
@@ -1552,6 +1571,7 @@ fn in_width(
                 sign: None,
                 ..SELF
             },
+            DelayCorner::Typ,
         ),
     });
     if let Value::Int(bits, sign) = &result.value {
@@ -1571,9 +1591,13 @@ fn read_typed(
     node: &SyntaxNode,
     target: Option<&DataType>,
     context: EvaluationContext,
+    corner: DelayCorner,
 ) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
-    let evaluation = Evaluation::default();
+    let evaluation = Evaluation {
+        delay_corner: corner,
+        ..Evaluation::default()
+    };
     let evaluate = |diagnostics: &mut Diagnostics| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
             // A read in the type of the target is a constant expression of

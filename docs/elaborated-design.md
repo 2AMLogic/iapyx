@@ -719,9 +719,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the same bit of a destination are an error at the later of the two
   (§30.4.4.4). The delays are one, two, three, six or twelve constant
   expressions (§30.5.1), each possibly a `min:typ:max`, in parentheses or
-  not (A.7.4 `path_delay_value`); the typing layer's evaluator reads each
-  for its value, so a net, a variable or a system function that is no
-  constant one is an error at the delay, and the design keeps the
+  not (A.7.4 `path_delay_value`); the typing layer's evaluator checks the
+  complete delay at each corner. A delay that reads a net, a variable or a
+  nonconstant system function is an error. The design keeps each valid
   expression as it is written. A declaration that is reported gives no
   instance a path. Icarus Verilog 13.0 elaborates paths under
   `-gspecify` and Verilator 5.054 ignores a specify block, and

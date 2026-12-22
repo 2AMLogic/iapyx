@@ -12,6 +12,8 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
+use crate::typing::scope::DelayCorner;
+
 use super::decl::ConstantSite;
 use super::plan::Value;
 use super::{Ctx, Elaborator};
@@ -75,10 +77,15 @@ enum Standing {
     Unconditional,
 }
 
-/// The ends of an `ifnone` path or of an unconditional simple path of the
-/// instance being lowered: what [`Elaborator::finish_paths`] compares.
-pub(super) struct PathEnds {
-    standing: Standing,
+/// Earlier declarations of this instance, grouped by kind for the overlap check.
+#[derive(Default)]
+pub(super) struct PathDeclarations {
+    ifnone: Vec<PathEnds>,
+    unconditional: Vec<PathEnds>,
+}
+
+/// The source and destination bits of one declaration.
+struct PathEnds {
     connection: PathConnection,
     sources: Vec<Bits>,
     destinations: Vec<Bits>,
@@ -184,6 +191,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         item: &ast::SpecifyItem,
         decl: &ast::PathDecl,
+        declarations: &mut PathDeclarations,
     ) {
         let loc = self.loc(item.syntax());
         // A declaration without a description, with one the parser could
@@ -280,19 +288,20 @@ impl Elaborator<'_> {
             }
         }
 
+        let misplaced = desc.misplaced_data_source();
+        if let Some(written) = &misplaced {
+            self.error(
+                Code::Path,
+                self.loc(written),
+                "the destination and the data source of an edge-sensitive path are \
+                 written in parentheses of their own, `(clk => (q : d))` \
+                 (IEEE 1800 §30.4.3)"
+                    .to_owned(),
+            );
+            whole = false;
+        }
         let data_source = match desc.data_source() {
             Some(written) => {
-                if !desc.has_parenthesized_destinations() {
-                    self.error(
-                        Code::Path,
-                        self.loc(&written),
-                        "the destination and the data source of an edge-sensitive path are \
-                         written in parentheses of their own, `(clk => (q : d))` \
-                         (IEEE 1800 §30.4.3)"
-                            .to_owned(),
-                    );
-                    whole = false;
-                }
                 let expr = self.lower_expr(ctx, &written);
                 whole &= self.is_read(expr);
                 Some(DataSource {
@@ -304,6 +313,7 @@ impl Elaborator<'_> {
                     expr,
                 })
             }
+            None if misplaced.is_some() => None,
             None => {
                 // The edge identifier and the parentheses around the
                 // destination belong to an edge-sensitive path, which has a
@@ -377,13 +387,15 @@ impl Elaborator<'_> {
             _ => None,
         };
         if let Some(standing) = standing {
-            self.path_ends.push(PathEnds {
-                standing,
+            let ends = PathEnds {
                 connection,
                 sources: source_bits,
                 destinations: destination_bits,
                 loc: self.word_loc(item.syntax()),
-            });
+            };
+            if !self.check_path_overlap(declarations, standing, ends) {
+                return;
+            }
         }
         self.builder.add_path(ModulePath {
             instance: ctx.instance,
@@ -679,30 +691,34 @@ impl Elaborator<'_> {
         if written.kind() == EXPR && written.children_with_tokens().next().is_none() {
             return None;
         }
-        let errors = self.error_attempts;
-        match self.declaration_constant(ctx, written, ConstantSite::PathDelay) {
-            Value::Int(..) | Value::Real(_) | Value::Str(_) => {}
-            Value::Error => {
-                // The evaluator reports what it could not read; a failing
-                // parameter is reported at its declaration alone.
-                if errors == self.error_attempts {
+        // Evaluate the whole delay under each selection: a nested triple
+        // can decide which branch of a conditional reads a value.
+        for corner in [DelayCorner::Min, DelayCorner::Typ, DelayCorner::Max] {
+            let errors = self.error_attempts;
+            match self.declaration_constant(ctx, written, ConstantSite::PathDelay(corner)) {
+                Value::Int(..) | Value::Real(_) | Value::Str(_) => {}
+                Value::Error => {
+                    // The evaluator reports what it could not read; a failing
+                    // parameter is reported at its declaration alone.
+                    if errors == self.error_attempts {
+                        self.error(
+                            Code::Path,
+                            loc,
+                            "the delay of a module path could not be evaluated".to_owned(),
+                        );
+                    }
+                    return None;
+                }
+                _ => {
                     self.error(
                         Code::Path,
                         loc,
-                        "the delay of a module path could not be evaluated".to_owned(),
-                    );
-                }
-                return None;
-            }
-            _ => {
-                self.error(
-                    Code::Path,
-                    loc,
-                    "the delay of a module path is a number (IEEE 1800 §30.5), and this \
+                        "the delay of a module path is a number (IEEE 1800 §30.5), and this \
                      value is an aggregate"
-                        .to_owned(),
-                );
-                return None;
+                            .to_owned(),
+                    );
+                    return None;
+                }
             }
         }
         let delay = self.lower_expr(ctx, written);
@@ -724,45 +740,52 @@ impl Elaborator<'_> {
         true
     }
 
-    /// Checks the paths of an instance against one another, once its body
-    /// is lowered: an `ifnone` path and an unconditional simple path shall
-    /// not be declared for the same module path (IEEE 1800 §30.4.4.4), so
-    /// each pair that shares a source bit and a destination bit is
-    /// reported at the later of the two. `first` is where the paths of the
-    /// instance start among those held for the check.
-    pub(super) fn finish_paths(&mut self, first: usize) {
-        let ends = self.path_ends.split_off(first);
-        if !ends.iter().any(|path| path.standing == Standing::Ifnone) {
-            return;
+    /// Report every earlier declaration that conflicts with this one (IEEE
+    /// 1800 §30.4.4.4). Keep its ends for later diagnostics even if the
+    /// declaration is excluded from the design.
+    fn check_path_overlap(
+        &mut self,
+        declarations: &mut PathDeclarations,
+        standing: Standing,
+        later: PathEnds,
+    ) -> bool {
+        let (same, opposite, this, that) = match standing {
+            Standing::Ifnone => (
+                &mut declarations.ifnone,
+                &declarations.unconditional,
+                "an `ifnone` path",
+                "an unconditional path",
+            ),
+            Standing::Unconditional => (
+                &mut declarations.unconditional,
+                &declarations.ifnone,
+                "an unconditional path",
+                "an `ifnone` path",
+            ),
+        };
+        let mut valid = true;
+        for earlier in opposite {
+            let Some((source, destination)) = later.shared(earlier) else {
+                continue;
+            };
+            let (source, destination) = (
+                self.design().object(source).name.clone(),
+                self.design().object(destination).name.clone(),
+            );
+            self.report(
+                Diagnostic::error(
+                    Code::Path,
+                    later.loc,
+                    format!(
+                        "{this} from `{source}` to `{destination}`, which {that} declares \
+                         too: a module path takes one or the other (IEEE 1800 §30.4.4.4)"
+                    ),
+                )
+                .with_note(earlier.loc, "the other path is declared here"),
+            );
+            valid = false;
         }
-        for (index, later) in ends.iter().enumerate() {
-            for earlier in &ends[..index] {
-                if earlier.standing == later.standing {
-                    continue;
-                }
-                let Some((source, destination)) = later.shared(earlier) else {
-                    continue;
-                };
-                let (source, destination) = (
-                    self.design().object(source).name.clone(),
-                    self.design().object(destination).name.clone(),
-                );
-                let (this, that) = match later.standing {
-                    Standing::Ifnone => ("an `ifnone` path", "an unconditional path"),
-                    Standing::Unconditional => ("an unconditional path", "an `ifnone` path"),
-                };
-                self.report(
-                    Diagnostic::error(
-                        Code::Path,
-                        later.loc,
-                        format!(
-                            "{this} from `{source}` to `{destination}`, which {that} declares \
-                             too: a module path takes one or the other (IEEE 1800 §30.4.4.4)"
-                        ),
-                    )
-                    .with_note(earlier.loc, "the other path is declared here"),
-                );
-            }
-        }
+        same.push(later);
+        valid
     }
 }

@@ -26,7 +26,7 @@ use crate::design::{
     SubroutineKind, Type, TypeId,
 };
 use crate::typing::data_type::DataType;
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -1434,7 +1434,7 @@ pub(super) enum ConstantSite {
     PathTerminal,
     /// A delay of a module path (IEEE 1800 A.7.4
     /// `constant_mintypmax_expression`).
-    PathDelay,
+    PathDelay(DelayCorner),
 }
 
 impl ConstantSite {
@@ -1443,7 +1443,7 @@ impl ConstantSite {
             Self::Range => Code::Range,
             Self::BlockParameter => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
-            Self::PathTerminal | Self::PathDelay => Code::Path,
+            Self::PathTerminal | Self::PathDelay(_) => Code::Path,
         }
     }
 
@@ -1454,7 +1454,7 @@ impl ConstantSite {
     fn allows_specparam_values(self) -> bool {
         matches!(
             self,
-            Self::OutputInitializer | Self::PathTerminal | Self::PathDelay
+            Self::OutputInitializer | Self::PathTerminal | Self::PathDelay(_)
         )
     }
 }
@@ -1626,13 +1626,18 @@ impl RangeConstants<'_, '_> {
 
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let corner = match self.site {
+            ConstantSite::PathDelay(corner) => corner,
+            _ => DelayCorner::Typ,
+        };
         let result = self.typed(|site| {
-            super::plan::expression_resolved(
+            super::plan::expression_at_corner(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 target,
                 site,
+                corner,
             )
         });
         self.record(result)

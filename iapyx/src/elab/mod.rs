@@ -268,10 +268,6 @@ pub(crate) struct Elaborator<'a> {
     error_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
-    /// The ends of the `ifnone` paths and of the unconditional simple
-    /// paths of the instances being lowered, innermost last: what the end
-    /// of an instance compares (IEEE 1800 §30.4.4.4).
-    path_ends: Vec<specify::PathEnds>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -324,7 +320,6 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         report_attempts: 0,
         error_attempts: 0,
         subroutine_nodes: HashMap::new(),
-        path_ends: Vec::new(),
     };
     elaborator.run();
     (
@@ -1418,10 +1413,7 @@ impl Elaborator<'_> {
             .into_iter()
             .peekable();
         let mut subroutines = Vec::new();
-        // The paths the specify blocks of this body declare are compared
-        // once it has declared them all; an instance below this one
-        // compares its own first.
-        let first_path = self.path_ends.len();
+        let mut path_declarations = specify::PathDeclarations::default();
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
@@ -1442,14 +1434,13 @@ impl Elaborator<'_> {
                 if let Some(declared) = pending.next_if(|next| next.node == *item.syntax()) {
                     subroutines.push(self.lower_subroutine_initializers(ctx, declared));
                 }
-                self.elaborate_item(ctx, item.clone());
+                self.elaborate_item(ctx, item.clone(), &mut path_declarations);
             }
         }
         for child in children {
             self.lower_scope(hierarchy, child, Some(ctx));
             self.unit = unit;
         }
-        self.finish_paths(first_path);
         let bodies = self.lower_subroutine_bodies(ctx, subroutines);
         if !scope.processes.is_empty() || bodies > 0 {
             // Port connections and continuous assignments can have introduced
@@ -1931,7 +1922,7 @@ impl Elaborator<'_> {
 
     /// The second pass over an instance's body: its processes and its
     /// child instances.
-    fn elaborate_item(&mut self, ctx: Ctx, item: Item) {
+    fn elaborate_item(&mut self, ctx: Ctx, item: Item, paths: &mut specify::PathDeclarations) {
         let loc = self.loc(item.syntax());
         match item {
             Item::Assign(node) => self.continuous_assign(ctx, node.syntax()),
@@ -1949,7 +1940,7 @@ impl Elaborator<'_> {
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
-            Item::Specify(block) => self.specify_block(ctx, &block),
+            Item::Specify(block) => self.specify_block(ctx, &block, paths),
             Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
@@ -2067,7 +2058,12 @@ impl Elaborator<'_> {
     /// Inside a generate block, in an interface and in a program the block
     /// is an error of the design, which the definition reported at its
     /// keyword; nothing it holds is reported again.
-    fn specify_block(&mut self, ctx: Ctx, block: &ast::SpecifyBlock) {
+    fn specify_block(
+        &mut self,
+        ctx: Ctx,
+        block: &ast::SpecifyBlock,
+        paths: &mut specify::PathDeclarations,
+    ) {
         if self.specify_block_misplaced(ctx) {
             return;
         }
@@ -2075,7 +2071,7 @@ impl Elaborator<'_> {
             let loc = self.word_loc(item.syntax());
             match item.kind() {
                 ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl),
-                ast::SpecifyKind::Path(decl) => self.path_declaration(ctx, &item, &decl),
+                ast::SpecifyKind::Path(decl) => self.path_declaration(ctx, &item, &decl, paths),
                 ast::SpecifyKind::Pulse(_) => {
                     self.unsupported(Section::Specify, loc, "a pulse style declaration")
                 }

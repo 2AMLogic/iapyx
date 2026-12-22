@@ -2036,6 +2036,11 @@ impl PathDesc {
 
     /// The data source of an edge-sensitive path, when it has one.
     pub fn data_source(&self) -> Option<SyntaxNode> {
+        exprs(&self.0.child_node(PATH_DATA_SOURCE)?).next()
+    }
+
+    /// A source written outside the destination parentheses during recovery.
+    pub fn misplaced_data_source(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()
     }
 
@@ -2044,6 +2049,7 @@ impl PathDesc {
     /// without its colon.
     pub fn data_source_polarity(&self) -> Option<&str> {
         self.0
+            .child_node(PATH_DATA_SOURCE)?
             .children_with_tokens()
             .find(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
             .and_then(|element| element.into_token())

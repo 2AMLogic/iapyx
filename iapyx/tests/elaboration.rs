@@ -9706,6 +9706,10 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
         "    (a => y) = a;\n",
         "    (a => y) = nope;\n",
         "    (a => y) = $time;\n",
+        "    (a => y) = (a:1:2);\n",
+        "    (a => y) = (1:2:a);\n",
+        "    (a => y) = (1:2:r) * 2;\n",
+        "    (a => y) = ((0:0:1) ? w : 2);\n",
         "  endspecify\n",
         "endmodule\n",
     ));
@@ -9724,6 +9728,10 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
             // The evaluator of constant expressions reports the name.
             "top.v:18:16: `nope` is not a name this scope knows".to_owned(),
             "top.v:19:16: `$time` is not a constant system function".to_owned(),
+            format!("top.v:20:17: `a` {variable}"),
+            format!("top.v:21:21: `a` {variable}"),
+            format!("top.v:22:21: `r` {variable}"),
+            format!("top.v:23:27: `w` {variable}"),
         ],
         "{}",
         found.render()
@@ -9738,6 +9746,30 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
             "(a => y) = (-1, neg)",
         ]
     );
+}
+
+/// A min:typ:max used as an operand keeps its parentheses when the
+/// design writes out the path, so reparsing it builds the same expression.
+#[test]
+fn module_path_delay_operands_round_trip() {
+    let program =
+        |path: &str| format!("module top(input a, output y); specify {path}; endspecify endmodule");
+    let original = plain(&program("(a => y) = (1:2:3) * 2"));
+    assert!(!original.has_errors(), "{}", original.render());
+    let printed = paths(&original, "top");
+    assert_eq!(printed, ["(a => y) = ((1:2:3) * 2)"]);
+    let reparsed = plain(&program(&printed[0]));
+    assert!(!reparsed.has_errors(), "{}", reparsed.render());
+    let delay = reparsed.design.paths()[0].delays[0];
+    let ExprKind::Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        ..
+    } = expr(&reparsed, delay).kind
+    else {
+        panic!("expected multiplication at the root of the printed delay");
+    };
+    assert!(matches!(expr(&reparsed, lhs).kind, MinTypMax { .. }));
 }
 
 /// `ifnone` stands before a simple path, and a module path that has one
@@ -9788,8 +9820,6 @@ fn an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_pa
     assert_eq!(
         problems(&found, Severity::Error),
         [
-            format!("top.v:18:5: {simple}"),
-            format!("top.v:19:5: {simple}"),
             format!("top.v:12:5: {}", after_ifnone("v", "w")),
             format!("top.v:13:5: {}", after_ifnone("v", "w")),
             format!("top.v:14:5: {}", after_ifnone("v", "w")),
@@ -9799,6 +9829,8 @@ fn an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_pa
             format!("top.v:17:5: {}", after_unconditional("b", "y")),
             format!("top.v:17:5: {}", after_unconditional("a", "y")),
             format!("top.v:17:5: {}", after_unconditional("b", "w")),
+            format!("top.v:18:5: {simple}"),
+            format!("top.v:19:5: {simple}"),
         ],
         "{}",
         found.render()
@@ -9829,6 +9861,19 @@ fn an_ifnone_path_is_simple_and_excludes_an_unconditional_path_for_its_module_pa
             "top.v:17:5 <- top.v:16:5",
         ]
     );
+    let expected = [
+        "if (b) (a => y) = (1)",
+        "ifnone (a => y) = (2)",
+        "(b => y) = (3)",
+        "ifnone (v[1:0] => w[1:0]) = (1)",
+        "(v[3:2] => w[3:2]) = (1)",
+        "(v[1] *> w[3]) = (1)",
+        "(v[2:1] => w[1:0]) = (1)",
+        "(posedge a => (y : b)) = (1)",
+        "(b *> w[2]) = (1)",
+    ];
+    assert_eq!(paths(&found, "top"), expected);
+    assert_eq!(found.design.paths().len(), expected.len());
     // An `ifnone` path beside conditions alone, or alone, is read without
     // a diagnostic.
     let found = plain(concat!(
@@ -9864,6 +9909,8 @@ fn an_edge_sensitive_path_writes_its_data_source_with_its_destination() {
         "    (clk => (q : nope)) = 1;\n",
         "    if (nope) (clk => q) = 1;\n",
         "    (clk => (q : d)) = 1;\n",
+        "    (posedge clk => (q) : d) = 1;\n",
+        "    (posedge clk => (q : d) : missing) = 1;\n",
         "  endspecify\n",
         "endmodule\n",
     ));
@@ -9873,6 +9920,8 @@ fn an_edge_sensitive_path_writes_its_data_source_with_its_destination() {
              data source, `(posedge clk => (q : d))` (IEEE 1800 §30.4.3)"
         )
     };
+    let misplaced = "the destination and the data source of an edge-sensitive path are \
+                     written in parentheses of their own, `(clk => (q : d))` (IEEE 1800 §30.4.3)";
     assert_eq!(
         problems(&found, Severity::Error),
         [
@@ -9881,11 +9930,11 @@ fn an_edge_sensitive_path_writes_its_data_source_with_its_destination() {
                 "top.v:5:5: {}",
                 edge_sensitive("its destination in parentheses")
             ),
-            "top.v:6:17: the destination and the data source of an edge-sensitive path are \
-             written in parentheses of their own, `(clk => (q : d))` (IEEE 1800 §30.4.3)"
-                .to_owned(),
+            format!("top.v:6:17: {misplaced}"),
             "top.v:7:18: nothing declares `nope`".to_owned(),
             "top.v:8:9: nothing declares `nope`".to_owned(),
+            format!("top.v:10:27: {misplaced}"),
+            format!("top.v:11:31: {misplaced}"),
         ],
         "{}",
         found.render()

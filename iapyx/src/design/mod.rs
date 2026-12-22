@@ -1126,7 +1126,7 @@ impl Design {
     /// The expression as Verilog writes it, for a diagnostic.
     pub fn expr_text(&self, id: ExprId) -> String {
         let mut out = String::new();
-        self.write_expr(&mut out, id, 0);
+        self.write_expr(&mut out, id, 1);
         out
     }
 
@@ -1149,7 +1149,7 @@ impl Design {
             PathCondition::Unconditional => {}
             PathCondition::If(condition) => {
                 out.push_str("if (");
-                self.write_expr(&mut out, condition, 0);
+                self.write_expr(&mut out, condition, 1);
                 out.push_str(") ");
             }
             PathCondition::Ifnone => out.push_str("ifnone "),
@@ -1159,7 +1159,7 @@ impl Design {
             out.push_str(edge.keyword());
             out.push(' ');
         }
-        self.write_terminals(&mut out, &path.sources);
+        self.write_list(&mut out, &path.sources, 1);
         out.push(' ');
         if let Some(polarity) = path.polarity {
             out.push_str(polarity.symbol());
@@ -1169,31 +1169,21 @@ impl Design {
         match path.data_source {
             Some(source) => {
                 out.push('(');
-                self.write_terminals(&mut out, &path.destinations);
+                self.write_list(&mut out, &path.destinations, 1);
                 out.push(' ');
                 if let Some(polarity) = source.polarity {
                     out.push_str(polarity.symbol());
                 }
                 out.push_str(": ");
-                self.write_expr(&mut out, source.expr, 0);
+                self.write_expr(&mut out, source.expr, 1);
                 out.push(')');
             }
-            None => self.write_terminals(&mut out, &path.destinations),
+            None => self.write_list(&mut out, &path.destinations, 1),
         }
         out.push_str(") = (");
-        self.write_terminals(&mut out, &path.delays);
+        self.write_list(&mut out, &path.delays, 0);
         out.push(')');
         out
-    }
-
-    /// Expressions separated by commas.
-    fn write_terminals(&self, out: &mut String, terminals: &[ExprId]) {
-        for (index, terminal) in terminals.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            self.write_expr(out, *terminal, 0);
-        }
     }
 
     fn write_identifier(out: &mut String, name: &str) {
@@ -1208,6 +1198,8 @@ impl Design {
     /// IEEE 1364-2005 §5.1 table; a higher number binds tighter.
     fn precedence(&self, id: ExprId) -> u8 {
         match &self.expr(id).kind {
+            // Only a delay value admits an unparenthesized min:typ:max.
+            ExprKind::MinTypMax { .. } => 0,
             ExprKind::Conditional { .. } => 1,
             ExprKind::Binary { op, .. } => match op {
                 BinaryOp::LogicalOr | BinaryOp::Implies | BinaryOp::Equiv => 2,
@@ -1237,7 +1229,6 @@ impl Design {
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
             | ExprKind::Call { .. }
-            | ExprKind::MinTypMax { .. }
             | ExprKind::Unsupported => 14,
         }
     }
@@ -1283,14 +1274,14 @@ impl Design {
             }
             ExprKind::Concat(parts) => {
                 out.push('{');
-                self.write_list(out, parts);
+                self.write_list(out, parts, 1);
                 out.push('}');
             }
             ExprKind::Replicate { count, parts } => {
                 out.push('{');
                 self.write_expr(out, *count, 14);
                 out.push('{');
-                self.write_list(out, parts);
+                self.write_list(out, parts, 1);
                 out.push_str("}}");
             }
             ExprKind::Select { base, select } => {
@@ -1298,25 +1289,25 @@ impl Design {
                 match select {
                     Select::Bit(index) => {
                         out.push('[');
-                        self.write_expr(out, *index, 0);
+                        self.write_expr(out, *index, 1);
                         out.push(']');
                     }
                     Select::Part { left, right } => {
                         out.push('[');
-                        self.write_expr(out, *left, 0);
+                        self.write_expr(out, *left, 1);
                         out.push(':');
-                        self.write_expr(out, *right, 0);
+                        self.write_expr(out, *right, 1);
                         out.push(']');
                     }
                     Select::Up { base, width } | Select::Down { base, width } => {
                         out.push('[');
-                        self.write_expr(out, *base, 0);
+                        self.write_expr(out, *base, 1);
                         out.push_str(if matches!(select, Select::Up { .. }) {
                             " +: "
                         } else {
                             " -: "
                         });
-                        self.write_expr(out, *width, 0);
+                        self.write_expr(out, *width, 1);
                         out.push(']');
                     }
                 }
@@ -1326,22 +1317,22 @@ impl Design {
                     out.push('$');
                     out.push_str(name);
                     out.push('(');
-                    self.write_list(out, args);
+                    self.write_list(out, args, 1);
                     out.push(')');
                 }
                 Callee::Function(id) => {
                     Self::write_identifier(out, &self.subroutine(*id).name);
                     out.push('(');
-                    self.write_list(out, args);
+                    self.write_list(out, args, 1);
                     out.push(')');
                 }
             },
             ExprKind::MinTypMax { min, typ, max } => {
-                self.write_expr(out, *min, 0);
+                self.write_expr(out, *min, 1);
                 out.push(':');
-                self.write_expr(out, *typ, 0);
+                self.write_expr(out, *typ, 1);
                 out.push(':');
-                self.write_expr(out, *max, 0);
+                self.write_expr(out, *max, 1);
             }
         }
         if parens {
@@ -1349,12 +1340,12 @@ impl Design {
         }
     }
 
-    fn write_list(&self, out: &mut String, ids: &[ExprId]) {
+    fn write_list(&self, out: &mut String, ids: &[ExprId], required: u8) {
         for (index, id) in ids.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
-            self.write_expr(out, *id, 0);
+            self.write_expr(out, *id, required);
         }
     }
 
@@ -1505,7 +1496,7 @@ impl Design {
                 out.push(')');
                 for arm in arms.iter() {
                     out.push(' ');
-                    self.write_list(out, &arm.patterns);
+                    self.write_list(out, &arm.patterns, 1);
                     out.push_str(": ");
                     match arm.body {
                         Some(body) => self.write_stmt(out, body),
@@ -1658,7 +1649,7 @@ impl Design {
                 out.push_str("return");
                 if let Some(value) = value {
                     out.push(' ');
-                    self.write_expr(out, *value, 0);
+                    self.write_expr(out, *value, 1);
                 }
                 out.push(';');
             }
@@ -1681,7 +1672,7 @@ impl Design {
             out.push_str(&self.expr_text(delay.values[0]));
         } else {
             out.push('(');
-            self.write_list(out, &delay.values);
+            self.write_list(out, &delay.values, 0);
             out.push(')');
         }
     }
@@ -1689,7 +1680,7 @@ impl Design {
     fn write_event(&self, out: &mut String, control: &EventControl) {
         if let Some(count) = control.repeat {
             out.push_str("repeat (");
-            self.write_expr(out, count, 0);
+            self.write_expr(out, count, 1);
             out.push_str(") ");
         }
         out.push('@');

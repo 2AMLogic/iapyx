@@ -2603,8 +2603,11 @@ impl<'s> Parser<'s> {
                     self.path_terminal();
                 }
             }
-            if self.eat(COLON) || self.eat(PLUS_COLON) || self.eat(DASH_COLON) {
+            if matches!(self.kind(), COLON | PLUS_COLON | DASH_COLON) {
+                let source = self.start(PATH_DATA_SOURCE);
+                self.bump();
                 self.expr();
+                self.complete(source);
             } else if listed {
                 self.error(format!(
                     "expected `:` and a data source, found {}",
@@ -2618,6 +2621,8 @@ impl<'s> Parser<'s> {
                 self.path_terminal();
             }
         }
+        // Recover a misplaced source as a direct child so elaboration can
+        // diagnose it even when the parenthesized source is present too.
         if self.eat(COLON) {
             self.expr();
         }
