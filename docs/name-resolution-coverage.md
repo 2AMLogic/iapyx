@@ -1409,8 +1409,11 @@ packed dimensions after it, `s_t [1:0]`, is one (§7.4.1): a value of the
 parameter is a packed array of the named type, an element of it is a value
 of that type, and a member is read in the element as it is where the value
 is declared with the type in place, `s_t [1:0] v;`. The grammar reads such
-an override as an expression, the dimensions being its selects. Before, the
-resolver did not keep them: it read `u.v[0]` as a bit of the struct and
+an override as an expression. A trailing select of the form `[left:right]`
+supplies a packed range, including when the type name is resolved later
+through a parameter, as in `T::TD [1:0]`. A single index and either indexed
+part-select are diagnosed at the brackets (A.2.5). Previously the resolver
+discarded even valid ranges. It read `u.v[0]` as a bit of the struct and
 refused the programs both references accept, and it read a member of the
 whole value, `u.v.a`, which Verilator refuses. Each probe has `leaf #(type T
 = int)` with `T v;` and the packed struct `s_t` with the fields `a` and `b`.
@@ -1424,6 +1427,8 @@ whole value, `u.v.a`, which Verilator refuses. Each probe has `leaf #(type T
 | `middle #(s_t [1:0]) m()` with `leaf #(U) u()` in `middle #(type U = int)`, and `m.u.v[0].a`; `middle #(s_t) m()` with `leaf #(U [1:0]) u()` | The dimensions follow the parameter through the element that forwards it, and may be written after the parameter forwarded. | Accept | Accept |
 | `int y = v[0].a;` in the body of `leaf`, with `leaf #(s_t [1:0]) u()` | The body is read in each instantiation with the same type. | Accept | Accept |
 | `a.u.v[0].missing` for the first probe | A member the struct lacks is reported at the member. | Reject, `Member missing is not a member of struct type of v` | Reject, `Member 'missing' not found in structure` |
+| `s_t [0+:2]` and `s_t [1-:2]` as type overrides | An indexed part-select cannot declare a packed range (A.2.5). | Reject | Reject |
+| `s_t [1]` as a type override | A single index cannot declare a packed range (A.2.5). | Accept | Reject |
 
 A type named through a class and a class given the type have Verilator
 5.054 for their one reference, Icarus Verilog 13.0 reading no class. On the
@@ -1444,6 +1449,13 @@ holds both references and the resolver to the verdicts of the first table,
 and
 `members_of_an_element_of_a_class_scoped_type_given_packed_dimensions_agree_with_verilator`
 holds Verilator 5.054 to those of the second.
+
+For `leaf #(.T(U::TD [1:0]))` inside `m #(type U = C)`, the instance gives
+`U` the class `C`, so the field resolves as it does through `C::TD [1:0]`
+(§6.20.3, §7.4.1). Verilator 5.054 rejects this override with
+`Parameter type pin value isn't a type`.
+`a_deferred_type_given_packed_dimensions_follows_the_standard` checks the
+two verdicts.
 
 ### A member read in the body of an element with a type parameter
 

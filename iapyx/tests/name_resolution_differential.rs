@@ -10743,6 +10743,27 @@ fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_r
             ours: &[],
         },
         Typed {
+            name: "ascending_indexed_part_select",
+            program: &read("", "leaf #(.T(s_t [0+:2])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "descending_indexed_part_select",
+            program: &read("", "leaf #(s_t [1-:2]) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "syntax error",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
+            name: "single_index_as_a_dimension",
+            program: &read("", "leaf #(.T(s_t [1])) u();"),
+            verilator: "Data type used where a non-data type is expected",
+            iverilog: "",
+            ours: &["a packed dimension requires a range"],
+        },
+        Typed {
             name: "two_dimensions",
             program: &read("", "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;"),
             verilator: "",
@@ -10799,6 +10820,26 @@ fn members_of_an_element_of_a_type_parameter_given_packed_dimensions_match_the_r
         },
     ];
     check_typed("type-parameter-packed-dimensions", &programs);
+}
+
+/// The instance gives U the class C, so U::TD names s_t (§6.20.3).
+/// Verilator 5.054 rejects the type override when a packed range follows it.
+#[test]
+fn a_deferred_type_given_packed_dimensions_follows_the_standard() {
+    let program = format!(
+        "{TYPED_LEAF}class C; typedef s_t TD; endclass\n\
+         module m #(type U = C); leaf #(.T(U::TD [1:0])) u(); endmodule\n\
+         module top; m a(); int x = a.u.v[0].a; endmodule"
+    );
+    check_with_verilator(
+        "deferred-type-packed-dimensions",
+        &[(
+            "range_after_a_deferred_type",
+            &program,
+            &["Parameter type pin value isn't a type"],
+            &[],
+        )],
+    );
 }
 
 /// The same rule where Verilator 5.054 is the one reference. A type named

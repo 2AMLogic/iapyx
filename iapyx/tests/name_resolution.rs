@@ -22617,6 +22617,44 @@ fn a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance() {
 }
 
 #[test]
+fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
+    let leaf = typed_leaf("type T = int");
+    for (ty, invalid) in [
+        ("s_t [0+:2]", "[0+:2]"),
+        ("s_t [1-:2]", "[1-:2]"),
+        ("s_t [1]", "[1]"),
+        ("s_t [1:0][1]", "[1]"),
+    ] {
+        let instance = format!("module top; leaf #(.T({ty})) u();");
+        let program = format!("{leaf}{instance} endmodule");
+        error_at(&program, 3, invalid, &["packed dimension", invalid]);
+        let design = resolve(&format!("{leaf}{instance} int x = u.v[0].a; endmodule"));
+        assert_eq!(reference(&design, "u.v[0].a").target, None, "{ty}");
+    }
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_through_a_deferred_type_name() {
+    let program = |dim: &str| {
+        format!(
+            "{}class C; typedef s_t TD; endclass\n\
+             module m #(type U = C); leaf #(.T(U::TD {dim})) u(); endmodule\n\
+             module top; m a(); int x = a.u.v[0].a; endmodule",
+            typed_leaf("type T = int")
+        )
+    };
+    let design = resolve(&program("[1:0]"));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.v[0].a"), field(&design, "a"));
+
+    let design = resolve(&program("[0+:2]"));
+    assert!(rendered(&design)
+        .iter()
+        .any(|d| d.contains("packed dimension")));
+    assert_eq!(reference(&design, "a.u.v[0].a").target, None);
+}
+
+#[test]
 fn a_type_parameter_given_packed_dimensions_keeps_them_in_the_body_and_in_a_class() {
     // The dimensions written after the type an override names belong to
     // the type the parameter denotes wherever a value of it is read: in the
