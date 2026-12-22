@@ -203,6 +203,15 @@ const PROBES: [Probe; 26] = [
     },
 ];
 
+/// A construct a row lists as not done that stands in the header of a
+/// module (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1): `source` is
+/// the `#( ... )` and the `( ... )` of a module whose body is empty.
+const HEADER_PROBES: [Probe; 1] = [Probe {
+    section: "§12.2.1, §3.11; §A.1.3.1, §6.20.2, §6.20.3",
+    construct: "a parameter port with neither a type nor a default value",
+    source: "#(parameter U)",
+}];
+
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
     let document = read(DOC);
@@ -298,13 +307,18 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
     let table = coverage_table(&document, &COLUMNS, code_tables);
     let mut problems = Vec::new();
     let mut probed = Vec::new();
+    let probes = || {
+        PROBES
+            .iter()
+            .map(|probe| (probe, false))
+            .chain(HEADER_PROBES.iter().map(|probe| (probe, true)))
+    };
     for row in &table.rows {
         let (section, status, not_done) = (row[1].as_str(), row[3].as_str(), row[4].as_str());
         let constructs = code_spans(not_done);
         for construct in &constructs {
-            let Some(probe) = PROBES
-                .iter()
-                .find(|probe| probe.section == section && probe.construct == *construct)
+            let Some((probe, in_header)) = probes()
+                .find(|(probe, _)| probe.section == section && probe.construct == *construct)
             else {
                 problems.push(format!("{section}: `{construct}` has no probe"));
                 continue;
@@ -314,7 +328,11 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 problems.push(format!("{section}: a row that is done lists `{construct}`"));
                 continue;
             }
-            let reported = unsupported_of(probe.source);
+            let reported = if in_header {
+                unsupported_of_header(probe.source)
+            } else {
+                unsupported_of(probe.source)
+            };
             let Some(place) = reported else {
                 problems.push(format!(
                     "{section}: `{construct}` is not reported as unsupported: `{}{:?}`",
@@ -323,7 +341,11 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
                 ));
                 continue;
             };
-            let source = format!("module m;\n{}\nendmodule\n", probe.source);
+            let source = if in_header {
+                format!("module m{};\nendmodule\n", probe.source)
+            } else {
+                format!("module m;\n{}\nendmodule\n", probe.source)
+            };
             let body = source
                 .find(probe.source)
                 .expect("the probe is in the module");
@@ -343,7 +365,7 @@ fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
             ));
         }
     }
-    for probe in &PROBES {
+    for (probe, _) in probes() {
         if !probed.contains(&(probe.section, probe.construct)) {
             problems.push(format!(
                 "{}: a probe of `{}` names a construct no row lists",
@@ -380,6 +402,31 @@ fn diagnostics_of(source: &str) -> Diagnostics {
 /// The range of the first construct a module body reports as unsupported.
 fn unsupported_of(source: &str) -> Option<iapyx_syntax::TextRange> {
     diagnostics_of(source)
+        .unsupported_constructs()
+        .first()
+        .map(|diagnostic| diagnostic.range)
+}
+
+/// [`unsupported_of`] for the header of a module whose body is empty: the
+/// parameter ports and the ports of the header are read as
+/// [`MapScope::add_ports`] reads them.
+fn unsupported_of_header(source: &str) -> Option<iapyx_syntax::TextRange> {
+    let parse = Language::SystemVerilog.parse(&format!("module m{source};\nendmodule\n"));
+    assert!(
+        parse.is_ok(),
+        "`{source}` does not parse:\n{}",
+        parse.render("probe.sv")
+    );
+    let module = ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration");
+    let mut diagnostics = Diagnostics::new();
+    MapScope::new().add_ports(&module, &mut diagnostics);
+    diagnostics
         .unsupported_constructs()
         .first()
         .map(|diagnostic| diagnostic.range)

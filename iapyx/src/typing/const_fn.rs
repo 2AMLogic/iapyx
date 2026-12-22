@@ -1299,7 +1299,7 @@ impl Frame<'_> {
         for assign in decl.assignments() {
             let (name, binding) = self
                 .read_declarations(evaluator, |inner| {
-                    inner.parameter(&assign, written.as_ref(), signing)
+                    inner.parameter(&assign, written.as_ref(), signing, decl.is_type())
                 })
                 .ok_or(())?;
             if mode == FrameMode::CheckDeclarations {
