@@ -194,6 +194,11 @@
 //! syntax error, Verilator with `Mixing positional and .*/named
 //! instantiation connection`, and elaboration reports the first connection
 //! written in the other form than the first, and refuses the design.
+//! A thirty-eighth pins a decimal number with a second `x` or `z` digit,
+//! `8'dzz` (IEEE 1364-2005 A.8.7; IEEE 1800-2017 A.8.7): Icarus Verilog 13.0
+//! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
+//! reports it at the literal, where all three read the one digit the
+//! grammar writes.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2397,6 +2402,92 @@ fn a_concatenation_in_a_header_of_port_declarations_is_reported_as_icarus_refuse
             assert!(accepted, "verilator {version} {changed}: {printed}");
         }
     }
+}
+
+/// A decimal number writes one `x` or `z` digit, and underscores after it:
+/// `[ size ] decimal_base x_digit { _ }`, and the same with `z_digit` (IEEE
+/// 1364-2005 Annex A.8.7; IEEE 1800-2017 Annex A.8.7). A second such digit
+/// is in neither production. Icarus Verilog 13.0 refuses `8'dzz`, `8'dz_z`,
+/// `8'dxx` and `8'd?z` with a syntax error and Verilator 5.054 reads each.
+/// Elaboration follows the standard and Icarus Verilog: each is reported at
+/// the literal, in a net declaration assignment, which the lowering pass
+/// reads, and in a parameter, which the constant evaluator reads. All three
+/// read `8'dz` and `8'dz_`, which the grammar has, in both places.
+/// `elaboration-coverage.md` records the disagreement.
+#[test]
+fn a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "decimal-second-xz");
+    let changed = "reads a decimal number with a second `x` or `z` digit otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    let refusal = "a decimal number may not have more than one `x` or `z` digit";
+    let mut failures = Vec::new();
+    let literals = [
+        ("8'dzz", true),
+        ("8'dz_z", true),
+        ("8'dxx", true),
+        ("8'd?z", true),
+        ("8'dz", false),
+        ("8'dz_", false),
+    ];
+    for (index, (literal, refused)) in literals.into_iter().enumerate() {
+        for (place, program, at) in [
+            (
+                "net",
+                format!("module top; wire [7:0] w = {literal}; endmodule\n"),
+                "1:28",
+            ),
+            (
+                "parameter",
+                format!("module top; localparam [7:0] P = {literal}; endmodule\n"),
+                "1:34",
+            ),
+        ] {
+            let source = work.path().join(format!("{place}{index}.sv"));
+            let model = work.path().join(format!("{place}{index}.vvp"));
+            fs::write(&source, &program).expect("the source");
+            let parsed = Language::SystemVerilog.parse(&program);
+            assert!(parsed.is_ok(), "`{literal}`: {}", parsed.render("top.sv"));
+            let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            let expected = if refused {
+                format!("top.sv:{at}: error: {refusal}\n")
+            } else {
+                String::new()
+            };
+            if elaborated.render() != expected {
+                failures.push(format!(
+                    "iapyx {changed}: `{literal}` as a {place}: {:?}",
+                    elaborated.render()
+                ));
+            }
+            for (simulator, _path, version) in &references {
+                let flags: &[&str] = if *simulator == "iverilog" {
+                    &["-g2012"]
+                } else {
+                    &[
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                };
+                let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+                // Icarus Verilog alone refuses the second digit.
+                let recorded = if refused && *simulator == "iverilog" {
+                    !accepted && printed.contains("syntax error")
+                } else {
+                    accepted
+                };
+                if !recorded {
+                    failures.push(format!(
+                        "{simulator} {version} {changed}: `{literal}` as a {place}: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
