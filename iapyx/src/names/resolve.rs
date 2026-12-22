@@ -2994,6 +2994,14 @@ impl Builder {
         }
     }
 
+    /// The package named `name`. The package name space unifies the
+    /// packages of every compilation unit, apart from the name space of the
+    /// compilation-unit scope (IEEE 1800 §3.13): a package is none of the
+    /// declarations of `$unit`, though it is kept with them.
+    fn package_named(&self, name: &str) -> Option<ElementId> {
+        element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
+    }
+
     /// The package `name` names as seen from `scope`; an error when it
     /// names none.
     fn package(
@@ -3003,9 +3011,7 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
-        if let Some(package) =
-            element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
-        {
+        if let Some(package) = self.package_named(name) {
             return Some(package);
         }
         match self.lookup(scope, name, self.used(file, node)) {
@@ -13898,6 +13904,13 @@ impl Builder {
                     None
                 }
             },
+            // The lookup of a `bind` directive stops before the names of
+            // the compilation unit, which the directive does not see
+            // (§23.11), and a package is kept with them: it is no
+            // declaration of `$unit`, so the directive names it (§3.13).
+            Err(Miss::NotFound) if self.package_named(&first.text).is_some() => {
+                self.package_named(&first.text).map(Cursor::Package)
+            }
             Err(Miss::NotFound) if self.definitions.contains_key(&first.text) => {
                 // A definition is not a value; `::` cannot reach through it.
                 let SymbolKind::Element(element) = self.symbols[self.definitions[&first.text]].kind

@@ -7511,9 +7511,11 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
 /// §23.11): the ports and the parameters of the instantiation refer to
 /// objects from the viewpoint of the target, so a name of the scope the
 /// directive is written in is not seen and a hierarchical name is read
-/// from the target; the connections are checked as those of any
-/// instantiation; and an instance name that clashes with a name of the
-/// target is refused.
+/// from the target; a package is named before `::` there, as the package
+/// name space is apart from that of the compilation unit (§3.13), and a
+/// value, a type and a port connection are read through it (§26.3); the
+/// connections are checked as those of any instantiation; and an instance
+/// name that clashes with a name of the target is refused.
 #[test]
 fn bind_directives_agree_with_verilator() {
     check_ports(
@@ -7582,6 +7584,42 @@ fn bind_directives_agree_with_verilator() {
                     "module cpu; parameter P = 4; import p::*; endmodule\n",
                     "module top; parameter P = 8; cpu c(); endmodule\n",
                     "bind cpu sub #(.W(P)) s(V);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_value_read_through_a_package",
+                program: concat!(
+                    "package p; parameter int N = 3; endpackage\n",
+                    "module child #(int W = 1); logic [W-1:0] v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child #(.W(p::N)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_type_read_through_a_package",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+                    "bind m child #(.U(p::t_t)) u();\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_port_connection_read_through_a_package",
+                program: concat!(
+                    "package p; logic sig; endpackage\n",
+                    "module child(input logic i); endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); endmodule\n",
+                    "bind m child u(.i(p::sig));\n",
                 ),
                 verilator: "",
                 ours: &[],
@@ -7765,6 +7803,18 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_typedef_of_the_compilation_unit",
+                program: concat!(
+                    "typedef struct packed {int c; int d;} t_t;\n",
+                    "module sub #(type U = int); U v; endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub #(.U(t_t)) s();\n",
+                ),
+                verilator: "",
+                ours: &["`t_t` is declared in the compilation unit"],
             },
             Port {
                 name: "a_program_as_the_target_scope",
