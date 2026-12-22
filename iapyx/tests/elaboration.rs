@@ -1190,6 +1190,137 @@ fn invalid_literal_sizes_report_errors_and_recover_at_the_width_limits() {
     assert_eq!(widths, [0, 1_048_576]);
 }
 
+/// A decimal number is digits, or one `x` digit, or one `z` digit, and never
+/// a mix, and the value of a based number has at least one digit (IEEE
+/// 1364-2005 §2.5.1 and Annex A.8.7; IEEE 1800-2017 §5.7.1 and Annex
+/// A.8.7). The lowering pass reads an integer literal through the typing
+/// layer's reader, which holds both rules (#777), so a net declaration
+/// assignment, a continuous assignment and a range bound refuse the literal
+/// a parameter refuses, in the same words, and it reads as an unsized zero.
+///
+/// Measured on 2026-12-22 with each of the four literals in each of the
+/// three places as `top.sv`: Icarus Verilog 13.0 refuses all twelve
+/// (`iverilog -g2012 -o top.vvp top.sv`), and so does Verilator 5.054
+/// (`verilator --lint-only --timing -Wno-fatal --top-module top top.sv`).
+/// `the_references_and_iapyx_reject_the_same_bad_elaboration` holds one of
+/// them against both.
+#[test]
+fn a_literal_the_grammar_does_not_have_is_refused_where_the_lowering_pass_reads_it() {
+    let refusal = "a digit is not one of the number's base";
+    for literal in ["8'd1x", "8'dx1", "8'd1z", "8'h_"] {
+        for (place, program, at) in [
+            (
+                "a net declaration assignment",
+                format!("module top; wire [7:0] w = {literal}; endmodule"),
+                "top.v:1:28",
+            ),
+            (
+                "a continuous assignment",
+                format!("module top; wire [7:0] w; assign w = {literal}; endmodule"),
+                "top.v:1:38",
+            ),
+            (
+                "a range bound",
+                format!("module top; wire [{literal}:0] w; endmodule"),
+                "top.v:1:19",
+            ),
+        ] {
+            let found = plain(&program);
+            assert_eq!(
+                found.diagnostics.len(),
+                1,
+                "`{literal}` in {place}: {}",
+                found.render()
+            );
+            assert_eq!(
+                found.diagnostics[0].code,
+                Code::Literal,
+                "`{literal}` in {place}"
+            );
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{at}: {refusal}")],
+                "`{literal}` in {place}"
+            );
+            if place != "a range bound" {
+                let (_, rhs) = assigns(&found, "top")[0];
+                assert_eq!(
+                    integer(&found, rhs),
+                    (32, bits(32, 0), false),
+                    "`{literal}` in {place}"
+                );
+            }
+        }
+    }
+    // One `x` digit is a decimal number, and so are `z` digits alone, here
+    // as in a parameter. The grammar writes one `x` or `z` digit and
+    // underscores after it (IEEE 1364-2005 Annex A.8.7), so `8'dz_z` is read
+    // more widely than it is written there. Measured on 2026-12-22 with the
+    // net declaration assignment of each as `top.sv`, by the two commands
+    // above: both references read `8'dx`; Icarus Verilog 13.0 reports a
+    // syntax error for `8'dz_z`, and Verilator 5.054 reads it.
+    let found =
+        plain("module top; wire [7:0] w = 8'dx; wire [7:0] v; assign v = 8'dz_z; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let values: Vec<(u32, String, bool)> = assigns(&found, "top")
+        .iter()
+        .map(|(_, rhs)| integer(&found, *rhs))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (8, "xxxxxxxx".to_owned(), false),
+            (8, "zzzzzzzz".to_owned(), false),
+        ]
+    );
+}
+
+/// A literal the lowering pass refuses draws its error and nothing after
+/// it, and reads as zero: of no bits when its size is zero, and of the
+/// widest a value may be when it is wider than that. An unsized number
+/// whose digits need more than that is refused as a parameter refuses it,
+/// where a net declaration assignment kept its low 1048576 bits without a
+/// diagnostic.
+#[test]
+fn a_refused_literal_is_reported_once_and_reads_as_zero() {
+    let too_wide = "an integer literal of more than 1048576 bits";
+    // 262145 hexadecimal digits are 1048580 bits.
+    let unsized_past_the_limit = format!("'h{}", "F".repeat(262_145));
+    for (literal, message, width) in [
+        ("0'h1", "an integer literal has size zero", 0),
+        ("1048577'hF", too_wide, 1_048_576),
+        ("4294967296'hF", too_wide, 1_048_576),
+        (unsized_past_the_limit.as_str(), too_wide, 1_048_576),
+    ] {
+        let shown = &literal[..literal.len().min(16)];
+        let found = plain(&format!("module top; wire w = {literal}; endmodule"));
+        let reported: Vec<(Severity, Code, &str)> = found
+            .diagnostics
+            .iter()
+            .map(|d| (d.severity, d.code, d.message.as_str()))
+            .collect();
+        assert_eq!(
+            reported,
+            [(Severity::Error, Code::Literal, message)],
+            "`{shown}`"
+        );
+        let (_, rhs) = assigns(&found, "top")[0];
+        match &expr(&found, rhs).kind {
+            Const(Const::Int { value, signed }) => {
+                assert_eq!(*value, Vec4::zero(width), "`{shown}`");
+                assert!(!signed, "`{shown}`");
+            }
+            kind => panic!("expected an integer, got {kind:?}"),
+        }
+    }
+    // The widest unsized number there is: 262144 hexadecimal digits.
+    let widest = plain(&format!(
+        "module top; wire w = 'h{}; endmodule",
+        "F".repeat(262_144)
+    ));
+    assert!(widest.diagnostics.is_empty(), "{}", widest.render());
+}
+
 #[test]
 fn real_string_and_time_literals_take_their_values() {
     let found = systemverilog(concat!(
