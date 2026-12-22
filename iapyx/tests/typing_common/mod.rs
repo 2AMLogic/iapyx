@@ -55,12 +55,7 @@ fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> Fixture {
     );
     let mut scope = MapScope::new();
     let mut diagnostics = Diagnostics::new();
-    if let Some(list) = module_decl(&parse)
-        .header()
-        .and_then(|header| header.ports())
-    {
-        scope.add_ports(&list, &mut diagnostics);
-    }
+    scope.add_ports(&module_decl(&parse), &mut diagnostics);
     for item in module_items(&parse) {
         scope.add_item(&item, &mut diagnostics);
     }

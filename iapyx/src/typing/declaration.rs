@@ -2,7 +2,7 @@
 //! parameter, a variable, a port, a typedef or a cast writes (IEEE 1364-2005
 //! §3.11, §3.12; IEEE 1800-2017 §6.18, §6.24, §7.2, §7.3, §6.19, §A.2.2.1).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -21,7 +21,7 @@ use crate::typing::evaluator::{
 use crate::typing::expr::{index_number, Index};
 use crate::typing::literal::{self, MAX_WIDTH};
 use crate::typing::operators::operator_name;
-use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -1388,6 +1388,42 @@ enum TypeStep {
     End,
 }
 
+/// Header expressions can call a function declared later in the module. Keep
+/// these declarations available for lookup while ports are bound in order.
+/// The body pass still declares each function, and diagnoses duplicates there.
+struct PortScope<'a> {
+    declared: &'a mut MapScope,
+    functions: BTreeMap<String, ast::FunctionDecl>,
+}
+
+impl Resolver for PortScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let [name] = path else { return None };
+        self.declared.get(name).cloned().or_else(|| {
+            self.functions
+                .get(identifier_key(name))
+                .cloned()
+                .map(Binding::Function)
+        })
+    }
+
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        self.declared.function_return_types()
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.declared.is_net(name)
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.declared.is_const_variable(name)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.declared.time_scale()
+    }
+}
+
 impl MapScope {
     /// Binds what an item of a module body declares in this scope: the
     /// parameters with their values, a typedef and the names of its enum, a
@@ -1520,27 +1556,47 @@ impl MapScope {
     /// Enum names are bound before an initializer reads them (§6.19).
     /// Input defaults must be constant and are checked against the port type.
     /// Output initializers use the ordinary variable initializer checks.
+    /// Inout and ref ports cannot have a default. Header expressions can
+    /// call functions declared in the module body.
     /// A header of names declares no port here and a `.name` port binds
     /// nothing. An interface port is reported as unsupported and binds its
     /// names and bare continuations to the error type. Duplicate names are
     /// reported at the later binding and the first binding stands.
-    pub fn add_ports(&mut self, ports: &ast::PortList, diags: &mut Diagnostics) {
+    pub fn add_ports(&mut self, module: &ast::ModuleDecl, diags: &mut Diagnostics) {
+        let Some(ports) = module.header().and_then(|header| header.ports()) else {
+            return;
+        };
+        let mut functions = BTreeMap::new();
+        for item in module.items() {
+            if let ast::Item::Function(function) = item {
+                if let Some(name) = function.name() {
+                    functions
+                        .entry(identifier_key(name).to_owned())
+                        .or_insert(function);
+                }
+            }
+        }
+        let scope = PortScope {
+            declared: self,
+            functions,
+        };
         // What the declaration before a name alone declared.
-        let mut inherited: Option<(Option<PortDirection>, DataType, Kind)> = None;
+        let mut inherited: Option<(PortDirection, DataType, Kind)> = None;
         for node in ports.ports() {
             let Some(decl) = ast::PortDecl::cast(node.clone()) else {
                 continue;
             };
             let written_direction = decl.direction().map(PortDirection::of);
-            let direction =
-                written_direction.or_else(|| inherited.as_ref().and_then(|port| port.0));
+            let direction = written_direction
+                .or_else(|| inherited.as_ref().map(|port| port.0))
+                .unwrap_or(PortDirection::Inout);
             let net_type = decl.net_type();
-            let (ty, kind) = if self.port_is_interface(&decl) {
+            let (ty, kind) = if scope.declared.port_is_interface(&decl) {
                 diags.unsupported(node.text_range(), "an interface port");
                 (DataType::Error, Kind::Variable)
             } else {
                 let written = (!decl.is_explicit_port())
-                    .then(|| Evaluator::new(self, diags).type_in(&node))
+                    .then(|| Evaluator::new(&scope, diags).type_in(&node))
                     .flatten();
                 let alone = written_direction.is_none()
                     && written.is_none()
@@ -1550,8 +1606,8 @@ impl MapScope {
                     Some((_, ty, kind)) if alone => (ty, kind),
                     _ => {
                         let variable = decl.is_var()
-                            || direction == Some(PortDirection::Ref)
-                            || (direction == Some(PortDirection::Output)
+                            || direction == PortDirection::Ref
+                            || (direction == PortDirection::Output
                                 && (net_type == Some("reg")
                                     || (net_type.is_none() && writes_a_data_type(&node))));
                         (
@@ -1564,31 +1620,40 @@ impl MapScope {
             inherited = Some((direction, ty.clone(), kind));
             // The names of an enum written as the type of the ports are the
             // scope's before a default value reads them (§6.19).
-            self.bind_enum(&node, &ty, diags);
+            scope.declared.bind_enum(&node, &ty, diags);
             for item in decl.names() {
-                let mut evaluator = Evaluator::new(self, diags);
+                let mut evaluator = Evaluator::new(&scope, diags);
                 let item_type = evaluator.with_dimensions(&ty, &item);
                 if let Some(value) = item.value().filter(|_| item_type != DataType::Error) {
-                    if direction == Some(PortDirection::Input) {
-                        let evaluated = evaluator.with_elaboration_constant(|evaluator| {
-                            evaluator.evaluate(&value, Some(&item_type))
-                        });
-                        if evaluated.is_some() {
-                            evaluator.check_constant_expression(&value);
+                    match direction {
+                        PortDirection::Input => {
+                            let evaluated = evaluator.with_elaboration_constant(|evaluator| {
+                                evaluator.evaluate(&value, Some(&item_type))
+                            });
+                            if evaluated.is_some() {
+                                evaluator.check_constant_expression(&value);
+                            }
                         }
-                    } else {
-                        evaluator.check_variable_initializer(&value, &item_type);
+                        PortDirection::Output => {
+                            evaluator.check_variable_initializer(&value, &item_type)
+                        }
+                        PortDirection::Inout => diags.error(
+                            value.text_range(),
+                            "an inout port cannot have a default value",
+                        ),
+                        PortDirection::Ref => diags
+                            .error(value.text_range(), "a ref port cannot have a default value"),
                     }
                 }
                 if let Some(name) = item.name() {
                     let at = name_range(item.syntax());
-                    if self.declared_twice(name, at, diags) {
+                    if scope.declared.declared_twice(name, at, diags) {
                         continue;
                     }
                     match kind {
-                        Kind::Net => self.insert_net(name, item_type),
+                        Kind::Net => scope.declared.insert_net(name, item_type),
                         Kind::Variable | Kind::Const => {
-                            self.insert(name, Binding::variable(item_type));
+                            scope.declared.insert(name, Binding::variable(item_type));
                         }
                     }
                 }

@@ -1059,11 +1059,9 @@ fn read_module(
     let mut expressions = BTreeMap::new();
     let mut reported = Vec::new();
     // The ports of the header are the scope's before the items of the body.
-    if let Some(list) = module.header().and_then(|header| header.ports()) {
-        scope.add_ports(&list, &mut diagnostics);
-        reported.extend(diagnostics.messages());
-        diagnostics = Diagnostics::new();
-    }
+    scope.add_ports(&module, &mut diagnostics);
+    reported.extend(diagnostics.messages());
+    diagnostics = Diagnostics::new();
     for item in module.items() {
         if let ast::Item::Param(decl) = &item {
             for assign in decl.assignments() {
@@ -2331,12 +2329,12 @@ fn names_declared_afresh_in_a_function_match_both_references() {
 const PORT_TYPES: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations: "",
-    functions: "",
+    functions: "function automatic integer width(); width = 8; endfunction",
 };
 
 /// The header the cases of the ports read.
-const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [7:0] d, \
-    input logic [3:0][2:0] m, input byte n, output logic [3:0] y, wire b, c, \
+const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [width()-1:0] d, \
+    input logic [3:0][2:0] m, input byte n = width(), output logic [3:0] y, wire b, c, \
     output logic [7:0] z, tri e, f";
 
 #[test]

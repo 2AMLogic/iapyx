@@ -16979,12 +16979,7 @@ fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, S
     assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
     let mut scope = MapScope::new();
     let mut diagnostics = Diagnostics::new();
-    if let Some(list) = common::module_decl(&parse)
-        .header()
-        .and_then(|header| header.ports())
-    {
-        scope.add_ports(&list, &mut diagnostics);
-    }
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
     for item in common::module_items(&parse) {
         scope.add_item(&item, &mut diagnostics);
     }
@@ -17095,6 +17090,36 @@ fn ports_of_a_module_header_are_declared_in_the_scope() {
 }
 
 #[test]
+fn port_ranges_and_input_defaults_can_call_module_functions() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] data, input logic [7:0] d = initial_value()",
+        "function automatic int width(); return initial_value() + 1; endfunction
+         function automatic int initial_value(); return 7; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(data)").to_i128(), Some(8));
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+}
+
+#[test]
+fn a_port_precedes_a_module_function_of_the_same_name() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic f",
+        "function automatic int f(); return 5; endfunction",
+    );
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert!(errors[0].message.contains("`f` is declared twice"));
+    assert_eq!(
+        errors[0].range.start.as_usize(),
+        source.find("f()").unwrap()
+    );
+    assert_eq!(scope.get("f"), Some(&Binding::variable(DataType::logic())));
+}
+
+#[test]
 fn a_written_net_kind_starts_a_new_port_declaration() {
     let scope = scope_of_sv_ports(
         "output logic [7:0] a, wire b, c, output bit [3:0] d, tri e, f",
@@ -17148,13 +17173,8 @@ fn a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction() {
     let source = "module m(output logic a, word_t b, c, var word_t d, wire word_t e, f); endmodule";
     let parse = Language::SystemVerilog.parse(source);
     assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let list = common::module_decl(&parse)
-        .header()
-        .unwrap()
-        .ports()
-        .unwrap();
     let mut diagnostics = Diagnostics::new();
-    scope.add_ports(&list, &mut diagnostics);
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
     for (name, is_net) in [
         ("b", false),
@@ -17307,12 +17327,8 @@ fn enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope() {
     // read has the typedef's type.
     let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
     let parse = Language::SystemVerilog.parse("module m(output e_t o, input e_t i[2]);");
-    let list = common::module_decl(&parse)
-        .header()
-        .and_then(|header| header.ports())
-        .expect("a port list");
     let mut diagnostics = Diagnostics::new();
-    scope.add_ports(&list, &mut diagnostics);
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
     assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
     let xy = int_enum(&[("X", 3), ("Y", 4)]);
     assert_eq!(scope.get("o"), Some(&Binding::variable(xy.clone())));
@@ -17359,6 +17375,10 @@ fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
             "A",
             "`A` is declared twice in this scope",
         ),
+        ("inout wire q = 7", "", "7", "an inout port cannot have a default value"),
+        ("inout wire q, r = 1 + 2", "", "1 + 2", "an inout port cannot have a default value"),
+        ("wire q = 3", "", "3", "an inout port cannot have a default value"),
+        ("ref int q = 4", "", "4", "a ref port cannot have a default value"),
         (
             "input int a = b",
             "",
