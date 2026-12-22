@@ -11953,6 +11953,17 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         "    for (int i = 1; i <= n; i++) acc = acc * i;\n",
         "    o = acc;\n",
         "  endtask\n",
+        "  function automatic int forward();\n",
+        "    int x = later();\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  function automatic int later(input int n = 3);\n",
+        "    return n + 1;\n",
+        "  endfunction\n",
+        "  function automatic int recurse(input int n);\n",
+        "    int x = n == 0 ? 0 : recurse(n-1);\n",
+        "    return x + 1;\n",
+        "  endfunction\n",
         "  initial begin\n",
         "    m = 3;\n",
         "    r1 = fa(3);\n",
@@ -11964,15 +11975,22 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         "    tt(3, q1);\n",
         "    tt(5, q2);\n",
         "    $display(\"fa %0d %0d fv %0d fs %0d %0d %0d tt %0d %0d\", r1, r2, r3, r4, r5, r6, q1, q2);\n",
+        "    $display(\"calls %0d %0d\", forward(), recurse(3));\n",
         "  end\n",
         "endmodule\n",
     );
-    let expected = ["fa 38 48 fv 4 fs 1 2 3 tt 6 120"];
-    let held: [(&str, Vec<(&str, &str)>); 4] = [
+    let expected = ["fa 38 48 fv 4 fs 1 2 3 tt 6 120", "calls 4 4"];
+    let held: [(&str, Vec<(&str, &str)>); 7] = [
         ("fa", vec![("top.fa.b", "a * 10"), ("top.fa.c", "b + W")]),
         ("fv", vec![("top.fv.b", "m + 1")]),
         ("fs", vec![("top.fs.count", "0")]),
         ("tt", vec![("top.tt.acc", "1")]),
+        ("forward", vec![("top.forward.x", "later(3)")]),
+        ("later", vec![]),
+        (
+            "recurse",
+            vec![("top.recurse.x", "n == 0 ? 0 : recurse(n - 1)")],
+        ),
     ];
     let mut failures = Vec::new();
     let parsed = Language::SystemVerilog.parse(source);
@@ -12171,6 +12189,45 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
                  docs/elaboration-coverage.md records; make the record again"
             ),
         }
+    }
+    // Static initializers run even if a call never reaches their subroutine.
+    let source = concat!(
+        "module top;\n",
+        "  function int unused();\n",
+        "    int x = missing;\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        found.has_errors()
+            && found
+                .render()
+                .contains("top.sv:3:13: error: nothing declares `missing`"),
+        "{}",
+        found.render()
+    );
+    let path = work.path().join("uncalled-static.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let flags: &[&str] = match *simulator {
+            "iverilog" => &["-g2012", "-s", "top"],
+            _ => &[
+                "--lint-only",
+                "--timing",
+                "-Wno-fatal",
+                "--top-module",
+                "top",
+            ],
+        };
+        let (accepted, stderr) =
+            reference_stderr(simulator, flags, &path, &work.path().join("case24.vvp"));
+        assert!(
+            !accepted && stderr.contains("missing"),
+            "{simulator} {version}: {stderr}"
+        );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

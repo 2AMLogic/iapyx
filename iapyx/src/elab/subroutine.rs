@@ -2,6 +2,8 @@
 //! what a declaration elaborates to, how a call binds its arguments to the
 //! subroutine it names, and `return`.
 
+use std::collections::HashSet;
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode};
@@ -18,11 +20,19 @@ use crate::typing::scope::identifier_key;
 /// A task or a function whose declaration elaboration read. Its body is
 /// lowered once every subroutine of the scope is declared, so that a body
 /// can call one written after it.
-#[derive(Clone, Copy)]
 pub(crate) struct Declared {
     pub id: SubroutineId,
     /// The scope of its arguments and of the variables its body declares.
     pub own: ScopeId,
+    /// Calls in automatic initializers become reachable with this subroutine.
+    initializer_calls: HashSet<SubroutineId>,
+}
+
+/// A variable declaration assignment awaiting expression lowering.
+struct VariableInitializer {
+    object: ObjectId,
+    declaration: SyntaxNode,
+    value: SyntaxNode,
 }
 
 /// One formal argument as its declaration writes it.
@@ -115,13 +125,23 @@ impl Elaborator<'_> {
                 _ => None,
             })
             .collect();
-        nodes
+        let declarations: Vec<_> = nodes
             .into_iter()
             .filter_map(|node| self.declare_subroutine(ctx, &node))
+            .collect();
+        // Initializers can call any subroutine of this scope, including
+        // their own. Every signature and return variable must exist first.
+        declarations
+            .into_iter()
+            .map(|(id, initializers)| self.lower_subroutine_initializers(ctx, id, initializers))
             .collect()
     }
 
-    fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+    fn declare_subroutine(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+    ) -> Option<(SubroutineId, Vec<VariableInitializer>)> {
         self.refuse_verilog_2005_defaults(node);
         self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
@@ -130,9 +150,9 @@ impl Elaborator<'_> {
         let declared = self.declare_subroutine_declaration(ctx, node);
         let held = self.deferring.take().expect("deferring");
         match declared {
-            Some(declared) => {
-                self.deferred.insert(declared.id, held);
-                Some(declared)
+            Some((id, initializers)) => {
+                self.deferred.insert(id, held);
+                Some((id, initializers))
             }
             None => {
                 for diagnostic in held {
@@ -209,7 +229,11 @@ impl Elaborator<'_> {
     /// writes, a bit when it writes none, and a function declared `void`
     /// has none. The default value of an input is lowered in the scope of
     /// the subroutine, as the body is.
-    fn declare_subroutine_declaration(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+    fn declare_subroutine_declaration(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+    ) -> Option<(SubroutineId, Vec<VariableInitializer>)> {
         let header = Header::read(node);
         let name_node = node.child_node(NAME);
         let Some(name) = header.name else {
@@ -335,21 +359,6 @@ impl Elaborator<'_> {
         for (index, default) in defaults {
             arguments[index].default = Some(self.lower_expr(inner, &default));
         }
-        // An initializer is lowered once, in the scope of the subroutine
-        // and as the body is, so it names the arguments and the variables
-        // of the body declared before it as a statement of the body does
-        // (IEEE 1800 clause 6, clause 13); the subroutine holds each with
-        // its variable. Read as Verilog-2005 none is held, since the `=`
-        // is refused with the declaration.
-        let initializers = initializers
-            .into_iter()
-            .filter(|_| node.language().is_systemverilog())
-            .map(|(object, declared, written)| Initializer {
-                object,
-                value: self.lower_expr(inner, &written),
-                loc: self.initializer_loc(&declared, &written),
-            })
-            .collect();
         self.builder.sort_scope(own);
         let def = self.design().instance(ctx.instance).def;
         let inherited = header.lifetime.is_none()
@@ -373,12 +382,58 @@ impl Elaborator<'_> {
                 kind,
                 automatic: inherited || header.lifetime == Some("automatic"),
                 arguments,
-                initializers,
+                initializers: Vec::new(),
                 body: None,
                 loc,
             },
         );
-        Some(Declared { id, own })
+        Some((id, initializers))
+    }
+
+    /// Lowers the initializer expressions after the scope's declarations
+    /// are complete. Static initializers run before the processes start;
+    /// automatic ones run with each call, so hold their diagnostics and
+    /// callees until a call reaches their owner.
+    fn lower_subroutine_initializers(
+        &mut self,
+        ctx: Ctx,
+        id: SubroutineId,
+        initializers: Vec<VariableInitializer>,
+    ) -> Declared {
+        let mut record = self.design().subroutine(id).clone();
+        let own = record.own;
+        let inner = Ctx {
+            scope: own,
+            in_process: true,
+            ..ctx
+        };
+        let previous_calls = if record.automatic {
+            self.deferring = Some(Vec::new());
+            Some(std::mem::take(&mut self.called))
+        } else {
+            None
+        };
+        record.initializers = initializers
+            .into_iter()
+            .map(|initializer| Initializer {
+                object: initializer.object,
+                value: self.lower_expr(inner, &initializer.value),
+                loc: self.initializer_loc(&initializer.declaration, &initializer.value),
+            })
+            .collect();
+        self.builder.set_subroutine(id, record);
+        let initializer_calls = if let Some(previous_calls) = previous_calls {
+            let held = self.deferring.take().expect("deferring");
+            self.deferred.entry(id).or_default().extend(held);
+            std::mem::replace(&mut self.called, previous_calls)
+        } else {
+            HashSet::new()
+        };
+        Declared {
+            id,
+            own,
+            initializer_calls,
+        }
     }
 
     /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,
@@ -532,11 +587,7 @@ impl Elaborator<'_> {
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
     /// reported where it stands.
-    fn body_variables(
-        &mut self,
-        ctx: Ctx,
-        node: &SyntaxNode,
-    ) -> Vec<(ObjectId, SyntaxNode, SyntaxNode)> {
+    fn body_variables(&mut self, ctx: Ctx, node: &SyntaxNode) -> Vec<VariableInitializer> {
         let mut initializers = Vec::new();
         for item in node.child_nodes(BLOCK_ITEM) {
             let Some(decl) = item.children().next() else {
@@ -566,9 +617,15 @@ impl Elaborator<'_> {
                             net: None,
                             loc: view.loc,
                         });
-                        if let Some(object) = object {
-                            if let Some((declared, Some(written))) = written {
-                                initializers.push((object, declared, written));
+                        if node.language().is_systemverilog() {
+                            if let (Some(object), Some((declaration, Some(value)))) =
+                                (object, written)
+                            {
+                                initializers.push(VariableInitializer {
+                                    object,
+                                    declaration,
+                                    value,
+                                });
                             }
                         }
                     }
@@ -600,16 +657,16 @@ impl Elaborator<'_> {
     }
 
     /// Lowers the body of each task and function a call the design lowers
-    /// reaches, starting from the processes and following the calls inside
-    /// the bodies: its statement, or a block without a name holding its
-    /// statements (IEEE 1364-2005 §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
+    /// reaches, starting from processes and static initializers and
+    /// following calls in automatic initializers and bodies: its statement,
+    /// or a block without a name holding its statements (IEEE 1364-2005
+    /// §10.3.3, §10.2.2; IEEE 1800 §13.4.1,
     /// §13.5.1), in the scope of the subroutine. A `return` in it finds
     /// the subroutine, and one in a fork-join block of it is refused. The
     /// block labels of the body are names of its scope, so a `disable` in
     /// the body finds them. What the declaration did not read is reported
-    /// with the body; a subroutine no call reaches reports nothing of what
-    /// it declares, since none of it runs. Returns how many bodies were
-    /// lowered.
+    /// with the body. Static initializer diagnostics are reported when
+    /// those initializers are lowered. Returns how many bodies were lowered.
     pub(crate) fn lower_subroutine_bodies(&mut self, ctx: Ctx, declared: Vec<Declared>) -> usize {
         let mut pending = declared;
         let mut lowered = Vec::new();
@@ -634,7 +691,12 @@ impl Elaborator<'_> {
 
     /// The body of one subroutine, in its scope.
     fn lower_subroutine_body(&mut self, ctx: Ctx, declared: Declared) {
-        let Declared { id, own } = declared;
+        let Declared {
+            id,
+            own,
+            initializer_calls,
+        } = declared;
+        self.called.extend(initializer_calls);
         let Some(node) = self.subroutine_node(id) else {
             return;
         };

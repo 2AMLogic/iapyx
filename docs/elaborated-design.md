@@ -523,7 +523,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   declaration stands for, lowered once per declaration in the scope of
   the subroutine and as the body is, so it names an argument, a variable
   of the body declared before it and the objects of the instance as a
-  statement of the body does; `Subroutine::initializers` holds each with
+  statement of the body does. Initializer expressions are lowered after
+  all subroutine signatures in the scope are declared, so forward and
+  recursive calls can bind. `Subroutine::initializers` holds each with
   its variable, in the order of the declarations. A `static` subroutine
   applies them once, before the processes start
   ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
@@ -533,12 +535,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   names of that scope, so a `disable` in the body finds them. The lifetime
   written in the declaration is held, and the lifetime of an `automatic`
   module is inherited. The body is lowered once a call the design lowers reaches
-  the subroutine, from a process or from another body, as a process is
+  the subroutine, from a process, a static initializer, or a reachable
+  subroutine's body or automatic initializer, as a process is
   lowered, in the scope of the subroutine: its statement, or a block
   without a name over its statements. A subroutine no call reaches keeps
-  its body out of the design (`Subroutine::body` is `None`) and reports
-  nothing of what it declares: a function only a constant expression
-  calls is read by the constant evaluator alone. A call in an expression
+  its body out of the design (`Subroutine::body` is `None`). Its static
+  initializer diagnostics are reported even then, because the initializers
+  run at startup. The other declaration diagnostics wait until a call
+  reaches the subroutine. A function only a constant expression calls
+  has its body read by the constant evaluator. A call in an expression
   or as a statement names the subroutine it declares, and the nearest
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its

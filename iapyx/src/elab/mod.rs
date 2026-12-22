@@ -246,11 +246,12 @@ pub(crate) struct Elaborator<'a> {
     called: std::collections::HashSet<SubroutineId>,
     /// The diagnostics of the declarations of the subroutines, reported
     /// only if a call the design lowers reaches them: a default value of an
-    /// argument, an initializer of one of its variables, or a type it does
-    /// not read.
+    /// argument, an automatic initializer, or a type it does not read.
+    /// Static initializer diagnostics are reported during elaboration
+    /// independently of calls.
     deferred: HashMap<SubroutineId, Vec<Diagnostic>>,
-    /// The diagnostics of the subroutine being declared, held back until a
-    /// call reaches it.
+    /// The diagnostics of a subroutine declaration or automatic initializer,
+    /// held back until a call reaches it.
     deferring: Option<Vec<Diagnostic>>,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
@@ -445,7 +446,7 @@ impl Elaborator<'_> {
     /// Reports a diagnostic. A module elaborated for several instances
     /// reports each of its constructs once. Returns true on the first report.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
-        // The declaration of a subroutine reports only if a call reaches it.
+        // Deferred diagnostics report only if a call reaches the subroutine.
         if let Some(deferred) = &mut self.deferring {
             // Reported once when a call reaches the subroutine.
             deferred.push(diagnostic);

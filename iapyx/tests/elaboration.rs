@@ -27526,6 +27526,105 @@ fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name
 }
 
 #[test]
+fn subroutine_initializers_bind_forward_and_recursive_calls() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int r, s;\n",
+        "  function automatic int f();\n",
+        "    int x = later();\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  function automatic int later(input int n = 3);\n",
+        "    return n + 1;\n",
+        "  endfunction\n",
+        "  function automatic int recurse(input int n);\n",
+        "    int x = n == 0 ? 0 : recurse(n - 1);\n",
+        "    return x + 1;\n",
+        "  endfunction\n",
+        "  initial begin r = f(); s = recurse(3); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (f, _) = subroutine(&found, "f");
+    let (later, later_id) = subroutine(&found, "later");
+    let (callee, args) = callee_of(&found, f.initializers[0].value);
+    assert_eq!(callee, later_id);
+    assert_eq!(args, [later.arguments[0].default.unwrap()]);
+    assert!(later.body.is_some());
+
+    let (recurse, recurse_id) = subroutine(&found, "recurse");
+    let ExprKind::Conditional { otherwise, .. } = expr(&found, recurse.initializers[0].value).kind
+    else {
+        panic!("expected a conditional initializer");
+    };
+    let (callee, args) = callee_of(&found, otherwise);
+    assert_eq!(callee, recurse_id);
+    assert_eq!(found.design.expr_text(args[0]), "n - 1");
+    assert!(recurse.body.is_some());
+}
+
+#[test]
+fn calls_in_subroutine_initializers_follow_the_owners_lifetime() {
+    for (lifetime, call_owner, reaches_helper) in [
+        ("automatic", false, false),
+        ("automatic", true, true),
+        ("static", false, true),
+        ("static", true, true),
+    ] {
+        let call = if call_owner {
+            "  initial r = owner();\n"
+        } else {
+            ""
+        };
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n\
+             function automatic int helper();\n    return missing;\n  endfunction\n\
+             function {lifetime} int owner();\n    int x = helper();\n    return x;\n  endfunction\n\
+             {call}endmodule\n"
+        ));
+        let (owner, _) = subroutine(&found, "owner");
+        let (helper, helper_id) = subroutine(&found, "helper");
+        assert_eq!(owner.body.is_some(), call_owner, "{}", found.render());
+        assert_eq!(helper.body.is_some(), reaches_helper, "{}", found.render());
+        assert_eq!(
+            callee_of(&found, owner.initializers[0].value),
+            (helper_id, Vec::new())
+        );
+        let expected = if reaches_helper {
+            vec!["top.sv:4:12: nothing declares `missing`"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn static_subroutine_initializer_errors_are_reported_without_calls() {
+    for call in ["", "  initial r = unused();\n"] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n  function int unused();\n    int x = missing;\n    return x;\n  endfunction\n{call}endmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:13: nothing declares `missing`"],
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            subroutine(&found, "unused").0.body.is_some(),
+            !call.is_empty()
+        );
+    }
+}
+
+#[test]
 fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
     for (statement, path) in [
         ("u.t;", "u.t"),

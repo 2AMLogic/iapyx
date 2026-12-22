@@ -21,9 +21,12 @@ The entry format and the release steps are in
   subroutine applies them once, before the processes start, and an
   `automatic` one at each call. Read as Verilog-2005, the `=` is a syntax
   error, as Icarus Verilog refuses it where Verilator reads it. An
-  initializer that names nothing is an error at the name when a call
-  reaches the subroutine. A `static` initializer that reads a module
-  variable or an argument is lowered here where the references disagree;
+  initializer can call a function declared later or recursively call its
+  owning function. Automatic initializer calls become reachable with
+  their subroutine, and their diagnostics are reported then. Static
+  initializer diagnostics are reported independently of calls. A
+  `static` initializer that reads a module variable or an argument is
+  lowered here where the references disagree;
   three rows of `docs/elaboration-coverage.md` record it.
 
 - The default value of an input argument of a task or a function is read
