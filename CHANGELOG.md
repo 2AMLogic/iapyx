@@ -239,6 +239,18 @@ The entry format and the release steps are in
   where one wider than 1048576 bits held its low digits. Icarus Verilog
   13.0 and Verilator 5.054 refuse each of the four literals named here in
   every one of those places.
+- A type parameter given a named type with packed dimensions after it, as
+  in `child #(.U(rec [1:0])) u();` and `child #(.U(C::TD [1:0])) u();`,
+  keeps the dimensions, in a module, an interface, a program and a class
+  alike (IEEE 1800-2017 §6.20.3, §7.4.1). A member read through an element
+  of a value of the parameter, `a.u.v[0].a`, resolves to the field of the
+  struct, where name resolution reported `` `v` is a variable and has no
+  member `a` ``; a member the struct lacks is still reported, and so is
+  one read before each dimension is indexed, `u.v.a`, which was read
+  without a diagnostic. Verilator 5.054 reads the element as name
+  resolution now does, and so does Icarus Verilog 13.0 where the type is
+  not named through a class, which it does not read;
+  `docs/name-resolution-coverage.md` records the probes.
 - The override an instance records for a named parameter override,
   `Override::value`, is what its parentheses hold, as it is for a
   positional one, where it was the first expression found anywhere below
