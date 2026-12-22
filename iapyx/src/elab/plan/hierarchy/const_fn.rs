@@ -71,6 +71,8 @@ pub(in crate::elab) enum Declaration {
     },
     /// A visible variable whose type was already lowered in the caller.
     LoweredVariable(DataType),
+    /// The enclosing function is callable even where its name denotes its result.
+    FunctionResult(DataType),
     /// A parameter of a block at the call site, already read in the caller:
     /// it hides a parameter of an enclosing scope of the same name.
     LoweredConstant {
@@ -328,9 +330,12 @@ impl Scopes<'_, '_> {
         }
     }
 
-    /// Functions visible to this resolver in a constant expression belong
-    /// to the enclosing module instance. Their arguments and type-query
-    /// operands can also read names local to a generate block at the site.
+    /// A function a constant expression calls belongs to the enclosing
+    /// module instance. One a generate block declares is called where a
+    /// value is read at run time, and reads the names of its block (IEEE
+    /// 1800-2017 §27.2), so each scope around the site is viewed as a
+    /// declaring scope. Arguments and type-query operands can also read
+    /// names local to a generate block at the site.
     fn with_evaluator<T>(
         self,
         id: ScopeId,
@@ -338,8 +343,11 @@ impl Scopes<'_, '_> {
         diagnostics: &mut Diagnostics,
         evaluate: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
+        // The site and the generate blocks around it, innermost first.
+        let mut blocks = Vec::new();
         let mut module = id;
         while let Some(parent) = self.with_scope(module, Scope::lexical_parent) {
+            blocks.push(module);
             module = parent;
         }
         let time_scale = self.with_scope(module, |scope| {
@@ -371,13 +379,15 @@ impl Scopes<'_, '_> {
             evaluation,
             declared_in: None,
         };
-        let site = ScopeView {
-            scopes: self,
-            id,
-            declared_in: Some(&declared),
-            ..declared
-        };
-        site.with_evaluator(diagnostics, evaluate)
+        declared.within(&blocks, |declared| {
+            let site = ScopeView {
+                scopes: self,
+                id,
+                declared_in: Some(declared),
+                ..*declared
+            };
+            site.with_evaluator(diagnostics, evaluate)
+        })
     }
 
     /// The value a name denotes in the scope `id`, by the resolver alone:
@@ -472,7 +482,8 @@ impl Scopes<'_, '_> {
 }
 
 #[derive(Default)]
-struct Evaluation {
+struct Evaluation<'a> {
+    lowered: Lowered<'a>,
     lookup_site: RefCell<Option<LookupSite>>,
     /// Whether the read met a parameter or a specparam whose value could not
     /// be evaluated: its own diagnostic stands, and the read gives no value
@@ -484,7 +495,7 @@ struct Evaluation {
     undefined_escapes: RefCell<BTreeMap<Loc, Undefined>>,
 }
 
-impl Evaluation {
+impl Evaluation<'_> {
     fn take_literal_diagnostics(&self) -> impl Iterator<Item = Diagnostic> {
         self.undefined_escapes
             .take()
@@ -499,8 +510,27 @@ struct ScopeView<'a, 'b> {
     id: ScopeId,
     file: usize,
     time_scale: TimeScale,
-    evaluation: &'a Evaluation,
+    evaluation: &'a Evaluation<'a>,
+    /// The scopes a function visible here may be declared in, innermost
+    /// first: this scope without what the site adds to it, then each scope
+    /// around it, out to the module, which has `None`.
     declared_in: Option<&'a ScopeView<'a, 'b>>,
+}
+
+impl<'b> ScopeView<'_, 'b> {
+    /// Reads under this declaring scope and those of `blocks`, the generate
+    /// blocks inside it, innermost first: `read` is given the innermost.
+    fn within<T>(&self, blocks: &[ScopeId], read: impl FnOnce(&ScopeView<'_, 'b>) -> T) -> T {
+        let Some((&id, blocks)) = blocks.split_last() else {
+            return read(self);
+        };
+        ScopeView {
+            id,
+            declared_in: Some(self),
+            ..*self
+        }
+        .within(blocks, read)
+    }
 }
 
 impl ScopeView<'_, '_> {
@@ -518,9 +548,30 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
+        evaluator.fixed_slices = self.evaluation.lowered.fixed_slices;
+        evaluator.lowered_formals = self.evaluation.lowered.formals;
         evaluator.on_undefined_escape = Some(&report);
         evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
+    }
+
+    /// In call position the enclosing function is visible through its
+    /// return variable. Other procedural declarations still shadow it.
+    fn callable_declaration(&self, name: &str) -> Option<Declaration> {
+        self.callable(name).map(|(_, declaration)| declaration)
+    }
+
+    /// [`Self::callable_declaration`] with the scope that declares it.
+    fn callable(&self, name: &str) -> Option<(ScopeId, Declaration)> {
+        let name = simple_name(name);
+        match self.scopes.declaration(self.id, &name)? {
+            (_, Declaration::FunctionResult(_)) => {
+                self.scopes
+                    .plan
+                    .declaration_at(self.id, &name, self.scopes.reference)
+            }
+            declared => Some(declared),
+        }
     }
 
     fn object_type(
@@ -611,9 +662,12 @@ impl Resolver for ScopeView<'_, '_> {
                 ConstantName::ConstantOrType
             }
             Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
-            Some((_, Declaration::Object { .. } | Declaration::LoweredVariable(_))) => {
-                ConstantName::Variable
-            }
+            Some((
+                _,
+                Declaration::Object { .. }
+                | Declaration::LoweredVariable(_)
+                | Declaration::FunctionResult(_),
+            )) => ConstantName::Variable,
             _ => ConstantName::Other,
         }
     }
@@ -660,7 +714,9 @@ impl Resolver for ScopeView<'_, '_> {
             Declaration::Parameter(index) => scopes.parameter(id, index),
             Declaration::Specparam { index, .. } => scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
-            Declaration::LoweredVariable(ty) => Some(Binding::variable(ty)),
+            Declaration::LoweredVariable(ty) | Declaration::FunctionResult(ty) => {
+                Some(Binding::variable(ty))
+            }
             Declaration::LoweredConstant { ty, value } => match value {
                 Value::Type(ty) => Some(Binding::Type(data_type(&ty))),
                 value => typed_value(&value).map(|value| Binding::constant(ty, value)),
@@ -690,27 +746,56 @@ impl Resolver for ScopeView<'_, '_> {
         let [name] = path else {
             return None;
         };
-        match self.scopes.declaration(self.id, &simple_name(name))? {
-            (_, Declaration::Function { function, .. }) => Some(function),
+        match self.callable_declaration(name)? {
+            Declaration::Function { function, .. } => Some(function),
             _ => None,
         }
     }
 
+    /// The module, the outermost of the scopes around this one.
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        self.declared_in.map(|scope| scope as &dyn Resolver)
+        let mut module = self.declared_in?;
+        while let Some(outer) = module.declared_in {
+            module = outer;
+        }
+        Some(module)
+    }
+
+    /// The scope whose items declare `function`: the module, or a generate
+    /// block at or around the site.
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        let id = match function.name().and_then(|name| self.callable(name)) {
+            Some((
+                id,
+                Declaration::Function {
+                    function: found, ..
+                },
+            )) if found == *function => id,
+            _ => return self.declaring_scope(),
+        };
+        let mut around = self.declared_in;
+        while let Some(scope) = around {
+            if scope.id == id {
+                return Some(scope);
+            }
+            around = scope.declared_in;
+        }
+        // This scope declares it, or none around it does.
+        if self.id == id {
+            None
+        } else {
+            self.declaring_scope()
+        }
     }
 
     fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
         if function.name().is_some_and(|name| {
             matches!(
-                self.scopes.declaration(self.id, &simple_name(name)),
-                Some((
-                    _,
-                    Declaration::Function {
-                        in_generate: true,
-                        ..
-                    }
-                ))
+                self.callable_declaration(name),
+                Some(Declaration::Function {
+                    in_generate: true,
+                    ..
+                })
             )
         }) {
             return Err(GENERATED_FUNCTION);
@@ -982,7 +1067,7 @@ impl<'a, 'b> Scopes<'a, 'b> {
     /// The scope `id` on its own, for a reader that asks what a name
     /// denotes without evaluating an expression: no function is called from
     /// it, so no declaring scope and no scale of time are bound.
-    fn alone<'e>(self, id: ScopeId, evaluation: &'e Evaluation) -> ScopeView<'e, 'b>
+    fn alone<'e>(self, id: ScopeId, evaluation: &'e Evaluation<'e>) -> ScopeView<'e, 'b>
     where
         'a: 'e,
     {
@@ -1306,18 +1391,46 @@ pub(in crate::elab) fn expression_type_resolved(
     node: &SyntaxNode,
     site: Site<'_>,
 ) -> Result<DataType, Vec<Diagnostic>> {
-    let evaluation = Evaluation::default();
+    query_expression_resolved(plan, scope, site, Lowered::default(), |evaluator| {
+        evaluator.type_of(node)
+    })
+}
+
+/// The types of the arguments of a function, by the key of each name, with
+/// the declaration they were elaborated from.
+pub(in crate::elab) type Formals = (SyntaxNode, BTreeMap<String, DataType>);
+
+/// What lowering already holds of the expression a query reads.
+#[derive(Clone, Copy, Default)]
+pub(in crate::elab) struct Lowered<'a> {
+    /// The fixed-size slices already checked in this instance.
+    pub fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The arguments of the functions the expression calls.
+    pub formals: &'a [Formals],
+}
+
+/// Run a procedural expression query with what lowering holds of it. The
+/// enclosing operator or formal gets the unpacked type of a checked slice
+/// through the ordinary expression checker, and a call checks its actuals
+/// against the arguments its function elaborated to.
+pub(in crate::elab) fn query_expression_resolved<T>(
+    plan: &Plan,
+    scope: ScopeId,
+    site: Site<'_>,
+    lowered: Lowered<'_>,
+    read: impl FnOnce(&mut Evaluator<'_>) -> T,
+) -> Result<T, Vec<Diagnostic>> {
+    let evaluation = Evaluation {
+        lowered,
+        ..Evaluation::default()
+    };
     let mut diagnostics = Diagnostics::new();
-    let ty = Scopes::resolved(plan, &site).with_evaluator(
-        scope,
-        &evaluation,
-        &mut diagnostics,
-        |evaluator| evaluator.type_of(node),
-    );
+    let result =
+        Scopes::resolved(plan, &site).with_evaluator(scope, &evaluation, &mut diagnostics, read);
     if diagnostics.has_errors() {
         Err(reports(plan.scopes[scope].file, &evaluation, &diagnostics))
     } else {
-        Ok(ty)
+        Ok(result)
     }
 }
 

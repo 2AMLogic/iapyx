@@ -359,20 +359,21 @@ impl Elaborator<'_> {
     /// What one `[ ... ]` after a name selects. In a process expression a
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
-    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
-        let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
-        let mut operands = Vec::new();
-        for bound in &bounds {
-            operands.push(self.select_or_count_operand(ctx, bound));
-        }
-        match operands.as_slice() {
-            [index] => Some(Select::Bit(*index)),
-            [first, second] => {
+    fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
+        let bounds: Vec<_> = ast::exprs(node)
+            .map(|bound| {
+                let operand = self.select_or_count_operand(ctx, &bound);
+                (bound, operand)
+            })
+            .collect();
+        match bounds.as_slice() {
+            [(_, index)] => Some(Select::Bit(*index)),
+            [(_, first), (_, second)] => {
                 let token = node
                     .children_with_tokens()
                     .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
                     .map(|token| token.kind());
-                Some(match token {
+                let select = match token {
                     Some(PLUS_COLON) => Select::Up {
                         base: *first,
                         width: *second,
@@ -385,7 +386,11 @@ impl Elaborator<'_> {
                         left: *first,
                         right: *second,
                     },
-                })
+                };
+                if ctx.initializer.is_some() {
+                    self.check_initializer_slice(ctx, node, base, &bounds, &select);
+                }
+                Some(select)
             }
             _ => {
                 let loc = self.loc(node);
@@ -691,7 +696,7 @@ impl Elaborator<'_> {
     }
 
     /// Whether the expression is written in braces, or a branch of it is.
-    fn is_concatenation(&self, expr: ExprId) -> bool {
+    pub(super) fn is_concatenation(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
             ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
             ExprKind::Conditional {

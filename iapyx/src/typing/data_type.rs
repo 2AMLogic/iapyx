@@ -45,6 +45,23 @@ impl Range {
         self.left < self.right
     }
 
+    /// The bounds of a constant indexed slice in declaration order (§7.4.6).
+    /// The span is the positive width minus one. `+:` starts at the low index.
+    pub(crate) fn indexed_slice(self, base: i128, span: i128, plus: bool) -> Self {
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if plus {
+            base.min(i128::MAX - span)
+        } else {
+            base.saturating_sub(span)
+        };
+        let high = low + span;
+        if self.is_ascending() {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
+        }
+    }
+
     /// The position of an index in the order of the range, counting from
     /// its left bound: `Some(0)` for the left bound itself, and `None` for
     /// an index outside the range (IEEE 1364-2005 §3.10: the left bound is
