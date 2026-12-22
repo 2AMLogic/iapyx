@@ -467,6 +467,8 @@ use std::process::Command;
 use iapyx::names::Design;
 use iapyx_syntax::Language;
 
+#[path = "common/array_qualifier.rs"]
+mod array_qualifier;
 mod differential_common;
 #[path = "common/nested_type_actual.rs"]
 mod nested_type_actual;
@@ -14566,4 +14568,118 @@ fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
         ),
     ];
     check_with_verilator("package-names-hidden", programs);
+}
+
+/// The class scope resolution operator takes a class type before `::` (IEEE
+/// 1800-2017 §8.23), and a typedef that declares a dimension names an array
+/// of class handles, which is no class type, whatever the array is: fixed-size,
+/// a queue, dynamic or associative. Verilator 5.054 refuses each form at the
+/// typedef, at the line and column the resolver reports, saying
+/// `Package/class for ':: reference' not found: 'Via'` of a path in an
+/// expression or in a type override, `Package/class for 'class/package
+/// reference' not found: 'Via'` of the type of a declaration, and both of a
+/// path that starts at the typedef. It accepts each form with the scalar
+/// typedef, and so does the resolver. Before, the resolver read the member in
+/// the class of an element and accepted every form.
+///
+/// Verilator does not name a second typedef, of the array typedef: it
+/// refuses the type override at the pin and then stops with an internal
+/// error. The typedef names the array as the first one does (§6.18), so the
+/// resolver reports it at the same place.
+///
+/// Icarus Verilog 13.0 stops with a syntax error on every program, the
+/// scalar ones included, at the parameterized class or at the path, and so
+/// gives no verdict on the name before `::`.
+#[test]
+fn a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standard() {
+    use array_qualifier::{Form, DIMENSIONS, FORMS, TYPE_OVERRIDE};
+
+    // The line and column of the typedef before `::`, as a diagnostic prints them.
+    let qualifier = |program: &str| {
+        let (index, line) = program
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Via::"))
+            .expect("the path");
+        format!(
+            "{}:{}",
+            index + 1,
+            line.find("Via::").expect("the path") + 1
+        )
+    };
+    // What the resolver says of a program of a form: the typedef, and the
+    // member read through a value the path gives no type.
+    let ours = |program: &str, form: &Form| {
+        let mut said = vec![format!(
+            "top.sv:{}: error: `Via` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
+            qualifier(program),
+            form.path
+        )];
+        said.extend(
+            form.read
+                .map(|read| format!("`v` is a variable and has no member `b` ({read})")),
+        );
+        said
+    };
+    // The name of a probe, its program, the fragment of Verilator's refusal
+    // and the fragments of the resolver's diagnostics.
+    let mut probes: Vec<(String, String, String, Vec<String>)> = Vec::new();
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            let program = form.typedef(dimension);
+            let refused = format!(".sv:{}: Package/class for '", qualifier(&program));
+            let said = ours(&program, form);
+            probes.push((format!("{}{dimension}", form.name), program, refused, said));
+        }
+        let scalar = format!("{}_scalar", form.name);
+        probes.push((scalar, form.typedef(""), String::new(), Vec::new()));
+    }
+    let second = TYPE_OVERRIDE.second_typedef("[2]");
+    let said = ours(&second, &TYPE_OVERRIDE);
+    let refused = "Parameter type pin value isn't a type";
+    probes.push((
+        "second_typedef".to_owned(),
+        second.clone(),
+        refused.to_owned(),
+        said,
+    ));
+    let scalar = TYPE_OVERRIDE.second_typedef("");
+    probes.push((
+        "second_typedef_scalar".to_owned(),
+        scalar,
+        String::new(),
+        Vec::new(),
+    ));
+
+    let fragments: Vec<Vec<&str>> = probes
+        .iter()
+        .map(|(_, _, _, said)| said.iter().map(String::as_str).collect())
+        .collect();
+    let programs: Vec<Typed<'_>> = probes
+        .iter()
+        .zip(&fragments)
+        .map(|((name, program, verilator, _), ours)| Typed {
+            name,
+            program,
+            verilator,
+            iverilog: "syntax error",
+            ours,
+        })
+        .collect();
+    check_typed("array-typedef-scope", &programs);
+
+    // The second typedef is refused by Verilator without a word of `Via`.
+    if let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    {
+        let work = Scratch::new("iapyx-names", "array-typedef-scope-second");
+        let source = work.path().join("second.sv");
+        fs::write(&source, second).expect("the source");
+        let said = verilator(&source).expect_err("Verilator refuses the second typedef");
+        assert!(
+            said.contains("Internal Error") && !said.contains("'Via'"),
+            "Verilator {version}: {said}"
+        );
+    }
 }
