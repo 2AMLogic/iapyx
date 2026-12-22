@@ -12695,6 +12695,8 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
 /// IEEE 1800 §6.20.3 and §8.25.1 give the child the specialization written
 /// on the final class name. Verilator 5.054 stops at an unlinked class
 /// through `T` and accepts the equivalent type written through `Outer`.
+/// A struct the argument writes in place declares its fields where it is
+/// written (§7.2): one declared twice is refused through either spelling.
 #[test]
 fn a_dependent_class_override_selects_the_written_specialization() {
     let program = |children, instances, read| {
@@ -12704,8 +12706,10 @@ fn a_dependent_class_override_selects_the_written_specialization() {
     let default = "child #(.U(T::Inner#())) u();";
     let two = "child #(.U(T::Inner#(t_t))) u(); child #(.U(T::Inner#(s_t))) v();";
     let internal = "REFDTYPE 'Inner' not linked to type";
+    let twice = "Duplicate declaration of MEMBERDTYPE 'z'";
     let no_a = "`f` is a variable and has no member `a` (a.u.h.f.a)";
     let no_c = "`f` is a variable and has no member `c` (a.u.h.f.c)";
+    let declared = "`z` is already declared in this scope as a variable";
     check_typed(
         "dependent-class-override",
         &[
@@ -12765,6 +12769,28 @@ fn a_dependent_class_override_selects_the_written_specialization() {
                 verilator: "",
                 iverilog: "syntax error",
                 ours: &[],
+            },
+            Typed {
+                name: "inline_field_declared_twice",
+                program: &program(
+                    "child #(.U(T::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
+            },
+            Typed {
+                name: "inline_field_declared_twice_through_the_class",
+                program: &program(
+                    "child #(.U(Outer::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
             },
         ],
     );

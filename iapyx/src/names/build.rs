@@ -427,6 +427,11 @@ pub(crate) struct Builder {
     /// written and the scope reading it. Each bind target declares its
     /// own members, once even if the type is read again (§23.11).
     pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
+    /// What declaring the members of those aggregates reported, as a name
+    /// declared twice is (§7.2, §6.19), in the order they were declared.
+    /// Only the first reading of a type declares its members, so a reading
+    /// that discards what it reports keeps what is listed here.
+    pub(super) inline_reported: Vec<Diagnostic>,
     /// Each name a forward typedef declares, which stays one symbol
     /// whether a definition completes it (IEEE 1800 §6.18): every
     /// declaration of the type in the scope, each forward declaration and
@@ -635,6 +640,7 @@ impl Builder {
             union_members: BTreeSet::new(),
             forward_typedefs: BTreeMap::new(),
             inline_aggregates: HashMap::new(),
+            inline_reported: Vec::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
             dependent_members: BTreeMap::new(),
