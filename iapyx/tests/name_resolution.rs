@@ -10130,6 +10130,236 @@ fn dotted_package_paths_cannot_expose_private_imports() {
     );
 }
 
+// ---- the package name space (§3.13, §23.7.1)
+
+/// The package every program of the package name space follows.
+const PACKAGE_P: &str = "package p; parameter int N = 3; endpackage\n";
+
+/// The diagnostic of a simple name that only a package has.
+fn names_a_package(name: &str) -> String {
+    format!(
+        "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
+    )
+}
+
+/// The diagnostic of `::` after a name the scope rules resolve to
+/// `what`, where a package has that name too.
+fn hides_a_package(name: &str, what: &str, path: &str) -> String {
+    format!(
+        "`{name}` is {what}; `::` needs a package, a type or a class, and this declaration hides package `{name}`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1) ({path})"
+    )
+}
+
+/// The package name space is apart from the name spaces the search of a
+/// simple name reads (IEEE 1800 §3.13): a package is not a value, and the
+/// name is reported where it is read.
+#[test]
+fn a_simple_name_does_not_find_a_package() {
+    let program = format!("{PACKAGE_P}module top; int x = p; endmodule\n");
+    one_error_at(&program, 2, "p; endmodule", &[names_a_package("p")]);
+    assert_eq!(reference(&resolve(&program), "p").target, None);
+    // Each read in a procedural block is reported.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x; initial begin x = p; $display(p); end endmodule\n"
+    ));
+    assert_eq!(
+        rendered(&design),
+        vec![
+            format!("t.sv:2:38: error: {}", names_a_package("p")),
+            format!("t.sv:2:50: error: {}", names_a_package("p")),
+        ]
+    );
+    // A name nothing declares, a package included, is reported as before.
+    one_error(
+        &resolve("module top; int x = q; endmodule\n"),
+        &["`q` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"],
+    );
+}
+
+/// A package is none of the declarations of `$unit` (IEEE 1800 §3.13), so
+/// the bind that does not see them (§23.11) reports a package name for
+/// what it is.
+#[test]
+fn a_bind_reports_a_package_name_as_a_package() {
+    let program = format!(
+        concat!(
+            "{}module child #(int W = 1); endmodule\n",
+            "module m; endmodule\n",
+            "module top; m a(); endmodule\n",
+            "bind m child #(.W(p)) u();\n",
+        ),
+        PACKAGE_P
+    );
+    one_error_at(&program, 5, "p))", &[names_a_package("p")]);
+    assert!(!resolve(&program)
+        .render()
+        .contains("declared in the compilation unit"));
+    // A variable of `$unit` with the name of a package is a declaration of
+    // the compilation unit, and is reported as one.
+    let design = resolve(&format!(
+        concat!(
+            "{}int p;\n",
+            "module child #(int W = 1); endmodule\n",
+            "module m; endmodule\n",
+            "module top; m a(); endmodule\n",
+            "bind m child #(.W(p)) u();\n",
+        ),
+        PACKAGE_P
+    ));
+    one_error(
+        &design,
+        &["t.sv:6:19: error: `p` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"],
+    );
+}
+
+/// A declaration of the compilation unit is in another name space than a
+/// package (IEEE 1800 §3.13), so one that shares the name of a package is
+/// no redeclaration, and a simple name is that declaration.
+#[test]
+fn a_declaration_of_the_unit_can_share_the_name_of_a_package() {
+    let design = resolve(&format!(
+        "{PACKAGE_P}int p;\nmodule top; int x = p; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let variable = design.symbols_of(design.unit())["p"];
+    assert_eq!(design.symbol(variable).kind, SymbolKind::Var);
+    assert_eq!(
+        read_in_scope(&design, body(&design, "top"), "p"),
+        vec![Some(Target::Symbol(variable))]
+    );
+    // Before the package as after it.
+    let design = resolve(&format!(
+        "int p;\n{PACKAGE_P}module top; int x = p; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    // A class of the compilation unit: the scope rules resolve the name
+    // before `::`, which is then the class (§23.7.1).
+    let design = resolve(&format!(
+        "{PACKAGE_P}class p; static int M = 7; endclass\nmodule top; int x = p::M; endmodule\n"
+    ));
+    clean(&design);
+    let class = design
+        .elements()
+        .iter()
+        .find(|element| element.kind == ElementKind::Class && element.name == "p")
+        .expect("the class `p`");
+    assert_eq!(
+        target(&design, "p::M"),
+        Target::Symbol(design.symbols_of(class.scope)["M"])
+    );
+    // The package name space holds one package of a name.
+    one_error(
+        &resolve("package p; endpackage\npackage p; endpackage\nmodule top; endmodule\n"),
+        &["t.sv:2:1: error: `p` is already declared in this scope as a design element; the first declaration is at 1:1"],
+    );
+}
+
+/// "If the prefix name can be resolved using the normal scope resolution
+/// rules, the `::` shall denote the class scope resolution operator.
+/// Otherwise the `::` shall denote the package scope resolution operator"
+/// (IEEE 1800 §23.7.1): a variable or a parameter a nearer scope declares
+/// is what the name before `::` is, and it is no class (§8.23), though a
+/// package has the name.
+#[test]
+fn a_name_the_scope_rules_resolve_is_not_a_package_before_the_scope_operator() {
+    for (declaration, what) in [
+        ("int p;", "a variable"),
+        ("parameter int p = 5;", "a parameter"),
+    ] {
+        let program = format!(
+            "{PACKAGE_P}module top; {declaration} int x = p::N; initial $display(x); endmodule\n"
+        );
+        one_error_at(&program, 2, "p::N", &[hides_a_package("p", what, "p::N")]);
+        assert_eq!(reference(&resolve(&program), "p::N").target, None);
+    }
+    // A variable of the compilation unit is found by the same rules.
+    let program = format!("{PACKAGE_P}int p;\nmodule top; int x = p::N; endmodule\n");
+    one_error_at(
+        &program,
+        3,
+        "p::N",
+        &[hides_a_package("p", "a variable", "p::N")],
+    );
+    // A declaration that follows the name is not visible to it (§6.5), so
+    // the scope rules do not resolve the name and it is the package.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x = p::N; int p; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::N"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["N"])
+    );
+    // With no package of the name, the report says nothing of one.
+    one_error(
+        &resolve("module top; int p; int x = p::N; endmodule\n"),
+        &["`p` is a variable; `::` needs a package, a type or a class (p::N)"],
+    );
+}
+
+/// What held before the package name space was set apart: a package is
+/// named before `::` where nothing else has its name, an import names a
+/// package whatever the scope declares (A.2.1.3), a class a nearer scope
+/// declares is what `::` reads, and `.` does not read a package.
+#[test]
+fn a_package_is_named_before_the_scope_operator_and_in_an_import() {
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int x = p::N; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let parameter = design.symbols_of(body(&design, "p"))["N"];
+    assert_eq!(target(&design, "p::N"), Target::Symbol(parameter));
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; int p; int x = p; import p::*; int y = N; initial $display(x, y); endmodule\n"
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    assert_eq!(
+        read_in_scope(&design, top, "p"),
+        vec![Some(Target::Symbol(design.symbols_of(top)["p"]))]
+    );
+    assert_eq!(
+        read_in_scope(&design, top, "N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top; class p; static int M = 7; endclass int x = p::M; initial $display(x); endmodule\n"
+    ));
+    clean(&design);
+    let class = design
+        .elements()
+        .iter()
+        .find(|element| element.kind == ElementKind::Class && element.name == "p")
+        .expect("the class `p`");
+    assert_eq!(
+        target(&design, "p::M"),
+        Target::Symbol(design.symbols_of(class.scope)["M"])
+    );
+    let program = format!("{PACKAGE_P}module top; int x = p.N; initial $display(x); endmodule\n");
+    one_error(
+        &resolve(&program),
+        &[
+            "t.sv:2:",
+            "`p` is a package; its names are read with `::` (p.N)",
+        ],
+    );
+    assert_eq!(reference(&resolve(&program), "p.N").target, None);
+    // An import of a header names its package as one of the body does, and
+    // a package it does not find is reported once.
+    let design = resolve(&format!(
+        "{PACKAGE_P}module top import p::*; (); int y = N; endmodule\n"
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in_scope(&design, body(&design, "top"), "N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    one_error(
+        &resolve("module top import nosuch::*; (); endmodule\n"),
+        &["t.sv:1:19: error: `nosuch` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"],
+    );
+}
+
 #[test]
 fn a_single_item_generate_loop_has_its_own_genvar_and_body_scope() {
     let design = resolve(concat!(
@@ -12823,6 +13053,119 @@ fn a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind() {
         &design,
         &["`q` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"],
     );
+    // A typedef of `$unit`, a class of it named before `::` and a name it
+    // imports are declarations of the compilation unit as the variable is.
+    for (unit, child, actual, name) in [
+        (
+            "typedef struct packed {int c; int d;} t_t;\n",
+            "module sub #(type U = int); U v; endmodule\n",
+            "#(.U(t_t)) s()",
+            "t_t",
+        ),
+        (
+            "class C; static int x = 4; endclass\n",
+            "module sub(input int x); endmodule\n",
+            "s(C::x)",
+            "C",
+        ),
+        (
+            "package p; parameter int N = 3; endpackage\nimport p::N;\n",
+            "module sub #(int W = 1); endmodule\n",
+            "#(.W(N)) s()",
+            "N",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{unit}{child}module cpu; endmodule\nmodule top; cpu c(); endmodule\nbind cpu sub {actual};\n"
+        ));
+        one_error(
+            &design,
+            &[&format!(
+                "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit`"
+            )],
+        );
+    }
+}
+
+/// A package is not a declaration of `$unit`: the package name space is
+/// apart from the name space of the compilation unit (IEEE 1800 §3.13), so
+/// the bind that does not see `$unit` names a package before `::` and
+/// reads the name in it (§26.3).
+#[test]
+fn a_name_read_through_a_package_is_seen_by_a_bind() {
+    // A value that overrides a parameter.
+    let design = resolve(concat!(
+        "package p; parameter int N = 3; endpackage\n",
+        "module child #(int W = 1); logic [W-1:0] v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child #(.W(p::N)) u();\n",
+    ));
+    clean(&design);
+    let parameter = *design.symbols_of(body(&design, "p")).get("N").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::N"),
+        vec![Some(Target::Symbol(parameter))]
+    );
+    // A type that overrides a type parameter: the variable of the bound
+    // instance has the members of the type the package declares.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+        "bind m child #(.U(p::t_t)) u();\n",
+    ));
+    clean(&design);
+    let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::t_t"),
+        vec![Some(Target::Symbol(typedef))]
+    );
+    let Target::Member(member) = target(&design, "a.u.v.c") else {
+        panic!("`a.u.v.c` is not a member:\n{}", design.render());
+    };
+    assert_eq!(
+        design.symbol(member).scope,
+        design.symbol(typedef).members.unwrap()
+    );
+    // A port connection.
+    let design = resolve(concat!(
+        "package p; logic sig; endpackage\n",
+        "module child(input logic i); endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child u(.i(p::sig));\n",
+    ));
+    clean(&design);
+    let variable = *design.symbols_of(body(&design, "p")).get("sig").unwrap();
+    assert_eq!(
+        read_in_scope(&design, body(&design, "m"), "p::sig"),
+        vec![Some(Target::Symbol(variable))]
+    );
+    // A directive that names target instances reads its names in them, and
+    // sees the package from there as well.
+    for directive in ["bind a", "bind m: a, b"] {
+        let design = resolve(&format!(
+            concat!(
+                "package p; parameter int N = 3; logic sig; endpackage\n",
+                "module child #(int W = 1)(input logic i); endmodule\n",
+                "module m; endmodule\n",
+                "module top; m a(), b(); {} child #(.W(p::N)) u(.i(p::sig)); endmodule\n",
+            ),
+            directive
+        ));
+        clean(&design);
+    }
+    // The name after `::` is read in the package as it is anywhere else.
+    let design = resolve(concat!(
+        "package p; parameter int N = 3; endpackage\n",
+        "module child #(int W = 1); endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); endmodule\n",
+        "bind m child #(.W(p::M)) u();\n",
+    ));
+    one_error(&design, &["`M` is not exported by package `p` (p::M)"]);
 }
 
 #[test]
@@ -22508,6 +22851,206 @@ fn an_aggregate_written_in_place_at_the_instantiation_is_read_through_the_instan
 }
 
 #[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance() {
+    // A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
+    // named type with packed dimensions after it is one (§7.4.1, A.2.2.1):
+    // an element of the value is a value of the named type, and a member is
+    // read in it, as it is where the value is declared with the type in
+    // place. The grammar reads such an override as an expression, the
+    // dimensions being its selects. Before, they were not kept, so the
+    // element was read as a bit of the struct and the whole value as the
+    // struct.
+    let program = |declarations: &str, body: &str| {
+        format!(
+            "{}{declarations}module top; {body} endmodule\n",
+            typed_leaf("type T = int")
+        )
+    };
+    let through = "module m; leaf #(.T(s_t [1:0])) u(); endmodule\n";
+    let scoped = "class C; typedef s_t TD; endclass\n";
+    let scoped_through =
+        "class C; typedef s_t TD; endclass\nmodule m; leaf #(.T(C::TD [1:0])) u(); endmodule\n";
+    for (declarations, body, read, name) in [
+        (through, "m a(); int x = a.u.v[0].a;", "a.u.v[0].a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].a;",
+            "a.u.v[0].a",
+            "a",
+        ),
+        (
+            scoped,
+            "leaf #(C::TD [1:0]) u(); int x = u.v[1].b;",
+            "u.v[1].b",
+            "b",
+        ),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0][1].a;",
+            "u.v[0][1].a",
+            "a",
+        ),
+        (
+            "",
+            "parameter N = 2; leaf #(.T(s_t [N-1:0])) u(); int x = u.v[1].a;",
+            "u.v[1].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U) u(); endmodule\n",
+            "middle #(s_t [1:0]) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+        (
+            "module middle #(type U = int); leaf #(U [1:0]) u(); endmodule\n",
+            "middle #(s_t) m(); int x = m.u.v[0].a;",
+            "m.u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, read), field(&design, name), "{body}");
+    }
+
+    // A member the struct lacks is reported at the member, and so is one
+    // read before each dimension is indexed: a packed array of structs is
+    // not a struct.
+    for (declarations, body, read, member) in [
+        (
+            through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        (
+            scoped_through,
+            "m a(); int x = a.u.v[0].missing;",
+            "a.u.v[0].missing",
+            "missing",
+        ),
+        ("", "leaf #(s_t [1:0]) u(); int x = u.v.a;", "u.v.a", "a"),
+        (
+            "",
+            "leaf #(s_t [1:0][2:0]) u(); int x = u.v[0].a;",
+            "u.v[0].a",
+            "a",
+        ),
+    ] {
+        let program = program(declarations, body);
+        let line = program.lines().count();
+        member_reported(
+            &program,
+            line,
+            read,
+            member,
+            format!("`v` is a variable and has no member `{member}` ({read})"),
+        );
+        assert_eq!(reference(&resolve(&program), read).target, None, "{read}");
+    }
+
+    // Each instance keeps the dimensions its own instantiation writes.
+    let program = program(
+        "",
+        "leaf #(s_t [1:0]) u(); leaf #(s_t) w(); int x = u.v[0].a; int y = w.v.b; int z = w.v[0].a;",
+    );
+    let design = resolve(&program);
+    one_error(
+        &design,
+        &["error: `v` is a variable and has no member `a` (w.v[0].a)"],
+    );
+    assert_eq!(target(&design, "u.v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "w.v.b"), field(&design, "b"));
+}
+
+#[test]
+fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
+    let leaf = format!(
+        "typedef struct packed {{int intended;}} rec;\n{}",
+        typed_leaf("type T = s_t [1:0]")
+    );
+    for (ty, invalid) in [
+        ("rec [0+:2]", "[0+:2]"),
+        ("rec [1-:2]", "[1-:2]"),
+        ("rec [1]", "[1]"),
+        ("rec [1:0][1]", "[1]"),
+    ] {
+        let instance = format!("module top; leaf #(.T({ty})) u();");
+        let program = format!("{leaf}{instance} endmodule");
+        error_at(&program, 4, invalid, &["packed dimension", invalid]);
+        let design = resolve(&format!(
+            "{leaf}{instance} leaf d();
+             int x = u.v[0].a; int y = u.v[0].intended; int z = d.v[0].a; endmodule"
+        ));
+        assert_eq!(reference(&design, "u.v[0].a").target, None, "{ty}");
+        assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
+        assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
+    }
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_through_a_deferred_type_name() {
+    let program = |dim: &str| {
+        format!(
+            "{}class C; typedef s_t TD; endclass\n\
+             module m #(type U = C); leaf #(.T(U::TD {dim})) u(); endmodule\n\
+             module top; m a(); int x = a.u.v[0].a; endmodule",
+            typed_leaf("type T = int")
+        )
+    };
+    let design = resolve(&program("[1:0]"));
+    clean(&design);
+    assert_eq!(target(&design, "a.u.v[0].a"), field(&design, "a"));
+
+    let design = resolve(&program("[0+:2]"));
+    assert!(rendered(&design)
+        .iter()
+        .any(|d| d.contains("packed dimension")));
+    assert_eq!(reference(&design, "a.u.v[0].a").target, None);
+}
+
+#[test]
+fn a_type_parameter_given_packed_dimensions_keeps_them_in_the_body_and_in_a_class() {
+    // The dimensions written after the type an override names belong to
+    // the type the parameter denotes wherever a value of it is read: in the
+    // body of the element, read in each instantiation (§6.20.3, §23.3.2.1),
+    // and in a class given the type (§8.25).
+    let body = |read: &str| {
+        format!(
+            "typedef struct packed {{int a; int b;}} s_t;\nmodule leaf #(type T = int); T v; int y = {read}; endmodule\nmodule top; leaf #(s_t [1:0]) u(); endmodule\n"
+        )
+    };
+    let design = resolve(&body("v[0].a"));
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    member_reported(
+        &body("v[0].c"),
+        2,
+        "v[0].c",
+        "c",
+        "`v` is a variable and has no member `c` where `T` is `s_t` (v[0].c)".to_owned(),
+    );
+
+    let class = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "class K #(type U = int); U v; function int f(); return v[0].a; endfunction endclass\n",
+        "module top; K #(s_t [1:0]) k = new; int x = k.v[1].b; endmodule\n",
+    );
+    let design = resolve(class);
+    clean(&design);
+    assert_eq!(target(&design, "v[0].a"), field(&design, "a"));
+    assert_eq!(target(&design, "k.v[1].b"), field(&design, "b"));
+}
+
+#[test]
 fn an_instance_array_and_the_generate_blocks_of_an_instance_are_read_the_same_way() {
     // An element of an instance array, an instance a loop generate block
     // repeats and a generate block of the instance are each entered with
@@ -26301,6 +26844,45 @@ fn a_type_read_through_a_type_parameter_is_read_in_each_definition_a_bind_reache
         let design = resolve(&text);
         assert_eq!(reference_in(&design, "T::TD", "m").target, None);
         assert_eq!(reference_in(&design, "T::TD", "n").target, None);
+    }
+}
+
+#[test]
+fn an_inline_aggregate_field_type_is_read_in_each_definition_a_bind_reaches() {
+    let m = "module m #(type T = C); endmodule";
+    let n = "module n #(type T = D); endmodule";
+    for (first, second) in [(m, n), (n, m)] {
+        for d in ["static int", "typedef int"] {
+            let program = format!(
+                "class C; typedef int TD; endclass\n\
+                 class D; {d} TD; endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 {first}\n{second}\n\
+                 module leaf; bind c child #(.U(struct packed {{T::TD f;}})) u(); endmodule\n\
+                 module h1; m c(); leaf l(); endmodule\n\
+                 module h2; n c(); leaf l(); endmodule\n\
+                 module top; h1 a(); h2 b(); endmodule\n"
+            );
+            let design = resolve(&program);
+            let typedef = |class| Target::Symbol(design.symbols_of(body(&design, class))["TD"]);
+            let target_in = |scope| reference_in(&design, "T::TD", scope).target;
+            if d == "static int" {
+                error_at(&program, 6, "TD f", &["`T::TD` is a variable, not a type"]);
+                assert_eq!(target_in("n"), None);
+            } else {
+                clean(&design);
+                assert_eq!(target_in("n"), Some(typedef("D")));
+            }
+            assert_eq!(target_in("m"), Some(typedef("C")));
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.node.text() == "T::TD")
+                    .count(),
+                2
+            );
+        }
     }
 }
 

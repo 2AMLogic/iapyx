@@ -37,18 +37,6 @@ use super::{
     Target, TextRange, ROOT,
 };
 
-/// What becomes of a type named through a type parameter of the element an
-/// override is written in, `T::TD`, which each instantiation of that element
-/// gives its type (IEEE 1800 §6.20.3).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HeldType {
-    /// An override of an instantiation keeps the path held, for the plan to
-    /// read it in each instantiation.
-    Keep,
-    /// Any other use reports it as unsupported.
-    Report,
-}
-
 /// A written specialization can forward a parameter whose enclosing
 /// specialization has not been selected yet (§8.25.1).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2323,7 +2311,7 @@ impl Builder {
         let found = if unit {
             None
         } else {
-            match self.lookup(scope, &first.text, Some(used)) {
+            match self.lookup_prefix(scope, &first.text, Some(used)) {
                 // Preserve the more specific diagnostic for the class that follows
                 // its method definition.
                 Ok(symbol) | Err(Miss::DeclaredLater(symbol)) => Some(symbol),
@@ -2912,15 +2900,27 @@ impl Builder {
         let range = node.text_range();
         match miss {
             Miss::NotFound => {
-                let message = if self.in_bind == InBind::None {
+                // A package is in a name space of its own (§3.13): it is
+                // no declaration of `$unit`, and where nothing else has
+                // the name, the report says what the name is.
+                let package = self.package_named(name).map(|_| {
                     format!(
-                        "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
+                        "`{name}` is a package, which a simple name does not refer to: its names are read with `::` or through an import (§3.13, §26.3)"
                     )
-                } else if self.in_bind == InBind::Instance {
+                });
+                let message = if self.in_bind == InBind::Instance {
                     format!("`{name}` is not declared: {BIND_TARGET}")
-                } else if self.scopes[self.unit].symbols.contains_key(name) {
+                } else if self.in_bind == InBind::Target
+                    && self.scopes[self.unit].symbols.contains_key(name)
+                {
                     format!(
                         "`{name}` is declared in the compilation unit: a `bind` directive reads its names in its target scope, which does not see the declarations of `$unit` (§23.11)"
+                    )
+                } else if let Some(package) = package {
+                    package
+                } else if self.in_bind == InBind::None {
+                    format!(
+                        "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
                     )
                 } else {
                     format!(
@@ -2997,8 +2997,45 @@ impl Builder {
         }
     }
 
+    /// The package named `name`. The package name space unifies the
+    /// packages of every compilation unit and is apart from the name space
+    /// of the compilation-unit scope (IEEE 1800 §3.13): a package is none
+    /// of the declarations of `$unit`, and the search of a simple name
+    /// does not find one.
+    pub(super) fn package_named(&self, name: &str) -> Option<ElementId> {
+        let &symbol = self.packages.get(name)?;
+        match self.symbols[symbol].kind {
+            SymbolKind::Element(package) => Some(package),
+            _ => None,
+        }
+    }
+
+    /// The name before `::` as seen from `scope` (IEEE 1800 §23.7.1): "If
+    /// the prefix name can be resolved using the normal scope resolution
+    /// rules, the `::` shall denote the class scope resolution operator.
+    /// Otherwise the `::` shall denote the package scope resolution
+    /// operator." What the scope rules find is the prefix, whatever it
+    /// declares; a name they do not resolve, as one declared after its use
+    /// is not (§6.5), is the package of that name. A name two wildcard
+    /// imports export is ambiguous to those rules, which is not a name
+    /// they do not find.
+    fn lookup_prefix(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<SymbolId, Miss> {
+        let found = self.lookup(scope, name, used);
+        match (&found, self.packages.get(name)) {
+            (Err(Miss::NotFound | Miss::DeclaredLater(_)), Some(&package)) => Ok(package),
+            _ => found,
+        }
+    }
+
     /// The package `name` names as seen from `scope`; an error when it
-    /// names none.
+    /// names none. An import or an export names a package by its grammar
+    /// (A.2.1.3), so the package name space is read first, whatever the
+    /// scope declares with the name.
     fn package(
         &mut self,
         scope: ScopeId,
@@ -3006,18 +3043,11 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
-        if let Some(package) =
-            element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
-        {
+        if let Some(package) = self.package_named(name) {
             return Some(package);
         }
         match self.lookup(scope, name, self.used(file, node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
-                SymbolKind::Element(element)
-                    if self.elements[element].kind == ElementKind::Package =>
-                {
-                    Some(element)
-                }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
                     self.error(
@@ -3248,6 +3278,15 @@ impl Builder {
                     self.class_symbol(id).ok_or(Miss::NotFound)
                 }
                 _ => {
+                    // A field whose type depends on a type parameter must
+                    // be checked when that parameter's type is known (§7.2).
+                    if let Some(held) = self
+                        .dependent_scopes
+                        .get_mut(&(source_loc(file, &pending.node), scope))
+                    {
+                        held.field_type =
+                            self.scopes[self.symbols[first].scope].kind == ScopeKind::Struct;
+                    }
                     self.typed.push(pending.node.clone());
                     self.references.push(Reference {
                         node: pending.node,
@@ -3784,7 +3823,15 @@ impl Builder {
         }
         let tables = self.tables();
         let (first, rest) = parsed.segments.split_first()?;
-        let mut found = lookup(&tables, scope, &first.text, None).ok()?.0;
+        // A name before `::` that the scope rules do not resolve is a
+        // package (§23.7.1); a checker named simply is no package.
+        let mut found = match lookup(&tables, scope, &first.text, None) {
+            Ok((symbol, _)) => symbol,
+            Err(Miss::NotFound | Miss::DeclaredLater(_)) if !rest.is_empty() => {
+                *self.packages.get(&first.text)?
+            }
+            Err(_) => return None,
+        };
         for segment in rest {
             let SymbolKind::Element(owner) = self.symbols[found].kind else {
                 return None;
@@ -3868,12 +3915,19 @@ impl Builder {
             }
             let name = parsed.text();
             // A design element can only be a target scope.
-            let element = self.definitions.get(&name).copied().or_else(|| {
-                lookup(&self.tables(), scope, &name, None)
-                    .ok()
-                    .map(|(symbol, _)| symbol)
-                    .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
-            });
+            let element = self
+                .definitions
+                .get(&name)
+                .copied()
+                .or_else(|| {
+                    lookup(&self.tables(), scope, &name, None)
+                        .ok()
+                        .map(|(symbol, _)| symbol)
+                        .filter(|&symbol| {
+                            matches!(self.symbols[symbol].kind, SymbolKind::Element(_))
+                        })
+                })
+                .or_else(|| self.packages.get(&name).copied());
             if !simple || self.instance_in_scope(scope, &name) || element.is_none() {
                 self.binds[bind].form = BindForm::Instances {
                     scope: None,
@@ -3924,7 +3978,8 @@ impl Builder {
             None => {
                 let found = lookup(&self.tables(), scope, &name, None)
                     .ok()
-                    .map(|(symbol, _)| symbol);
+                    .map(|(symbol, _)| symbol)
+                    .or_else(|| self.packages.get(&name).copied());
                 let message = match found.map(|symbol| &self.symbols[symbol].kind) {
                     Some(SymbolKind::Element(element)) => {
                         let what = self.elements[*element].kind.with_article();
@@ -6307,6 +6362,7 @@ impl Builder {
     fn element_symbol(&self, element: ElementId) -> Option<SymbolId> {
         self.definitions
             .values()
+            .chain(self.packages.values())
             .chain(self.scopes[self.unit].symbols.values())
             .copied()
             .find(|&symbol| self.symbols[symbol].kind == SymbolKind::Element(element))
@@ -6321,8 +6377,8 @@ impl Builder {
 
     /// The design element named `name` that a configuration may name as a
     /// cell: a module, an interface, a program or a primitive of the
-    /// definitions name space, or one declared in the compilation unit
-    /// (§3.13, §33.2.1).
+    /// definitions name space, or one declared in the compilation unit or
+    /// in the package name space (§3.13, §33.2.1).
     fn cell_named(&self, name: &str) -> Option<SymbolId> {
         if let Some(&symbol) = self.definitions.get(name) {
             return Some(symbol);
@@ -6332,6 +6388,7 @@ impl Builder {
             .get(name)
             .copied()
             .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+            .or_else(|| self.packages.get(name).copied())
     }
 
     /// The symbol of the configuration named `name`.
@@ -9265,6 +9322,13 @@ impl Builder {
     /// the default value of an ANSI port included, is read as written.
     fn walk_header(&mut self, scope: ScopeId, file: FileId, header: &SyntaxNode) {
         for child in header.children() {
+            // An import of the header names a package by its grammar
+            // (A.2.1.3), as one of the body does: the imports of the scope
+            // are resolved on their own, and the package is no name the
+            // search of a simple name finds (§3.13).
+            if child.kind() == IMPORT_DECL {
+                continue;
+            }
             if child.kind() != PORT_LIST {
                 self.walk(scope, file, &child);
                 continue;
@@ -9757,7 +9821,7 @@ impl Builder {
             return;
         };
         if Self::type_data(&arg).is_some_and(|ty| ty.child_node(CLASS_TYPE).is_some()) {
-            if let Some(ty) = self.check_type_value(scope, file, &arg, HeldType::Report) {
+            if let Some(ty) = self.check_type_value(scope, file, &arg) {
                 self.class_type_uses
                     .insert(source_loc(file, &arg), (scope, ty));
             }
@@ -9783,24 +9847,9 @@ impl Builder {
         file: FileId,
         argument: &SyntaxNode,
     ) -> Option<TypeActual> {
-        let ty = self.check_type_value(scope, file, argument, HeldType::Keep);
-        let at = source_loc(file, argument);
-        let actual = match ty {
-            Some(ty) => TypeActual::Read(ty),
-            None => {
-                let (_, held) = self
-                    .dependent_scopes
-                    .iter()
-                    .find(|((path, read_in), _)| *read_in == scope && at.contains(*path))?;
-                TypeActual::Held {
-                    path: Box::new(held.clone()),
-                    shape: Self::type_data(argument)
-                        .map(|node| ArrayShape::of_node(scope, &node))
-                        .unwrap_or_default(),
-                }
-            }
-        };
-        self.module_type_actuals.insert((at, scope), actual.clone());
+        let actual = self.type_override(scope, file, argument)?;
+        self.module_type_actuals
+            .insert((source_loc(file, argument), scope), actual.clone());
         Some(actual)
     }
 
@@ -9938,12 +9987,8 @@ impl Builder {
             given.insert(parameter);
             if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
                 let reference = self
-                    .check_type_value(scope, file, &argument, HeldType::Report)
-                    .unwrap_or(TypeRef {
-                        shape: Default::default(),
-                        name: TypeName::Unknown,
-                        arguments: Vec::new(),
-                    });
+                    .check_type_value(scope, file, &argument)
+                    .unwrap_or_else(TypeRef::unknown);
                 arguments.push((parameter, ClassArgument::Type(reference)));
             } else if let Some(expr) = argument.child_node(EXPR) {
                 arguments.push((parameter, ClassArgument::Value { scope, expr }));
@@ -9968,8 +10013,7 @@ impl Builder {
             .collect();
         for parameter in parameters {
             let declared = self.symbols[parameter].node.clone();
-            if let Some(reference) = self.check_type_value(scope, file, &declared, HeldType::Report)
-            {
+            if let Some(reference) = self.check_type_value(scope, file, &declared) {
                 self.named_types.insert(parameter, reference);
             }
         }
@@ -10073,64 +10117,100 @@ impl Builder {
         })
     }
 
-    /// Checks the outer type of an override (§6.20.3): `argument` holds the
-    /// data type or the expression given to a type parameter, the argument
-    /// of a `.name(value)`. Returns the type reference including its
-    /// specialization, or what [`Self::inline_type`] reads for a type
-    /// written in place. A path held at a type parameter is reported, or
-    /// kept held for the instantiations of the element (`held`).
+    /// A type needed immediately, outside an instance parameter override.
     fn check_type_value(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
-        held: HeldType,
     ) -> Option<TypeRef> {
-        let data_type = Self::type_data(argument);
-        let Some(actual) = self.type_actual(file, argument) else {
-            return data_type.map(|node| self.inline_type(scope, file, node));
-        };
-        let class_type = data_type
-            .as_ref()
-            .and_then(|data_type| data_type.child_node(CLASS_TYPE));
-        let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
-        // Which type this names is known only per specialization, too late
-        // to give it to a parameter.
-        if held == HeldType::Report {
-            if let Some(held) = self
-                .dependent_scopes
-                .remove(&(source_loc(file, &actual), scope))
-            {
+        match self.type_override(scope, file, argument)? {
+            TypeActual::Read(ty) => Some(ty),
+            TypeActual::Held { path, .. } => {
+                self.dependent_scopes
+                    .remove(&(source_loc(file, &path.node), scope));
                 self.error(
                     file,
-                    held.range,
+                    path.range,
                     format!(
                         "a type read through a type parameter is not supported yet ({})",
-                        held.text
+                        path.text
                     ),
                 );
+                None
             }
         }
+    }
+
+    /// Reads the type given to a type parameter (§6.20.3). A name such as
+    /// `T::TD` is held until the enclosing instance gives `T` its type.
+    fn type_override(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        argument: &SyntaxNode,
+    ) -> Option<TypeActual> {
+        let data_type = Self::type_data(argument);
+        let Some(actual) = self.type_actual(file, argument) else {
+            return data_type.map(|node| TypeActual::Read(self.inline_type(scope, file, node)));
+        };
+        let (reference, scope_arguments) = self.type_reference(scope, file, &actual);
         let reference = self.checked_type(reference);
         let target = reference.target;
         self.typed.push(actual.clone());
         self.references.push(reference);
-        let parsed = path::parse(&actual);
-        let assignment = class_type
+        // A value or an unknown name already has a diagnostic. Interpret
+        // its selects as dimensions only if this path names (or may name) a type.
+        let location = (source_loc(file, &actual), scope);
+        if target.is_none() && !self.dependent_scopes.contains_key(&location) {
+            return None;
+        }
+        let last = path::parse(&actual).segments.pop();
+        let assignment = data_type
+            .as_ref()
+            .and_then(|node| node.child_node(CLASS_TYPE))
             .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
-            .or_else(|| parsed.segments.last()?.assignment.clone());
+            .or_else(|| last.as_ref()?.assignment.clone());
+
+        // A named type can be parsed as an expression. Its trailing selects
+        // must spell packed ranges just like dimensions on a data type (A.2.5).
+        let dimensions = match data_type {
+            Some(node) => node.child_nodes(DIMENSION).collect(),
+            None => last?.selects,
+        };
+        if let Some(invalid) = dimensions.iter().find(|dim| {
+            !dim.children_with_tokens()
+                .any(|child| child.kind() == COLON)
+        }) {
+            self.error(
+                file,
+                invalid.text_range(),
+                format!(
+                    "a packed dimension requires a range `[left:right]`, found `{}`",
+                    compact(invalid)
+                ),
+            );
+            // An explicit, invalid type still overrides the parameter's default.
+            return Some(TypeActual::Read(TypeRef::unknown()));
+        }
+        let shape = ArrayShape::of_packed(scope, dimensions);
+        let Some(target) = target else {
+            let path = self.dependent_scopes.get(&location)?;
+            return Some(TypeActual::Held {
+                path: Box::new(path.clone()),
+                shape,
+            });
+        };
         let mut ty = self.argument_type(
             scope,
             file,
             &actual,
             assignment.as_ref(),
-            target?,
+            target,
             scope_arguments,
         )?;
-        if let Some(node) = data_type {
-            ty.shape = ArrayShape::of_node(scope, &node);
-        }
-        Some(ty)
+        ty.shape = shape;
+        Some(TypeActual::Read(ty))
     }
 
     /// The type supplied by a named argument that resolved to a type,
@@ -10172,7 +10252,7 @@ impl Builder {
     /// declared. The named types of its fields are read with the
     /// declarations of every scope, or at once when those have been read.
     fn inline_type(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) -> TypeRef {
-        let at = (file, node.text_range());
+        let at = (source_loc(file, &node), scope);
         let members = match self.inline_aggregates.get(&at) {
             Some(&members) => members,
             None => {
@@ -13747,6 +13827,16 @@ impl Builder {
                 Some(format!("{} ({text})", self.used_before(*symbol, file)))
             }
             _ if missing.is_empty() => None,
+            // The package name space is apart from the names a dotted
+            // name searches (§3.13, §23.6); a package is read with `::`.
+            _ if missing.len() == sites.len()
+                && self.in_bind != InBind::Instance
+                && self.package_named(name).is_some() =>
+            {
+                Some(format!(
+                    "`{name}` is a package; its names are read with `::` ({text})"
+                ))
+            }
             _ if missing.len() == sites.len() => {
                 Some(format!("`{name}` is not declared: {reason} ({text})"))
             }
@@ -13844,7 +13934,22 @@ impl Builder {
         text: &str,
     ) -> Option<Cursor> {
         let first = &parsed.segments[0];
-        match self.lookup(scope, &first.text, self.used(file, &first.node)) {
+        // What the scope rules resolve is the name before `::`, and what
+        // they do not is a package (§23.7.1). A declaration that is no
+        // scope is still what the name is there, so it hides a package
+        // of its name, which the report says. The lookup of a `bind`
+        // directive stops before the names of the compilation unit, which
+        // the directive does not see (§23.11); a package is none of them
+        // (§3.13), so the directive names it by the same rule.
+        let hidden = |this: &Self| {
+            this.package_named(&first.text).map_or_else(String::new, |_| {
+                format!(
+                    ", and this declaration hides package `{}`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1)",
+                    first.text
+                )
+            })
+        };
+        match self.lookup_prefix(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind.clone() {
                 SymbolKind::Typedef { .. }
                     if self.wildcard_uses.is_none()
@@ -13922,11 +14027,12 @@ impl Builder {
                 }
                 SymbolKind::Element(element) => {
                     let what = self.elements[element].kind.with_article();
+                    let hidden = hidden(self);
                     self.error(
                         file,
                         first.node.text_range(),
                         format!(
-                            "`{}` is {what}, not a package, a type or a class ({text})",
+                            "`{}` is {what}, not a package, a type or a class{hidden} ({text})",
                             first.text
                         ),
                     );
@@ -13934,11 +14040,12 @@ impl Builder {
                 }
                 _ => {
                     let what = self.symbols[symbol].kind.as_str();
+                    let hidden = hidden(self);
                     self.error(
                         file,
                         first.node.text_range(),
                         format!(
-                            "`{}` is {what}; `::` needs a package, a type or a class ({text})",
+                            "`{}` is {what}; `::` needs a package, a type or a class{hidden} ({text})",
                             first.text
                         ),
                     );
@@ -14018,6 +14125,7 @@ impl Builder {
                 text: text.to_owned(),
                 arguments: None,
                 tail: None,
+                field_type: false,
                 sites,
             });
     }
@@ -16315,18 +16423,6 @@ pub(crate) fn lookup_lexical(
     name: &str,
 ) -> Result<SymbolId, Miss> {
     lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
-}
-
-/// The design element named `name` at the compilation unit.
-pub(crate) fn element_named(builder: &Builder, name: &str) -> Option<ElementId> {
-    match builder.scopes[builder.unit]
-        .symbols
-        .get(name)
-        .map(|&symbol| builder.symbols[symbol].kind.clone())
-    {
-        Some(SymbolKind::Element(element)) => Some(element),
-        _ => None,
-    }
 }
 
 /// The packages whose wildcard import, in the scopes from `scope` out to
