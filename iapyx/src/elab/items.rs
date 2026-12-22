@@ -334,26 +334,24 @@ impl Elaborator<'_> {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one
-            // holds it in its parentheses. A data type, an assignment
-            // pattern, a cast or a call of a constant function stands in its
-            // place; the value it gives is read onto the child's parameter,
-            // and no expression is lowered here.
-            let expression = value
-                .child_node(DATA_TYPE)
-                .or_else(|| ast::exprs(&value).next())
-                .or_else(|| {
-                    value
-                        .child_node(ARG_LIST)
-                        .and_then(|args| args.descendants().find(|arg| arg.kind() == EXPR))
+            // holds it in its parentheses, and holds nothing in empty ones.
+            // A data type, an assignment pattern, a cast or a call of a
+            // constant function stands in its place; the value it gives is
+            // read onto the child's parameter, and no expression is lowered
+            // here. What is written is a child of the node that holds it:
+            // an expression below a data type, the bound of a packed
+            // dimension in `.T(bit [3:0])`, is no value of the override.
+            let holder = match value.child_node(ARG_LIST) {
+                Some(args) => args.child_node(ARG),
+                None => Some(value.clone()),
+            };
+            let expression = holder
+                .and_then(|holder| {
+                    holder
+                        .child_node(DATA_TYPE)
+                        .or_else(|| ast::exprs(&holder).next())
                 })
-                .filter(|written| {
-                    written.kind() != DATA_TYPE
-                        && !written
-                            .descendants()
-                            .any(|node| node.kind() == ASSIGN_PATTERN)
-                        && !casts(written)
-                        && !calls_a_function(written)
-                })
+                .filter(lowers_expression)
                 .map(|expr| self.lower_expr(ctx, &expr));
             overrides.push(Override {
                 name,
@@ -867,25 +865,25 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
     })
 }
 
-/// Whether an expression casts, at its top or inside: its value is known
-/// to the hierarchy pass and read onto the parameter it overrides, so no
-/// expression is lowered for it.
-fn casts(written: &SyntaxNode) -> bool {
-    std::iter::once(written.clone())
-        .chain(written.descendants())
-        .any(|node| node.kind() == CAST_EXPR)
-}
-
-/// Whether an expression calls a function of the design, at its top or
-/// inside: its value is known to the hierarchy pass and read onto the
-/// parameter it overrides, so no expression is lowered for it.
-fn calls_a_function(written: &SyntaxNode) -> bool {
-    std::iter::once(written.clone())
-        .chain(written.descendants())
-        .filter(|node| node.kind() == CALL)
-        .any(|node| {
-            ast::Call::from_syntax(node.clone())
-                .callee()
-                .is_some_and(|callee| !callee.is_system())
-        })
+/// Whether the expression a parameter override writes is lowered into
+/// `Override::value`. A data type at the top, an assignment pattern below
+/// it, or a cast or a call of a function of the design, at the top or below
+/// it, stands in its place: the hierarchy pass reads the value it gives
+/// onto the parameter it overrides. The walk goes below a system call,
+/// whose arguments can call a function of the design.
+fn lowers_expression(written: &SyntaxNode) -> bool {
+    if written.kind() == DATA_TYPE {
+        return false;
+    }
+    let cast_or_call = |node: &SyntaxNode| match node.kind() {
+        CAST_EXPR => true,
+        CALL => ast::Call::from_syntax(node.clone())
+            .callee()
+            .is_some_and(|callee| !callee.is_system()),
+        _ => false,
+    };
+    !cast_or_call(written)
+        && !written
+            .descendants()
+            .any(|node| node.kind() == ASSIGN_PATTERN || cast_or_call(&node))
 }

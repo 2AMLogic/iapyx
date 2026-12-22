@@ -1056,7 +1056,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A type parameter reached after another scope qualifier is read the same way: `Box#(V)::T` is the type the specialization written gives it, whichever specialization the design uses, through a package, a typedef of a specialization, a class derived from the one that declares the parameter and the class that declares a nested class, and `Box::T` written in `Box` names the current specialization, so the names after it are read in each specialization the design uses, as a type written through it is;
 - a type that is no scope is reported at the parameter naming the type, and the unadorned name outside the class keeps its one report at the class name.
 - A typedef of the parameter is reached after `::` the same way: `Box#(C)::TD::P` in the class the specialization written gives, `Box::TD::P` written in `Box` in each specialization used, and the typedef a class derived from the one that declares the parameter inherits, or a class nested in it reads, in the specialization the `extends` clause supplies.
-- A type named through a type parameter and given to another type parameter, `.U(T::TD)`, is reported as not supported (#728).
+- A type named through a type parameter and given to a type parameter of an instantiation, `.U(T::TD)` in `m #(type T)`, is read in each instantiation of the element that writes it: it is the type `TD` names in the class that instantiation gives `T` (§6.20.3), by name as by position, through a typedef, a nested class and a type parameter that is itself given through one, so a member of a value of that type is read in the instance of the instantiated element with the arguments its own instantiation gives;
+- a value so named is reported as not a type, once for each distinct report, and is no target of the override in the instantiations that refuse it.
+- A name the instantiation of a `bind` directive reads through a type parameter of its target is read in the instances the directive names alone (§23.11): what another instance of the target gives the parameter is not read and is no site of the name.
+- One directive whose name denotes instances of several definitions reads such a name in each of them, against the type parameter that definition declares and the class its own instances give it, whichever is declared first: the reference in the scope of each definition has what the name is there, and what two of them report alike is reported once.
 - A derived class reads an inherited type parameter in the specialization supplied by its `extends` clause, including when the property itself is inherited.
 - A member reference records the first resolved declaration among used specializations, and named arguments are checked against every distinct resolved method.
 - Protected access compares specializations with their omitted defaults supplied.
@@ -1149,6 +1152,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Types and parameters inherited through `implements` are unavailable to unqualified lookup (§8.26.3).
 - Cycles through `implements` clauses are not reported.
 - A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once.
+- A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path writes a parameter assignment, `T::Inner#(X)::TD` ([#747](https://github.com/2AMLogic/iapyx/issues/747)), or is a typedef of a parameterized class, `T::Via::TD` with `typedef Box#(B) Via;` ([#751](https://github.com/2AMLogic/iapyx/issues/751)).
 
 **Read by**
 
@@ -1205,6 +1209,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `check_interface_class_item`
 - `class_member`
 - `inherited_class_member`
+- `check_type_value`
 
 **Tests**
 
@@ -1335,6 +1340,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_member_is_reached_after_a_typedef_of_a_type_parameter_in_each_specialization`
 - `tests/name_resolution.rs::a_typedef_of_a_type_parameter_is_reached_after_a_class_name`
 - `tests/name_resolution.rs::a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path`
+- `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation`
+- `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_given_to_a_bound_instance`
+- `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_read_in_the_instances_a_bind_names`
+- `tests/name_resolution.rs::a_name_held_at_a_type_parameter_is_read_in_the_instances_a_bind_names`
+- `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_read_in_each_definition_a_bind_reaches`
+- `tests/name_resolution.rs::a_name_held_at_a_type_parameter_is_read_in_each_definition_a_bind_reaches`
+- `tests/name_resolution.rs::a_value_named_through_a_type_parameter_is_no_target_of_the_override`
+- `tests/name_resolution.rs::an_override_read_through_a_type_parameter_names_what_each_instantiation_selects`
+- `tests/name_resolution.rs::a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation`
+- `tests/name_resolution.rs::a_type_named_through_a_type_parameter_given_through_one_is_read_in_each_instantiation`
+- `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
+- `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
 
 ### §17.2, §17.3
 

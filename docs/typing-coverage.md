@@ -77,7 +77,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 | 1800-2017 | §6.7 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | done |
 | 1800-2017 | §7.5, §7.8, §7.10 | partial |
-| 1800-2017 | §7.8 | partial |
+| 1800-2017 | §7.8, §7.9 | partial |
 | 1800-2017 | §10.9 | partial |
 | 1800-2017 | §20.7 | done |
 | 1800-2017 | §11.5.1 | done |
@@ -1095,7 +1095,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::array_queries_read_the_elements_a_dynamic_array_or_a_queue_holds`
 - `tests/typing_differential.rs::array_queries_of_dynamic_arrays_and_queues_match_verilator_at_runtime`
 
-### 1800-2017 §7.8
+### 1800-2017 §7.8, §7.9
 
 **Rules**
 
@@ -1109,13 +1109,14 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A whole array assigned to another, or passed as an `input` argument, is a copy that shares nothing.
 - An assignment pattern gives the array its entries (§10.9): each `key: value` entry gives its key an entry, the key a constant read as an index is and the value in the element type, in the order the entries are written, by an assignment, in the initializer of a local and in a local parameter, and the empty pattern none.
 - A `default: value` entry gives no key an entry: `num`, `exists`, the methods that find a key, `foreach` and `==` see the entries alone, `delete` leaves the value, a copy of the array and an `input` argument take it, and a pattern without one ends it.
-- `num` gives the number of entries, with or without its parentheses, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry;
+- `num` and `size` give the number of entries (§7.9.1), each an `int`, with or without its parentheses, in a constant function and of a local parameter, `exists` whether a key names one, and `delete`, a statement or `void'( ... )`, removes the entry its key names or every entry;
 - the key of a method is read as an index is, and shall be integral for `*`.
 - A key that is not known names no entry: a read takes the default and a write gives none a value;
 - converted to a two-state index type it takes its `x` and `z` as 0, as any conversion to a two-state type does (§6.3.2).
 - Each entry counts against the width limit by the bits of its key and of its element, and a `delete` gives them back;
 - the value of a `default` counts as an element without a key.
-- The methods that find a key, `first`, `last`, `next` and `prev`, write the key they find into the variable that is their argument and give 1, or give 0 and leave the variable as it is where there is none: `first` the smallest key of the array and `last` the largest, `next` the smallest key greater than the value the argument reads and `prev` the largest key smaller than it, the value needing to be no key;
+- The methods that find a key, `first`, `last`, `next` and `prev`, write the key they find into the variable that is their argument and give 1, or give 0 and leave the variable as it is where there is none;
+- where the argument is of an integral type smaller than the index type they give -1 in place of 1 and the argument takes the key truncated to fit it, the two types deciding whether or not the key found fits (§7.9.8): `first` the smallest key of the array and `last` the largest, `next` the smallest key greater than the value the argument reads and `prev` the largest key smaller than it, the value needing to be no key;
 - two strings come in the order of their characters and two integral values in the order of their size with the signedness of the index type, an enum by its base type.
 - The argument is a variable of the function, or a member or an element of one, of a type the key is assignment-compatible with;
 - another value, one of another type and a `const` one are errors at the argument.
@@ -1125,12 +1126,13 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - The call is read as a statement, as `void'( ... )`, and as an operand of an assignment, a `return` or a condition.
 - A `foreach` over one runs its body once for each key the array holds when the loop starts, in that order (§12.7.5);
 - the loop variable has the index type, belongs to the loop alone, and takes each key in turn whatever the body assigns it, a second loop variable iterates the dimensions of the element, and an array that holds no entry runs no pass;
-- the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has
+- the loop over the keys of an associative array in a dimension after the first the loop variables name runs at each pass of the loop before, over the keys the element the loop variables before it select holds when that loop starts, in the order of the index type and with the loop variable of that type, whatever the dimension before it is and for as many levels as the array has.
+- An array with the wildcard index type `*` shall not be used in a `foreach` or with a method that gives an index (§7.8.1), its keys having no one type for the variable that takes one: `first`, `last`, `next` and `prev` are errors at the method name, before their arguments are read, and a `foreach` at the loop variable of the dimension, in the first dimension the loop variables name or in one nested in another, where the function runs, in a call that is not taken and in a function the initializer of a runtime variable calls, as Verilator 5.054 refuses each;
+- its elements, `num`, `size`, `exists` and `delete` are read
 
 **What is not done**
 
-- the methods `first`, `last`, `next` and `prev` and a `foreach` for the wildcard index type, whose keys have no one type to order them by, in the first dimension the loop variables name or in one nested in another;
-- the `size` method (§7.9.1)
+- the `delete` method called as a statement without its parentheses, which Verilator 5.054 reads
 
 **Implemented by**
 
@@ -1153,6 +1155,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `foreach_keys`
 - `foreach_selected`
 - `loop_variable_type`
+- `wildcard_index`
+- `narrower_than_index`
 
 **Tests**
 
@@ -1180,6 +1184,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::associative_defaults_charge_the_completed_write_to_a_missing_key`
 - `tests/typing_sv.rs::a_default_of_an_associative_array_reads_what_verilator_does_not`
 - `tests/typing_differential.rs::defaults_of_associative_array_patterns_match_verilator_at_runtime`
+- `tests/typing_sv.rs::size_counts_the_entries_of_an_associative_array`
+- `tests/typing_differential.rs::size_of_associative_arrays_matches_verilator_at_runtime`
+- `tests/typing_sv.rs::the_wildcard_index_type_takes_no_key_iterator_and_no_foreach`
+- `tests/typing_differential.rs::verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type`
+- `tests/typing_sv.rs::a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type`
 
 ### 1800-2017 §10.9
 
@@ -2662,7 +2671,7 @@ compares the rest with Verilator alone. Where the references do not follow:
   for the first dimension; Icarus Verilog 13.0 reads no associative array.
   Verilator 5.054 reports `Illegal 'foreach' loop on WILDCARDARRAYDTYPE data
   type` at the loop variable over the wildcard index type in a later
-  dimension, which this crate reports as unsupported there; and where a
+  dimension, which this crate reports as an error there (§7.8.1); and where a
   loop variable over an associative array follows an empty one, as `j` in
   `foreach (a[, j])` over `int a[2][string]`, it generates a model that does
   not compile. This crate reports `j` as unsupported there, as over a
@@ -4305,10 +4314,28 @@ patterns of its keys after zero extension (§7.8.1). A read of a key no write
 gave an element takes the default value of the element type, or the value
 of a `default` entry where a pattern gave the array one, and adds no
 entry, so `num` counts the keys written. A write gives the key an entry, and
-a compound assignment and `++` read the element first. `num`, `exists`,
-`delete`, `first`, `last`, `next`, `prev` and `foreach` are read in a
-constant function; the four methods and `foreach` for the wildcard index
-type and `size` are reported as unsupported where they are written.
+a compound assignment and `++` read the element first. `num`, `size`,
+`exists`, `delete`, `first`, `last`, `next`, `prev` and `foreach` are read
+in a constant function, and `num`, `size` and `exists` of a local parameter
+too. `size` gives what `num` gives, the number of entries (§7.9.1). `delete`
+is read with its parentheses: `a.delete;`, the statement without them, is
+reported as unsupported at the method name, what the row still lacks.
+
+An array with the wildcard index type `*` shall not be used in a `foreach`
+or with a method that gives an index (§7.8.1): its keys are integral values
+of no one type, so no loop variable and no argument has the type of each.
+`first`, `last`, `next` and `prev` of one are errors at the method name,
+before their arguments are counted or read, and a `foreach` over one at the
+loop variable of its dimension. Each is a rule of the language and no gap
+of this crate, so each is reported where the function runs, in a call that
+is not taken and in a function the initializer of a runtime variable
+calls. The section names the array methods of §7.12 for the methods that
+give an index; `first`, `last`, `next` and `prev` are the methods of §7.9
+that do, through the variable that is their argument, and Verilator 5.054
+(`Array method 'first' not legal on wildcard associative arrays`) and
+slang, read for this on 2026-12-22, refuse them for the wildcard index type
+alike. The elements of such an array, `num`, `size`, `exists` and `delete`
+are read as before.
 
 An assignment pattern gives the array its entries (§10.9):
 `a = '{"x": 1, "y": 2}` gives the keys `"x"` and `"y"` an entry each, in
@@ -4360,7 +4387,17 @@ at the pattern, as one that reaches into a dynamic array or a queue is;
 type and write it into the variable that is their argument, giving 1, or
 give 0 and leave the variable as it is (§7.8): `first` the smallest key and
 `last` the largest, and `next` and `prev` the smallest key greater than, or
-the largest key smaller than, the value their argument reads. The
+the largest key smaller than, the value their argument reads. Where the
+argument is of an integral type smaller than the index type, the method
+gives -1 in place of 1 and the argument takes the key truncated to fit it
+(§7.9.8): `string aa[int]; byte ix; aa[1000] = "a";` makes `aa.first(ix)`
+-1 and `ix` the low eight bits of 1000, 232, the example of the section.
+The two types decide, so a key that fits the argument gives -1 too; an
+argument as wide as the index type or wider, of either signing, gives 1,
+a call that finds no key gives 0, and `next` and `prev` start from the
+value the argument reads, extended to the index type. Verilator 5.054
+reads no such call (`Unsupported: Non-variable on LHS of built-in method
+'first'`), so the rule is checked against the standard alone. The
 argument is a variable, a member of a struct or an element of an array: a
 bit-select or a part-select of a packed value, a member of a packed
 struct included, is an error at the argument, as the formal is `ref`
@@ -4373,9 +4410,10 @@ each pass of the loop before it, over the keys the element the loop
 variables before it select holds when that loop starts (§12.7.5): an entry
 the loop before gives a later element is visited, one the loop over it
 gives the array it iterates is not, and an entry the body deletes is still
-visited. The wildcard index type is not iterated in a later dimension
-either, and a loop variable over an associative array after an empty one
-is reported as unsupported, as over a dynamic array.
+visited. The wildcard index type takes no loop variable in a later
+dimension either, an error there as in the first (§7.8.1), and a loop
+variable over an associative array after an empty one is reported as
+unsupported, as over a dynamic array.
 
 The rows were measured on 2026-12-20 with Verilator at 5.050, the build
 this host has and not the pinned one (the pinned 5.054 run is CI's), with
@@ -4383,7 +4421,13 @@ this host has and not the pinned one (the pinned 5.054 run is CI's), with
 -Wno-fatal -Wno-lint -Wno-style`, each function run from an `initial` block
 there and evaluated as a constant here. Icarus Verilog 13.0 reads none of
 it: `int a[*];` is a syntax error, and `int a[string];` reports `Type names
-are not valid expressions here` and `Dimensions must be constant`.
+are not valid expressions here` and `Dimensions must be constant`. The rows
+of `size`, of the wildcard index type's `first`, `last`, `next`, `prev` and
+`foreach`, and of an argument narrower than the index type were measured on
+2026-12-22 with the pinned Verilator 5.054 and the same options. The text
+of the standard was not at hand in that session: §7.8.1, §7.9.1 and §7.9.8
+are cited as they are recalled, the example of §7.9.8 with them, and no
+reference reads a call the last of them describes.
 
 | Construct | Verilator at 5.050 | This crate |
 |---|---|---|
@@ -4405,12 +4449,17 @@ are not valid expressions here` and `Dimensions must be constant`.
 | `int a[int]` with the keys -9, -1, 0 and 7, and `int a[byte]` with a negative key: `first`, `last`, `next` and `prev` | `-1` for `first` and `0` for `last` of the four, and `0` for the key after `-56` of two | the keys in ascending order: `-9` and `7`, then `-1`, `0` and `7` |
 | `a.first(keys[0])`, the variable an element of an array | `1`, and `keys[0]` still empty: the key is not written | the key is written into the element |
 | `a.first(k[31:0])` and `a.first(k[7])` of `logic [63:0] k`, `a.first(p.x)` of a packed struct, `a.first(keys[0][7:0])` and `a.first(m[1])` of `logic [3:0][7:0] m`; `a.first(s.x)` of an unpacked struct, `a.first(keys[0])` and `a.first(us[0].x)` | `Unsupported: Non-variable on LHS of built-in method 'first'` for each of the first five; it reads the last three | an error at the argument for each of the first five, which select bits; the last three take the key |
-| `foreach (a[i])` over `int a[int]` with the keys 3, 30 and 100, and over `int a[string]` | the keys `3`, `30` and `100` in that order, and the elements in ascending order of their keys; over `int a[*]` it reports `Illegal 'foreach' loop on WILDCARDARRAYDTYPE data type` | the same order, the loop variable of the index type; the wildcard is unsupported at the loop variable, as the 10 calls of `foreach_over_associative_arrays_match_verilator_at_runtime` compare |
+| `foreach (a[i])` over `int a[int]` with the keys 3, 30 and 100, and over `int a[string]` | the keys `3`, `30` and `100` in that order, and the elements in ascending order of their keys; over `int a[*]` it reports `Illegal 'foreach' loop on WILDCARDARRAYDTYPE data type` | the same order, the loop variable of the index type; the wildcard is an error at the loop variable (§7.8.1), as the 10 calls of `foreach_over_associative_arrays_match_verilator_at_runtime` compare |
 | A `foreach` whose body assigns its loop variable, `if (i == 2) i = 3;`, and one whose body deletes an entry | `1234`: each pass takes the next key of the array; the loop ends after the pass that deleted the entry, `1350` of the keys 1, 2, 3 and 4 | `1234`, as Verilator; `11223044`: the keys are read when the loop starts, and the deleted entry is still visited |
 | `foreach (a[i, j])` over `int a[2][string]`, under a queue, a dynamic array and an associative array, over `int a[2][2][string]` and `int a[string][2][int]` at three levels, above `logic [3:0]`, with the bounds `[4:5]` before it, over a member of a struct, an element of an array, an argument and a type named by a typedef, for a string, an `int`, a `byte` and an enum index type, over arrays that hold no entry, with `break`, `continue`, `return` and an assigned loop variable, and a loop whose body gives a later element an entry before its loop starts and one whose body gives an entry to the array it iterates | reads them at run time, as `foreach_over_nested_associative_arrays_match_verilator_at_runtime` compares; in a parameter initializer it rejects the call (`Expecting expression to be constant`) | the same 28 values, in a constant function |
 | `foreach (a[i, j])` over `int a[2][int]` with the keys -9, -1 and 7 in one row and 0 and -5 in the other, and over `int a[2][byte]` with the keys -56, 7 and 2 | `1701091005` and `275`: the other keys of a row first and the negative ones after them | the keys of each row in ascending order, `109170510` and `527` |
 | A `foreach` whose body deletes an entry of the array it iterates, `if (j == 2) a[i].delete(3);` over the keys 1, 2, 3 and 4 | `112230`: the loop ends after the pass that deleted the entry | `11223044`: the keys are read when the loop starts, and the deleted entry is still visited |
-| `foreach (a[i, j])` over `int a[2][*]` | `Illegal 'foreach' loop on WILDCARDARRAYDTYPE data type` at `j` | unsupported at the loop variable `j` |
+| `foreach (a[i, j])` over `int a[2][*]` | `Illegal 'foreach' loop on WILDCARDARRAYDTYPE data type` at `j` | an error at the loop variable `j` (§7.8.1) |
+| `a.first(k)`, `a.last(k)`, `a.next(k)` and `a.prev(k)` of `int a[*]` | `Array method 'first' not legal on wildcard associative arrays` at the method, and alike for each of the four | an error at the method name (§7.8.1), as `verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type` shows Verilator 5.054 refuses each of the five programs |
+| `a.size()` and `a.size` of `int a[string]`, `int a[int]`, `int a[byte]`, `int a[longint]` and `int a[*]`, empty, after writes, a `delete` of a key and of every entry and a pattern with a `default`, over a member of a struct, an element of an array, an `input` argument and an entry that is a queue, in a condition and under `$bits` | the number of entries, an `int` of 32 bits, as `a.num()` gives | the same 11 values, in a constant function, as `size_of_associative_arrays_matches_verilator_at_runtime` compares |
+| `a.size(1)` | `The 1 arguments passed to .size method does not match its requiring 0 arguments` | an error at the call: the method takes no arguments |
+| `localparam int A[string] = '{"x": 5, "y": 6}; localparam int N = A.size();` | `Expecting expression to be constant, but can't convert a CMETHODHARD 'size' to constant` | `2`: a local parameter holds its entries |
+| `string aa[int]; byte ix; aa[1000] = "a"; status = aa.first(ix);`, an argument of an integral type smaller than the index type | `Unsupported: Non-variable on LHS of built-in method 'first'` | `status` -1 and `ix` the low eight bits of the key, 232, as the example of §7.9.8 gives |
 | `foreach (a[, j])` over `int a[2][string]`, a loop variable over an associative array after an empty one | generates a model that does not compile | unsupported at the loop variable `j`, as over a dynamic array |
 | `int a[string] = '{"x": 1, "y": 2};` and `int a[int] = '{1: 1, 5: 5};` | two entries each | the same two entries, read by key in a constant function |
 | `int a[*] = '{default: 3, 1: 1};` and `int a[string] = '{"x": 1, default: 0};` | one entry each: a `default` gives none | one entry each |

@@ -3639,6 +3639,134 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     assert!(written("top.n").is_empty());
 }
 
+/// A data type in the parentheses of a named override, `.T(bit [3:0])`,
+/// stands in place of the expression as a positional one does, so the
+/// override the instance records holds none (IEEE 1800-2017 §6.20.3,
+/// §23.10). An expression below the data type is no value of the override:
+/// not the bound of a packed dimension, of a member's dimension or of an
+/// enumeration's base type, nor a value a class type is specialized with.
+/// The type is on the child's parameter.
+#[test]
+fn a_named_data_type_override_records_no_expression() {
+    use iapyx::design::Type;
+
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf #(.T(bit [3:0])) u ();\n",
+        "  leaf #(bit [3:0]) v ();\n",
+        "  leaf #(.T(int)) w ();\n",
+        "  leaf #(.T(logic signed [7:0])) x ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let nibble = Type {
+        element: Element::Bit,
+        packed: vec![Dim::new(3, 0)],
+        unpacked: Vec::new(),
+        signed: false,
+    };
+    for (path, name, ty) in [
+        ("top.u", Some("T"), nibble.clone()),
+        ("top.v", None, nibble),
+        ("top.w", Some("T"), Type::of(Element::Int)),
+        ("top.x", Some("T"), Type::logic(vec![Dim::new(7, 0)], true)),
+    ] {
+        let written = &design.instance(instance(&found, path)).params;
+        assert_eq!(written.len(), 1, "{path}");
+        assert_eq!(written[0].name.as_deref(), name, "{path}");
+        assert_eq!(written[0].value, None, "{path}");
+        let parameter = design.object(object(&found, &format!("{path}.T")));
+        assert_eq!(design.r#type(parameter.ty), &ty, "{path}");
+    }
+
+    // A struct, an enumeration and a class type given to a type parameter
+    // are reported as not elaborated yet. The override is recorded all the
+    // same, and it holds no expression either.
+    let found = systemverilog(concat!(
+        "class C #(parameter int N = 4);\n",
+        "endclass\n",
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf #(.T(struct packed { logic [7:0] a; bit [3:0] b; })) s ();\n",
+        "  leaf #(.T(struct { logic [7:0] a; bit [3:0] b [2]; })) t ();\n",
+        "  leaf #(.T(enum logic [1:0] { A = 1, B = 2 })) e ();\n",
+        "  leaf #(.T(C#(8))) c ();\n",
+        "endmodule\n",
+    ));
+    for path in ["top.s", "top.t", "top.e", "top.c"] {
+        let written = &found.design.instance(instance(&found, path)).params;
+        let named = written
+            .iter()
+            .find(|written| written.name.as_deref() == Some("T"))
+            .unwrap_or_else(|| panic!("`{path}` overrides `T`"));
+        assert_eq!(named.value, None, "{path}");
+    }
+
+    // The bound is read with the data type and nowhere else, so a name it
+    // does not know is reported once, as in a positional override.
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf #(.T(bit [Q:0])) a ();\n",
+        "  leaf #(bit [Q:0]) b ();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:18: `Q` is not a name this scope knows",
+            "top.sv:5:15: `Q` is not a name this scope knows",
+        ]
+    );
+}
+
+/// An expression in the parentheses of a named override is recorded whole,
+/// as a positional one is: a conditional is one expression, not the
+/// operand it gives when its condition holds, and an implication or an
+/// equivalence is not its left operand (IEEE 1800-2017 §11.4.7, §11.4.11,
+/// §23.10).
+#[test]
+fn a_named_override_records_its_expression_whole() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter int W = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 0;\n",
+        "  leaf #(.W(P ? P + 1 : 4)) a ();\n",
+        "  leaf #(P ? P + 1 : 4) b ();\n",
+        "  leaf #(.W(1 -> P)) c ();\n",
+        "  leaf #(1 -> P) d ();\n",
+        "  leaf #(.W(1 <-> 1)) e ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    for (path, text, value) in [
+        ("top.a", "P ? P + 1 : 4", 4),
+        ("top.b", "P ? P + 1 : 4", 4),
+        ("top.c", "1 -> P", 0),
+        ("top.d", "1 -> P", 0),
+        ("top.e", "1 <-> 1", 1),
+    ] {
+        let written = &design.instance(instance(&found, path)).params;
+        assert_eq!(written.len(), 1, "{path}");
+        let expr = written[0].value.expect("the override writes an expression");
+        assert_eq!(design.expr_text(expr), text, "{path}");
+        let ObjKind::Param { value: given, .. } =
+            &design.object(object(&found, &format!("{path}.W"))).kind
+        else {
+            panic!("`{path}.W` is a parameter");
+        };
+        assert_eq!(given, &Some(Const::int(value, 32, true)), "{path}");
+    }
+}
+
 /// An assignment pattern gives a parameter its values in the type of each
 /// element: by position, by index key with a `default`, by a replication,
 /// and, for a packed parameter, a vector or an integer atom type, one value
@@ -9375,6 +9503,56 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
     // Inside a generate block the arguments read the block's own `L`, and
     // the body's free names the module's `P`.
     assert_eq!(value("top.blk.R"), integer(8));
+}
+
+/// A system function written as an override is lowered into the instance's
+/// record, as `$clog2(K)` is; a function of the design called among its
+/// arguments is not, so `$clog2(twice(K))` has no expression. The child's
+/// parameter takes the value of either.
+#[test]
+fn a_system_function_in_an_override_is_lowered_unless_it_calls_a_function_of_the_design() {
+    let top = concat!(
+        "module leaf #(parameter P = 1) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 9;\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  leaf #(.P($clog2(K))) a ();\n",
+        "  leaf #(.P($clog2(twice(K)))) b ();\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let written = |path: &str| found.design.instance(instance(&found, path)).params.clone();
+    let line = |loc: iapyx::design::Loc| found.design.position(loc).map(|at| at.line);
+    let a = written("top.a");
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].name.as_deref(), Some("P"));
+    assert_eq!(line(a[0].loc), Some(8));
+    let ExprKind::Call {
+        callee: iapyx::design::Callee::System(name),
+        args,
+    } = &found.design.expr(a[0].value.unwrap()).kind
+    else {
+        panic!("the override `$clog2(K)` is lowered, {}", found.render());
+    };
+    assert_eq!(name, "clog2");
+    assert_eq!(args.len(), 1);
+    assert_eq!(refers(&found, args[0]), "K");
+    let b = written("top.b");
+    assert_eq!(b.len(), 1);
+    assert_eq!((b[0].name.as_deref(), b[0].value), (Some("P"), None));
+    assert_eq!(line(b[0].loc), Some(9));
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let integer = |n: u64| Some(Const::int(n, 32, true));
+    assert_eq!(value("top.a.P"), integer(4));
+    assert_eq!(value("top.b.P"), integer(5));
 }
 
 /// A constant function is called wherever a constant is needed: by a
