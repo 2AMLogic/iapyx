@@ -12,6 +12,30 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #766**: fix(elab): record what a named override holds in its parentheses
+- **PR #762**: feat(typing): read associative `size`, refuse wildcard key iteration
+- **PR #756**: fix(syntax): reject a comma before the close of a parameter port list
+- **PR #755**: feat(names): complete forward typedefs with their type's definition
+- **PR #754**: refactor(elab): classify a written parameter override in one walk
+- **PR #749**: chore(loom): resync installed Loom to v0.20.165
+- **PR #748**: fix(typing): share signed to-i128 conversion with elaboration
+- **PR #745**: feat(names): read a typedef of a type parameter after `::`
+- **PR #744**: feat(names): give an instance a type named through a type parameter
+- **PR #743**: feat(elab): check assignment types in statements and initializers
+- **PR #741**: feat(typing): declare a header's parameter ports in the flat scope
+- **Issue #764** (closed): elab: a named type override with a packed dimension records the dimension's bound in Override::value
+- **Issue #752** (closed): Parser accepts a trailing comma in a module's parameter port list
+- **Issue #750** (closed): Classify a written parameter override in one syntax-tree walk during elaboration
+- **Issue #746** (closed): Share signed packed-vector to i128 conversion across typing and elaboration
+- **Issue #738** (closed): elab: check assignment types in statements and module-level initializers
+- **Issue #728** (closed): names: give a type parameter a type named through another type parameter (.U(T::TD))
+- **PR #740**: feat(names): read a type parameter of the compilation unit after `::`
+- **PR #737**: refactor(elab): share packed byte extraction with typing for strings
+- **PR #732**: feat(typing): declare a module header's ports in the flat scope
+- **PR #735**: chore(loom): resync installed Loom to v0.20.164
+- **PR #733**: feat(names): read a type parameter reached after a class name
+- **PR #655**: Bump Repo Skills 0.29.23 -> 0.29.29
+- **Issue #736** (closed): Share packed character byte extraction between elaboration and typing
 - **PR #731**: test: read the grammar coverage table through the shared helpers
 - **PR #718**: feat(names): read names written after a type parameter
 - **PR #692**: feat(typing): report a name declared twice in a scope
