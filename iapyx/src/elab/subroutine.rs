@@ -30,13 +30,18 @@ struct Formal {
     name: String,
     direction: Direction,
     view: View,
+    /// The default value the header writes for an input (IEEE 1800
+    /// §13.5.4), read as IEEE 1800.
+    default: Option<SyntaxNode>,
 }
 
 /// One actual argument of a call.
 struct Actual {
     /// The name of a named argument, `.b(x)`.
     name: Option<String>,
-    expr: ExprId,
+    /// The expression written, `None` for an argument the call leaves out:
+    /// an empty one, `,`, `.b()`, or the comma that ends the list, `(a,)`.
+    expr: Option<ExprId>,
     loc: Loc,
 }
 
@@ -116,14 +121,8 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// One task or function. Its name shares the namespace of the scope
-    /// with every object, block label, instance and generate block of it,
-    /// so a second declaration of it is reported at the later one. The
-    /// arguments are the ones the header lists, or the declarations of the
-    /// body; a function's return variable takes the type its header
-    /// writes, a bit when it writes none, and a function declared `void`
-    /// has none.
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
+        self.refuse_verilog_2005_defaults(node);
         // A diagnostic of the declaration waits until a call reaches the
         // subroutine; a declaration nothing declares is reported at once.
         self.deferring = Some(Vec::new());
@@ -143,6 +142,39 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Read as Verilog-2005, a default value of an argument is a syntax
+    /// error at the default: the grammar of a port of a task or a function
+    /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
+    /// as Icarus Verilog refuses it where Verilator reads it. The parser
+    /// reads it as an expression after the name of the port. It is the
+    /// program's error and not the call's, so it is reported at once,
+    /// whether or not a call reaches the subroutine.
+    fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() {
+            return;
+        }
+        for port in node.descendants().filter(|port| port.kind() == TF_PORT) {
+            if let Some(written) = ast::exprs(&port).last() {
+                let at = self.loc(&written);
+                self.error(
+                    Code::Syntax,
+                    at,
+                    "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                     A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
+    /// One task or function. Its name shares the namespace of the scope
+    /// with every object, block label, instance and generate block of it,
+    /// so a second declaration of it is reported at the later one. The
+    /// arguments are the ones the header lists, or the declarations of the
+    /// body; a function's return variable takes the type its header
+    /// writes, a bit when it writes none, and a function declared `void`
+    /// has none. The default value of an input is lowered in the scope of
+    /// the subroutine, as the body is.
     fn declare_subroutine_declaration(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<Declared> {
         let header = Header::read(node);
         let name_node = node.child_node(NAME);
@@ -212,11 +244,13 @@ impl Elaborator<'_> {
             None => self.body_arguments(inner, node, &mut formals),
         }
         let mut arguments = Vec::new();
+        let mut defaults = Vec::new();
         for formal in formals {
             let Formal {
                 name,
                 direction,
                 view,
+                default,
             } = formal;
             let loc = view.loc;
             let object = self.declare(Object {
@@ -230,10 +264,14 @@ impl Elaborator<'_> {
                 loc,
             });
             if let Some(object) = object {
+                if let Some(default) = default {
+                    defaults.push((arguments.len(), default));
+                }
                 arguments.push(Argument {
                     name,
                     direction,
                     object,
+                    default: None,
                     loc,
                 });
             }
@@ -256,6 +294,13 @@ impl Elaborator<'_> {
             SubroutineKind::Function { returns }
         };
         self.body_variables(inner, node);
+        // A default value is lowered once, in the scope of the subroutine
+        // and as the body is, so it names the arguments and the variables
+        // of the body as a statement of the body does (IEEE 1800
+        // §13.5.4); a call that leaves the argument out passes it.
+        for (index, default) in defaults {
+            arguments[index].default = Some(self.lower_expr(inner, &default));
+        }
         self.builder.sort_scope(own);
         let def = self.design().instance(ctx.instance).def;
         let inherited = header.lifetime.is_none()
@@ -289,8 +334,10 @@ impl Elaborator<'_> {
     /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,
     /// §10.3.1; IEEE 1800 §13.3): each with the direction it writes, or
     /// that of the argument before it, and `input` for the first. A bare
-    /// name inherits the whole declaration before it. A default value is
-    /// not read.
+    /// name inherits the whole declaration before it. The default value of
+    /// an input is read (IEEE 1800 §13.5.4); one on an `output`, an
+    /// `inout` or a `ref` argument is reported where it stands. Read as
+    /// Verilog-2005, a default is refused with the declaration.
     fn header_arguments(&mut self, ctx: Ctx, list: &ast::ArgList, formals: &mut Vec<Formal>) {
         let mut previous: Option<(Direction, View)> = None;
         for port in list.ports() {
@@ -302,13 +349,7 @@ impl Elaborator<'_> {
                 .and_then(|item| item.child_node(NAME))
                 .or_else(|| node.child_node(NAME))
                 .map_or_else(|| self.loc(node), |name| self.loc(&name));
-            if let Some(default) = port.default_value() {
-                self.unsupported(
-                    Section::TasksFunctions,
-                    self.loc(&default),
-                    "a default value of an argument (IEEE 1800 §13.5.4)",
-                );
-            }
+            let mut default = port.default_value();
             let Some(name) = port.name().map(str::to_owned) else {
                 self.unsupported(
                     Section::TasksFunctions,
@@ -322,6 +363,16 @@ impl Elaborator<'_> {
                 .and_then(direction_of)
                 .or(previous.as_ref().map(|(direction, _)| *direction))
                 .unwrap_or(Direction::Input);
+            if let Some(written) = &default {
+                if direction != Direction::Input {
+                    self.unsupported(
+                        Section::TasksFunctions,
+                        self.loc(written),
+                        "a default value of an `output`, an `inout` or a `ref` argument",
+                    );
+                    default = None;
+                }
+            }
             let base = if inherits_port_type(node) {
                 previous.as_ref().map(|(_, view)| view.clone())
             } else {
@@ -343,6 +394,7 @@ impl Elaborator<'_> {
                 name,
                 direction,
                 view: View { loc, ..view },
+                default,
             });
         }
     }
@@ -404,6 +456,7 @@ impl Elaborator<'_> {
                     name,
                     direction,
                     view: View { loc, ..view },
+                    default: None,
                 });
             }
         }
@@ -646,9 +699,13 @@ impl Elaborator<'_> {
     /// in the order the subroutine declares them, a named argument bound
     /// to the argument of its name. A call gives each argument once; an
     /// actual of an output, an inout or a `ref` argument shall be an
-    /// lvalue, a `ref` a variable. A task or a function declared `void`
-    /// cannot be called in an expression. Read as Verilog-2005, a
-    /// function cannot be called as a statement.
+    /// lvalue, a `ref` a variable. An argument a call leaves out (IEEE
+    /// 1800 §13.5.4), by position, with an empty one, `,`, an empty named
+    /// one, `.b()`, or a comma that ends the list, `(a,)`, takes the
+    /// default of its declaration, and is an error at the call when it
+    /// has none. A task or a function declared `void` cannot be called in
+    /// an expression. Read as Verilog-2005, a function cannot be called as
+    /// a statement.
     pub(crate) fn user_call(
         &mut self,
         ctx: Ctx,
@@ -665,27 +722,53 @@ impl Elaborator<'_> {
         let mut actuals = Vec::new();
         if let Some(list) = &list {
             for arg in list.args() {
-                let loc = self.loc(arg.syntax());
-                if arg.is_empty() {
-                    self.unsupported(Section::SvExpressions, loc, "an empty argument");
+                let at = self.loc(arg.syntax());
+                let named = arg.name().map(str::to_owned);
+                // A named argument written `.b()` gives no expression: the
+                // call leaves the argument out, as `,` does.
+                let empty_named = named.is_some()
+                    && matches!(
+                        arg.expr(),
+                        Some(ast::Expr::Node(ast::ExprKind::Paren(ref paren)))
+                            if paren.inner().is_none()
+                    );
+                if arg.is_empty() || empty_named {
                     actuals.push(Actual {
-                        name: None,
-                        expr: self.unread_expr(loc),
-                        loc,
+                        name: named,
+                        expr: None,
+                        loc: at,
                     });
                     continue;
                 }
                 let expr = match arg.expr() {
-                    Some(written) => self.written(ctx, &written),
+                    Some(written) => Some(self.written(ctx, &written)),
                     None => {
-                        self.unsupported(Section::SvExpressions, loc, "an argument");
-                        self.unread_expr(loc)
+                        self.unsupported(Section::SvExpressions, at, "an argument");
+                        Some(self.unread_expr(at))
                     }
                 };
                 actuals.push(Actual {
-                    name: arg.name().map(str::to_owned),
+                    name: named,
                     expr,
-                    loc,
+                    loc: at,
+                });
+            }
+            // A comma that ends the list is an argument left out, as the
+            // optional item of the list of arguments makes it; both
+            // references read it so.
+            if list.has_trailing_comma() {
+                let comma = list
+                    .syntax()
+                    .children_with_tokens()
+                    .filter(|element| !element.is_trivia())
+                    .take_while(|element| element.kind() != RPAREN)
+                    .last()
+                    .and_then(|element| element.into_token())
+                    .map_or(loc, |token| self.token_loc(&token));
+                actuals.push(Actual {
+                    name: None,
+                    expr: None,
+                    loc: comma,
                 });
             }
         }
@@ -713,9 +796,12 @@ impl Elaborator<'_> {
                     .to_owned(),
             );
         }
-        let args = self
-            .bind_arguments(id, &actuals, loc)
-            .unwrap_or_else(|| actuals.iter().map(|actual| actual.expr).collect::<Vec<_>>());
+        let args = self.bind_arguments(id, &actuals, loc).unwrap_or_else(|| {
+            actuals
+                .iter()
+                .filter_map(|actual| actual.expr)
+                .collect::<Vec<_>>()
+        });
         self.builder.add_expr(Expr {
             kind: ExprKind::Call {
                 callee: Callee::Function(id),
@@ -809,16 +895,19 @@ impl Elaborator<'_> {
                 ),
             );
         }
-        let formals: Vec<(String, Direction)> = self
+        let formals: Vec<(String, Direction, Option<ExprId>)> = self
             .design()
             .subroutine(id)
             .arguments
             .iter()
-            .map(|formal| (formal.name.clone(), formal.direction))
+            .map(|formal| (formal.name.clone(), formal.direction, formal.default))
             .collect();
         let mut ordered = Vec::with_capacity(count);
-        for ((formal, direction), actual) in formals.into_iter().zip(bound) {
-            let Some(actual) = actual else {
+        for ((formal, direction, default), actual) in formals.into_iter().zip(bound) {
+            // An argument the call leaves out takes the default of its
+            // declaration (IEEE 1800 §13.5.4), and is missing without one.
+            let supplied = actual.and_then(|actual| actual.expr);
+            let Some(expr) = supplied.or(default) else {
                 valid = false;
                 self.error(
                     Code::Call,
@@ -829,41 +918,42 @@ impl Elaborator<'_> {
                 );
                 continue;
             };
-            let at = self.design().expr(actual.expr).loc;
-            let takes = match direction {
-                Direction::Output => "an output argument",
-                Direction::Inout => "an inout argument",
-                Direction::Ref => "a `ref` argument",
-                Direction::Input => "",
-            };
-            match direction {
-                Direction::Output | Direction::Inout if !self.is_lvalue(actual.expr) => {
-                    valid = false;
-                    self.error(
-                        Code::Call,
-                        at,
-                        format!(
-                            "the actual of {takes} `{formal}` of the {the} `{name}` shall be an \
-                             lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
-                        ),
-                    );
+            if let Some(at) = supplied.map(|expr| self.design().expr(expr).loc) {
+                let takes = match direction {
+                    Direction::Output => "an output argument",
+                    Direction::Inout => "an inout argument",
+                    Direction::Ref => "a `ref` argument",
+                    Direction::Input => "",
+                };
+                match direction {
+                    Direction::Output | Direction::Inout if !self.is_lvalue(expr) => {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            at,
+                            format!(
+                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be an \
+                                 lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
+                            ),
+                        );
+                    }
+                    Direction::Ref
+                        if !matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) =>
+                    {
+                        valid = false;
+                        self.error(
+                            Code::Call,
+                            at,
+                            format!(
+                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
+                                 variable (IEEE 1800 §13.5.2)"
+                            ),
+                        );
+                    }
+                    _ => {}
                 }
-                Direction::Ref
-                    if !matches!(self.design().expr(actual.expr).kind, ExprKind::Ref(_)) =>
-                {
-                    valid = false;
-                    self.error(
-                        Code::Call,
-                        at,
-                        format!(
-                            "the actual of {takes} `{formal}` of the {the} `{name}` shall be a \
-                             variable (IEEE 1800 §13.5.2)"
-                        ),
-                    );
-                }
-                _ => {}
             }
-            ordered.push(actual.expr);
+            ordered.push(expr);
         }
         valid.then_some(ordered)
     }

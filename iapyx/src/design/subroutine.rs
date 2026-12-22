@@ -2,7 +2,7 @@
 //! and the statement its body is, by index into the design.
 
 use super::source::Loc;
-use super::{Direction, InstanceId, ObjectId, ScopeId, StmtId};
+use super::{Direction, ExprId, InstanceId, ObjectId, ScopeId, StmtId};
 use crate::typing::scope::identifier_key;
 
 /// A formal argument of a task or a function (IEEE 1364-2005 §10.2.1,
@@ -13,6 +13,10 @@ pub struct Argument {
     pub name: String,
     pub direction: Direction,
     pub object: ObjectId,
+    /// The default value of an input argument (IEEE 1800 §13.5.4): the
+    /// expression its declaration writes, lowered in the scope of the
+    /// subroutine, which a call that omits the argument passes.
+    pub default: Option<ExprId>,
     pub loc: Loc,
 }
 
