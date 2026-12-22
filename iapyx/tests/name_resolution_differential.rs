@@ -384,6 +384,17 @@
 //! the resolver follows the standard. Before, the resolver reported the
 //! parameter as no scope for `::`.
 //!
+//! The programs with a type parameter of an element given a type named
+//! through a type parameter of the element that instantiates it (IEEE 1800
+//! §6.20.3), `child #(.U(T::TD))` in `m #(type T)`, have Verilator 5.054
+//! for their one reference as well, Icarus Verilog 13.0 reading no class:
+//! it reads `U` as the type `TD` names in the class each instantiation of
+//! `m` gives `T`, and refuses a value named through the parameter and a
+//! type that is no scope, `Parameter type pin value isn't a type`; the
+//! resolver agrees on each, which
+//! `types_named_through_a_type_parameter_agree_with_verilator` holds both
+//! to. Before, the resolver reported the override as unsupported.
+//!
 //! The programs with a typedef of a type parameter (IEEE 1800 §6.18, §8.25)
 //! have a path written after the typedef, `TD::P` and `TD::new` for
 //! `typedef T TD;`. A typedef is another name of its type, so the path is
@@ -428,6 +439,8 @@ use iapyx::names::Design;
 use iapyx_syntax::Language;
 
 mod differential_common;
+#[path = "common/nested_type_actual.rs"]
+mod nested_type_actual;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
@@ -12189,6 +12202,157 @@ fn names_after_a_type_parameter_follow_the_standard_where_verilator_differs() {
         ),
     ];
     check_with_verilator("type-parameter-scope-disagreements", programs);
+}
+
+/// A type parameter of an element given a type named through a type
+/// parameter of the element that instantiates it, `child #(.U(T::TD))` in
+/// `m #(type T)` (IEEE 1800 §6.20.3): `U` is the type `TD` names in the
+/// class each instantiation of `m` gives `T`. Verilator 5.054 reads it by
+/// name as by position and in the default, and refuses a value named
+/// through the parameter, a member the class lacks and a type that is no
+/// scope, `Parameter type pin value isn't a type`, and a member the type
+/// lacks. Icarus Verilog 13.0 reads no class. Before, the resolver reported
+/// the override as unsupported. A directive that names a target instance
+/// binds into that instance alone (§23.11), so the override is read in the
+/// class that instance gives the parameter: a value in the class of
+/// another instance is no error, and one in its own class is. One such
+/// directive whose name denotes instances of two definitions binds into
+/// each, and its override names the type parameter of each definition
+/// there (§23.11, §6.20.3): a value in the class one of them gives is an
+/// error, whichever definition is declared first. Verilator 5.054 reads
+/// nothing of such a directive, as
+/// `bind_disagreements_with_verilator_follow_the_standard` records, and
+/// accepts each of them; the resolver follows the standard.
+#[test]
+fn types_named_through_a_type_parameter_agree_with_verilator() {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class C; static int P; typedef s_t TD; endclass\n",
+        "class D; typedef t_t TD; endclass\n",
+        "class E; endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |actual: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = C); child #({actual}) u(); endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    let (refused, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Member 'a' not found in structure",
+    );
+    // A bound instance is given the type in its target (§23.11).
+    let bound = |class: &str, default: &str| {
+        format!(
+            "typedef struct packed {{int a;}} rec;\ntypedef struct packed {{int b;}} other;\nclass C; typedef {class} TD; endclass\nmodule child #(type U = {default}); U v; int x; initial x = v.a; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); endmodule\nbind m child #(.U(T::TD)) u();\n"
+        )
+    };
+    // A directive that names one of two instances of its target, of which
+    // the class of `b` alone names a variable (§23.11).
+    let bound_into = |instance: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; static int TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule top; m a(); m #(D) b(); bind {instance} child #(.U(T::TD)) u(); endmodule\n"
+        )
+    };
+    // One directive whose target instance `c` is an instance of `m` under
+    // `h1` and of `n` under `h2`, which give `T` the classes `C` and `D`
+    // (§23.11).
+    let bound_into_two = |d: &str| {
+        format!(
+            "class C; typedef int TD; endclass\nclass D; {d} TD; endclass\nmodule child #(type U = int); U v; endmodule\nmodule m #(type T = C); endmodule\nmodule n #(type T = D); endmodule\nmodule leaf; bind c child #(.U(T::TD)) u(); endmodule\nmodule h1; m c(); leaf l(); endmodule\nmodule h2; n c(); leaf l(); endmodule\nmodule top; h1 a(); h2 b(); endmodule\n"
+        )
+    };
+    let cases: [(&str, String, &[&str], &[&str]); 16] = [
+        ("a_bound_instance", bound("rec", "other"), &[], &[]),
+        (
+            "a_bound_instance_whose_type_lacks_the_member",
+            bound("other", "rec"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` where `U` is `other` (v.a)"],
+        ),
+        (
+            "an_instance_bound_beside_one_whose_class_names_a_value",
+            bound_into("a"),
+            &[],
+            &[],
+        ),
+        (
+            "an_instance_bound_whose_class_names_a_value",
+            bound_into("b"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
+        ),
+        (
+            "instances_of_two_definitions_bound_by_one_directive",
+            bound_into_two("typedef logic"),
+            &[],
+            &[],
+        ),
+        (
+            "one_of_two_definitions_bound_whose_class_names_a_value",
+            bound_into_two("static int"),
+            &[],
+            &["`T::TD` is a variable, not a type"],
+        ),
+        (
+            "the_default",
+            program(".U(T::TD)", "m a();", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "another_class",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "each_instance_with_its_own_type",
+            program(".U(T::TD)", "m a(); m #(D) b();", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        ("by_position", program("T::TD", "m a();", "a.u.v.a"), &[], &[]),
+        (
+            "a_nested_value_given_as_a_type",
+            nested_type_actual::program("Ty", "Value"),
+            &[refused],
+            &["`U::P` is a variable, not a type"],
+        ),
+        ("a_nested_type", nested_type_actual::program("Value", "Ty"), &[], &[]),
+        (
+            "a_member_the_type_lacks",
+            program(".U(T::TD)", "m #(D) b();", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+        (
+            "a_value",
+            program(".U(T::P)", "m a();", "0"),
+            &[refused],
+            &["`T::P` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_class_lacks",
+            program(".U(T::TD)", "m #(E) e();", "0"),
+            &[refused],
+            &["`TD` is not declared in class `E` (T::TD)"],
+        ),
+        (
+            "a_type_that_is_no_scope",
+            program(".U(T::TD)", "m #(int) i();", "0"),
+            &[refused],
+            &[
+                "`T` is `int`, which is not a scope; `::` needs a package, a type or a class (T::TD)",
+            ],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator("type-named-through-a-type-parameter", &programs);
 }
 
 #[test]
