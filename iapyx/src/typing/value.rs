@@ -4,7 +4,10 @@
 //!
 //! The bits of an integral value are a [`Vec4`] of `iapyx-value`, so `x`
 //! and `z` travel through constant expressions the way they do through the
-//! operators of the standard. A real that an unknown bit produced is NaN.
+//! operators of the standard. Numeric conversion to a real treats each
+//! unknown integral bit as zero (IEEE 1800-2017 §6.12.2).
+
+use std::borrow::Cow;
 
 use iapyx_value::{Bit, Sign, Vec4};
 
@@ -117,16 +120,13 @@ impl Value {
         }
     }
 
-    /// The real, or the integral value read as a real: by its sign, an `x`
-    /// or a `z` bit of it reading 0, as Icarus Verilog 13.0 and Verilator
-    /// 5.054 read it (IEEE 1364-2005 §4.8.2 rounds the integral value to a
-    /// real and names no value for an unknown bit). `None` for a string and
-    /// an aggregate.
+    /// The real value, or the integral value converted with its own sign.
+    /// Each `x` or `z` bit reads as zero (IEEE 1800-2017 §6.12.2).
+    /// Returns `None` for strings and aggregates.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
-            Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(bits, sign) => Some(real_of_bits(&collapse_unknown(bits), *sign)),
+            Value::Int(bits, sign) => Some(real_of_bits(&bits_for_real(bits), *sign)),
             Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => None,
         }
     }
@@ -449,7 +449,7 @@ impl Value {
             DataType::Real(_) if self.is_aggregate() => self.clone(),
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
-                    Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
+                    Value::Int(bits, sign) => shortreal_of_bits(&bits_for_real(bits), *sign),
                     Value::Real(real) => *real as f32,
                     Value::Str(_) | Value::Array(_) | Value::Struct(_) | Value::Assoc(..) => {
                         f32::NAN
@@ -491,9 +491,6 @@ impl Value {
     /// Any other value is converted as an assignment converts it.
     pub(crate) fn cast_to_real(&self, target: &DataType) -> Value {
         match self {
-            Value::Int(bits, sign) if !bits.is_two_state() => {
-                Value::Int(collapse_unknown(bits), *sign).convert_to(target)
-            }
             Value::Str(bytes) => Value::Int(
                 convert_string_bits(bytes, 8 * bytes.len().max(1) as u32),
                 Sign::Unsigned,
@@ -722,12 +719,19 @@ fn allocated_parts(ty: &DataType) -> Option<u128> {
     }
 }
 
-/// Round an integer directly to binary32. Rounding via binary64 can lose
+/// Integral-to-real conversion treats each unknown bit as zero before
+/// interpreting the sign or rounding to either precision (IEEE 1800-2017 §6.12.2).
+fn bits_for_real(bits: &Vec4) -> Cow<'_, Vec4> {
+    if bits.is_two_state() {
+        Cow::Borrowed(bits)
+    } else {
+        Cow::Owned(collapse_unknown(bits))
+    }
+}
+
+/// Round a known integer directly to binary32. Rounding via binary64 can lose
 /// the bit that decides which side of a binary32 midpoint the integer is on.
 fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
-    if !bits.is_two_state() {
-        return f32::NAN;
-    }
     let negative = sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One;
     let absolute;
     let magnitude = if negative {
