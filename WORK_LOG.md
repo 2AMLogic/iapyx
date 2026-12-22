@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #731**: test: read the grammar coverage table through the shared helpers
+- **PR #718**: feat(names): read names written after a type parameter
+- **PR #692**: feat(typing): report a name declared twice in a scope
+- **PR #720**: fix(names): report a super.new() in a non-constructor method
+- **Issue #715** (closed): Read the grammar coverage table through the shared test helpers in iapyx/tests/common
+- **Issue #714** (closed): A super.new() call in a method that is not a constructor is accepted
 - **Issue #719** (closed): fix(typing): refuse a trailing comma that gives a constant function call too many arguments
 - **PR #724**: fix(typing): count a trailing comma in a constant function call
 - **Issue #721** (closed): Share the array-method and associative-iterator fixtures between typing_sv.rs and typing_differential.rs through typing_common
