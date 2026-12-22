@@ -1508,6 +1508,93 @@ impl MapScope {
         }
     }
 
+    /// Declares the ports a module's header lists (IEEE 1364-2005 §12.3.3;
+    /// IEEE 1800-2017 §23.2.2.2, §23.2.2.3), in the order of the list: each
+    /// port of an ANSI declaration by its name, with the type it declares
+    /// and its dimensions, as a net or as a variable. A port is a variable
+    /// when it is written `var` or `reg`, when its direction is `ref`, or
+    /// when it is an output written with a data type and no net type, as
+    /// `output logic q` is; otherwise it is a net. A declaration that is a
+    /// name alone, the `b` of `input int a, b`, is the declaration before it
+    /// over again, with its direction, its type and its kind. The names of
+    /// an enum written as the type of the ports are the scope's before a
+    /// default value reads them (§6.19), and a default value is checked
+    /// against the port's type. A header of names declares no port here, a
+    /// `.name` port binds nothing, and an interface port is reported as
+    /// unsupported and binds its names to no type. A name the scope declares
+    /// already is reported at the port, and the first binding stands.
+    pub fn add_ports(&mut self, ports: &ast::PortList, diags: &mut Diagnostics) {
+        // What the declaration before a name alone declared.
+        let mut inherited: Option<(Option<PortDirection>, DataType, Kind)> = None;
+        for node in ports.ports() {
+            let Some(decl) = ast::PortDecl::cast(node.clone()) else {
+                continue;
+            };
+            if decl.is_interface_port() {
+                diags.unsupported(node.text_range(), "an interface port");
+                for item in decl.names() {
+                    if let Some(name) = item.name() {
+                        self.declare(
+                            name,
+                            Binding::variable(DataType::Error),
+                            name_range(item.syntax()),
+                            diags,
+                        );
+                    }
+                }
+                continue;
+            }
+            let mut evaluator = Evaluator::new(self, diags);
+            let written = (!decl.is_explicit_port())
+                .then(|| evaluator.type_in(&node))
+                .flatten();
+            let alone = decl.direction().is_none() && written.is_none() && !decl.is_var();
+            let (direction, ty, kind) = match inherited {
+                Some(previous) if alone => previous,
+                _ => {
+                    let direction = decl
+                        .direction()
+                        .map(PortDirection::of)
+                        .or_else(|| inherited.and_then(|previous| previous.0));
+                    let variable = decl.is_var()
+                        || decl.net_type() == Some("reg")
+                        || direction == Some(PortDirection::Ref)
+                        || (direction == Some(PortDirection::Output)
+                            && decl.net_type().is_none()
+                            && writes_a_data_type(&node));
+                    (
+                        direction,
+                        written.clone().unwrap_or_else(DataType::logic),
+                        if variable { Kind::Variable } else { Kind::Net },
+                    )
+                }
+            };
+            inherited = Some((direction, ty.clone(), kind));
+            // The names of an enum written as the type of the ports are the
+            // scope's before a default value reads them (§6.19).
+            self.bind_enum(&node, &ty, diags);
+            for item in decl.names() {
+                let mut evaluator = Evaluator::new(self, diags);
+                let item_type = evaluator.with_dimensions(&ty, &item);
+                if let Some(value) = item.value() {
+                    evaluator.check_variable_initializer(&value, &item_type);
+                }
+                if let Some(name) = item.name() {
+                    let at = name_range(item.syntax());
+                    if self.declared_twice(name, at, diags) {
+                        continue;
+                    }
+                    match kind {
+                        Kind::Net => self.insert_net(name, item_type),
+                        Kind::Variable | Kind::Const => {
+                            self.insert(name, Binding::variable(item_type));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn add_variables(
         &mut self,
         names: impl IntoIterator<Item = ast::DeclItem>,
@@ -1718,4 +1805,37 @@ enum Kind {
     Variable,
     Const,
     Net,
+}
+
+/// The direction a port declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PortDirection {
+    Input,
+    Output,
+    Inout,
+    Ref,
+}
+
+impl PortDirection {
+    fn of(keyword: &str) -> Self {
+        match keyword {
+            "output" => Self::Output,
+            "inout" => Self::Inout,
+            "ref" => Self::Ref,
+            _ => Self::Input,
+        }
+    }
+}
+
+/// Whether a port declaration writes a data type before its names, as
+/// `output logic q` and `input my_t p` do and `output [7:0] q` does not:
+/// a keyword of a data type or a type written in place or named by a path
+/// (IEEE 1800-2017 §23.2.2.3).
+fn writes_a_data_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::DECL_ITEM)
+        .any(|element| match element {
+            SyntaxElement::Node(child) => child.kind() == SyntaxKind::DATA_TYPE,
+            SyntaxElement::Token(token) => token.kind().is_data_type_keyword(),
+        })
 }

@@ -402,12 +402,32 @@ The names of an enum are constants of the enum's type in the scope where
 the enum is declared (IEEE 1800-2017 §6.19), as a typedef's are.
 `declares_enum` in [`declaration.rs`](../iapyx/src/typing/declaration.rs)
 finds an enum written as the type of a declaration, a typedef, a variable,
-a net, a parameter or a function's return type, and `bind_enum_names` binds
+a net, a port of a module's header, a parameter or a function's return type,
+and `bind_enum_names` binds
 its names there before the declaration's own initializer is read; each
 declaration is a type of its own, and the declared name has the type of its
 names. In a constant function a local, a `const` local and a local parameter
 bind them after the declaration and in the block that holds them. An enum
 among the members of a struct binds nothing.
+
+The ports a module's ANSI header declares are the scope's too (IEEE
+1364-2005 §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3). `MapScope::add_ports`
+in [`declaration.rs`](../iapyx/src/typing/declaration.rs) declares each by
+its name with the type it writes before its names and the dimensions after
+them, as a net or as a variable: a variable when it is written `var` or
+`reg`, when its direction is `ref`, or when it is an output written with a
+data type and no net type, as `output logic q` is, and a net otherwise, as
+`output [7:0] q` and every input and inout are. This is the rule
+elaboration applies to a port (`port_view` in
+[`elab/decl.rs`](../iapyx/src/elab/decl.rs)). A declaration that is a name
+alone, the `b` of `input int a, b`, is the declaration before it over again.
+The type of a port then answers `$bits` and the array query functions where
+a constant expression is read; its value is not a constant's to read. A
+`.name` port binds nothing and an interface port is reported as unsupported
+and bound to no type. The parameter ports of a header and the port
+declarations of a module with a non-ANSI header, which a net or a variable
+declaration of the body completes, are not read by a flat scope: name
+resolution's scope tree reads those.
 
 A name is declared once in a scope. `MapScope::add_item` reports a second
 declaration of a name at the second declaration and keeps the first

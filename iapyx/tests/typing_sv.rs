@@ -14,7 +14,7 @@ mod common;
 
 use common::{
     declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
+    scope_of_sv_ports, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -16969,6 +16969,392 @@ fn int_enum(names: &[(&str, u128)]) -> DataType {
             .collect::<Vec<_>>()
             .into(),
     })
+}
+
+/// Builds the scope of a module whose header lists `ports`, with what
+/// reading the header and the body `declarations` reports.
+fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m({ports});\n{declarations}\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    if let Some(list) = common::module_decl(&parse)
+        .header()
+        .and_then(|header| header.ports())
+    {
+        scope.add_ports(&list, &mut diagnostics);
+    }
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    (scope, diagnostics, source)
+}
+
+/// The ports of a module's header are declared in its scope (IEEE 1364-2005
+/// §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3): each by its name, with the
+/// type it declares, its packed and unpacked dimensions, as a net or as a
+/// variable. A port is a variable when it is written `var` or `reg`, when
+/// its direction is `ref`, or when it is an output written with a data type;
+/// otherwise it is a net. A name alone after a declaration is that
+/// declaration over again. The type of a port answers the query functions of
+/// a constant expression, and its value is no constant's to read.
+#[test]
+fn ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] d, output logic [3:0] y, input a, b, c, output [15:0] z, \
+         output wire [7:0] w, output reg [7:0] r, output var logic v, inout wire io, \
+         input bit [1:0][3:0] n, input int i, input byte q [0:3], input signed [7:0] s, \
+         output int unsigned u, input wire logic [3:0] t, input logic [0:7] up, \
+         input int di = 5, output logic [7:0] dy = 8'hAB, ref int x",
+        "localparam int W = $bits(d), L = $left(d), R = $right(d), N = $bits(n), \
+         Q = $size(q), T = $bits(t), U = $left(up), V = $right(up);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("a"), DataType::logic());
+    assert_eq!(ty("b"), DataType::logic());
+    assert_eq!(ty("c"), DataType::logic());
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("w"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("r"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::logic());
+    assert_eq!(ty("io"), DataType::logic());
+    assert_eq!(
+        ty("n"),
+        vector(
+            ElementType::Bit,
+            Sign::Unsigned,
+            &[Range::new(1, 0), Range::new(3, 0)]
+        )
+    );
+    assert_eq!(ty("i"), DataType::int());
+    assert_eq!(
+        ty("q"),
+        DataType::Array(ArrayType {
+            element: Box::new(vector(ElementType::Byte, Sign::Signed, &[])),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 3))],
+        })
+    );
+    assert_eq!(ty("s"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("u"), vector(ElementType::Int, Sign::Unsigned, &[]));
+    assert_eq!(ty("t"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(
+        ty("up"),
+        vector(ElementType::Logic, Sign::Unsigned, &[Range::new(0, 7)])
+    );
+    assert_eq!(ty("di"), DataType::int());
+    assert_eq!(ty("dy"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("x"), DataType::int());
+    // A net is an input, an inout or an output without a data type; the rest
+    // are variables.
+    for name in [
+        "d", "y", "a", "b", "c", "z", "w", "r", "v", "io", "n", "i", "q", "s", "u", "t", "up",
+        "di", "dy", "x",
+    ] {
+        assert_eq!(
+            net(name),
+            !matches!(name, "y" | "r" | "v" | "u" | "dy" | "x"),
+            "{name}"
+        );
+    }
+    // The type of a port answers the query functions where a value is read.
+    for (name, expected) in [
+        ("W", 8),
+        ("L", 7),
+        ("R", 0),
+        ("N", 8),
+        ("Q", 4),
+        ("T", 4),
+        ("U", 0),
+        ("V", 7),
+    ] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "$bits(q)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(q)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$high(z)").to_i128(), Some(15));
+    // A port has no value for a constant expression to read.
+    for (expression, name) in [("d", "d"), ("q[0] + 1", "q"), ("a ? 1 : 0", "a")] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, expression, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read parameters"
+                ))),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// The ports of a Verilog-2005 header are declared alike (IEEE 1364-2005
+/// §12.3.3): `output reg q` and `output integer n` are variables, a port
+/// written with a net type or with a range alone is a net, and a name alone
+/// is the declaration before it over again.
+#[test]
+fn ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_ports(
+        "input [7:0] a, b, output reg [7:0] y, output [15:0] z, output integer n, \
+         input wire [3:0] w, output wire [3:0] v, input c",
+        "localparam W = $bits(a), B = $bits(b), Y = $bits(y), Z = $bits(z), N = $bits(n);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let net = |name: &str| iapyx::typing::Resolver::is_net(&scope, name);
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("z"), DataType::vector(16, Sign::Unsigned));
+    assert_eq!(ty("n"), DataType::integer());
+    assert_eq!(ty("w"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("v"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("c"), DataType::logic());
+    for name in ["a", "b", "z", "w", "v", "c"] {
+        assert!(net(name), "{name}");
+    }
+    for name in ["y", "n"] {
+        assert!(!net(name), "{name}");
+    }
+    for (name, expected) in [("W", 8), ("B", 8), ("Y", 8), ("Z", 16), ("N", 32)] {
+        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+}
+
+/// The names of an enum a module's port declaration writes as its type are
+/// constants of the enum's type in the module's scope, as a variable's are
+/// (IEEE 1800-2017 §6.19, §23.2.2): bound before a default value reads them,
+/// through an array of them and a name alone after the declaration, in a
+/// parameter and in a constant function. A port whose type is a typedef
+/// known to the scope has the typedef's type, and the typedef's names are
+/// bound once.
+#[test]
+fn enums_written_as_the_type_of_a_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_ports(
+        "input enum { A, B = 5, C } p, output enum logic [3:0] { D[2] = 6, F } fd[2], q, \
+         input logic [7:0] d, output enum { G = 3, H } g = H, e, \
+         input enum { K[2] } k = K1",
+        "localparam int N = B + C, M = $bits(p), K = $bits(D1), Q = $bits(fd), S = $size(fd); \
+         function automatic int f(); return B * 10 + H; endfunction \
+         localparam int FB = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("F", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        scope.get("p"),
+        Some(&Binding::variable(abc.clone())),
+        "the port has the enum's type"
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            abc.clone(),
+            Value::Int(Vec4::from_u128(32, 5), Sign::Signed)
+        )),
+        "a name is a constant of the enum's type"
+    );
+    assert_eq!(
+        ty("fd"),
+        DataType::Array(ArrayType {
+            element: Box::new(four.clone()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })
+    );
+    assert_eq!(ty("q"), four);
+    assert_eq!(ty("g"), int_enum(&[("G", 3), ("H", 4)]));
+    assert_eq!(ty("e"), ty("g"));
+    assert_eq!(ty("k"), int_enum(&[("K0", 0), ("K1", 1)]));
+    assert_eq!(typed_sv(&scope, "d"), DataType::vector(8, Sign::Unsigned));
+    for (expression, expected) in [
+        ("A", 0),
+        ("B", 5),
+        ("C", 6),
+        ("N", 11),
+        ("M", 32),
+        ("D0", 6),
+        ("D1", 7),
+        ("F", 8),
+        ("K", 4),
+        ("Q", 8),
+        ("S", 2),
+        ("$bits(D1)", 4),
+        ("A.next()", 5),
+        ("C.prev()", 5),
+        ("p.num()", 3),
+        ("q.num()", 3),
+        ("G", 3),
+        ("H", 4),
+        ("K1", 1),
+        ("FB", 54),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert!(iapyx::typing::Resolver::is_net(&scope, "p"));
+    assert!(!iapyx::typing::Resolver::is_net(&scope, "q"));
+    // A port whose type is a typedef the scope knows before the ports are
+    // read has the typedef's type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let parse = Language::SystemVerilog.parse("module m(output e_t o, input e_t i[2]);");
+    let list = common::module_decl(&parse)
+        .header()
+        .and_then(|header| header.ports())
+        .expect("a port list");
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&list, &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(scope.get("o"), Some(&Binding::variable(xy.clone())));
+    assert_eq!(
+        scope.get("i"),
+        Some(&Binding::variable(DataType::Array(ArrayType {
+            element: Box::new(xy),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        })))
+    );
+    assert_eq!(eval_sv(&scope, "Y").to_i128(), Some(4));
+}
+
+/// What breaks a rule of a port is reported where it is written: a name
+/// two ports declare, a name a port and a declaration of the body declare,
+/// the name of an enum written as a port's type and a port, a default value
+/// that is not a constant or that cannot take the port's type. A `.name`
+/// port binds nothing, a header of names declares no port, and an interface
+/// port is reported as unsupported, its names bound to no type.
+#[test]
+fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
+    for (ports, declarations, construct, message) in [
+        (
+            "input int a, output a",
+            "",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input int a",
+            "int a;",
+            "a",
+            "`a` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p",
+            "int A;",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        (
+            "input enum { A, B } p, output logic A",
+            "",
+            "A",
+            "`A` is declared twice in this scope",
+        ),
+        (
+            "input int a = b",
+            "",
+            "b",
+            "`b` is not a name this scope knows",
+        ),
+        (
+            "output enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        let (start, end) = (
+            errors[0].range.start.as_usize(),
+            errors[0].range.end.as_usize(),
+        );
+        assert_eq!(&source[start..end], construct, "{source}");
+        match ports {
+            "input int a, output a" => {
+                assert_eq!(scope.get("a"), Some(&Binding::variable(DataType::int())));
+                assert!(iapyx::typing::Resolver::is_net(&scope, "a"));
+            }
+            "input enum { A, B } p, output logic A" => {
+                assert_eq!(eval_sv(&scope, "A").to_i128(), Some(0));
+            }
+            _ => {}
+        }
+    }
+    // A `.name` port binds nothing, and a header of names declares no port.
+    let (scope, diagnostics, _) = ports_reporting("input .x(y), input int y", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("x").is_none());
+    assert_eq!(scope.get("y"), Some(&Binding::variable(DataType::int())));
+    let (scope, diagnostics, _) = ports_reporting("a, b", "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    assert!(scope.get("a").is_none());
+    assert!(scope.get("b").is_none());
+    // An interface port is reported as unsupported where it is written, and
+    // its names are bound to no type, so a use of one reports no unknown name.
+    for (ports, construct, name) in [
+        ("interface b, input int x", "interface b", "b"),
+        ("bus.slave s, input int x", "bus.slave s", "s"),
+        ("interface.slave s, input int x", "interface.slave s", "s"),
+        ("bus s, input int x", "bus s", "s"),
+    ] {
+        let (scope, diagnostics, source) = ports_reporting(ports, "");
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            construct,
+            "{source}"
+        );
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{source}"
+        );
+        let mut read = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, name, &mut read).is_none());
+        assert_eq!(
+            read.messages(),
+            [format!(
+                "`{name}` is a variable: a constant expression may only read parameters, \
+                 localparams, specparams, genvars and the members of enums"
+            )],
+            "{source}: the port is no unknown name"
+        );
+    }
 }
 
 /// The names of an enum a declaration writes as its type are constants of
