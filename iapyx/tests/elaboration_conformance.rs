@@ -37,7 +37,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{code_tables, Table};
+use common::{code_tables, coverage_table, Table};
 use iapyx::design::{Code, Diagnostic, Severity};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_syntax::Language;
@@ -58,6 +58,15 @@ use oracle_strip_comments::strip_comments;
 
 const DOC: &str = "../docs/elaboration-conformance.md";
 const COVERAGE: &str = "../docs/elaboration-coverage.md";
+/// The columns of the coverage table, as `elaboration_coverage.rs` names
+/// them: the table holds the first three, and a block per row the rest.
+const COVERAGE_COLUMNS: [&str; 5] = [
+    "Section",
+    "Clauses",
+    "Status",
+    "What is not elaborated",
+    "Tests",
+];
 /// The clause tags of the selection, with `--type elaboration`: IEEE 1800
 /// §6.20.2 value parameters, §6.20.3 type parameters, §6.20.4 local
 /// parameters, §6.20.5 specify parameters, §6.20.6 const constants and
@@ -779,24 +788,19 @@ fn rows(table: &Table) -> Vec<Row> {
         .collect()
 }
 
-/// What the coverage table leaves unelaborated: its fourth column, a cell
-/// per row.
+/// What the coverage table leaves unelaborated: what is not elaborated, the
+/// statements of the block of each row.
 fn not_elaborated(doc: &str) -> Vec<String> {
-    let table = code_tables(doc)
-        .into_iter()
-        .find(|table| {
-            table
-                .header
-                .first()
-                .is_some_and(|cell| clean(cell) == "Section")
-        })
-        .unwrap_or_else(|| panic!("{COVERAGE} has no coverage table"));
-    assert_eq!(
-        clean(&table.header[3]),
-        "What is not elaborated",
-        "the fourth column of the coverage table in {COVERAGE}"
-    );
-    table.rows.iter().map(|cells| clean(&cells[3])).collect()
+    let table = coverage_table(doc, &COVERAGE_COLUMNS, code_tables);
+    let column = COVERAGE_COLUMNS
+        .iter()
+        .position(|column| *column == "What is not elaborated")
+        .expect("a column of the coverage table");
+    table
+        .rows
+        .iter()
+        .map(|cells| clean(&cells[column]))
+        .collect()
 }
 
 /// The file and the message of a rendered diagnostic, a line of the shape

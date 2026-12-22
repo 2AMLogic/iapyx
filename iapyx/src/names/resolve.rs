@@ -14637,21 +14637,9 @@ impl Builder {
         written_in: ScopeId,
         qualifier: Option<(ElementId, &[(SymbolId, ClassArgument)])>,
     ) -> bool {
-        let declared = &self.symbols[symbol];
-        let Some(owner) = self.scopes[declared.scope]
-            .element
-            .filter(|&id| self.elements[id].kind == ElementKind::Class)
-        else {
+        let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        if !matches!(
-            declared.kind,
-            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
-        ) || self.is_static_member(symbol)
-            || self.is_constructor(symbol)
-        {
-            return false;
-        }
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
@@ -14716,6 +14704,27 @@ impl Builder {
                 .is_some_and(|token| token.kind() == KW_new)
     }
 
+    /// The class that declares a member which is read or called through an
+    /// object of that class or of a class derived from it only (IEEE 1800
+    /// §8.10, §8.23): a property, a function or a task that is not static.
+    /// `None` for a static member, which `::` reaches without an object,
+    /// for a constructor, which `C::new` calls on the object it creates
+    /// (§8.8), and for a name declared outside a class.
+    fn object_member_class(&self, symbol: SymbolId) -> Option<ElementId> {
+        let declared = &self.symbols[symbol];
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) || self.is_static_member(symbol)
+            || self.is_constructor(symbol)
+        {
+            return None;
+        }
+        self.scopes[declared.scope]
+            .element
+            .filter(|&id| self.elements[id].kind == ElementKind::Class)
+    }
+
     /// The static method a name written at `scope` is in, and its class
     /// (IEEE 1800 §8.10): `None` outside a method, in a method that is not
     /// static and in a property initializer. The body of a method declared
@@ -14751,24 +14760,13 @@ impl Builder {
         node: &SyntaxNode,
         text: &str,
     ) -> bool {
-        let declared = &self.symbols[symbol];
-        let Some(owner) = self.scopes[declared.scope]
-            .element
-            .filter(|&id| self.elements[id].kind == ElementKind::Class)
-        else {
+        let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        if !matches!(
-            declared.kind,
-            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
-        ) || self.is_static_member(symbol)
-            || self.is_constructor(symbol)
-        {
-            return false;
-        }
         let Some((method, _)) = self.static_method(written_in) else {
             return false;
         };
+        let declared = &self.symbols[symbol];
         let (what, verb) = if declared.kind == SymbolKind::Var {
             ("property", "read")
         } else {
