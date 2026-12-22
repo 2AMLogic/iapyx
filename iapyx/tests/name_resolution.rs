@@ -2,6 +2,8 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
+#[path = "common/array_qualifier.rs"]
+mod array_qualifier;
 #[path = "common/nested_type_actual.rs"]
 mod nested_type_actual;
 
@@ -27975,6 +27977,110 @@ fn a_type_reached_after_a_class_name_may_be_no_scope() {
         &["`T` is an array type, which is not a scope; `::` needs a package, a type or a class (Box#(A)::T::new)"],
     );
     assert_eq!(reference(&resolve(array), "Box#(A)::T::new").target, None);
+}
+
+#[test]
+fn a_typedef_of_an_array_of_a_class_is_no_scope() {
+    use array_qualifier::{DIMENSIONS, FORMS};
+
+    // The class scope resolution operator takes a class type (IEEE 1800
+    // §8.23). A typedef that declares a dimension names an array of class
+    // handles, and so does a typedef of that typedef: the path names
+    // nothing, which is reported at the typedef, and a value declared with
+    // the path has no member of the class of an element.
+    for form in &FORMS {
+        for dimension in DIMENSIONS {
+            for program in [form.typedef(dimension), form.second_typedef(dimension)] {
+                // The position of the character `offset` of `text`.
+                let at = |text: &str, offset: usize| {
+                    let (index, line) = program
+                        .lines()
+                        .enumerate()
+                        .find(|(_, line)| line.contains(text))
+                        .unwrap();
+                    format!(
+                        "t.sv:{}:{}",
+                        index + 1,
+                        line.find(text).unwrap() + offset + 1
+                    )
+                };
+                let mut expected = vec![format!(
+                    "{}: error: `Via` is an array type, which is not a scope; `::` needs a package, a type or a class ({})",
+                    at("Via::", 0),
+                    form.path
+                )];
+                if let Some(read) = form.read {
+                    expected.push(format!(
+                        "{}: error: `v` is a variable and has no member `b` ({read})",
+                        at(read, read.len() - 1)
+                    ));
+                }
+                let design = resolve(&program);
+                assert_eq!(rendered(&design), expected, "{}: {program}", form.name);
+                assert_eq!(reference(&design, form.path).target, None, "{program}");
+            }
+        }
+        // The scalar typedef names the class, and so does a typedef of it.
+        for program in [form.typedef(""), form.second_typedef("")] {
+            let design = resolve(&program);
+            clean(&design);
+            match form.read {
+                Some(read) => assert_eq!(
+                    target(&design, read),
+                    Target::Member(symbol_of(&design, "B", "b")),
+                    "{program}"
+                ),
+                None => assert_eq!(
+                    target(&design, form.path),
+                    Target::Symbol(symbol_of(&design, "K", "s")),
+                    "{program}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_typedef_of_an_array_is_no_scope_whatever_its_elements_and_its_qualifier() {
+    let no_scope = |name: &str, path: &str| {
+        format!("`{name}` is an array type, which is not a scope; `::` needs a package, a type or a class ({path})")
+    };
+    let class = "class K; static int s; endclass\n";
+    // After a type parameter, in the class each instantiation gives it.
+    error_at(
+        &format!("{class}class C; typedef K Via[2]; endclass\nmodule m #(type T = C); int value = T::Via::s; endmodule\nmodule top; m a(); endmodule\n"),
+        3,
+        "Via::s",
+        &[&no_scope("Via", "T::Via::s")],
+    );
+    // After a specialization, an array of what it gives a type parameter.
+    error_at(
+        &format!("{class}class G #(type T = K); typedef T Via[2]; endclass\nmodule top; int value = G#(K)::Via::s; endmodule\n"),
+        3,
+        "Via::s",
+        &[&no_scope("Via", "G#(K)::Via::s")],
+    );
+    // A packed array, and an array of an enumeration.
+    error_at(
+        "package p; typedef logic [3:0] nib_t; endpackage\nmodule top; int v = p::nib_t::x; endmodule\n",
+        2,
+        "nib_t::x",
+        &[&no_scope("nib_t", "p::nib_t::x")],
+    );
+    error_at(
+        "package p; typedef enum {A, B} e_t; typedef e_t ea_t[2]; endpackage\nmodule top; int v = p::ea_t::A; endmodule\n",
+        2,
+        "ea_t::A",
+        &[&no_scope("ea_t", "p::ea_t::A")],
+    );
+    // The base type of an enumeration is no dimension of its typedef, and
+    // the array typedef is the type of a declaration as before.
+    clean(&resolve(
+        "package p; typedef enum logic [1:0] {A, B} e_t; endpackage\nmodule top; int v = p::e_t::A; endmodule\n",
+    ));
+    clean(&resolve(&format!(
+        "{class}class C; typedef K Via[2]; endclass\nmodule top; C::Via arr; int v; initial v = arr[0].s; endmodule\n"
+    )));
 }
 
 #[test]
