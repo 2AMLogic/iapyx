@@ -2104,6 +2104,14 @@ impl Resolver for EnumScope<'_> {
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.outer.declaring_scope().unwrap_or(self.outer))
     }
+
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.outer
+                .declaring_scope_of(function)
+                .unwrap_or(self.outer),
+        )
+    }
 }
 
 impl Evaluator<'_> {

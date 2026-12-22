@@ -253,6 +253,16 @@ pub trait Resolver {
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         None
     }
+
+    /// The scope `function` was declared in, where its signature and its
+    /// body read their free names. [`Self::declaring_scope`] for a resolver
+    /// with one scope for every function. A resolver over nested scopes
+    /// answers with the scope of the declaration, as a function a generate
+    /// block declares reads the parameters of the block (IEEE 1800-2017
+    /// §27.2). `None` for a scope that is itself where it was declared.
+    fn declaring_scope_of(&self, _function: &FunctionDecl) -> Option<&dyn Resolver> {
+        self.declaring_scope()
+    }
 }
 
 impl Resolver for &dyn Resolver {
@@ -312,6 +322,10 @@ impl Resolver for &dyn Resolver {
         (**self).declaring_scope()
     }
 
+    fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
+        (**self).declaring_scope_of(function)
+    }
+
     fn time_scale(&self) -> TimeScale {
         (**self).time_scale()
     }
@@ -331,7 +345,7 @@ struct FunctionBindings<'a> {
 
 impl<'a> FunctionScope<'a> {
     pub(super) fn new(site: &'a dyn Resolver, function: &FunctionDecl) -> Self {
-        let module = site.declaring_scope().unwrap_or(site);
+        let module = site.declaring_scope_of(function).unwrap_or(site);
         let lexical = module
             .bindings_at_function(function)
             .map(|names| FunctionBindings { module, names });
@@ -367,6 +381,14 @@ impl Resolver for FunctionBindings<'_> {
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.module)
+    }
+
+    fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.module
+                .declaring_scope_of(function)
+                .unwrap_or(self.module),
+        )
     }
 }
 

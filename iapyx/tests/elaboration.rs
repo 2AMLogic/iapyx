@@ -27999,6 +27999,1263 @@ fn a_default_value_that_is_not_read_or_names_nothing_is_reported_where_it_is_wri
     }
 }
 
+/// An initializer of a variable a task or a function declares, `int c = 0`,
+/// is the blocking assignment the declaration stands for, lowered once per
+/// declaration in the scope of the subroutine and as the body is: it names
+/// an argument, a variable of the body declared before it, a parameter and
+/// a variable of the instance. The subroutine holds each with its variable,
+/// in the order of the declarations.
+#[test]
+fn an_initializer_of_a_variable_a_subroutine_declares_is_lowered_in_its_scope_and_held_with_it() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  int m, r1, r2;\n",
+        "  function automatic int f(input int a);\n",
+        "    int b = a * 10;\n",
+        "    int c = b + W;\n",
+        "    return c;\n",
+        "  endfunction\n",
+        "  function automatic int g;\n",
+        "    int b = m + 1;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  task automatic t(output int q);\n",
+        "    int acc = 1;\n",
+        "    acc = acc + W;\n",
+        "    q = acc;\n",
+        "  endtask\n",
+        "  initial begin\n",
+        "    r1 = f(3);\n",
+        "    r2 = g();\n",
+        "    t(r1);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let initializers = |name: &str| -> Vec<(String, String)> {
+        subroutine(&found, name)
+            .0
+            .initializers
+            .iter()
+            .map(|initializer| {
+                (
+                    found.design.object_path(initializer.object),
+                    found.design.expr_text(initializer.value),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        initializers("f"),
+        [
+            ("top.f.b".to_owned(), "a * 10".to_owned()),
+            ("top.f.c".to_owned(), "b + W".to_owned())
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        initializers("g"),
+        [("top.g.b".to_owned(), "m + 1".to_owned())],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        initializers("t"),
+        [("top.t.acc".to_owned(), "1".to_owned())],
+        "{}",
+        found.render()
+    );
+    // An initializer is lowered in the scope of the subroutine: it names an
+    // argument and a variable of the body declared before it, the parameter
+    // and the variable of the instance, each as a statement of the body does.
+    let (f, _) = subroutine(&found, "f");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, f.initializers[0].value).kind else {
+        panic!("`a * 10` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.f.a");
+    let ExprKind::Binary { lhs, rhs, .. } = &expr(&found, f.initializers[1].value).kind else {
+        panic!("`b + W` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.f.b");
+    assert_eq!(path_of(&found, *rhs), "top.W");
+    let (g, _) = subroutine(&found, "g");
+    let ExprKind::Binary { lhs, .. } = &expr(&found, g.initializers[0].value).kind else {
+        panic!("`m + 1` is a binary expression");
+    };
+    assert_eq!(path_of(&found, *lhs), "top.m");
+    // Where an initializer was written: from its `=` to the end of its value.
+    let positions: Vec<String> = f
+        .initializers
+        .iter()
+        .map(|initializer| {
+            let loc = initializer.loc;
+            format!(
+                "{} `{}`",
+                found.design.position(loc).unwrap(),
+                found.design.sources().text(loc).unwrap_or("")
+            )
+        })
+        .collect();
+    assert_eq!(
+        positions,
+        ["top.sv:5:11 `= a * 10`", "top.sv:6:11 `= b + W`"]
+    );
+}
+
+/// An initializer is a subroutine's, and a subroutine is declared in each
+/// instance: the initializer of an instance names the parameters and the
+/// variables of that instance.
+#[test]
+fn an_initializer_of_a_subroutine_variable_names_the_objects_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf(input int x, output int y);\n",
+        "  parameter W = 4;\n",
+        "  function automatic int f;\n",
+        "    int b = W + x;\n",
+        "    return b;\n",
+        "  endfunction\n",
+        "  initial y = f();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  int y1, y2;\n",
+        "  leaf u(.x(1), .y(y1));\n",
+        "  leaf #(.W(9)) v(.x(2), .y(y2));\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let mut held: Vec<(String, Vec<String>)> = Vec::new();
+    for subroutine in found.design.subroutines() {
+        if subroutine.name != "f" {
+            continue;
+        }
+        assert_eq!(subroutine.initializers.len(), 1, "{}", found.render());
+        let ExprKind::Binary { lhs, rhs, .. } =
+            &expr(&found, subroutine.initializers[0].value).kind
+        else {
+            panic!("`W + x` is a binary expression");
+        };
+        held.push((
+            found.design.instance_path(subroutine.instance),
+            vec![path_of(&found, *lhs), path_of(&found, *rhs)],
+        ));
+    }
+    held.sort();
+    let held: Vec<(&str, Vec<&str>)> = held
+        .iter()
+        .map(|(instance, operands)| {
+            (
+                instance.as_str(),
+                operands.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        held,
+        [
+            ("top.u", vec!["top.u.W", "top.u.x"]),
+            ("top.v", vec!["top.v.W", "top.v.x"]),
+        ]
+    );
+}
+
+/// An initializer that names nothing is an error at the name when a call
+/// reaches the subroutine, and is not reported when none does; one that
+/// names a variable declared after it is an error at the name, as a
+/// statement of the body is. Read as Verilog-2005, a variable declaration
+/// assignment in a task or a function is a syntax error at the `=`, as
+/// Icarus Verilog refuses it, reported with the declaration whether or not
+/// a call reaches the subroutine; none is held.
+#[test]
+fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name() {
+    let declarations = "module top; int r; function automatic int k; int a = nosuch; \
+                        return a; endfunction ";
+    let called = systemverilog(&format!("{declarations}initial r = k(); endmodule\n"));
+    assert_eq!(
+        problems(&called, Severity::Error),
+        ["top.sv:1:54: nothing declares `nosuch`"],
+        "{}",
+        called.render()
+    );
+    let uncalled = systemverilog(&format!("{declarations}endmodule\n"));
+    assert!(uncalled.diagnostics.is_empty(), "{}", uncalled.render());
+    assert!(uncalled.design.is_complete());
+    // A variable of the body declared after the initializer, and one of the
+    // module declared after the subroutine.
+    for (declaration, at) in [
+        (
+            concat!(
+                "  function automatic int f;\n",
+                "    int a = c + 1;\n",
+                "    int c;\n",
+                "    return a;\n",
+                "  endfunction\n",
+            ),
+            (4, 13),
+        ),
+        (
+            concat!(
+                "  function automatic int f;\n",
+                "    int a = c + 1;\n",
+                "    return a;\n",
+                "  endfunction\n",
+                "  int c = 5;\n",
+            ),
+            (4, 13),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n{declaration}  initial r = f();\nendmodule\n"
+        ));
+        let (line, column) = at;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:{line}:{column}: `c` is used before its declaration"
+            )],
+            "{}",
+            found.render()
+        );
+    }
+    let requires = "a variable declaration assignment inside a task or a function requires \
+                    SystemVerilog (IEEE 1364-2005 A.2.4)";
+    // A function a call reaches, and a task none reaches.
+    for (items, wanted) in [
+        (
+            concat!(
+                "  function [7:0] f;\n",
+                "    reg [7:0] a = 8'd1;\n",
+                "    f = a;\n",
+                "  endfunction\n",
+                "  initial r = f();\n",
+            ),
+            vec![(4, 17)],
+        ),
+        (
+            concat!(
+                "  task t;\n",
+                "    integer a = 1, b = 2;\n",
+                "    r = a;\n",
+                "  endtask\n",
+            ),
+            vec![(4, 15), (4, 22)],
+        ),
+    ] {
+        let found = plain(&format!("module top;\n  reg [7:0] r;\n{items}endmodule\n"));
+        let syntax: Vec<String> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let loc = diagnostic.loc.unwrap();
+                format!(
+                    "{} `{}`: {}",
+                    found.design.position(loc).unwrap(),
+                    found.design.sources().text(loc).unwrap_or(""),
+                    diagnostic.message
+                )
+            })
+            .collect();
+        let wanted: Vec<String> = wanted
+            .iter()
+            .map(|(line, column)| format!("top.v:{line}:{column} `=`: {requires}"))
+            .collect();
+        assert_eq!(syntax, wanted, "{}", found.render());
+        assert!(found.has_errors(), "{}", found.render());
+        for subroutine in found.design.subroutines() {
+            assert!(subroutine.initializers.is_empty(), "{}", found.render());
+        }
+    }
+}
+
+#[test]
+fn subroutine_initializers_bind_forward_and_recursive_calls() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int r, s;\n",
+        "  function automatic int f();\n",
+        "    int x = later();\n",
+        "    return x;\n",
+        "  endfunction\n",
+        "  function automatic int later(input int n = 3);\n",
+        "    return n + 1;\n",
+        "  endfunction\n",
+        "  function automatic int recurse(input int n);\n",
+        "    int x = n == 0 ? 0 : recurse(n - 1);\n",
+        "    return x + 1;\n",
+        "  endfunction\n",
+        "  initial begin r = f(); s = recurse(3); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (f, _) = subroutine(&found, "f");
+    let (later, later_id) = subroutine(&found, "later");
+    let (callee, args) = callee_of(&found, f.initializers[0].value);
+    assert_eq!(callee, later_id);
+    assert_eq!(args, [later.arguments[0].default.unwrap()]);
+    assert!(later.body.is_some());
+
+    let (recurse, recurse_id) = subroutine(&found, "recurse");
+    let ExprKind::Conditional { otherwise, .. } = expr(&found, recurse.initializers[0].value).kind
+    else {
+        panic!("expected a conditional initializer");
+    };
+    let (callee, args) = callee_of(&found, otherwise);
+    assert_eq!(callee, recurse_id);
+    assert_eq!(found.design.expr_text(args[0]), "n - 1");
+    assert!(recurse.body.is_some());
+}
+
+#[test]
+fn calls_in_subroutine_initializers_follow_the_owners_lifetime() {
+    for (lifetime, call_owner, reaches_helper) in [
+        ("automatic", false, false),
+        ("automatic", true, true),
+        ("static", false, true),
+        ("static", true, true),
+    ] {
+        let call = if call_owner {
+            "  initial r = owner();\n"
+        } else {
+            ""
+        };
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n\
+             function automatic int helper();\n    return missing;\n  endfunction\n\
+             function {lifetime} int owner();\n    int x = helper();\n    return x;\n  endfunction\n\
+             {call}endmodule\n"
+        ));
+        let (owner, _) = subroutine(&found, "owner");
+        let (helper, helper_id) = subroutine(&found, "helper");
+        assert_eq!(owner.body.is_some(), call_owner, "{}", found.render());
+        assert_eq!(helper.body.is_some(), reaches_helper, "{}", found.render());
+        assert_eq!(
+            callee_of(&found, owner.initializers[0].value),
+            (helper_id, Vec::new())
+        );
+        let expected = if reaches_helper {
+            vec!["top.sv:4:12: nothing declares `missing`"]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            problems(&found, Severity::Error),
+            expected,
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn static_subroutine_initializer_errors_are_reported_without_calls() {
+    for call in ["", "  initial r = unused();\n"] {
+        let found = systemverilog(&format!(
+            "module top;\n  int r;\n  function int unused();\n    int x = missing;\n    return x;\n  endfunction\n{call}endmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:13: nothing declares `missing`"],
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            subroutine(&found, "unused").0.body.is_some(),
+            !call.is_empty()
+        );
+    }
+}
+
+/// A port connection declares an implicit net for the items after it, so
+/// an initializer of a subroutine declared there names that net.
+#[test]
+fn a_subroutine_initializer_names_an_implicit_net_declared_above() {
+    let found = systemverilog(concat!(
+        "module leaf(output wire q);\n  assign q = 1'b1;\nendmodule\n",
+        "module top;\n  leaf u(implicit_q);\n",
+        "  function automatic logic f();\n    logic x = implicit_q;\n    return x;\n",
+        "  endfunction\n",
+        "  initial $display(f());\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let value = subroutine(&found, "f").0.initializers[0].value;
+    assert_eq!(
+        expr(&found, value).kind,
+        ExprKind::Ref(object(&found, "top.implicit_q")),
+        "{}",
+        found.render()
+    );
+}
+
+/// A separate variable declaration of an output or inout initializes
+/// the argument's own object, as a local declaration initializes its object.
+#[test]
+fn a_subroutine_initializer_initializes_a_separately_declared_argument() {
+    for direction in ["output", "inout"] {
+        let found = systemverilog(&format!(
+            "module top;\n  task automatic t;\n    {direction} q;\n    reg q = 1;\n  endtask\n  reg v;\n  initial t(v);\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (task, _) = subroutine(&found, "t");
+        assert_eq!(task.arguments.len(), 1);
+        assert_eq!(task.initializers.len(), 1);
+        let initializer = &task.initializers[0];
+        assert_eq!(initializer.object, task.arguments[0].object);
+        assert_eq!(initializer.object, object(&found, "top.t.q"));
+        assert_eq!(
+            expr(&found, initializer.value).kind,
+            ExprKind::Const(Const::int(1, 32, true))
+        );
+    }
+}
+
+/// The return variable and a separately declared input already have their
+/// objects, so their variable declarations initialize those.
+#[test]
+fn a_subroutine_initializer_initializes_the_return_variable_and_a_separate_input() {
+    let found = systemverilog(concat!(
+        "module top;\n  function automatic f;\n    reg f = 1;\n  endfunction\n",
+        "  task automatic t;\n    input q;\n    reg q = 1;\n  endtask\n",
+        "  reg v;\n  initial begin v = f(); t(v); end\nendmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, path) in [("f", "top.f.f"), ("t", "top.t.q")] {
+        let (held, _) = subroutine(&found, name);
+        assert_eq!(held.initializers.len(), 1, "{}", found.render());
+        assert_eq!(held.initializers[0].object, object(&found, path));
+        assert_eq!(
+            expr(&found, held.initializers[0].value).kind,
+            ExprKind::Const(Const::int(1, 32, true))
+        );
+    }
+    let found = systemverilog(concat!(
+        "module top;\n  task automatic t;\n    input q;\n    reg q = MISSING;\n",
+        "  endtask\n  reg v;\n  initial t(v);\nendmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:13: nothing declares `MISSING`"],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_initializer_of_a_separately_declared_ref_argument_is_not_supported() {
+    let found = systemverilog(
+        "module top;\n  task automatic t;\n    ref q;\n    reg q = 1;\n  endtask\nendmodule\n",
+    );
+    assert!(
+        found
+            .render()
+            .contains("top.sv:4:13: error: an initializer of the variable declaration of a `ref`"),
+        "{}",
+        found.render()
+    );
+}
+
+/// An argument, the return variable and a local each take one variable
+/// declaration, whether or not a call reaches the subroutine.
+#[test]
+fn a_second_variable_declaration_in_a_subroutine_is_a_duplicate() {
+    for (subroutine, column) in [
+        (
+            "task automatic t; output q; reg q = 1; reg q = 0; endtask",
+            46,
+        ),
+        (
+            "task automatic t; inout q; reg q = 1; reg q = 0; endtask",
+            45,
+        ),
+        ("task automatic t; input q; reg q; reg q; endtask", 41),
+        (
+            "function automatic f; reg f = 1; reg f = 0; endfunction",
+            40,
+        ),
+        ("task automatic t; reg q; reg q; endtask", 32),
+    ] {
+        let found = systemverilog(&format!("module top;\n  {subroutine}\nendmodule\n"));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{subroutine}\n{}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:2:{column}: ")),
+            "{subroutine}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The bound of a local can name a local parameter declared before it, so
+/// nothing reports it from a pass that runs before the parameter.
+#[test]
+fn a_local_bound_by_an_earlier_local_parameter_reports_nothing() {
+    for header in ["function int f", "function int f()"] {
+        let found = systemverilog(&format!(
+            "module top;\n  {header};\n    localparam W = 8;\n    logic [W-1:0] x = 1;\n    return x;\n  endfunction\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+    }
+}
+
+#[test]
+fn a_local_array_can_share_a_declaration_with_a_task_argument() {
+    for direction in ["output", "inout"] {
+        let found = systemverilog(&format!(
+            "module top;
+               task static t;
+                 {direction} q;
+                 localparam W = 8;
+                 reg q, scratch[W-1:0];
+                 int n = $size(scratch);
+               endtask
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{direction}\n{}",
+            found.render()
+        );
+        let scratch = found.design.object(object(&found, "top.t.scratch"));
+        assert_eq!(found.design.r#type(scratch.ty).unpacked, [Dim::new(7, 0)]);
+    }
+}
+
+/// A separate port declaration resolves its type at the variable declaration,
+/// even when a local parameter shadows one at module scope.
+#[test]
+fn a_separate_argument_initializer_uses_the_task_local_bound() {
+    for direction in ["output", "inout"] {
+        for module_parameter in ["", "localparam W = 3;"] {
+            let found = systemverilog(&format!(
+                "module top; {module_parameter}\n  task static t;\n    {direction} [7:0] q;\n    localparam W = 8;\n    reg [W-1:0] q = 7;\n  endtask\nendmodule\n"
+            ));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            let (task, _) = subroutine(&found, "t");
+            let q = task.arguments[0].object;
+            assert_eq!(task.initializers[0].object, q);
+            assert_eq!(
+                found.design.r#type(found.design.object(q).ty).packed,
+                [Dim::new(7, 0)]
+            );
+        }
+        let found = systemverilog(&format!(
+            "module top;\n  task static t;\n    {direction} [7:0] q;\n    reg [MISSING:0] q = 7;\n  endtask\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:10: `MISSING` is not a name this scope knows"],
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn an_explicitly_typed_argument_cannot_be_redeclared() {
+    for (direction, data) in [
+        ("output int", "int"),
+        ("input reg", "reg"),
+        ("inout reg", "reg"),
+        ("output var", "reg"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  task automatic t;\n    {direction} q;\n    {data} q = 1;\n  endtask\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].starts_with("top.sv:4:9:"), "{}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Duplicate);
+    }
+    let found = systemverilog(
+        "module top;\n  task static t;\n    output [7:0] q;\n    reg [3:0] q = 1;\n  endtask\nendmodule\n"
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Port);
+    assert!(
+        found.render().contains("top.sv:4:15: error:"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn subroutine_initializers_require_assignment_compatible_types() {
+    for (declarations, compatible) in [
+        ("int a[2] = 1;", false),
+        ("int a[2]; int b = a;", false),
+        ("int a[2]; int b[3] = a;", false),
+        ("int a[2]; int b[2] = a;", true),
+        ("int a[2][2]; int b = a[0];", false),
+        ("int a[2][2]; int b[2] = a[0];", true),
+        ("int a[2]; int b = a[0];", true),
+        ("int a = 1; logic [7:0] b = a;", true),
+    ] {
+        for (lifetime, call) in [("automatic", "initial t();"), ("static", "")] {
+            let found = systemverilog(&format!(
+                "module top;\n  task {lifetime} t();\n    {declarations}\n  endtask\n  {call}\nendmodule\n"
+            ));
+            if compatible {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{declarations}: {}",
+                    found.render()
+                );
+            } else {
+                assert_eq!(
+                    found.diagnostics.len(),
+                    1,
+                    "{declarations}: {}",
+                    found.render()
+                );
+                assert_eq!(found.diagnostics[0].code, Code::Assignment);
+                assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+            }
+        }
+    }
+    let found = systemverilog("module top; task automatic t; int a[2] = 1; endtask endmodule");
+    assert!(!found.has_errors(), "{}", found.render());
+}
+
+/// A type error inside the value is reported at it, and braces give the
+/// elements of an unpacked array, which is not read yet (§10.10). A slice
+/// of an unpacked array has the type of the elements it takes.
+#[test]
+fn a_subroutine_initializer_reports_errors_inside_its_value() {
+    for (declarations, code) in [
+        ("real v = 1.0; int a = v[0];", Code::Assignment),
+        ("real v = 1.0; int a = v[1:0];", Code::Assignment),
+        ("real v = 1.0; int a = v[0 +: 1];", Code::Assignment),
+        ("real v = 1.0; int a = 1 + v[0];", Code::Assignment),
+        ("int w[3]; int a[3] = w[0:1];", Code::Assignment),
+        ("int w[3]; int a = w[0:1];", Code::Assignment),
+        ("int a[2] = {32'd1, 32'd2};", Code::Unsupported),
+        ("int a[2] = {32'd1, 32'd2, 32'd3};", Code::Unsupported),
+        (
+            "int w[2]; int n; int a[2] = n ? {1, 2} : w;",
+            Code::Unsupported,
+        ),
+        (
+            "localparam K = 1; int w[4]; int a[3] = w[0:K];",
+            Code::Assignment,
+        ),
+        ("int w[4]; int n; int a[2] = w[n:n+1];", Code::Range),
+        ("int w[4]; int n; int a[2] = w[0 +: n];", Code::Range),
+        ("int w[3]; int a[2] = w[1:0];", Code::Range),
+        ("int w[3]; real r; int a[2] = w[r[0] +: 2];", Code::Range),
+        (
+            "int w[4]; int n; int a[2] = n ? w[0:1] : w[0:2];",
+            Code::Assignment,
+        ),
+    ] {
+        for (lifetime, call) in [("automatic", "initial t();"), ("static", "")] {
+            let found = systemverilog(&format!(
+                "module top;\n  task {lifetime} t();\n    {declarations}\n  endtask\n  {call}\nendmodule\n"
+            ));
+            assert_eq!(
+                found.diagnostics.len(),
+                1,
+                "{declarations}: {}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, code, "{}", found.render());
+            assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+        }
+    }
+    for declarations in [
+        "int w[3]; int a[2] = w[0:1];",
+        "int w[3]; int n; int a[2] = w[n +: 2];",
+        "int m[2][3]; int a[2] = m[1][0:1];",
+        "int m[2][3]; int a[1][3] = m[0:0];",
+        "int w[3]; int a = first(w[0:1]);",
+        "logic [7:0] b; logic [15:0] a = {b, b};",
+        "localparam K = 1; int w[4]; int a[2] = w[0:K];",
+        "int w[4]; int n; int a[2] = n ? w[0:1] : w[2:3];",
+        "int w[4]; int n; int a[2] = w[n -: 2];",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int first(input int a[2]); return a[0]; endfunction\n  task automatic t();\n    {declarations}\n  endtask\n  initial t();\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A slice keeps the other arm of a conditional and the formal argument it
+/// supplies checked (IEEE 1800 §11.4.11, §7.6), and a width that asks for
+/// `$bits` of the enclosing function calls it.
+#[test]
+fn a_subroutine_initializer_checks_what_stands_around_a_slice() {
+    let module = |declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int first(input int a[2]); return a[0]; endfunction\n  task automatic t(input bit n);\n    {declarations}\n  endtask\n  initial t(1);\nendmodule\n"
+        ))
+    };
+    for declarations in [
+        "int w[4]; int a[2] = n ? w[0:1] : 0;",
+        "int w[4]; int a[2] = n ? 0 : w[0:1];",
+        "int w[4]; int a[2] = n ? w[0:1] : n + 1;",
+        "int w[4]; int a[2] = n ? w[0:1] : w[0];",
+        "int w[4]; int x = first(w[0:2]);",
+        "int w[4]; int x = first(w[0:0]);",
+        "int w[4]; int x = first(n ? w[0:1] : w[0:2]);",
+    ] {
+        let found = module(declarations);
+        assert_eq!(
+            found.diagnostics.len(),
+            1,
+            "{declarations}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.diagnostics[0].code,
+            Code::Assignment,
+            "{declarations}"
+        );
+        assert!(found.render().contains("top.sv:4:"), "{}", found.render());
+    }
+    for declarations in [
+        "int w[4]; int b[2]; int a[2] = n ? w[0:1] : b;",
+        "int w[4]; int x = first(w[0:1]);",
+    ] {
+        let found = module(declarations);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top;\n  function automatic bit f(input bit n);\n    int w[2];\n    int a[1] = w[0 +: $bits(f(n))];\n    return n;\n  endfunction\n  initial $display(f(1));\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn an_initializer_slice_preserves_the_types_of_other_arguments_and_branches() {
+    for (arguments, wrong) in [
+        ("w[0:1], w", Some("w")),
+        ("w, w[0:1]", Some("w")),
+        ("w[0:1], b", None),
+        ("n ? w[0:1] : 0, b", Some("n ? w[0:1] : 0")),
+        ("b, n ? b : w[2:3]", None),
+    ] {
+        let source = format!(
+            "module top;
+  function automatic int sum(input int a[2], input int b[2]);
+    return a[0] + b[0];
+  endfunction
+  task automatic t(input bit n);
+    int w[4]; int b[2]; int x = sum({arguments});
+  endtask
+  initial t(0);
+endmodule"
+        );
+        let found = systemverilog(&source);
+        if let Some(wrong) = wrong {
+            let [error] = found.diagnostics.as_slice() else {
+                panic!("{arguments}: {}", found.render());
+            };
+            assert_eq!(error.code, Code::Assignment);
+            let loc = error.loc.unwrap();
+            assert_eq!(source[loc.start as usize..loc.end as usize].trim(), wrong);
+        } else {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{arguments}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_initializer_slice_checks_the_type_of_a_system_function_branch() {
+    for scalar in ["$bits(n)", "$signed(n)", "$clog2(3)"] {
+        let source = format!(
+            "module top; task automatic t(input bit n);
+                int w[4]; int a[2] = n ? w[0:1] : {scalar};
+             endtask initial t(1); endmodule"
+        );
+        let found = systemverilog(&source);
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{scalar}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Assignment);
+    }
+}
+
+#[test]
+fn an_initializer_slice_width_can_compute_with_the_type_of_a_call() {
+    for (width, expected) in [
+        ("$bits(f(n)) + 1", None),
+        ("$bits(f(n)) + $bits(f)", None),
+        ("2 * ($bits(f(n)) + 1) - 2", None),
+        ("$bits(f(n)) + 2", Some(Code::Assignment)),
+        ("$bits(f(n)) + n", Some(Code::Range)),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; function automatic bit f(input bit n);
+                int w[4]; int a[2] = w[0 +: {width}]; return n;
+             endfunction initial $display(f(1)); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{width}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A call in an initializer checks its actual against the argument as the
+/// declaration of the function elaborated it: a declaration of the body
+/// that completes the argument reads a parameter of the body (IEEE 1800
+/// §13.3, §13.4), which the scope of the call does not know.
+#[test]
+fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
+    let read = |actual: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int first;\n    input [1:0] a;\n    \
+             localparam N = 2;\n    reg [N-1:0] a;\n    return a[0];\n  endfunction\n  \
+             task automatic t();\n    reg [1:0] v;\n    int bad[2];\n    \
+             int x = first({actual});\n    $display(\"x=%0d\", x);\n  endtask\n  \
+             initial t();\nendmodule\n"
+        ))
+    };
+    let found = read("v");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let found = read("bad");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:11:19: the argument `a` of `first` is a value of type `int $ [0:1]`, and the \
+          port has type `logic [1:0]`"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A call that leaves an argument out reads a name of its default that
+/// the declaring scope does not know among the arguments bound before it,
+/// as lowering does: `b = a + 1` names the argument `a` (IEEE 1800-2017
+/// §13.5.3). The call in an initializer and in the width of an initializer
+/// slice read it so, and an argument the call supplies is still checked
+/// against its port.
+#[test]
+fn an_initializer_call_reads_an_omitted_default_among_the_bound_arguments() {
+    let read = |declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int f(input int a, input int b = a + 1);\n    \
+             return b;\n  endfunction\n  task automatic t();\n    int arr[8];\n    \
+             {declarations}\n    $display(\"x=%0d\", x);\n  endtask\n  initial t();\nendmodule\n"
+        ))
+    };
+    for declarations in [
+        "int x = f(4);",
+        "int x = f(.a(4));",
+        "int x = f(4, 9);",
+        "int y[2] = arr[0 +: $bits(f(4))/16]; int x = y[0];",
+        "int y[2] = arr[0 +: $bits(f(.a(4)))/16]; int x = y[0];",
+    ] {
+        let found = read(declarations);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+    // The width the call gives is 2, which an array of 3 does not take.
+    let found = read("int y[3] = arr[0 +: $bits(f(4))/16]; int x = y[0];");
+    let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, [Code::Assignment], "{}", found.render());
+    for declarations in ["int x = f(arr);", "int x = f(.a(arr));"] {
+        let found = read(declarations);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:7:15: the argument `a` of `f` is a value of type `int $ [0:7]`, and the \
+                 port has type `int`"
+                    .to_owned()
+            ],
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A constant call reads an omitted default among the bound arguments
+/// too, and with their values: `f(4)` is 5, the size of the array the
+/// initializer copies (IEEE 1800-2017 §13.5.3, §7.6).
+#[test]
+fn a_constant_call_reads_an_omitted_default_among_the_bound_arguments() {
+    for (size, expected) in [(5, None), (4, Some(Code::Assignment))] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(input int a, input int b = a + 1, input int c = b);
+                 return c;
+               endfunction
+               localparam int P = f(4);
+               task automatic t();
+                 int q[{size}];
+                 int r[P] = q;
+                 $display(r[0]);
+               endtask
+               initial t();
+             endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, expected.as_slice(), "{size}: {}", found.render());
+    }
+}
+
+/// A call in an initializer reads the default and the return type of its
+/// function where the function was declared (IEEE 1800-2017 §13.4.1,
+/// §13.5.3): one a generate block declares names a parameter of the block
+/// (§27.2), which the module does not declare, or declares as another
+/// thing, and which a block inside it may hide. One the module declares
+/// reads the module's, whatever the block of the call declares. An
+/// argument the call supplies is still checked against its port.
+#[test]
+fn an_initializer_call_reads_its_function_in_the_scope_that_declares_it() {
+    // The task is in `top.g.h`; each case gives the items of the module, of
+    // `g` and of `h` above it.
+    let read = |module: &str, outer: &str, inner: &str, declarations: &str| {
+        systemverilog(&format!(
+            "module top;\n  {module}\n  if (1) begin : g\n    {outer}\n    if (1) begin : h\n      \
+             {inner}\n      task automatic t();\n        int arr[8];\n        {declarations}\n        \
+             $display(\"x=%0d\", x);\n      endtask\n      initial t();\n    end\n  end\nendmodule\n"
+        ))
+    };
+    let default = "localparam int K = 7; \
+                   function automatic int f(input int a = K); return a; endfunction";
+    let range = "localparam int K = 7; \
+                 function automatic [K-1:0] f(input int a); return a; endfunction";
+    let of_module = "localparam int K = 2; \
+                     function automatic [K-1:0] f(input int a = K); return a; endfunction";
+    let seven = "int y[7] = arr[0 +: $bits(f(1))]; int x = y[0];";
+    let two = "int y[2] = arr[0 +: $bits(f(1))]; int x = y[0];";
+    for (module, outer, inner, declarations, expected) in [
+        // The block of the call declares the function.
+        ("", "", default, "int x = f();", None),
+        ("", "", default, "int x = f(.a());", None),
+        ("", "", default, "int x = f(K);", None),
+        (
+            "",
+            "",
+            default,
+            "int y[2] = arr[0 +: $bits(f())/16]; int x = y[0];",
+            None,
+        ),
+        ("int K[2];", "", default, "int x = f();", None),
+        ("", "", range, "int x = f(1);", None),
+        ("localparam int K = 2;", "", range, seven, None),
+        (
+            "localparam int K = 2;",
+            "",
+            range,
+            two,
+            Some(Code::Assignment),
+        ),
+        // A block around the block of the call declares it.
+        (
+            "",
+            default,
+            "localparam string K = \"inner\";",
+            "int x = f();",
+            None,
+        ),
+        ("", range, "localparam int K = 2;", seven, None),
+        (
+            "",
+            range,
+            "localparam int K = 2;",
+            two,
+            Some(Code::Assignment),
+        ),
+        // The module declares it, and the block of the call hides `K`.
+        (
+            of_module,
+            "",
+            "localparam int K = 7;",
+            "int y[2] = arr[0 +: $bits(f())]; int x = y[0];",
+            None,
+        ),
+        (
+            of_module,
+            "",
+            "localparam int K = 7;",
+            "int y[7] = arr[0 +: $bits(f())]; int x = y[0];",
+            Some(Code::Assignment),
+        ),
+    ] {
+        let found = read(module, outer, inner, declarations);
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes,
+            expected.as_slice(),
+            "{module} / {outer} / {inner} / {declarations}: {}",
+            found.render()
+        );
+    }
+    for declarations in ["int x = f(arr);", "int x = f(.a(arr));"] {
+        let found = read("", "", default, declarations);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:9:19: the argument `a` of `f` is a value of type `int $ [0:7]`, and the \
+                 port has type `int`"
+                    .to_owned()
+            ],
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A slice keeps the bounds it writes, which an array query of it reads
+/// (IEEE 1800 §7.4.6, §20.7): a lower bound that is not 0, and a slice of
+/// a descending array.
+#[test]
+fn an_initializer_slice_keeps_its_bounds_for_an_array_query() {
+    for (array, declaration, expected) in [
+        ("int arr[8]", "int res[2] = arr[0 +: $left(arr[2:4])]", None),
+        (
+            "int arr[8]",
+            "int res[5] = arr[0 +: $right(arr[2:4]) + 1]",
+            None,
+        ),
+        (
+            "int arr[8]",
+            "int res[3] = arr[0 +: $right(arr[2:4]) + 1]",
+            Some(Code::Assignment),
+        ),
+        ("int arr[8]", "int res[2] = arr[0 +: $low(arr[2:4])]", None),
+        (
+            "int arr[7:0]",
+            "int res[4] = arr[0 +: $left(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[2] = arr[0 +: $right(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[4] = arr[0 +: $high(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[2] = arr[0 +: $left(arr[4:2])]",
+            Some(Code::Assignment),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; task automatic t();
+                {array}; {declaration}; $display(res[0]);
+             endtask initial t(); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{array}; {declaration}: {}",
+            found.render()
+        );
+    }
+}
+
+/// An indexed slice with a constant base keeps the selected indices in
+/// declaration order, whichever end of the slice the base names (§7.4.6).
+#[test]
+fn an_indexed_initializer_slice_keeps_its_constant_bounds() {
+    for (array, width, size, expected) in [
+        ("[8]", "$left(arr[2 +: 3])", 2, None),
+        ("[8]", "$right(arr[2 +: 3]) + 1", 5, None),
+        ("[8]", "$right(arr[2 +: 3]) + 1", 3, Some(Code::Assignment)),
+        ("[8]", "$left(arr[START + 2 -: 3])", 2, None),
+        ("[7:0]", "$left(arr[4 -: 3])", 4, None),
+        ("[7:0]", "$right(arr[START +: 3])", 2, None),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam START = 2; task automatic t();
+                int arr{array}; int res[{size}] = arr[0 +: {width}]; $display(res[0]);
+             endtask initial t(); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{array}, {width}: {}",
+            found.render()
+        );
+    }
+}
+
+/// The base of an indexed slice is an integer, as an index is (IEEE 1800
+/// §11.5.1): one that varies at run time is read, and an unpacked array is
+/// reported where it stands.
+#[test]
+fn an_indexed_initializer_slice_takes_an_integer_base() {
+    for operator in ["+:", "-:"] {
+        let read = |base: &str| {
+            systemverilog(&format!(
+                "module top;\n  task automatic t();\n    int arr[4];\n    {base};\n    \
+                 int res[2] = arr[pos {operator} 2];\n    $display(res[0]);\n  endtask\n  \
+                 initial t();\nendmodule\n"
+            ))
+        };
+        let found = read("int pos");
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        let found = read("int pos[2]");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:5:22: `int $ [0:1]` is not an integer".to_owned()],
+            "{operator}: {}",
+            found.render()
+        );
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{operator}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Range);
+    }
+}
+
+/// A call of its own function inside an initializer does not hide what
+/// else the value gets wrong.
+#[test]
+fn a_recursive_subroutine_initializer_reports_errors_beside_the_call() {
+    for (value, wrong) in [
+        ("n > 0 ? f(n - 1) : r[0]", true),
+        ("f(n - 1) + r[0]", true),
+        ("f(r[0])", true),
+        ("f + f(n - 1) + r[0]", true),
+        ("f(n - 1) + f(n - 2)", false),
+        ("f(n - 1) + f", false),
+        ("f(n - 1) + $bits(f)", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int f(input int n);\n    real r = 1.0; int a = {value};\n    return a;\n  endfunction\n  initial $display(f(1));\nendmodule\n"
+        ));
+        assert_eq!(
+            found.diagnostics.len(),
+            usize::from(wrong),
+            "{value}: {}",
+            found.render()
+        );
+        if wrong {
+            assert_eq!(found.diagnostics[0].code, Code::Assignment, "{value}");
+            assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+        }
+    }
+}
+
+/// A startup initializer can query the type of a formal or the return
+/// variable. Errors in those types must be reported even without a call.
+#[test]
+fn a_static_initializer_reports_signature_type_errors_without_calls() {
+    for (header, operand, column, actual) in [
+        ("int f(input logic [MISSING:0] data)", "data", 38, "0"),
+        ("logic [MISSING:0] f()", "f", 26, ""),
+    ] {
+        for lifetime in ["static", "automatic"] {
+            for called in [false, true] {
+                let call = if called {
+                    format!("  initial $display(f({actual}));\n")
+                } else {
+                    String::new()
+                };
+                let found = systemverilog(&format!(
+                    "module top;\n  function {lifetime} {header};\n    int width = $bits({operand});\n    return width;\n  endfunction\n{call}endmodule\n"
+                ));
+                let column = column + lifetime.len() - "static".len();
+                let expected =
+                    format!("top.sv:2:{column}: `MISSING` is not a name this scope knows");
+                let expected = if lifetime == "static" || called {
+                    vec![expected]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    expected,
+                    "{lifetime} {header}, called={called}\n{}",
+                    found.render()
+                );
+                assert_eq!(subroutine(&found, "f").0.body.is_some(), called);
+            }
+        }
+    }
+}
+
+/// A static initializer runs at startup, so what its variable and the
+/// declarations it can name report does not wait for a call.
+#[test]
+fn a_static_initializer_reports_the_declarations_it_needs_without_calls() {
+    for (body, column) in [
+        ("logic [MISSING:0] x = 1;", 12),
+        ("logic [MISSING:0] y; int x = y;", 12),
+        ("localparam W = MISSING; logic [W-1:0] x = 1;", 20),
+    ] {
+        for call in ["", "  initial $display(f());\n"] {
+            let found = systemverilog(&format!(
+                "module top;\n  function int f();\n    {body}\n    return 0;\n  endfunction\n{call}endmodule\n"
+            ));
+            let expected = format!("top.sv:3:{column}: `MISSING` is not a name this scope knows");
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [expected.as_str()],
+                "{body}\n{}",
+                found.render()
+            );
+        }
+    }
+    // With automatic lifetime nothing runs until a call does.
+    let found = systemverilog(
+        "module top;\n  function automatic int f();\n    logic [MISSING:0] x = 1;\n    return 0;\n  endfunction\nendmodule\n",
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+}
+
+/// A `static` variable of an `automatic` function is initialized at
+/// startup, which is not elaborated, so it is reported without a call.
+#[test]
+fn an_initialized_static_variable_of_an_automatic_function_is_reported_without_calls() {
+    let found = systemverilog(
+        "module top;\n  function automatic int f();\n    static int x = 1;\n    return x;\n  endfunction\nendmodule\n",
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::AggregateTypes],
+        "{}",
+        found.render()
+    );
+    assert!(
+        found
+            .render()
+            .contains("top.sv:3:5: error: a variable lifetime qualifier"),
+        "{}",
+        found.render()
+    );
+}
+
 #[test]
 fn a_call_statement_through_a_hierarchy_is_reported_as_not_elaborated() {
     for (statement, path) in [
