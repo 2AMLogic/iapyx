@@ -24066,6 +24066,9 @@ fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
     // other class (§8.26.2). Verilator 5.054 refuses a class that extends an
     // interface class and one that implements a class, and reads an
     // interface class that extends a class and one that implements another.
+    // A virtual class that implements an interface class shall define or
+    // inherit a prototype or an implementation of each of its methods
+    // (§8.26.7); Verilator 5.054 reads one that does neither.
     let design = resolve(concat!(
         "class D; int d; endclass\n",
         "interface class A; pure virtual function int a(); endclass\n",
@@ -24081,12 +24084,13 @@ fn an_interface_class_extends_interface_classes_and_a_class_implements_them() {
     assert_eq!(
         rendered(&design),
         [
-            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)",
-            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
-            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)",
-            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)",
-            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)",
-            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)",
+            "t.sv:3:27: error: `D` is a class, not an interface class; an interface class may extend interface classes only (§8.26.2)".to_owned(),
+            "t.sv:4:17: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)".to_owned(),
+            "t.sv:5:20: error: `A` is a second base class of `G`; a class or a virtual class extends at most one other class (§8.26.2)".to_owned(),
+            "t.sv:5:20: error: `A` is an interface class; a class or a virtual class may not extend an interface class, and implements it (§8.26.2)".to_owned(),
+            "t.sv:6:20: error: `D` is a class, not an interface class; a class or a virtual class implements interface classes only (§8.26.2)".to_owned(),
+            "t.sv:7:30: error: interface class `I` implements `A`; an interface class may extend interface classes but may not implement one (§8.26.2)".to_owned(),
+            format!("t.sv:9:28: error: {}", neither("V", "A", "a")),
         ],
         "{design}"
     );
@@ -25133,6 +25137,312 @@ fn an_interface_class_alias_must_be_complete_at_the_clause() {
             )));
         }
     }
+}
+
+// ---- a class implements the methods of the interface classes it implements (§8.26, §8.26.2, §8.26.7)
+
+/// The tail of the diagnostic of a class that has no method `name` for an
+/// interface class it implements: each pure virtual method shall have a
+/// virtual method implementation (IEEE 1800 §8.26).
+fn no_method(name: &str) -> String {
+    format!(
+        "has no method `{name}`; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it (§8.26)"
+    )
+}
+
+/// The tail of the diagnostic of a class that is not virtual and in which
+/// `name` is a pure virtual method prototype (IEEE 1800 §8.26).
+fn pure_prototype(name: &str) -> String {
+    format!(
+        "is not virtual, and `{name}` is a pure virtual method prototype in it; each pure virtual method of an interface class shall have a virtual method implementation in order to be implemented by a non-abstract class (§8.26)"
+    )
+}
+
+/// The diagnostic of the class `class` that implements the interface class
+/// `interface`, through the base class `through` when that is not empty,
+/// and of which `tail` is said (IEEE 1800 §8.26, §8.26.7).
+fn lacks(class: &str, interface: &str, through: &str, tail: &str) -> String {
+    let implements = if through.is_empty() {
+        format!("`{class}` implements `{interface}`")
+    } else {
+        format!("`{class}` implements `{interface}` through the base class `{through}`")
+    };
+    format!("{implements} and {tail}")
+}
+
+/// What is said of the virtual class that neither implements `name` nor
+/// re-declares its prototype pure virtual for an interface class it
+/// implements (IEEE 1800 §8.26.7).
+fn neither_tail(name: &str) -> String {
+    format!(
+        "has neither a virtual method implementation of `{name}` nor a pure virtual method prototype of it; a virtual class shall define or inherit a pure virtual method prototype or a virtual method implementation for each pure virtual method of each interface class it implements (§8.26, §8.26.7)"
+    )
+}
+
+/// The diagnostic of the virtual class `class` that neither implements
+/// `name` nor re-declares its prototype pure virtual for the interface
+/// class `interface` (IEEE 1800 §8.26.7).
+fn neither(class: &str, interface: &str, name: &str) -> String {
+    lacks(class, interface, "", &neither_tail(name))
+}
+
+#[test]
+fn a_class_that_implements_an_interface_class_implements_its_pure_virtual_methods() {
+    // "Each pure virtual method from an interface class shall have a
+    // virtual method implementation in order to be implemented by a
+    // non-abstract class. When an interface class is implemented by a
+    // class, the required implementations of interface class methods may
+    // be provided by inherited virtual method implementations" (§8.26).
+    // "An inherited non-virtual method does not provide an implementation
+    // for a method of an implemented interface class" (§8.26.2), and "The
+    // keyword virtual shall be used unless the virtual method is
+    // inherited" (§8.26). A method stays virtual in the classes that
+    // override it (§8.20). Each report is at the interface class in the
+    // clause. Verilator 5.054 reports the class without the method and the
+    // one that inherits a method that is not virtual, and reads a class
+    // whose own method is not virtual, one with a property of the name and
+    // one that re-declares the prototype pure.
+    let interface = "interface class I; pure virtual function bit f(); endclass\n";
+    let not_virtual =
+        "`f` is not a virtual method in it; each pure virtual method of an interface class shall have a virtual method implementation in a class that implements it, and the keyword `virtual` shall be used unless the virtual method is inherited (§8.26)";
+    for (body, at, tail) in [
+        ("class C implements I; endclass", "I;", no_method("f")),
+        (
+            "class C implements I; int f; endclass",
+            "I;",
+            no_method("f"),
+        ),
+        (
+            "class C implements I; function bit f(); return 1; endfunction endclass",
+            "I;",
+            not_virtual.to_owned(),
+        ),
+        (
+            "class C implements I; pure virtual function bit f(); endclass",
+            "I;",
+            pure_prototype("f"),
+        ),
+        (
+            "class Base; function bit f(); return 1; endfunction endclass\nclass C extends Base implements I; endclass",
+            "I;",
+            not_virtual.to_owned(),
+        ),
+        (
+            "class Base; function bit f(); return 1; endfunction endclass\nvirtual class C extends Base implements I; endclass",
+            "I;",
+            neither_tail("f"),
+        ),
+    ] {
+        one_error_at(
+            &format!("{interface}{body}\nmodule top; endmodule\n"),
+            if body.contains('\n') { 3 } else { 2 },
+            at,
+            &[lacks("C", "I", "", &tail)],
+        );
+    }
+    // An implementation is declared in the class, virtual, as a function
+    // or a task, through an `extern` prototype whose body is declared
+    // outside the class (§8.24), and the interface class is named through
+    // a typedef (§6.18). It is inherited from a base class at any depth,
+    // and a class that names the interface class again inherits it too. A
+    // method written without the keyword in a class that overrides a
+    // virtual one stays virtual (§8.20).
+    let design = resolve(concat!(
+        "interface class I; pure virtual function bit f(); pure virtual task t(int a); endclass\n",
+        "class A implements I; virtual function bit f(); return 1; endfunction virtual task t(int a); endtask endclass\n",
+        "typedef I Alias;\n",
+        "class B implements Alias; extern virtual function bit f(); extern virtual task t(int a); endclass\n",
+        "function bit B::f(); return 1; endfunction\n",
+        "task B::t(int a); endtask\n",
+        "class Base; virtual function bit f(); return 1; endfunction virtual task t(int a); endtask endclass\n",
+        "class D extends Base implements I; endclass\n",
+        "class E extends D implements I; endclass\n",
+        "class Hide; virtual function bit f(); return 1; endfunction endclass\n",
+        "class F extends Hide implements I; function bit f(); return 0; endfunction virtual task t(int a); endtask endclass\n",
+        "module top; A a; B b; D d; E e; F f; initial $display(a.f(), b.f(), d.f(), e.f(), f.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_virtual_class_that_implements_an_interface_class_defines_or_inherits_what_each_method_needs() {
+    // "A virtual class shall define or inherit a pure virtual method
+    // prototype or virtual method implementation for each pure virtual
+    // method prototype in each implemented interface class" (§8.26). "When
+    // an interface class is implemented by a virtual class, the virtual
+    // class must do one of the following for each interface class method
+    // prototype: Provide a method implementation; Re-declare the method
+    // prototype with the pure qualifier" (§8.26.7). Verilator 5.054 reads a
+    // virtual class that does neither.
+    let interface = "interface class I; pure virtual function bit f(); endclass\n";
+    for body in [
+        "virtual class V implements I; endclass",
+        "virtual class V implements I; int f; endclass",
+        "virtual class V implements I; function bit f(); return 1; endfunction endclass",
+    ] {
+        one_error_at(
+            &format!("{interface}{body}\nmodule top; endmodule\n"),
+            2,
+            "I;",
+            &[neither("V", "I", "f")],
+        );
+    }
+    // The example of §8.26.7: ClassA implements funcA and re-declares
+    // funcB pure virtual; ClassB completes it. A virtual class inherits a
+    // prototype and an implementation from a base class that is no
+    // interface class, and the class that completes it may lie further
+    // down.
+    let design = resolve(concat!(
+        "interface class IntfClass;\n",
+        "  pure virtual function bit funcA();\n",
+        "  pure virtual function bit funcB();\n",
+        "endclass\n",
+        "virtual class ClassA implements IntfClass;\n",
+        "  virtual function bit funcA();\n",
+        "    return (1);\n",
+        "  endfunction\n",
+        "  pure virtual function bit funcB();\n",
+        "endclass\n",
+        "class ClassB extends ClassA;\n",
+        "  virtual function bit funcB();\n",
+        "    return (1);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "class Base; virtual function bit f(); return (1); endfunction endclass\n",
+        "virtual class V extends Base implements I; endclass\n",
+        "virtual class Proto; pure virtual function bit f(); endclass\n",
+        "virtual class W extends Proto implements I; endclass\n",
+        "class C extends W; virtual function bit f(); return (1); endfunction endclass\n",
+        "module top; ClassB b; V v; C c; initial $display(b.funcA(), b.funcB(), v.f(), c.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_subclass_implements_the_interface_classes_its_base_classes_implement() {
+    // "A subclass implicitly implements all of the interface classes
+    // implemented by its superclass" (§8.26). A class that implements an
+    // interface class through a base class, without naming it, is reported
+    // at its own name, unless a base class is reported for the same
+    // method: the class whose clause names the interface class is, when it
+    // lacks the method. A class that names the interface class again is
+    // reported at the name in its clause, whatever its base classes.
+    // Verilator 5.054 reports the class that extends a virtual class
+    // holding the prototype, and the class whose clause names the
+    // interface class in each of them.
+    let program = concat!(
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "virtual class V implements I; pure virtual function bit f(); endclass\n",
+        "class C extends V; endclass\n",
+        "class B implements I; endclass\n",
+        "class D extends B; endclass\n",
+        "class E extends D implements I; endclass\n",
+        "virtual class W implements I; endclass\n",
+        "class F extends W; endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(3, "C extends"),
+                lacks("C", "I", "V", &pure_prototype("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I;"),
+                lacks("B", "I", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(6, "I;"),
+                lacks("E", "I", "", &no_method("f"))
+            ),
+            format!("{}{}", error_at(7, "I;"), neither("W", "I", "f")),
+        ],
+        "{design}"
+    );
+    // A subclass of a class that implements the methods implements them.
+    let design = resolve(concat!(
+        "interface class I; pure virtual function bit f(); endclass\n",
+        "class B implements I; virtual function bit f(); return 1; endfunction endclass\n",
+        "class C extends B; endclass\n",
+        "class D extends C implements I; endclass\n",
+        "module top; C c; D d; initial $display(c.f(), d.f()); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn every_interface_class_a_class_implements_requires_each_of_its_methods_once() {
+    // Each interface class a class implements requires each of its pure
+    // virtual methods, the ones it inherits from the interface classes it
+    // extends included (§8.26, §8.26.3), and each is reported once, at the
+    // interface class in the clause. A parameterized interface class
+    // requires them in any specialization (§8.25). One method implements
+    // the method of that name of every interface class the class
+    // implements (§8.26.6.1). Verilator 5.054 reports each method of each
+    // interface class and reads a parameterized interface class.
+    let program = concat!(
+        "interface class I1; pure virtual function bit f(); endclass\n",
+        "interface class I2 extends I1; pure virtual task t(); endclass\n",
+        "interface class PutImp #(type PUT_T = logic); pure virtual function void put(PUT_T a); endclass\n",
+        "class C implements I1, I2; endclass\n",
+        "class Fifo #(type T = logic) implements PutImp #(T); endclass\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(4, "I1,"),
+                lacks("C", "I1", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I2;"),
+                lacks("C", "I2", "", &no_method("f"))
+            ),
+            format!(
+                "{}{}",
+                error_at(4, "I2;"),
+                lacks("C", "I2", "", &no_method("t"))
+            ),
+            format!(
+                "{}{}",
+                error_at(5, "PutImp #(T);"),
+                lacks("Fifo", "PutImp", "", &no_method("put"))
+            ),
+        ],
+        "{design}"
+    );
+    // The example of §8.26.6.1: one method implements the method of that
+    // name of two interface classes and overrides the prototype of the
+    // base class.
+    let design = resolve(concat!(
+        "interface class IntfBase1; pure virtual function bit funcBase(); endclass\n",
+        "interface class IntfBase2; pure virtual function bit funcBase(); endclass\n",
+        "interface class I1; pure virtual function bit f(); endclass\n",
+        "interface class I2; pure virtual function bit f(); endclass\n",
+        "virtual class ClassBase; pure virtual function bit funcBase(); endclass\n",
+        "class ClassExt extends ClassBase implements IntfBase1, IntfBase2;\n",
+        "  virtual function bit funcBase();\n",
+        "    return (0);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "class C implements I1, I2; virtual function bit f(); return (0); endfunction endclass\n",
+        "module top; ClassExt e; C c; initial $display(e.funcBase(), c.f()); endmodule\n",
+    ));
+    clean(&design);
 }
 
 // ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)

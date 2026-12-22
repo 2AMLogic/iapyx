@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use iapyx_syntax::SyntaxNode;
 
 use super::build::ClassBindings;
-use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId};
+use super::{ElementId, FileId, InstanceId, ScopeId, SymbolId, TextRange};
 
 /// A declaration at the compilation unit or nested in another element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +127,9 @@ pub struct Element {
     /// The interface classes an interface class extends after the first
     /// (§8.26), each with what the clause gives its type parameters.
     pub(super) further_bases: Vec<(ElementId, ClassBindings)>,
+    /// The interface classes the `implements` clause of a class names
+    /// (§8.26), each with where its name is written in the clause.
+    pub(super) implemented: Vec<(ElementId, TextRange)>,
     /// Whether the class is an `interface class` (§8.26).
     pub interface_class: bool,
 }
