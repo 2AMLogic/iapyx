@@ -181,12 +181,14 @@
 //! scalar into an unpacked array, an array into a scalar and three values
 //! into an array of two, each an error here at the value, and both read an
 //! element of an array into a scalar. Icarus Verilog 13.0 refuses a slice
-//! of an unpacked array and an assignment of a whole one, Verilator reads
-//! each as elaboration does, and Verilator reads a slice of two elements
-//! into a scalar and an unpacked array as an operand of a concatenation,
-//! which elaboration refuses. An unpacked array concatenation (§10.10)
-//! Verilator reads, Icarus Verilog 13.0 stops with an internal error on,
-//! and elaboration reports as not elaborated yet.
+//! of an unpacked array assigned to an array of the same length and an
+//! assignment of a whole array. Verilator 5.054 and elaboration read both.
+//! Both pinned references and elaboration refuse assigning a slice to a
+//! scalar. Local Verilator 5.050 accepted it in lint mode. Verilator reads
+//! an unpacked array as an operand of a concatenation, which elaboration
+//! refuses. Verilator reads an unpacked array concatenation (§10.10),
+//! Icarus Verilog 13.0 stops with an internal error, and elaboration
+//! reports it as not elaborated yet.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -12364,15 +12366,15 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
 /// §6.22, §7.6), in a blocking and a nonblocking assignment and in a
 /// variable initializer. With the pinned references, both refuse a select
 /// of a `real`, a slice of two elements into an array of three, a scalar
-/// into an unpacked array, an array into a scalar and three values into an
-/// array of two, and each is an error here at the value; both read an
-/// element of an array into a scalar, and so does elaboration. Icarus
-/// Verilog 13.0 refuses a slice of an unpacked array and an assignment of a
-/// whole one, where Verilator reads each as elaboration does; Verilator
-/// reads a slice of two elements into a scalar and an unpacked array as an
-/// operand of a concatenation, which elaboration refuses. An unpacked
-/// array concatenation (§10.10) Verilator reads, Icarus Verilog 13.0 stops
-/// with an internal error on, and elaboration reports as not elaborated
+/// into an unpacked array, an array or a slice into a scalar and three
+/// values into an array of two. Each is an error here at the value. Both
+/// references read an element of an array into a scalar, as does
+/// elaboration. Icarus Verilog 13.0 refuses a slice assigned to an array
+/// of the same length and an assignment of a whole array. Verilator 5.054
+/// and elaboration read both. Verilator reads an unpacked array as an
+/// operand of a concatenation, which elaboration refuses. Verilator reads
+/// an unpacked array concatenation (§10.10), Icarus Verilog 13.0 stops
+/// with an internal error, and elaboration reports it as not elaborated
 /// yet. The disagreements are recorded in `elaboration-coverage.md`.
 #[test]
 fn assignment_types_agree_with_the_references() {
@@ -12400,6 +12402,7 @@ fn assignment_types_agree_with_the_references() {
             Code::Unsupported,
         ),
         ("int a[2]; int b;", "b = a;", Code::Assignment),
+        ("int w[3]; int s;", "s = w[0:1];", Code::Assignment),
         ("int a[2];", "a = 1;", Code::Assignment),
     ] {
         refused.push((
@@ -12492,13 +12495,6 @@ fn assignment_types_agree_with_the_references() {
         disagreements.push((source, false, true, None));
     }
     disagreements.extend([
-        // A slice of two elements into a scalar.
-        (
-            "module top;\n  int w[3]; int s;\n  initial s = w[0:1];\nendmodule\n",
-            false,
-            true,
-            Some(Code::Assignment),
-        ),
         // An unpacked array as an operand of a concatenation (§11.4.12).
         (
             "module top;\n  int a[4]; int x;\n  initial x = {a, 1};\nendmodule\n",
