@@ -22618,18 +22618,26 @@ fn a_type_parameter_given_packed_dimensions_keeps_them_through_the_instance() {
 
 #[test]
 fn a_type_parameter_requires_a_packed_range_after_a_type_name() {
-    let leaf = typed_leaf("type T = int");
+    let leaf = format!(
+        "typedef struct packed {{int intended;}} rec;\n{}",
+        typed_leaf("type T = s_t [1:0]")
+    );
     for (ty, invalid) in [
-        ("s_t [0+:2]", "[0+:2]"),
-        ("s_t [1-:2]", "[1-:2]"),
-        ("s_t [1]", "[1]"),
-        ("s_t [1:0][1]", "[1]"),
+        ("rec [0+:2]", "[0+:2]"),
+        ("rec [1-:2]", "[1-:2]"),
+        ("rec [1]", "[1]"),
+        ("rec [1:0][1]", "[1]"),
     ] {
         let instance = format!("module top; leaf #(.T({ty})) u();");
         let program = format!("{leaf}{instance} endmodule");
-        error_at(&program, 3, invalid, &["packed dimension", invalid]);
-        let design = resolve(&format!("{leaf}{instance} int x = u.v[0].a; endmodule"));
+        error_at(&program, 4, invalid, &["packed dimension", invalid]);
+        let design = resolve(&format!(
+            "{leaf}{instance} leaf d();
+             int x = u.v[0].a; int y = u.v[0].intended; int z = d.v[0].a; endmodule"
+        ));
         assert_eq!(reference(&design, "u.v[0].a").target, None, "{ty}");
+        assert_eq!(reference(&design, "u.v[0].intended").target, None, "{ty}");
+        assert_eq!(target(&design, "d.v[0].a"), field(&design, "a"), "{ty}");
     }
 }
 

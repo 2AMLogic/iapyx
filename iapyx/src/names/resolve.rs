@@ -9878,11 +9878,7 @@ impl Builder {
             if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
                 let reference = self
                     .check_type_value(scope, file, &argument)
-                    .unwrap_or(TypeRef {
-                        shape: Default::default(),
-                        name: TypeName::Unknown,
-                        arguments: Vec::new(),
-                    });
+                    .unwrap_or_else(TypeRef::unknown);
                 arguments.push((parameter, ClassArgument::Type(reference)));
             } else if let Some(expr) = argument.child_node(EXPR) {
                 arguments.push((parameter, ClassArgument::Value { scope, expr }));
@@ -10084,7 +10080,8 @@ impl Builder {
                     compact(invalid)
                 ),
             );
-            return None;
+            // An explicit, invalid type still overrides the parameter's default.
+            return Some(TypeActual::Read(TypeRef::unknown()));
         }
         let shape = ArrayShape::of_packed(scope, dimensions);
         let Some(target) = target else {

@@ -134,6 +134,14 @@ pub(super) enum TypeName {
 }
 
 impl TypeRef {
+    pub(super) fn unknown() -> Self {
+        Self {
+            shape: ArrayShape::default(),
+            name: TypeName::Unknown,
+            arguments: Vec::new(),
+        }
+    }
+
     pub(super) fn symbol(&self) -> Option<SymbolId> {
         match self.name {
             TypeName::Symbol(symbol) => Some(symbol),
