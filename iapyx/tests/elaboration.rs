@@ -1206,10 +1206,37 @@ fn invalid_literal_sizes_report_errors_and_recover_at_the_width_limits() {
 /// (`verilator --lint-only --timing -Wno-fatal --top-module top top.sv`).
 /// `the_references_and_iapyx_reject_the_same_bad_elaboration` holds one of
 /// them against both.
+///
+/// The grammar writes the one `x` or `z` digit with underscores after it
+/// (Annex A.8.7 of both standards), so a decimal number with a second one is
+/// refused in the same three places, in words of its own, whatever its size
+/// and its sign (#787). Measured on 2026-12-22 by the same two commands,
+/// with each of the eight written here in each of the three places: Icarus
+/// Verilog 13.0 reports a syntax error for all twenty-four. Verilator 5.054
+/// reads each in the two assignments, and as a range bound it stops at each
+/// with an internal error over the unknown bits it read, `toUQuad with
+/// 4-state 8'bzzzzzzzz` for `8'dzz`, as it does at `8'dz`.
+/// `a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it`
+/// (`elaboration_differential.rs`) holds four of them against both, in a
+/// net declaration assignment and in a parameter.
 #[test]
 fn a_literal_the_grammar_does_not_have_is_refused_where_the_lowering_pass_reads_it() {
-    let refusal = "a digit is not one of the number's base";
-    for literal in ["8'd1x", "8'dx1", "8'd1z", "8'h_"] {
+    let digit = "a digit is not one of the number's base";
+    let second = "a decimal number may not have more than one `x` or `z` digit";
+    for (literal, refusal) in [
+        ("8'd1x", digit),
+        ("8'dx1", digit),
+        ("8'd1z", digit),
+        ("8'h_", digit),
+        ("8'dzz", second),
+        ("8'dz_z", second),
+        ("8'dxx", second),
+        ("8'd?z", second),
+        ("8'dZz", second),
+        ("8'd??", second),
+        ("'dzz", second),
+        ("8'sdzz", second),
+    ] {
         for (place, program, at) in [
             (
                 "a net declaration assignment",
@@ -1254,15 +1281,13 @@ fn a_literal_the_grammar_does_not_have_is_refused_where_the_lowering_pass_reads_
             }
         }
     }
-    // One `x` digit is a decimal number, and so are `z` digits alone, here
-    // as in a parameter. The grammar writes one `x` or `z` digit and
-    // underscores after it (IEEE 1364-2005 Annex A.8.7), so `8'dz_z` is read
-    // more widely than it is written there. Measured on 2026-12-22 with the
-    // net declaration assignment of each as `top.sv`, by the two commands
-    // above: both references read `8'dx`; Icarus Verilog 13.0 reports a
-    // syntax error for `8'dz_z`, and Verilator 5.054 reads it.
-    let found =
-        plain("module top; wire [7:0] w = 8'dx; wire [7:0] v; assign v = 8'dz_z; endmodule");
+    // One `x` digit is a decimal number, and so is one `z` digit with an
+    // underscore after it, here as in a parameter: the grammar writes one
+    // `x` or `z` digit and underscores after it (IEEE 1364-2005 Annex
+    // A.8.7). Measured on 2026-12-22 with the net declaration assignment of
+    // each as `top.sv`, by the two commands above: both references read
+    // `8'dx` and `8'dz_`.
+    let found = plain("module top; wire [7:0] w = 8'dx; wire [7:0] v; assign v = 8'dz_; endmodule");
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     let values: Vec<(u32, String, bool)> = assigns(&found, "top")
         .iter()
