@@ -7,12 +7,11 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T07:24:41Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T09:38:02Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
 - **#689**: fix(preproc): let an include find a path that is not a regular file *(held: champion critical-file hold)*
 
 ## Very Important
@@ -52,12 +51,15 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#687**: preproc: `include "/dev/null"` is refused as not found, where both references read an empty file
+- **#736**: Share packed character byte extraction between elaboration and typing
+- **#738**: elab: check assignment types in statements and module-level initializers
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#732**: feat(typing): declare a module header's ports in the flat scope
+- **#726**: feat(elab): read initializers of variables a task or function declares
+- **#737**: refactor(elab): share packed byte extraction with typing for strings
 
 ## Approved (Awaiting Merge)
 
@@ -65,7 +67,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
-- **#655**: Bump Repo Skills 0.29.23 -> 0.29.29 *(held: champion merge-risk hold)*
 - **#689**: fix(preproc): let an include find a path that is not a regular file — closes #687 *(held: champion critical-file hold)*
 
 ## Proposed
@@ -75,6 +76,7 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
+- **#738**: elab: check assignment types in statements and module-level initializers *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -84,25 +86,25 @@ Issues carrying `loom:curated`.
 
 ## Epics
 
-- **#7**: Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard *(held)*
+- **#7**: Epic: Conformance and differential infrastructure — suites, corpus, comparator, dashboard
 - **#12**: Epic: Front end — preprocessor, parser and elaboration for IEEE 1364 and 1800
 - **#17**: Epic: Simulation kernel — four-state values, the stratified event queue, compiled execution
-- **#21**: Epic: cocotb compatibility — the VPI surface, unchanged benches, and the cost of crossing *(held)*
+- **#21**: Epic: cocotb compatibility — the VPI surface, unchanged benches, and the cost of crossing
 - **#25**: Epic: Gate-level timing and batched regressions — where the largest speedups are
 
 ## Backlog Balance
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 3 |
+| PRs awaiting review | 2 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 4 |
 | Architect / Hermit proposals | 3 |
 | Active epics | 5 |
 <!-- guide:plan-body:end -->
