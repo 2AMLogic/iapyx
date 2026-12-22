@@ -11255,7 +11255,8 @@ impl Builder {
                     // A type parameter reached after a specialization that
                     // gives it a type that is no scope, `Box#(int)::T`, is
                     // reported at the parameter as one read in each
-                    // specialization is.
+                    // specialization is, and at the typedef of it the path
+                    // names, `Box#(int)::TD` for `typedef T TD;`.
                     if let Some(symbol) = reached {
                         let reference = TypeRef {
                             shape: Default::default(),
@@ -11268,8 +11269,12 @@ impl Builder {
                         let array =
                             !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
                         if array || self.denoted(&actual, &[]).is_none() {
+                            let alias = match &current {
+                                Cursor::Symbol(written) if *written != symbol => Some(*written),
+                                _ => None,
+                            };
                             if let Some(message) =
-                                self.not_a_scope(symbol, &actual, &parsed.to_string())
+                                self.not_a_scope(symbol, alias, &actual, &parsed.to_string())
                             {
                                 self.error(file, previous.node.text_range(), message);
                                 return Resolved::single(None, last_instance);
@@ -11358,24 +11363,32 @@ impl Builder {
                                 .and_then(|cursor| self.scope_parameter(cursor))
                                 .filter(|_| current_specialization || forwarded_prefix.is_some())
                             {
+                                let forwarded = forwarded_prefix.is_some();
                                 let (start, prefix, bindings) =
                                     forwarded_prefix.unwrap_or((index, parameter, Vec::new()));
-                                self.dependent_scopes
-                                    .entry(source_loc(file, node))
-                                    .or_insert_with(|| DependentScope {
-                                        range: segment.node.text_range(),
-                                        start,
-                                        scope: read_in.scope,
-                                        file,
-                                        node: node.clone(),
-                                        parsed: parsed.clone(),
-                                        usage,
-                                        prefix,
-                                        bindings,
-                                        text: text.to_owned(),
-                                        arguments: None,
-                                        tail: None,
-                                    });
+                                // A path held at its qualifier, `Box#(U)::TD::P`,
+                                // names the typedef where it reaches it.
+                                let alias = match (forwarded, stepped.as_ref()) {
+                                    (false, Some(Cursor::Symbol(written)))
+                                        if *written != parameter =>
+                                    {
+                                        Some(*written)
+                                    }
+                                    _ => None,
+                                };
+                                self.hold_parameter_path(
+                                    read_in.scope,
+                                    file,
+                                    node,
+                                    parsed,
+                                    usage,
+                                    text,
+                                    start,
+                                    segment.node.text_range(),
+                                    prefix,
+                                    alias,
+                                    bindings,
+                                );
                                 return Resolved::single(None, last_instance);
                             }
                         }
@@ -13759,7 +13772,9 @@ impl Builder {
     /// specialization or instantiation gives it (IEEE 1800 §8.25, §6.20.3):
     /// the path is held until those are known and read in each of them. A
     /// type parameter of the compilation unit is held too and read from
-    /// the type its default names, as one of a package is.
+    /// the type its default names, as one of a package is. A typedef of
+    /// such a parameter is another name of the type it gives (§6.18), so
+    /// a path held at one is held at the parameter it names.
     fn scope_link(
         &mut self,
         scope: ScopeId,
@@ -13772,6 +13787,28 @@ impl Builder {
         let first = &parsed.segments[0];
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind.clone() {
+                SymbolKind::Typedef { .. }
+                    if self.wildcard_uses.is_none()
+                        && self
+                            .parameter_named_by(symbol)
+                            .is_some_and(|parameter| self.parameter_path_is_held(parameter)) =>
+                {
+                    let parameter = self.parameter_named_by(symbol)?;
+                    self.hold_parameter_path(
+                        scope,
+                        file,
+                        node,
+                        parsed,
+                        usage,
+                        text,
+                        0,
+                        first.node.text_range(),
+                        parameter,
+                        Some(symbol),
+                        Vec::new(),
+                    );
+                    None
+                }
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Package =>
                 {
@@ -13809,22 +13846,19 @@ impl Builder {
                 SymbolKind::TypeParam { .. }
                     if self.wildcard_uses.is_none() && self.parameter_path_is_held(symbol) =>
                 {
-                    self.dependent_scopes
-                        .entry(source_loc(file, node))
-                        .or_insert_with(|| DependentScope {
-                            range: first.node.text_range(),
-                            start: 0,
-                            scope,
-                            file,
-                            node: node.clone(),
-                            parsed: parsed.clone(),
-                            usage,
-                            prefix: symbol,
-                            bindings: Vec::new(),
-                            text: text.to_owned(),
-                            arguments: None,
-                            tail: None,
-                        });
+                    self.hold_parameter_path(
+                        scope,
+                        file,
+                        node,
+                        parsed,
+                        usage,
+                        text,
+                        0,
+                        first.node.text_range(),
+                        symbol,
+                        None,
+                        Vec::new(),
+                    );
                     None
                 }
                 SymbolKind::Element(element) => {
@@ -13876,6 +13910,45 @@ impl Builder {
         }
     }
 
+    /// Hold a path whose first name is the type parameter `prefix`, written
+    /// as the parameter itself or as the typedef `alias` of it (§6.18), at
+    /// the segment `start` of it, reported at `range`: it is read once the
+    /// specializations or instantiations that give the parameter a type are
+    /// known, as [`Self::check_dependent_scopes`] reads it.
+    #[allow(clippy::too_many_arguments)]
+    fn hold_parameter_path(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        usage: PathUse,
+        text: &str,
+        start: usize,
+        range: TextRange,
+        prefix: SymbolId,
+        alias: Option<SymbolId>,
+        bindings: ClassBindings,
+    ) {
+        self.dependent_scopes
+            .entry(source_loc(file, node))
+            .or_insert_with(|| DependentScope {
+                range,
+                start,
+                scope,
+                file,
+                node: node.clone(),
+                parsed: parsed.clone(),
+                usage,
+                prefix,
+                alias,
+                bindings,
+                text: text.to_owned(),
+                arguments: None,
+                tail: None,
+            });
+    }
+
     /// Whether a path whose first name is the type parameter `symbol` is
     /// held to be read where the parameter is given a type: in an element,
     /// whose specializations or instantiations give it one, or at the
@@ -13886,39 +13959,86 @@ impl Builder {
         self.scopes[scope].element.is_some() || scope == self.unit
     }
 
+    /// The type parameter the typedef `symbol` is another name of (IEEE
+    /// 1800 §6.18), through the typedefs its own type is written against;
+    /// `None` for a typedef of any other type, and for one with a
+    /// dimension of its own, whose element cannot qualify a path.
+    fn parameter_named_by(&self, mut symbol: SymbolId) -> Option<SymbolId> {
+        for _ in 0..=32 {
+            match &self.symbols[symbol].kind {
+                SymbolKind::Typedef { .. } => {
+                    if !self.dimensions_of(symbol).is_empty() {
+                        return None;
+                    }
+                    let named = self.named_types.get(&symbol)?;
+                    if !named.shape.unpacked.is_empty() || !named.shape.packed.is_empty() {
+                        return None;
+                    }
+                    symbol = named.symbol()?;
+                }
+                SymbolKind::TypeParam { .. } => return Some(symbol),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The type parameter `cursor` names before `::`: the parameter
+    /// itself, or the parameter a typedef names (§6.18).
     fn scope_parameter(&self, cursor: &Cursor) -> Option<SymbolId> {
         match *cursor {
-            Cursor::Symbol(id) if matches!(self.symbols[id].kind, SymbolKind::TypeParam { .. }) => {
-                Some(id)
-            }
+            Cursor::Symbol(id) => match self.symbols[id].kind {
+                SymbolKind::TypeParam { .. } => Some(id),
+                SymbolKind::Typedef { .. } => self.parameter_named_by(id),
+                _ => None,
+            },
             _ => None,
         }
     }
 
-    /// The diagnostic of `::` written after the type parameter `parameter`
-    /// whose resolved type `actual` is no scope, `text`
-    /// being the path; `None` when the type given cannot be named.
-    fn not_a_scope(&self, parameter: SymbolId, actual: &TypeRef, text: &str) -> Option<String> {
+    /// The diagnostic of `::` written after the type parameter `parameter`,
+    /// which the path names as the typedef `alias` when it does not name
+    /// the parameter itself, whose resolved type `actual` is no scope,
+    /// `text` being the path; `None` when the type given cannot be named.
+    fn not_a_scope(
+        &self,
+        parameter: SymbolId,
+        alias: Option<SymbolId>,
+        actual: &TypeRef,
+        text: &str,
+    ) -> Option<String> {
         let name = &self.symbols[parameter].name;
-        let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
+        let unnamable = actual.symbol() == Some(parameter)
+            || alias.is_some_and(|alias| actual.symbol() == Some(alias));
+        let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+        let given = if array {
+            // The scope of an array's element cannot qualify the path.
             "an array type".to_owned()
+        } else if unnamable {
+            return None;
         } else {
-            if actual.symbol() == Some(parameter) {
-                return None;
-            }
-            let given = self.spelled_type(actual)?;
             // A declaration that gives the parameter no type leaves it
             // an empty one, which names no scope either.
-            if given.is_empty() {
-                return Some(format!(
-                    "`{name}` is a type parameter that names no type, which is not a scope; `::` needs a package, a type or a class ({text})"
-                ));
+            match self.spelled_type(actual)? {
+                given if given.is_empty() => given,
+                given => format!("`{given}`"),
             }
-            format!("`{given}`")
         };
-        Some(format!(
-            "`{name}` is {given}, which is not a scope; `::` needs a package, a type or a class ({text})"
-        ))
+        let tail = "`::` needs a package, a type or a class";
+        Some(match alias {
+            Some(alias) if given.is_empty() => format!(
+                "`{}` is a typedef of the type parameter `{name}`, which names no type, which is not a scope; {tail} ({text})",
+                self.symbols[alias].name
+            ),
+            Some(alias) => format!(
+                "`{}` is a typedef of the type parameter `{name}`, which is {given}, which is not a scope; {tail} ({text})",
+                self.symbols[alias].name
+            ),
+            None if given.is_empty() => format!(
+                "`{name}` is a type parameter that names no type, which is not a scope; {tail} ({text})"
+            ),
+            None => format!("`{name}` is {given}, which is not a scope; {tail} ({text})"),
+        })
     }
 
     /// The classes a name at `node`, written in `scope`, is written in:
@@ -14447,8 +14567,13 @@ impl Builder {
                             .typedef_base(&reference, arguments, 0)
                             .map(|(id, bindings)| (self.elements[id].scope, bindings))
                             .or_else(|| {
-                                members
-                                    .filter(|&scope| self.scopes[scope].kind == ScopeKind::Class)?;
+                                // A typedef of a type parameter names the class
+                                // the specialization gives it (§6.18, §8.25).
+                                if self.parameter_named_by(symbol).is_none() {
+                                    members.filter(|&scope| {
+                                        self.scopes[scope].kind == ScopeKind::Class
+                                    })?;
+                                }
                                 self.denoted(&reference, arguments)
                             });
                         if let Some((class, bindings)) = denoted {

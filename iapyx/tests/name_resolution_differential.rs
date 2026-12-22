@@ -395,6 +395,24 @@
 //! `types_named_through_a_type_parameter_agree_with_verilator` holds both
 //! to. Before, the resolver reported the override as unsupported.
 //!
+//! The programs with a typedef of a type parameter (IEEE 1800 §6.18, §8.25)
+//! have a path written after the typedef, `TD::P` and `TD::new` for
+//! `typedef T TD;`. A typedef is another name of its type, so the path is
+//! read as it is after the parameter itself: in each specialization of the
+//! generic class, in each instantiation of the element, from the default of
+//! a parameter of a package or of the unit (§6.20.1), and after a class
+//! name or a specialization (§8.25.1). Icarus Verilog 13.0 reads a typed
+//! constructor call through the typedef of the unit and none of the other
+//! names, as through the parameter, so Verilator 5.054 is the one
+//! reference for everything but those calls:
+//! `names_after_a_typedef_of_a_type_parameter_agree_with_verilator` holds
+//! both to the verdicts they share,
+//! `names_after_a_typedef_of_a_type_parameter_of_the_unit_match_the_references`
+//! holds both references and the resolver to the verdicts of the calls,
+//! and `names_after_a_typedef_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+//! holds each to its own verdict on the rest. Before, the resolver reported
+//! the typedef as no scope for `::`.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -12889,4 +12907,523 @@ fn names_after_a_type_parameter_and_a_class_name_follow_the_standard_where_veril
         ),
     ];
     check_with_verilator("type-parameter-after-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_agree_with_verilator() {
+    // A typedef is another name of its type (IEEE 1800 §6.18), and a type
+    // parameter of a generic class, or of a module, is the class each
+    // specialization or instantiation used gives it (§8.25, §6.20.3): the
+    // names written after `::` after a typedef of the parameter are read
+    // as they are after the parameter itself. Verilator 5.054 reads and
+    // refuses the same programs. Icarus Verilog 13.0 reads no class.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let refused = "Illegal to call 'new' using an abstract virtual class";
+    let through = |body: &str, top: &str| {
+        format!(
+            "virtual class V; endclass
+interface class I; endclass
+class C; endclass
+class Box #(type T = C);
+  typedef T TD;
+  T item;
+  function void make(); {body} endfunction
+endclass
+module top; {top} endmodule
+"
+        )
+    };
+    let statics = "class Base; static int s = 1; endclass
+class C extends Base; parameter P = 3; static int S = 1; local static int l = 1; class N; static int q = 2; endclass static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass
+class D; endclass
+";
+    let members = |typedefs: &str, body: &str, top: &str| {
+        format!(
+            "{statics}class Box #(type T = C);
+  typedef T TD;
+  {typedefs}function void make(); int a; {body} endfunction
+endclass
+module top; {top} endmodule
+"
+        )
+    };
+    let used = "Box#(C) b = new; initial b.make();";
+    let built_in = "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_typed_constructor_call_through_a_typedef_of_the_type_parameter",
+            &through("T item; item = TD::new();", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_in_the_default_specialization",
+            &through("T item; item = TD::new();", "Box b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_typed_constructor_call_with_a_named_argument",
+            "class C; int x; function new(int y); x = y; endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(.y(2)); $display(item.x); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_virtual_class_given_to_the_type_parameter",
+            &through("T item; item = TD::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("TD::new")],
+        ),
+        (
+            "a_constructor_declared_local_in_the_class_given",
+            "class C; local function new(); endfunction endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); T item; item = TD::new(); endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &["'new' is hidden as 'local' within this context"],
+            &[
+                "`new` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::new)",
+            ],
+        ),
+        (
+            "a_named_argument_the_constructor_does_not_declare",
+            "class C; function new(int y); endfunction endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); T item; item = TD::new(.zzz(2)); endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &["No such argument 'zzz' in call to function 'new'"],
+            &["argument `zzz` is not declared by `new`"],
+        ),
+        (
+            "a_built_in_type_given_to_the_type_parameter",
+            "class Box #(type T = int);
+  typedef T TD;
+  function void make(); T item; item = TD::new(); endfunction
+endclass
+module top; Box b = new; initial b.make(); endmodule
+",
+            &["dotted expressions in parameters"],
+            &[built_in],
+        ),
+        (
+            "a_class_parameter_after_the_typedef",
+            &members("", "a = TD::P;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_after_the_typedef",
+            &members("", "a = TD::S;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_method_after_the_typedef",
+            &members("", "a = TD::f(1);", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_nested_class_and_its_static_property",
+            &members("", "a = TD::N::q;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_member_inherited_from_a_base_class",
+            &members("", "a = TD::s;", used),
+            &[],
+            &[],
+        ),
+        (
+            "the_class_given_through_a_typedef",
+            "class C; static int S = 1; endclass
+typedef C D;
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::S; endfunction
+endclass
+module top; Box#(D) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "through_a_typedef_of_the_typedef",
+            &members("typedef TD TD2;
+  ", "a = TD2::P; a = TD2::N::q;", used),
+            &[],
+            &[],
+        ),
+        (
+            "a_parameterized_class_given_as_a_specialization",
+            "class C #(int P = 1); static int s; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::P; a = TD::s; endfunction
+endclass
+module top; Box#(C#(2)) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_method_that_is_not_static_after_the_typedef",
+            &members("", "a = TD::g();", used),
+            &["Cannot call non-static member function 'g' without object"],
+            &[
+                "`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (TD::g)",
+            ],
+        ),
+        (
+            "a_member_the_class_does_not_declare",
+            &members("", "a = TD::zzz;", used),
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (TD::zzz)"],
+        ),
+        (
+            "a_member_a_second_specialization_lacks",
+            &members(
+                "",
+                "a = TD::P;",
+                "Box#(C) a = new; Box#(D) b = new; initial begin a.make(); b.make(); end",
+            ),
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (TD::P)"],
+        ),
+        (
+            "a_static_member_declared_local",
+            &members("", "a = TD::l;", used),
+            &["'l' is hidden as 'local' within this context"],
+            &[
+                "`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::l)",
+            ],
+        ),
+        (
+            "a_named_argument_of_a_static_method",
+            &members("", "a = TD::f(.zzz(1));", used),
+            &["No such argument 'zzz' in call to function 'f'"],
+            &["argument `zzz` is not declared by `f`"],
+        ),
+        (
+            "a_typedef_with_a_dimension_of_its_own",
+            &members("typedef T TA[2];
+  ", "a = TA::P;", used),
+            &["Package/class for ':: reference' not found: 'TA'"],
+            &["`TA` is a type; `::` needs a package, a type or a class (TA::P)"],
+        ),
+        (
+            "a_class_no_specialization_of_which_is_used",
+            &members("", "a = TD::zzz;", "initial $display(1);"),
+            &[],
+            &[],
+        ),
+        (
+            "a_type_parameter_of_a_module",
+            "class C; parameter P = 3; endclass
+module m #(type T = C);
+  typedef T TD;
+  int a; initial a = TD::P;
+endmodule
+module top; m#(C) u(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_parameter_of_a_module_given_a_built_in_type",
+            "class C; parameter P = 3; endclass
+module m #(type T = C);
+  typedef T TD;
+  int a; initial a = TD::P;
+endmodule
+module top; m#(int) u(); endmodule
+",
+            &["dotted expressions in parameters"],
+            &[
+                "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)",
+            ],
+        ),
+        (
+            "a_typedef_reached_after_a_specialization",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+module top;
+  Box#(D) b = new;
+  int a = Box#(C)::TD::P;
+endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_reached_after_a_specialization_whose_class_lacks_the_member",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+module top;
+  Box#(C) b = new;
+  int a = Box#(D)::TD::P;
+endmodule
+",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (Box#(D)::TD::P)"],
+        ),
+        (
+            "the_receiver_class_named_in_the_class",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = Box::TD::P; endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_the_one_that_declares_the_parameter",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E #(type U = C) extends Box#(U);
+  function void run(); int a; a = TD::P; endfunction
+endclass
+module top; E#(C) e = new; initial e.run(); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_derived_from_the_one_that_declares_the_parameter_in_a_specialization_whose_class_lacks_the_member",
+            "class C; static int P = 3; endclass
+class D; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E #(type U = C) extends Box#(U);
+  function void run(); int a; a = TD::P; endfunction
+endclass
+module top; E#(D) e = new; initial e.run(); endmodule
+",
+            &["Can't find definition of scope/variable/func: 'P'"],
+            &["`P` is not declared in class `D` (TD::P)"],
+        ),
+        (
+            "a_class_nested_in_the_generic_one",
+            "class C; static int P = 3; endclass
+class Outer #(type T = C);
+  typedef T TD;
+  class Inner; int a = TD::P; endclass
+  Inner i = new;
+endclass
+module top; Outer#(C) o = new; initial $display(o.i.a); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_a_package",
+            "class C; static int P = 3; endclass
+package pk;
+  parameter type T = C;
+  typedef T TD;
+  static int Q = TD::P;
+endpackage
+module top; int a = pk::TD::P; int b = pk::Q; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = TD::P; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit_after_the_unit_named",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = $unit::TD::P; endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_typedef_of_a_type_parameter_of_the_unit_in_a_function_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+function int f(); return TD::P; endfunction
+module top; initial $display(f()); endmodule
+",
+            &[],
+            &[],
+        ),
+        (
+            "a_member_the_class_lacks_after_a_typedef_of_the_unit",
+            "class C; parameter P = 3; endclass
+parameter type T = C;
+typedef T TD;
+module top; int a; initial a = TD::zzz; endmodule
+",
+            &["Can't find definition of scope/variable/func: 'zzz'"],
+            &["`zzz` is not declared in class `C` (TD::zzz)"],
+        ),
+    ];
+    check_with_verilator("typedef-of-type-parameter-scope", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_follow_the_standard_where_verilator_differs() {
+    // After the parameter a typedef names, as after the parameter itself,
+    // `::` reaches a member that is not static only through an implicit
+    // object of the class (IEEE 1800 §8.10), and outside the class the
+    // unadorned name of a parameterized class is not a prefix of `::`
+    // (§8.25.1). Verilator 5.054 reads a property that is not static after
+    // the typedef and passes the unadorned name with a `NONSTD` warning.
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_property_that_is_not_static_after_the_typedef",
+            "class C; int x; endclass
+class Box #(type T = C);
+  typedef T TD;
+  function void make(); int a; a = TD::x; endfunction
+endclass
+module top; Box#(C) b = new; initial b.make(); endmodule
+",
+            &[],
+            &[
+                "`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (TD::x)",
+            ],
+        ),
+        (
+            "the_unadorned_name_outside_the_class",
+            "class C; static int P = 3; endclass
+class Box #(type T = C);
+  typedef T TD;
+endclass
+class E extends Box#(C);
+  function void run(); int a; a = Box::TD::P; endfunction
+endclass
+module top; E e = new; initial e.run(); endmodule
+",
+            &[],
+            &[
+                "`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::TD::P)",
+            ],
+        ),
+    ];
+    check_with_verilator("typedef-of-type-parameter-scope-disagreements", programs);
+}
+
+#[test]
+fn names_after_a_typedef_of_a_type_parameter_of_the_unit_match_the_references() {
+    // A type parameter may be declared at the compilation unit (A.1.1,
+    // A.1.2), and a typedef of it is another name of the type its default
+    // names (§6.18, §6.20.1): a typed constructor call through the typedef
+    // constructs an object of that class (§8.8), whose constructor is
+    // called under §8.18 and whose named arguments name its formals
+    // (§13.5.2.1). Icarus Verilog 13.0 reads the call through the typedef
+    // as it does through the parameter, and reports a syntax error for
+    // every other name after `::`; Verilator 5.054 reads and refuses the
+    // same programs. Before, the resolver reported the typedef as no
+    // scope.
+    let typed_virtual = |written: &str| {
+        format!(
+            "`{written}` constructs an object of the virtual class `V`; an object of an abstract class shall not be constructed directly, and its constructor is called only through the constructor of a class derived from it that is not virtual (§8.21, §8.8) ({written})"
+        )
+    };
+    let programs = [
+        Typed {
+            name: "a_typed_constructor_call_through_the_typedef_of_the_unit",
+            program: "class C; endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_without_an_argument_list",
+            program: "class C; endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new; endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_constructor_call_with_a_named_argument",
+            program: "class C; int x; function new(int y); x = y; endfunction endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial begin item = TD::new(.y(2)); $display(item.x); end endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_virtual_class_given_to_the_parameter",
+            program: "virtual class V; endclass
+parameter type T = V;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "Illegal to call 'new' using an abstract virtual class 'V'",
+            iverilog: "Can not create object of virtual class `V`",
+            ours: &[&typed_virtual("TD::new")],
+        },
+        Typed {
+            name: "a_named_argument_the_constructor_does_not_declare",
+            program: "class C; function new(int y); endfunction endclass
+parameter type T = C;
+typedef T TD;
+module top; T item; initial item = TD::new(.zzz(2)); endmodule
+",
+            verilator: "No such argument 'zzz' in call to function 'new'",
+            iverilog: "No argument called `zzz`",
+            ours: &["argument `zzz` is not declared by `new`"],
+        },
+        Typed {
+            name: "a_built_in_type_given_to_the_parameter",
+            program: "parameter type T = int;
+typedef T TD;
+module top; T item; initial item = TD::new(); endmodule
+",
+            verilator: "dotted expressions in parameters",
+            iverilog: "Class/null r-value not allowed in this context",
+            ours: &[
+                "`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)",
+            ],
+        },
+    ];
+    check_typed("unit-typedef-of-type-parameter-scope", &programs);
 }

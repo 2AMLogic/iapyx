@@ -26076,3 +26076,461 @@ fn a_type_parameter_that_names_no_type_qualifies_no_path() {
         &[reported],
     );
 }
+
+#[test]
+fn a_typed_constructor_call_through_a_typedef_of_a_type_parameter_is_read_in_each_specialization() {
+    // A typedef is another name of its type (§6.18), and a type parameter
+    // of a generic class is the class each specialization used gives it
+    // (§8.25): a path whose first name is a typedef of the parameter,
+    // `TD::new` for `typedef T TD;`, is read as one whose first name is the
+    // parameter, so the construction is read in each specialization and an
+    // abstract class is reported where a specialization gives one (§8.21,
+    // §8.26.5). Before, the typedef was reported as no scope for `::`.
+    let make = |default: &str, body: &str, top: &str| {
+        format!(
+            "virtual class V; endclass\ninterface class I; endclass\nclass C; endclass\nclass Box #(type T={default});\n  typedef T TD;\n  T item;\n  function void make();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    // A class that may be constructed, with and without an argument list.
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new();",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new;",
+        "Box#(C) b = new; initial b.make();",
+    )));
+    // The default specialization.
+    clean(&resolve(&make(
+        "C",
+        "item = TD::new();",
+        "Box b = new; initial b.make();",
+    )));
+    // A specialization that gives a virtual class.
+    error_at(
+        &make(
+            "C",
+            "item = TD::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        8,
+        "new()",
+        &[&typed_construction("TD::new", "V", "TD::new", false)],
+    );
+    // The default specialization gives an interface class.
+    error_at(
+        &make("I", "item = TD::new();", "Box b = new; initial b.make();"),
+        8,
+        "new()",
+        &[&typed_construction("TD::new", "I", "TD::new", true)],
+    );
+    // Two specializations give an abstract class each: each is named.
+    let two = make(
+        "C",
+        "item = TD::new();",
+        "Box#(V) a = new; Box#(I) b = new; initial begin a.make(); b.make(); end",
+    );
+    let design = resolve(&two);
+    let reported = rendered(&design);
+    assert_eq!(reported.len(), 2, "{}", design.render());
+    let column = two.lines().nth(7).unwrap().find("new").unwrap() + 1;
+    for expected in [
+        format!(
+            "t.sv:8:{column}: error: {}",
+            typed_construction("TD::new", "V", "TD::new", false)
+        ),
+        format!(
+            "t.sv:8:{column}: error: {}",
+            typed_construction("TD::new", "I", "TD::new", true)
+        ),
+    ] {
+        assert!(
+            reported.iter().any(|line| line.starts_with(&expected)),
+            "{reported:?}"
+        );
+    }
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&make(
+        "V",
+        "item = TD::new();",
+        "initial $display(1);",
+    )));
+    // Through a typedef of the typedef.
+    error_at(
+        &make("V", "item = TD::new();", "Box b = new; initial b.make();")
+            .replace("typedef T TD;", "typedef T TD; typedef TD TD2;")
+            .replace("TD::new", "TD2::new"),
+        8,
+        "new()",
+        &[&typed_construction("TD2::new", "V", "TD2::new", false)],
+    );
+    // A constructor declared `local` or `protected` in the class the
+    // parameter gives is called under §8.18: written outside that class,
+    // it is reported at the `new`.
+    for (qualifier, readers) in [
+        ("local", "in that class alone"),
+        ("protected", "in that class and in a class derived from it"),
+    ] {
+        error_at(
+            &format!(
+                "class C; {qualifier} function new(); endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n"
+            ),
+            4,
+            "new()",
+            &[&format!(
+                "`new` is `{qualifier}` in the class `C`, so it is read {readers}, and this name is written in the class `Box` (TD::new)"
+            )],
+        );
+    }
+    // A named argument the constructor does not declare.
+    error_at(
+        "class C; function new(int y); endfunction endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void make(); T item; item = TD::new(.zzz(2)); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
+        4,
+        "zzz",
+        &["argument `zzz` is not declared by `new`"],
+    );
+    // A type that is no scope is reported at the typedef, naming the
+    // parameter it is a typedef of and the type given there.
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\n  function void make(); T item; item = TD::new(); endfunction\nendclass\nmodule top; Box b = new; initial b.make(); endmodule\n",
+        3,
+        "TD::new",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::new)"],
+    );
+    // The names of the unit are used after their declaration only (§3.12.1):
+    // a typedef of the unit follows the parameter it names.
+    one_error(
+        &resolve("class C; static int P = 3; endclass\nmodule top; int a; initial a = TD::P; endmodule\nparameter type T = C;\ntypedef T TD;\n"),
+        &["`TD` is used before its declaration: the type is declared at 4:1"],
+    );
+}
+
+#[test]
+fn a_member_is_reached_after_a_typedef_of_a_type_parameter_in_each_specialization() {
+    // After a typedef of a type parameter, `::` reaches what it reaches
+    // after the parameter itself (§6.18, §8.25.1): a class parameter, a
+    // static member, a nested class and a member inherited from a base; a
+    // member that is not static is reported outside the class (§8.10), and
+    // one that is `local` too (§8.18); a member a specialization's class
+    // lacks is reported naming that class, and the names after a call are
+    // read in the type it returns (§13.4.1). Before, the typedef was
+    // reported as no scope for `::`.
+    let classes = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class R; int good; endclass\n",
+        "class C extends Base;\n",
+        "  parameter P = 3; static int S = 1; local static int l = 1;\n",
+        "  class N; static int q = 2; endclass\n",
+        "  static function int f(int y); return y; endfunction\n",
+        "  static function R make(); return null; endfunction\n",
+        "  int x; function int g(); return 5; endfunction\n",
+        "endclass\n",
+        "class D; endclass\n",
+    );
+    let make = |typedefs: &str, body: &str, top: &str| {
+        format!(
+            "{classes}class Box #(type T = C);\n  typedef T TD;\n  {typedefs}\n  function void run();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    let plain = |body: &str, top: &str| make("", body, top);
+    let used = "Box#(C) b = new; initial b.run();";
+    // The line the body of `run` is written on.
+    let body_line = 15;
+    // A class parameter, a static property, a static method, a nested
+    // class and its static property, and a static member inherited from a
+    // base class.
+    clean(&resolve(&plain(
+        "int a; a = TD::P; a = TD::S; a = TD::f(1); a = TD::N::q; a = TD::s;",
+        used,
+    )));
+    let design = resolve(&plain("int a; a = TD::P;", used));
+    clean(&design);
+    assert_eq!(
+        target(&design, "TD::P"),
+        Target::Symbol(design.lookup(body(&design, "C"), "P").unwrap())
+    );
+    // The default specialization, and a typedef of the class given.
+    clean(&resolve(&plain(
+        "int a; a = TD::S;",
+        "Box b = new; initial b.run();",
+    )));
+    clean(&resolve(&format!(
+        "{classes}typedef C CD;\nclass Box #(type T = C);\n  typedef T TD;\n  function void run(); int a; a = TD::S; endfunction\nendclass\nmodule top; Box#(CD) b = new; initial b.run(); endmodule\n"
+    )));
+    // Through a typedef of the typedef.
+    clean(&resolve(&make(
+        "typedef TD TD2;",
+        "int a; a = TD2::P; a = TD2::N::q;",
+        used,
+    )));
+    // A member the class does not declare.
+    error_at(
+        &plain("int a; a = TD::zzz;", used),
+        body_line,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    // A member a second specialization's class lacks is reported there.
+    error_at(
+        &plain(
+            "int a; a = TD::P;",
+            "Box#(C) a = new; Box#(D) b = new; initial begin a.run(); b.run(); end",
+        ),
+        body_line,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+    // A class no specialization of which is used is not read.
+    clean(&resolve(&plain(
+        "int a; a = TD::zzz;",
+        "initial $display(1);",
+    )));
+    // A property and a method that are not static are read through an
+    // object, not after `::` outside the class (§8.10).
+    error_at(
+        &plain("int a; a = TD::x;", used),
+        body_line,
+        "x;",
+        &["`x` is a property of the class `C` that is not static, so it is read through an object, not after `::` outside the class (TD::x)"],
+    );
+    error_at(
+        &plain("int a; a = TD::g();", used),
+        body_line,
+        "g()",
+        &["`g` is a method of the class `C` that is not static, so it is called through an object, not after `::` outside the class (TD::g)"],
+    );
+    // A static member declared `local` is not read outside the class (§8.18).
+    error_at(
+        &plain("int a; a = TD::l;", used),
+        body_line,
+        "l;",
+        &["`l` is `local` in the class `C`, so it is read in that class alone, and this name is written in the class `Box` (TD::l)"],
+    );
+    // A named argument the static method does not declare.
+    error_at(
+        &plain("int a; a = TD::f(.zzz(1));", used),
+        body_line,
+        "zzz",
+        &["argument `zzz` is not declared by `f`"],
+    );
+    // The member of the result of the static method, read in the type its
+    // header declares (§13.4.1), and one that type lacks.
+    clean(&resolve(&plain("int a; a = TD::make().good;", used)));
+    one_error(
+        &resolve(&plain("int a; a = TD::make().missing;", used)),
+        &["has no member `missing` (TD::make().missing)"],
+    );
+    // A type that is no scope is reported at the typedef, naming the
+    // parameter it is a typedef of and the type given there.
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; Box b = new; initial b.run(); endmodule\n",
+        3,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+    // A typedef with a dimension of its own names an array, whose element
+    // cannot qualify a path: it is no scope, as a typedef of a struct is.
+    error_at(
+        &plain("int a; a = TA::P;", used)
+            .replace("typedef T TD;", "typedef T TD; typedef T TA[2];"),
+        body_line,
+        "TA::P",
+        &["`TA` is a type; `::` needs a package, a type or a class (TA::P)"],
+    );
+    // A type read through the typedef and given to another type parameter
+    // is not supported, as one read through the parameter (#728).
+    error_at(
+        "class C; class N; endclass endclass\nclass Use #(type U = int); endclass\nclass Box #(type T = C);\n  typedef T TD;\n  function void run(); Use #(TD::N) u = new; endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.run(); endmodule\n",
+        5,
+        "TD::N",
+        &["a type read through a type parameter is not supported yet (TD::N)"],
+    );
+}
+
+#[test]
+fn a_typedef_of_a_type_parameter_is_reached_after_a_class_name() {
+    // A typedef of a type parameter reached after `::` is read as the
+    // parameter reached there is (§6.18, §8.25.1): after a specialization,
+    // `Box#(C)::TD::P`, in the class the specialization written gives,
+    // whichever the design uses; after the receiver class named in the
+    // class, `Box::TD::P` in `Box`, in each specialization used; in a class
+    // derived from the one that declares the parameter, in the
+    // specialization its `extends` clause supplies, and in a class nested
+    // in the generic one. Before, the typedef was reported as no scope.
+    let classes = concat!(
+        "class C; static int P = 3; endclass\n",
+        "class D; static int Q = 4; endclass\n",
+        "class Box #(type T = C);\n",
+        "  typedef T TD;\n",
+        "endclass\n",
+    );
+    // After a specialization written.
+    let written = format!(
+        "{classes}module top;\n  int a = Box#(D)::TD::Q;\n  Box#(D) b;\n  int c = Box#(C)::TD::P;\nendmodule\n"
+    );
+    let design = resolve(&written);
+    clean(&design);
+    assert_eq!(
+        target(&design, "Box#(D)::TD::Q"),
+        Target::Symbol(symbol_of(&design, "D", "Q"))
+    );
+    assert_eq!(
+        target(&design, "Box#(C)::TD::P"),
+        Target::Symbol(symbol_of(&design, "C", "P"))
+    );
+    error_at(
+        &format!("{classes}module top;\n  Box#(C) b;\n  int a = Box#(D)::TD::P;\nendmodule\n"),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (Box#(D)::TD::P)"],
+    );
+    error_at(
+        "class Box #(type T = int);\n  typedef T TD;\nendclass\nmodule top; int a = Box#(int)::TD::P; endmodule\n",
+        4,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (Box#(int)::TD::P)"],
+    );
+    // After the receiver class named in the class: in each specialization
+    // used.
+    let in_box = |body: &str, top: &str| {
+        format!(
+            "{classes}class Box2 #(type T = C);\n  typedef T TD;\n  function void run();\n    {body}\n  endfunction\nendclass\nmodule top; {top} endmodule\n"
+        )
+    };
+    clean(&resolve(&in_box(
+        "int a; a = Box2::TD::P;",
+        "Box2#(C) b = new; initial b.run();",
+    )));
+    error_at(
+        &in_box(
+            "int a; a = Box2::TD::P;",
+            "Box2#(C) a = new; Box2#(D) b = new; initial begin a.run(); b.run(); end",
+        ),
+        9,
+        "P;",
+        &["`P` is not declared in class `D` (Box2::TD::P)"],
+    );
+    // Outside the class, the unadorned name of a parameterized class is
+    // not a prefix of `::` (§8.25.1), whatever follows it.
+    error_at(
+        &format!(
+            "{classes}class E extends Box #(C);\n  function void run(); int a; a = Box::TD::P; endfunction\nendclass\nmodule top; E e = new; initial e.run(); endmodule\n"
+        ),
+        7,
+        "Box::TD::P",
+        &["`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::TD::P)"],
+    );
+    // In a class derived from the one that declares the parameter, by the
+    // typedef it inherits and after its own name, in the specialization
+    // its `extends` clause supplies, and in each specialization of a
+    // derived class that is generic itself.
+    clean(&resolve(&format!(
+        "{classes}class E extends Box #(D);\n  function void run(); int a; a = TD::Q; a = E::TD::Q; endfunction\nendclass\nmodule top; E e = new; initial e.run(); endmodule\n"
+    )));
+    clean(&resolve(&format!(
+        "{classes}class E #(type U = C) extends Box #(U);\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; E#(C) e = new; initial e.run(); endmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{classes}class E #(type U = C) extends Box #(U);\n  function void run(); int a; a = TD::P; endfunction\nendclass\nmodule top; E#(D) e = new; initial e.run(); endmodule\n"
+        ),
+        7,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+    // In a class nested in the generic one.
+    clean(&resolve(&format!(
+        "{classes}class Outer #(type T = C);\n  typedef T TD;\n  class Inner; int a = TD::P; endclass\n  Inner i = new;\nendclass\nmodule top; Outer#(C) o = new; initial $display(o.i.a); endmodule\n"
+    )));
+    error_at(
+        &format!(
+            "{classes}class Outer #(type T = C);\n  typedef T TD;\n  class Inner; int a = TD::P; endclass\n  Inner i = new;\nendclass\nmodule top; Outer#(D) o = new; initial $display(o.i.a); endmodule\n"
+        ),
+        8,
+        "P;",
+        &["`P` is not declared in class `D` (TD::P)"],
+    );
+}
+
+#[test]
+fn a_typedef_of_a_type_parameter_of_an_element_a_package_or_the_unit_qualifies_a_path() {
+    // A typedef of a type parameter declared in an element with a type
+    // parameter is read in each instantiation of it (§6.20.3), and one of a
+    // type parameter of a package or of the compilation unit is read from
+    // the type its default names, as the parameter is (§6.20.1): before,
+    // the typedef was reported as no scope for `::`.
+    // In an element with a type parameter.
+    let module = |read: &str| {
+        format!(
+            "class C; static int P = 3; endclass\nmodule m #(type T = C);\n  typedef T TD;\n  int a;\n  initial a = {read};\nendmodule\nmodule top;\n  m#(C) u1();\n  m#(C) u2();\nendmodule\n"
+        )
+    };
+    clean(&resolve(&module("TD::P")));
+    error_at(
+        &module("TD::zzz"),
+        5,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    error_at(
+        "class C; static int P = 3; endclass\nmodule m #(type T = C);\n  typedef T TD;\n  int a;\n  initial a = TD::P;\nendmodule\nmodule top;\n  m#(C) u1();\n  m#(int) u2();\nendmodule\n",
+        5,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which is `int`, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+    // In a package: inside it and after its name.
+    let package = concat!(
+        "class C; static int P = 3; endclass\n",
+        "package pk;\n",
+        "  parameter type T = C;\n",
+        "  typedef T TD;\n",
+        "  static int Q = TD::P;\n",
+        "  function int f(); return TD::S; endfunction\n",
+        "endpackage\n",
+        "module top; int a = pk::TD::P; int b = pk::Q; endmodule\n",
+    );
+    clean(&resolve(&package.replace("TD::S", "TD::P")));
+    error_at(
+        package,
+        6,
+        "S;",
+        &["`S` is not declared in class `C` (TD::S)"],
+    );
+    // At the compilation unit: in a module and in a function of the unit,
+    // and after the unit named before the typedef.
+    let unit = concat!(
+        "class Base; static int s = 1; endclass\n",
+        "class C extends Base; static int S = 1; endclass\n",
+        "parameter type T = C;\n",
+        "typedef T TD;\n",
+        "function int f(); return TD::s; endfunction\n",
+        "module top;\n",
+        "  int a = TD::S;\n",
+        "  int b = $unit::TD::S;\n",
+        "  initial $display(f());\n",
+        "endmodule\n",
+    );
+    clean(&resolve(unit));
+    error_at(
+        &unit.replace("TD::s", "TD::zzz"),
+        5,
+        "zzz",
+        &["`zzz` is not declared in class `C` (TD::zzz)"],
+    );
+    // A typed constructor call through the typedef of the unit.
+    error_at(
+        "virtual class V; endclass\nparameter type T = V;\ntypedef T TD;\nmodule top; T item; initial item = TD::new(); endmodule\n",
+        4,
+        "new()",
+        &[&typed_construction("TD::new", "V", "TD::new", false)],
+    );
+    // A parameter that names no type: neither does its typedef.
+    error_at(
+        "class C; static int P = 3; endclass\nparameter type T;\ntypedef T TD;\nmodule top; int a; initial a = TD::P; endmodule\n",
+        4,
+        "TD::P",
+        &["`TD` is a typedef of the type parameter `T`, which names no type, which is not a scope; `::` needs a package, a type or a class (TD::P)"],
+    );
+}
