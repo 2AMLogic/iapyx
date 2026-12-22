@@ -206,6 +206,11 @@
 //! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
 //! reports it at the literal, where all three read the one digit the
 //! grammar writes.
+//! A fortieth pins a `.*` written more than once in the connections of
+//! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29): Verilator 5.054
+//! refuses each `.*` after the first with `Duplicate .* in an instance`,
+//! Icarus Verilog 13.0 accepts the list, and elaboration reports each
+//! where Verilator does, as the standard gives the list one `.*`.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2231,6 +2236,85 @@ fn positional_and_named_connections_mixed_are_refused_as_the_references_refuse_t
             !accepted && expected.iter().all(|text| printed.contains(text)),
             "{simulator} {version} {changed}: {printed}"
         );
+    }
+}
+
+/// "The .* token shall appear at most once in a list of port connections"
+/// (IEEE 1800-2017 Annex A, footnote 29, on `list_of_port_connections` in
+/// A.4.1.1), and "The .* token can only appear at most once in the port
+/// list" (§23.3.2.4). Verilator 5.054 refuses each `.*` after the first
+/// where it is written, with `Duplicate .* in an instance`, and Icarus
+/// Verilog 13.0 accepts the list, measured on 2026-12-22 with the pinned
+/// releases. The standard is with Verilator: elaboration reports each `.*`
+/// after the first at the position Verilator reports it, and
+/// `elaboration-coverage.md` records the disagreement. Both references and
+/// elaboration read the one `.*`.
+#[test]
+fn a_repeated_wildcard_connection_is_refused_as_verilator_refuses_it_where_icarus_accepts_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "repeated-wildcard");
+    let changed = "reads a `.*` repeated in the connections of an instance otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    // The connections of the instance, and where each `.*` after the first
+    // is written.
+    let lists: [(&str, &[&str]); 4] = [
+        (".*", &[]),
+        (".*, .*", &["5:14"]),
+        (".*, .a(a), .*", &["5:21"]),
+        (".*, .*, .*", &["5:14", "5:18"]),
+    ];
+    for (index, (written, refused)) in lists.into_iter().enumerate() {
+        let program = format!(
+            "module leaf(input logic a, input logic b);\nendmodule\nmodule top;\n  logic a, b;\n  \
+             leaf u({written});\nendmodule\n"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, &program).expect("the source");
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let expected: String = refused
+            .iter()
+            .map(|at| {
+                format!(
+                    "top.sv:{at}: error: `.*` shall appear at most once in the port \
+                     connections of an instance of `leaf`\n"
+                )
+            })
+            .collect();
+        assert_eq!(
+            elaborated.render(),
+            expected,
+            "`{written}`: iapyx {changed}"
+        );
+        for (simulator, _path, version) in &references {
+            let flags: &[&str] = if *simulator == "iverilog" {
+                &["-g2012"]
+            } else {
+                &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let as_recorded = if *simulator == "iverilog" || refused.is_empty() {
+                accepted
+            } else {
+                !accepted
+                    && refused.iter().all(|at| {
+                        printed
+                            .contains(&format!("case{index}.sv:{at}: Duplicate .* in an instance"))
+                    })
+            };
+            assert!(
+                as_recorded,
+                "`{written}`: {simulator} {version} {changed}: {printed}"
+            );
+        }
     }
 }
 
@@ -13046,6 +13130,95 @@ fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
                     reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
                 assert!(accepted, "{simulator} {version}, {declaration}: {stderr}");
             }
+        }
+    }
+}
+
+/// A constant call that leaves an argument out does not read a default
+/// that names an earlier argument (IEEE 1800 §13.4.3, §11.2.1): both
+/// references refuse `localparam int Q = f(4);` for `b = a + 1`, with the
+/// argument by position or by name, and for `c = b` where the call
+/// supplies `b`. Both read a default that names a parameter of the module,
+/// `K + 1`, and one that reads the type of the argument alone, `$bits(a)`.
+/// They part on a function another constant function calls, and on an
+/// operand the default does not evaluate, `0 && a`: Icarus Verilog refuses
+/// each, and Verilator reads each.
+#[test]
+fn a_constant_call_does_not_read_a_default_that_names_an_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-constant-call");
+    let path = work.path().join("top.sv");
+    let earlier = "function automatic int f(input int a, input int b = a + 1); return b; \
+                   endfunction";
+    let supplied = "function automatic int f(input int a, input int b = 2, input int c = b); \
+                    return c; endfunction";
+    let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x); endfunction";
+    let skipped = "function automatic int f(input int a, input int b = 0 && a); return b; \
+                   endfunction";
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    // What each of Icarus Verilog and Verilator prints, `None` where it
+    // refuses the program. Elaboration refuses where Icarus Verilog does.
+    for (index, (functions, call, icarus, verilator)) in [
+        (earlier, "f(4)", None, None),
+        (earlier, "f(.a(4))", None, None),
+        (supplied, "f(4, 5)", None, None),
+        (nested, "f(4)", None, Some("q=5")),
+        (skipped, "f(4)", None, Some("q=0")),
+        (constant, "f(4)", Some("q=5"), Some("q=5")),
+        (query, "f(4)", Some("q=32"), Some("q=32")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n  \
+             initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let rendered = found.render();
+        if icarus.is_some() {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{functions}, {call}: {rendered}"
+            );
+        } else {
+            assert!(
+                found.has_errors() && rendered.contains("is a variable: a constant expression"),
+                "{functions}, {call}: {rendered}"
+            );
+        }
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, expected, refusal) = match *simulator {
+                "iverilog" => (
+                    run_iverilog(&path, work.path(), index),
+                    icarus,
+                    "is not allowed in a constant expression",
+                ),
+                _ => (
+                    run_verilator(&path, work.path(), index),
+                    verilator,
+                    "Expecting expression to be constant",
+                ),
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(output), Some(expected)) => lines(output) == [expected],
+                (Err(error), None) => error.contains(refusal),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `{call}` of `{functions}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
         }
     }
 }
