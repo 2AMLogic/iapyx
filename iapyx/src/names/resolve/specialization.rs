@@ -190,6 +190,9 @@ pub(in crate::names) struct DependentScope {
     pub(super) usage: super::PathUse,
     /// The parameter itself or the first class qualifier with forwarded arguments.
     pub(super) prefix: SymbolId,
+    /// The typedef of the parameter the path names before `::`, when it
+    /// does not name the parameter itself (§6.18).
+    pub(super) alias: Option<SymbolId>,
     pub(super) bindings: ClassBindings,
     pub(super) text: String,
     /// The argument list of a call, whose named arguments name the formals
@@ -716,7 +719,9 @@ impl Builder {
                     }
                     (resolved.target, resolved.instance)
                 } else {
-                    if let Some(message) = self.not_a_scope(held.prefix, &actual, &held.text) {
+                    if let Some(message) =
+                        self.not_a_scope(held.prefix, held.alias, &actual, &held.text)
+                    {
                         self.error(held.file, held.range, message);
                     }
                     (None, None)
