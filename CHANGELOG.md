@@ -305,6 +305,11 @@ The entry format and the release steps are in
   typedef declared in a module or in a class. Verilator 5.054 refuses the
   duplicates at the same line and column; `docs/name-resolution-coverage.md`
   records the probe.
+- In a constant function, converting an integral value to a `shortreal`
+  variable, return value or argument now reads each `x` or `z` bit as
+  zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
+  previously gave NaN. The conversion rounds directly to binary32.
+
 - A type query of a function a generate block declares, `logic
   [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
   the query reads the type the function returns and calls nothing (IEEE
