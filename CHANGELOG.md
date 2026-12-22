@@ -313,10 +313,77 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A constant function call that leaves out an argument whose default value
+  names an earlier argument, `localparam int Q = f(4);` for `function
+  automatic int f(input int a, input int b = a + 1)`, is refused at the
+  name in the default: `` `a` is a variable: a constant expression may only
+  read parameters, localparams, specparams, genvars and the members of
+  enums ``. The call was evaluated with what it bound to the argument, so
+  `Q` was 5. A default value of a constant function shall be a constant
+  expression (IEEE 1800-2017 §13.4.3), and an argument is a variable of the
+  function, none of the operands §11.2.1 gives one, whatever constant the
+  call bound to it. The call that names its argument, `f(.a(4))`, a later
+  default that reads an argument the call supplies, and the default of a
+  function another constant function calls are refused the same way. A
+  default that names a parameter, `b = K + 1`, is read as before, and so
+  is one that reads the type of an argument and not its value, `b =
+  $bits(a)`. The same function called where the call runs, `int x = f(4);`
+  in a task, and a call read for its type alone, `$bits(f(4))` there, are
+  read as before. Icarus Verilog 13.0 and Verilator 5.054 both refuse the
+  parameter; Verilator reads the default of a function another constant
+  function calls, which `docs/elaboration-coverage.md` records.
+
+- A decimal number that writes a second `x` or `z` digit, such as `8'dzz`,
+  `8'dz_z`, `8'dxx` and `8'd?z`, is an error wherever it is written,
+  reported at the literal as
+  ``a decimal number may not have more than one `x` or `z` digit``. The
+  grammar writes one such digit, with underscores after it (IEEE 1364-2005
+  Annex A.8.7; IEEE 1800-2017 Annex A.8.7), so `8'dx`, `8'dz_` and `8'd?`
+  are read as before, and the rule is the same in either case, with `?`,
+  and whatever the size and the sign: `8'dZz`, `8'd??`, `'dzz` and `8'sdzz`
+  are errors too. Each was read as a number whose every bit is `x` or `z`.
+  `8'dxz`, which was already an error, is now reported in these words.
+  Icarus Verilog 13.0 refuses each of the four literals named first with a
+  syntax error, and Verilator 5.054 reads each.
+
+- A field, a union member or an enum name declared twice in a type written
+  in place as the argument of a class type parameter is reported when a
+  class extends or implements a typedef of that specialization (IEEE
+  1800-2017 §7.2, §6.19, §8.26). For
+  `typedef C#(struct packed {int z; int z;}) td_t;` name resolution
+  reported the second `z` only while no class named `td_t` as its base:
+  with `class D extends td_t;` the program resolved with no diagnostic,
+  and the report that the range of `enum {Z[2]}` is not expanded was lost
+  the same way. Each is now reported once, where it is declared, however
+  many classes extend the typedef, through a chain of typedefs and for a
+  typedef declared in a module or in a class. Verilator 5.054 refuses the
+  duplicates at the same line and column; `docs/name-resolution-coverage.md`
+  records the probe.
 - In a constant function, converting an integral value to a `shortreal`
   variable, return value or argument now reads each `x` or `z` bit as
   zero (IEEE 1800-2017 §6.12.2). Assigning `4'b1x01` gives 9.0 where it
   previously gave NaN. The conversion rounds directly to binary32.
+- A typedef of an array of a class named by an `extends` or an
+  `implements` clause, as `Via` in `class D extends Via;` for
+  `typedef K Via[2];`, is reported at the clause as no class, in the words
+  of a typedef of any other type that is none, where the class of an
+  element was read as the base and `D` had the members of `K`. The clause
+  takes a class type (IEEE 1800-2017 §8.13, §8.26.2, A.1.2), and an array
+  of class handles is not one (§7.4), whether it is fixed-size, a queue, a
+  dynamic array or an associative array, whether the typedef the clause
+  names declares the dimension or a typedef on the way from it to the
+  class does, and whether the typedef is named by its simple name or
+  through a class, a package or a specialization. The clause gives the
+  class no base, so a member of the class of an element read through it,
+  `d.k`, is reported too; an interface class that extends such a typedef is
+  reported the same way. The scalar typedef, `typedef K Via;`, names the
+  class as before, and the array typedef is the type of a declaration as
+  before. Verilator 5.054 refuses each array form at the typedef in the
+  clause and accepts each scalar one. Icarus Verilog 13.0 agrees for a
+  typedef of a class without parameters named by its simple name; it reads
+  no typedef named through a class or a package, no parameterized class
+  and no interface class, so there it refuses the scalar as it refuses the
+  array and gives no verdict.
 
 - A type query of a function a generate block declares, `logic
   [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
@@ -327,9 +394,11 @@ The entry format and the release steps are in
   query in the value of a parameter, in an operand a conditional leaves or
   a logical operator skips, and for the operand of a type reference. A
   call of the function for a value is still that error at the call, and a
-  function a query names is still checked. Icarus Verilog 13.0 and
-  Verilator 5.054 both elaborate the query;
-  `docs/elaboration-coverage.md` records it beside the call.
+  function a query names is still checked. When its body or a default
+  argument calls another function, that function can read parameters of
+  its own generate block (IEEE 1800-2017 §23.9). Icarus Verilog 13.0 and
+  Verilator 5.054 both elaborate the query, as recorded in
+  `docs/elaboration-coverage.md`.
 - A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
   `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
   `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and
@@ -550,3 +619,20 @@ The entry format and the release steps are in
   have, a connection past the last port, a port connected twice and mixed
   forms. Each layer keeps the wording and the position of its diagnostics,
   and a connection of a mixed list connects nothing.
+- An instance that writes `.*` more than once in its port connections, such
+  as `leaf u(.*, .*);` and `leaf u(.*, .a(p), .*);`, is refused with one
+  error at each `.*` after the first, by elaboration and by name resolution
+  alike, where both accepted the list and connected the ports from the last
+  `.*` written. IEEE 1800-2017 gives a list one: "The .* token shall appear
+  at most once in a list of port connections" (Annex A, footnote 29, on
+  `list_of_port_connections` and `list_of_checker_port_connections`), and
+  "The .* token can only appear at most once in the port list" (§23.3.2.4).
+  The first `.*` is now the one that connects, and a later one connects
+  nothing. Name resolution reports it in the instance of a module, an
+  interface, a program and a checker and in the instantiation of a `bind`.
+  Verilator 5.054 refuses each form at the same position, with `Duplicate
+  .* in an instance`, and Icarus Verilog 13.0 accepts each it reads,
+  measured with the pinned releases on 2026-12-22;
+  `docs/elaboration-coverage.md` and `docs/name-resolution-coverage.md`
+  record the disagreement. The rule is a fifth refusal of
+  `match_connections`, beside the four of the entry above.

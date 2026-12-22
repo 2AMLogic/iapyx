@@ -255,7 +255,6 @@ fn referenced_bodies(
     site: &dyn Resolver,
     reads: Option<&SkippedReads>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
-    let declaring_scope = site.declaring_scope().unwrap_or(site);
     // A function that a call for a value reaches is a constant function,
     // whatever type query names it too. Those calls and what they reach are
     // entered first, so a type query records only what nothing else did.
@@ -331,7 +330,9 @@ fn referenced_bodies(
             } else {
                 &mut pending
             };
-            calls.push((callee, declaring_scope, caller));
+            // Resolve the next declaration from the body or default that
+            // references it (IEEE 1800-2017 §23.9).
+            calls.push((callee, lexical.declaring_scope(), caller));
         };
         for callee in callees.drain(..) {
             reach(callee, body.clone());

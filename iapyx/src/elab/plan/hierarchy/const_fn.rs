@@ -559,19 +559,14 @@ impl ScopeView<'_, '_> {
     /// In call position the enclosing function is visible through its
     /// return variable. Other procedural declarations still shadow it.
     fn callable_declaration(&self, name: &str) -> Option<Declaration> {
-        self.callable(name).map(|(_, declaration)| declaration)
-    }
-
-    /// [`Self::callable_declaration`] with the scope that declares it.
-    fn callable(&self, name: &str) -> Option<(ScopeId, Declaration)> {
         let name = simple_name(name);
         match self.scopes.declaration(self.id, &name)? {
-            (_, Declaration::FunctionResult(_)) => {
-                self.scopes
-                    .plan
-                    .declaration_at(self.id, &name, self.scopes.reference)
-            }
-            declared => Some(declared),
+            (_, Declaration::FunctionResult(_)) => self
+                .scopes
+                .plan
+                .declaration_at(self.id, &name, self.scopes.reference)
+                .map(|(_, declaration)| declaration),
+            (_, declared) => Some(declared),
         }
     }
 
@@ -769,28 +764,28 @@ impl Resolver for ScopeView<'_, '_> {
     /// The scope whose items declare `function`: the module, or a generate
     /// block at or around the site.
     fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        let id = match function.name().and_then(|name| self.callable(name)) {
-            Some((
-                id,
-                Declaration::Function {
-                    function: found, ..
-                },
-            )) if found == *function => id,
-            _ => return self.declaring_scope(),
+        // Use the declaration itself. A body reached through another function
+        // can be checked from a query site that shadows its name (§23.9).
+        let is_function = |item: &GenerateKind| match item {
+            GenerateKind::Item(Item::Function(declared)) => declared == function,
+            _ => false,
         };
-        let mut around = self.declared_in;
-        while let Some(scope) = around {
-            if scope.id == id {
-                return Some(scope);
+        // The call site and its first declaration view share a hierarchy ID.
+        // Only the latter leaves out procedural names local to the call.
+        let mut scope = self
+            .declared_in
+            .filter(|outer| outer.id == self.id)
+            .unwrap_or(self);
+        while let Some(outer) = scope.declared_in {
+            if scope
+                .scopes
+                .with_scope(scope.id, |block| block.items.iter().any(is_function))
+            {
+                break;
             }
-            around = scope.declared_in;
+            scope = outer;
         }
-        // This scope declares it, or none around it does.
-        if self.id == id {
-            None
-        } else {
-            self.declaring_scope()
-        }
+        Some(scope)
     }
 
     fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {

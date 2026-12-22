@@ -381,6 +381,11 @@ impl<'a> FunctionScope<'a> {
         Self { module, lexical }
     }
 
+    /// Where to resolve callees after leaving this function's own bindings.
+    pub(super) fn declaring_scope(&self) -> &'a dyn Resolver {
+        self.module
+    }
+
     pub(super) fn resolver(&self) -> &dyn Resolver {
         match &self.lexical {
             Some(bindings) => bindings,

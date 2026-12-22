@@ -374,9 +374,10 @@ impl Elaborator<'_> {
     /// or by name: `.name` stands for `.name(name)`, `.name()` connects
     /// nothing and `.*` connects every port left to the object of its name
     /// (IEEE 1364-2005 §12.3; IEEE 1800 §23.3.2). Positional and named
-    /// connections are not mixed in one instantiation, a connection the
-    /// definition cannot take is reported where it is written, and a
-    /// refused connection connects nothing.
+    /// connections are not mixed in one instantiation, `.*` is written at
+    /// most once in the connections of an instance (§23.3.2.4; Annex A,
+    /// footnote 29), a connection the definition cannot take is reported
+    /// where it is written, and a refused connection connects nothing.
     fn connections(&mut self, ctx: Ctx, instance: &ast::Instance, def: DefId) -> Vec<Connection> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         let mut found: Vec<Option<ExprId>> = vec![None; ports.len()];
@@ -483,6 +484,9 @@ impl Elaborator<'_> {
                 };
                 format!("the port `{}` is connected twice", port.name)
             }
+            Some(Refusal::WildcardAgain) => format!(
+                "`.*` shall appear at most once in the port connections of an instance of `{module}`"
+            ),
             None => unreachable!("a connection that connects is not refused"),
         };
         self.error(Code::Connection, loc, message);
