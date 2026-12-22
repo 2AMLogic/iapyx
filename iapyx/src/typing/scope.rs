@@ -14,6 +14,7 @@ use iapyx_syntax::ast::{AstNode, FunctionDecl};
 use iapyx_syntax::{SyntaxKind, SyntaxNode, TextRange};
 
 use crate::typing::data_type::DataType;
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -325,6 +326,39 @@ impl MapScope {
         self.const_variables.remove(key);
         self.nets.remove(key);
         self.names.insert(key.to_owned(), binding)
+    }
+
+    /// Whether the scope declares `name` already, reported at `at` when it
+    /// does: a name is declared once in a scope, and a second declaration
+    /// of it is an error where it is written that leaves the first in place.
+    pub(super) fn declared_twice(
+        &self,
+        name: &str,
+        at: TextRange,
+        diags: &mut Diagnostics,
+    ) -> bool {
+        if self.get(name).is_none() {
+            return false;
+        }
+        diags.error(
+            at,
+            format!("`{}` is declared twice in this scope", identifier_key(name)),
+        );
+        true
+    }
+
+    /// Binds what a declaration declares under `name`, unless the scope
+    /// declares the name already.
+    pub(super) fn declare(
+        &mut self,
+        name: &str,
+        binding: Binding,
+        at: TextRange,
+        diags: &mut Diagnostics,
+    ) {
+        if !self.declared_twice(name, at, diags) {
+            self.insert(name, binding);
+        }
     }
 
     /// A runtime variable declared const has no elaboration-time value,

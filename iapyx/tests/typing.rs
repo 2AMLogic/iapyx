@@ -156,6 +156,17 @@ fn a_constant_function_runs_its_body_on_constant_arguments() {
     );
 }
 
+/// Non-ANSI function inputs use the Verilog-2005 port syntax tree.
+#[test]
+fn non_ansi_input_declarations_complete_the_verilog_function_port() {
+    let scope = scope_of(
+        "function automatic integer f; input [7:0] n; reg [7:0] n; begin f = n; end endfunction \
+         function automatic integer g; input signed n; reg n; begin g = n; end endfunction",
+    );
+    assert_eq!(eval(&scope, "f(7)").to_i128(), Some(7));
+    assert_eq!(eval(&scope, "g(1)").to_i128(), Some(-1));
+}
+
 // ---- literals (IEEE 1364-2005 §2.5, §2.6; Table 5-22) -----------------------
 
 /// A decimal literal is 32 bits and signed, whatever its value: a value too

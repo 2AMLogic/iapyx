@@ -20,7 +20,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
-use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum};
+use crate::typing::declaration::{bind_enum_names, bind_typedef, declares_enum, name_range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::expr::{
@@ -895,28 +895,22 @@ impl Evaluator<'_> {
         // What the body declares, by name: a port with no type of its own
         // has the type of its declaration in the body, as `input n;
         // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
-        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
+        let mut declared = BTreeMap::new();
         for item in function.items() {
             if let ast::Item::Var(decl) = ast::Item::from_node(item) {
                 for item in decl.names() {
                     let Some(name) = item.name() else { continue };
-                    let key = identifier_key(name);
-                    if ports
-                        .iter()
-                        .any(|port| port.name().map(identifier_key) == Some(key))
-                    {
-                        let mut signature = self.in_scope(declaring_scope);
-                        let ty = signature
-                            .type_in(decl.syntax())
-                            .unwrap_or_else(DataType::logic);
-                        declared.insert(key.to_owned(), signature.with_dimensions(&ty, &item));
-                    }
+                    declared
+                        .entry(identifier_key(name).to_owned())
+                        .or_insert_with(|| (decl.clone(), item));
                 }
             }
         }
         // A port with no type of its own has the type of the port before it,
         // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
+        let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
         let mut previous = DataType::logic();
+        let mut implicit = true;
         let mut types = Vec::with_capacity(ports.len());
         for port in ports {
             let Some(port_name) = port.name() else {
@@ -924,28 +918,34 @@ impl Evaluator<'_> {
                 continue;
             };
             let mut signature = self.in_scope(declaring_scope);
-            let explicit = signature.type_in(port.syntax());
             // Inherit the base type only. Each ANSI declarator supplies its
             // own unpacked dimensions. A separate body declaration already
             // includes the dimensions of its declarator.
-            let key = identifier_key(port_name);
-            let body_type = declared.get(key).filter(|_| explicit.is_none());
-            if let Some(base) = explicit {
-                previous = base;
-            } else if port.direction().is_some() {
-                previous = DataType::logic();
+            if let Some(base) = signature.port_base_type(port) {
+                (previous, implicit) = base;
             }
-            let port_type = if let Some(ty) = body_type {
-                ty.clone()
+            let item = port
+                .syntax()
+                .child_node(SyntaxKind::DECL_ITEM)
+                .and_then(ast::DeclItem::cast);
+            let port_type = if let Some((decl, variable)) = declared.get(identifier_key(port_name))
+            {
+                let in_header = header
+                    .as_ref()
+                    .is_some_and(|h| h.text_range().contains(port.syntax().text_range().start));
+                let array_port = item
+                    .as_ref()
+                    .is_some_and(|i| i.unpacked_dimensions().next().is_some());
+                signature.complete_port_type(
+                    &previous,
+                    implicit && !in_header && !array_port,
+                    decl,
+                    variable,
+                )?
+            } else if let Some(item) = item {
+                signature.with_dimensions(&previous, &item)
             } else {
-                match port
-                    .syntax()
-                    .child_node(SyntaxKind::DECL_ITEM)
-                    .and_then(ast::DeclItem::cast)
-                {
-                    Some(item) => signature.with_dimensions(&previous, &item),
-                    None => previous.clone(),
-                }
+                previous.clone()
             };
             if port_type == DataType::Error {
                 return None;
@@ -953,6 +953,36 @@ impl Evaluator<'_> {
             types.push(Some(port_type));
         }
         Some(types)
+    }
+
+    /// Combine the two parts of a non-ANSI input. A complete port or a
+    /// conflicting range makes the later variable a duplicate declaration.
+    fn complete_port_type(
+        &mut self,
+        port: &DataType,
+        can_complete: bool,
+        decl: &ast::VarDecl,
+        variable: &ast::DeclItem,
+    ) -> Option<DataType> {
+        if can_complete {
+            let base = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
+            let body = self.with_dimensions(&base, variable);
+            if body == DataType::Error || *port == DataType::Error {
+                return None;
+            }
+            if compatible_port_range(port, &body) {
+                return Some(if port.sign() == Some(Sign::Signed) {
+                    body.with_sign(Sign::Signed)
+                } else {
+                    body
+                });
+            }
+        }
+        self.invalid_function_body(validate::declared_twice(
+            variable.name()?,
+            name_range(variable.syntax()),
+        ));
+        None
     }
 
     /// Initialize the locals and the implicit result after the arguments bind.
@@ -1036,8 +1066,15 @@ impl Evaluator<'_> {
                 let Some(declared_name) = declared.name() else {
                     continue;
                 };
-                let item_type =
-                    frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared));
+                // A completed port already has its combined type, including
+                // signing supplied by either declaration.
+                let port_type = match frame.bindings.borrow().get(identifier_key(declared_name)) {
+                    Some(Local::Variable(binding, _)) => binding.ty().cloned(),
+                    _ => None,
+                };
+                let item_type = port_type.unwrap_or_else(|| {
+                    frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared))
+                });
                 // A port declared again in the body, as `input n;
                 // integer n;`, keeps the value of its argument.
                 let start = match frame.value(declared_name) {
@@ -1097,6 +1134,17 @@ impl Evaluator<'_> {
         }
         Some(frame)
     }
+}
+
+/// A non-ANSI port with an implicit data type can be completed by a
+/// separate variable declaration. Its written packed bounds must agree
+/// with those on the variable (IEEE 1364-2005 §10.3.1, §12.3.3).
+fn compatible_port_range(port: &DataType, body: &DataType) -> bool {
+    let DataType::Vector(port) = port else {
+        return false;
+    };
+    port.dims.is_empty()
+        || matches!(body, DataType::Vector(var) if var.element.width() == 1 && var.dims == port.dims)
 }
 
 fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
@@ -1277,7 +1325,7 @@ impl Frame {
         if ty == DataType::Error {
             return Err(());
         }
-        bind_typedef(decl, &name, ty, |name, binding| {
+        bind_typedef(decl, &name, ty, |name, binding, _| {
             self.bind(name, Local::ConstantOrType(binding));
         });
         Ok(())

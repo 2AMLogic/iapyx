@@ -409,6 +409,20 @@ names. In a constant function a local, a `const` local and a local parameter
 bind them after the declaration and in the block that holds them. An enum
 among the members of a struct binds nothing.
 
+A name is declared once in a scope. `MapScope::add_item` reports a second
+declaration of a name at the second declaration and keeps the first
+binding, through `declared_twice` in [`scope.rs`](../iapyx/src/typing/scope.rs);
+`function_body` in
+[`const_fn/validate.rs`](../iapyx/src/typing/const_fn/validate.rs) does the
+same for the arguments and the declarations of a constant function, when the
+function is first read. A named block declares its label in the enclosing
+scope and its locals in the block. A local can use the function's name.
+Each formal is a declaration, including a formal named after the function.
+A non-ANSI input with an implicit data type can take its type from a
+separate variable declaration (IEEE 1364-2005 §10.3.1). Any written packed
+bounds must agree. Ports in a comma list inherit the preceding base type,
+and a port declared in the header is complete.
+
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope where the function was declared. The
 arguments are evaluated where the call is written. The body cannot read
