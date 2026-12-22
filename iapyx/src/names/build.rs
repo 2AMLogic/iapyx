@@ -59,6 +59,35 @@ pub(super) struct PendingType {
     pub data_type: Option<DataType>,
 }
 
+/// One declaration of a type that a forward typedef declares (IEEE 1800
+/// §6.18): a forward declaration, or the definition of the type.
+#[derive(Clone, Debug)]
+pub(super) struct TypeDeclaration {
+    pub file: FileId,
+    pub node: SyntaxNode,
+    /// Whether it is a forward declaration; the definition otherwise.
+    pub forward: bool,
+    /// The basic data type a forward declaration names, `None` for one by
+    /// name alone. What a definition defines is read from the definition
+    /// once the types are resolved (`defined_as`).
+    pub basic: Option<&'static str>,
+}
+
+/// What a declaration of a type says the type is, for the rule that the
+/// definition conforms to the basic data type a forward declaration names
+/// (IEEE 1800 §6.18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Declared {
+    /// `class`, `interface class`, `enum`, `struct` or `union`.
+    Basic(&'static str),
+    /// A definition with a dimension, packed or unpacked: an array of
+    /// whatever its element is.
+    Array,
+    /// A definition of any other type: a built-in type, a covergroup, a
+    /// virtual interface.
+    Other,
+}
+
 /// Dimensions surrounding the element type, retained across typedef substitution.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ArrayShape {
@@ -353,6 +382,11 @@ pub(crate) struct Builder {
     /// written and the scope reading it. Each bind target declares its
     /// own members, once even if the type is read again (§23.11).
     pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
+    /// Each name a forward typedef declares, which stays one symbol
+    /// whether a definition completes it (IEEE 1800 §6.18): every
+    /// declaration of the type in the scope, each forward declaration and
+    /// the definition, in the order they are read.
+    pub(super) forward_typedefs: BTreeMap<SymbolId, Vec<TypeDeclaration>>,
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
@@ -553,6 +587,7 @@ impl Builder {
             named_types: BTreeMap::new(),
             virtual_interfaces: BTreeMap::new(),
             union_members: BTreeSet::new(),
+            forward_typedefs: BTreeMap::new(),
             inline_aggregates: HashMap::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
@@ -748,19 +783,32 @@ impl Builder {
             if both_imports {
                 return Some(first);
             }
+            // A class is the definition of a forward typedef of its name
+            // declared before it in the scope (IEEE 1800 §6.18, §8.27): the
+            // forward declaration stays the symbol of the name, which is
+            // declared from there on and is the class from here on.
+            if let SymbolKind::Element(element) = kind {
+                if self.elements[element].kind == ElementKind::Class
+                    && self.completes_forward_typedef(first, file, &node)
+                {
+                    self.symbols[first].kind = kind;
+                    return Some(first);
+                }
+            }
             let first = &self.symbols[first];
+            let (first_file, first_node) = first.declared_from();
             let message = if matches!(&first_kind, SymbolKind::Imported { .. })
                 || matches!(&kind, SymbolKind::Imported { .. })
             {
                 format!(
                     "`{name}` is imported into this scope and also declared here; the import is at {}",
-                    self.position(first.file, first.node.text_range())
+                    self.position(first_file, first_node.text_range())
                 )
             } else {
                 format!(
                     "`{name}` is already declared in this scope as {}; the first declaration is at {}",
                     first_kind.as_str(),
-                    self.position(first.file, first.node.text_range())
+                    self.position(first_file, first_node.text_range())
                 )
             };
             self.error(file, node.text_range(), message);
@@ -773,13 +821,20 @@ impl Builder {
             scope,
             file,
             node,
+            forward: None,
             members: None,
             array: false,
         });
         names.insert(name.to_owned(), id);
-        // Declare an inline associative key in its lexical scope along with
-        // the array. Hierarchical uses may be walked before this declaration.
-        let declaration = self.symbols[id].node.clone();
+        self.declare_index_keys(scope, file, id);
+        Some(id)
+    }
+
+    /// Declares an inline associative key in its lexical scope along with
+    /// the array `symbol` declares. Hierarchical uses may be walked before
+    /// this declaration.
+    fn declare_index_keys(&mut self, scope: ScopeId, file: FileId, symbol: SymbolId) {
+        let declaration = self.symbols[symbol].node.clone();
         for key in declaration
             .child_nodes(UNPACKED_DIMENSION)
             .filter_map(|dim| dim.child_node(DATA_TYPE).and_then(DataType::cast))
@@ -798,7 +853,6 @@ impl Builder {
             };
             self.class_type_uses.insert(location, (scope, ty));
         }
-        Some(id)
     }
 
     fn new_element(
@@ -1833,6 +1887,7 @@ impl Builder {
             scope: group,
             file,
             node,
+            forward: None,
             members: None,
             array: false,
         });
@@ -1912,19 +1967,308 @@ impl Builder {
         }
     }
 
-    fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
-        let Some(name) = typedef.name().map(str::to_owned) else {
-            return;
+    /// Completes the forward typedef `symbol` with the definition of its
+    /// type at `node`, a typedef or a class (IEEE 1800 §6.18, §8.27): the
+    /// symbol is that definition from here on, with its file, and stays
+    /// declared from its first forward declaration. `false`, with nothing
+    /// done, when no forward typedef declares `symbol` or a definition has
+    /// completed it already.
+    fn completes_forward_typedef(
+        &mut self,
+        symbol: SymbolId,
+        file: FileId,
+        node: &SyntaxNode,
+    ) -> bool {
+        let Some(declarations) = self.forward_typedefs.get_mut(&symbol) else {
+            return false;
         };
-        let Some(symbol) = self.declare(
-            scope,
-            &name,
-            SymbolKind::Typedef { members: None },
-            typedef.syntax().clone(),
+        if declarations.iter().any(|declaration| !declaration.forward) {
+            return false;
+        }
+        declarations.push(TypeDeclaration {
             file,
-        ) else {
+            node: node.clone(),
+            forward: false,
+            basic: None,
+        });
+        let declared = &mut self.symbols[symbol];
+        let first = (
+            std::mem::replace(&mut declared.file, file),
+            std::mem::replace(&mut declared.node, node.clone()),
+        );
+        declared.forward = None;
+        self.declared_forward(symbol, first.0, &first.1);
+        true
+    }
+
+    /// Notes the forward typedef at `node` of the type `symbol`: the name
+    /// is declared from the first of its forward declarations written
+    /// before the definition of the type (IEEE 1800 §6.18, §8.27).
+    fn declared_forward(&mut self, symbol: SymbolId, file: FileId, node: &SyntaxNode) {
+        let at = |file: FileId, node: &SyntaxNode| resolve::Use {
+            file,
+            start: node.text_range().start,
+        };
+        let declared = &mut self.symbols[symbol];
+        let (from_file, from_node) = declared.declared_from();
+        if at(file, node) < at(from_file, from_node) {
+            declared.forward = Some((file, node.clone()));
+        }
+    }
+
+    /// What the definition of the type `symbol` defines, for the basic data
+    /// type a forward declaration of it names (IEEE 1800 §6.18): the class
+    /// or the interface class a class is, the struct, the union or the enum
+    /// a typedef writes, and what the type a typedef names defines, through
+    /// each typedef in turn. A definition with a dimension defines an array
+    /// of its element, and one of a built-in type none of the basic data
+    /// types. `None` when the type is not known here: a type parameter, the
+    /// type of an expression, a name that did not resolve, an alias cycle
+    /// or a forward declaration nothing completes.
+    fn defined_as(&self, mut symbol: SymbolId) -> Option<Declared> {
+        let mut visited = BTreeSet::new();
+        while visited.insert(symbol) {
+            let declaration = &self.symbols[symbol];
+            match declaration.kind {
+                SymbolKind::Element(element) => {
+                    let element = &self.elements[element];
+                    return Some(match element.kind {
+                        ElementKind::Class if element.interface_class => {
+                            Declared::Basic("interface class")
+                        }
+                        ElementKind::Class => Declared::Basic("class"),
+                        // A virtual interface.
+                        _ => Declared::Other,
+                    });
+                }
+                SymbolKind::Covergroup => return Some(Declared::Other),
+                SymbolKind::Typedef { .. } => {}
+                _ => return None,
+            }
+            let typedef = ast::TypedefDecl::cast(declaration.node.clone())?;
+            if typedef.is_forward() {
+                return None;
+            }
+            if declaration
+                .node
+                .child_nodes(UNPACKED_DIMENSION)
+                .next()
+                .is_some()
+            {
+                return Some(Declared::Array);
+            }
+            // A built-in type is written in the declaration itself.
+            let Some(ty) = typedef.data_type() else {
+                return Some(Declared::Other);
+            };
+            let dimensioned = ty.packed_dimensions().next().is_some();
+            let basic = if ty.struct_decl().is_some() {
+                Some("struct")
+            } else if ty.union_decl().is_some() {
+                Some("union")
+            } else if ty.enum_decl().is_some() {
+                Some("enum")
+            } else {
+                None
+            };
+            if let Some(basic) = basic {
+                return Some(if dimensioned {
+                    Declared::Array
+                } else {
+                    Declared::Basic(basic)
+                });
+            }
+            if ty.type_expression().is_some() {
+                return None;
+            }
+            if ty.type_name().is_none() {
+                return Some(Declared::Other);
+            }
+            if dimensioned {
+                return Some(Declared::Array);
+            }
+            symbol = self.named_types.get(&symbol)?.symbol()?;
+        }
+        None
+    }
+
+    /// Reports the declaration `later` of the type `name`, which says
+    /// another basic data type than the declaration `earlier` of it written
+    /// before (IEEE 1800 §6.18): "It shall be an error if a basic data type
+    /// was specified by the forward type declaration and the actual type
+    /// definition does not conform to the specified basic data type." The
+    /// report is at the later of the two and names the earlier where it is
+    /// written, with its file when that is another.
+    fn nonconforming(
+        &mut self,
+        name: &str,
+        later: (&TypeDeclaration, Declared),
+        earlier: (&TypeDeclaration, Declared),
+    ) {
+        let article = |basic: &str| {
+            if basic.starts_with(['a', 'e', 'i', 'o']) {
+                "an"
+            } else {
+                "a"
+            }
+        };
+        // What a declaration says, beside what the `other` one does.
+        let said = |(declaration, declared): (&TypeDeclaration, Declared), other: Declared| match (
+            declared, other,
+        ) {
+            (Declared::Basic(basic), _) if declaration.forward => {
+                format!("declared forward as {} {basic}", article(basic))
+            }
+            (Declared::Basic(basic), _) => format!("defined as {} {basic}", article(basic)),
+            (Declared::Array, _) => "defined as an array".to_owned(),
+            (Declared::Other, Declared::Basic(basic)) => {
+                format!("defined as a type that is not {} {basic}", article(basic))
+            }
+            (Declared::Other, _) => "defined as another type".to_owned(),
+        };
+        let position = self.position(earlier.0.file, named_range(&earlier.0.node));
+        let position = if earlier.0.file == later.0.file {
+            position
+        } else {
+            format!("{}:{position}", self.files[earlier.0.file].name)
+        };
+        self.error(
+            later.0.file,
+            named_range(&later.0.node),
+            format!(
+                "`{name}` is {}, but it is {} at {position}; the actual type definition of a forward typedef shall conform to the basic data type its forward declaration names (§6.18)",
+                said(later, earlier.1),
+                said(earlier, later.1),
+            ),
+        );
+    }
+
+    /// The rules of a forward typedef that are read once every type of the
+    /// design is resolved (IEEE 1800 §6.18). One that nothing completes in
+    /// its scope is reported at its first declaration: "The actual data
+    /// type definition of a forward typedef declaration shall be resolved
+    /// within the same local scope or generate block. It shall be an error
+    /// if the type_identifier does not resolve to a data type." And each
+    /// declaration of the type, read in the order written, conforms to the
+    /// basic data type the declarations before it name: the definition once
+    /// it is written, which is what the type is, and the first forward
+    /// declaration that names one until then. A forward declaration by name
+    /// alone conforms to any.
+    pub(super) fn check_forward_typedefs(&mut self) {
+        let forward_typedefs: Vec<(SymbolId, Vec<TypeDeclaration>)> = self
+            .forward_typedefs
+            .iter()
+            .map(|(&symbol, declarations)| (symbol, declarations.clone()))
+            .collect();
+        for (symbol, mut declarations) in forward_typedefs {
+            let name = self.symbols[symbol].name.clone();
+            // The classes of the compilation unit are read before its
+            // typedefs.
+            declarations.sort_by_key(|declaration| resolve::Use {
+                file: declaration.file,
+                start: declaration.node.text_range().start,
+            });
+            let complete = declarations.iter().any(|declaration| !declaration.forward);
+            if !complete {
+                let first = &declarations[0];
+                self.error(
+                    first.file,
+                    named_range(&first.node),
+                    format!(
+                        "`{name}` is declared forward as a typedef, and no definition of the type is declared in the scope; the actual data type definition of a forward typedef shall be resolved within the same local scope (§6.18)"
+                    ),
+                );
+            }
+            let defined = complete.then(|| self.defined_as(symbol)).flatten();
+            let mut held: Option<(usize, Declared)> = None;
+            for (index, declaration) in declarations.iter().enumerate() {
+                let said = if declaration.forward {
+                    declaration.basic.map(Declared::Basic)
+                } else {
+                    defined
+                };
+                let Some(said) = said else {
+                    continue;
+                };
+                if let Some((earlier, before)) = held {
+                    if before != said {
+                        self.nonconforming(
+                            &name,
+                            (declaration, said),
+                            (&declarations[earlier], before),
+                        );
+                    }
+                }
+                if held.is_none() || !declaration.forward {
+                    held = Some((index, said));
+                }
+            }
+        }
+    }
+
+    fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
+        // Keep the written spelling for `declare`, which strips the escape
+        // when inserting the name into the scope (IEEE 1800 §5.6.1).
+        let Some(name) = typedef.name() else {
             return;
         };
+        let forward = typedef.is_forward();
+        let node = typedef.syntax().clone();
+        let declaration = TypeDeclaration {
+            file,
+            node: node.clone(),
+            forward,
+            basic: typedef.basic_data_type().filter(|_| forward),
+        };
+        // A forward typedef of a name its scope declares as a type already
+        // is another forward declaration of that type, before or after the
+        // definition, and a definition of a name a forward typedef declared
+        // completes it: the name stays one symbol, declared from its first
+        // forward declaration on (IEEE 1800 §6.18, §8.27).
+        let mut completed = None;
+        if let Some(&existing) = self.scopes[scope].symbols.get(path::identifier_text(name)) {
+            let is_type = match self.symbols[existing].kind {
+                SymbolKind::Typedef { .. } => true,
+                SymbolKind::Element(element) => self.elements[element].kind == ElementKind::Class,
+                _ => false,
+            };
+            if forward && is_type {
+                // Without a forward declaration so far, the symbol is the
+                // definition of the type.
+                let defined = TypeDeclaration {
+                    file: self.symbols[existing].file,
+                    node: self.symbols[existing].node.clone(),
+                    forward: false,
+                    basic: None,
+                };
+                self.forward_typedefs
+                    .entry(existing)
+                    .or_insert_with(|| vec![defined])
+                    .push(declaration);
+                self.declared_forward(existing, file, &node);
+                return;
+            }
+            if !forward && self.completes_forward_typedef(existing, file, &node) {
+                self.declare_index_keys(scope, file, existing);
+                completed = Some(existing);
+            }
+        }
+        let symbol = match completed {
+            Some(symbol) => Some(symbol),
+            None => self.declare(
+                scope,
+                name,
+                SymbolKind::Typedef { members: None },
+                node,
+                file,
+            ),
+        };
+        let Some(symbol) = symbol else {
+            return;
+        };
+        if forward {
+            self.forward_typedefs.insert(symbol, vec![declaration]);
+        }
         let data_type = typedef.data_type();
         if let Some(named) = data_type.as_ref().and_then(DataType::type_name) {
             self.types[scope].push(PendingType {
