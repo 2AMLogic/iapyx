@@ -2,7 +2,9 @@
 //! parameter, a variable, a port, a typedef or a cast writes (IEEE 1364-2005
 //! §3.11, §3.12; IEEE 1800-2017 §6.18, §6.24, §7.2, §7.3, §6.19, §A.2.2.1).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
@@ -1391,20 +1393,67 @@ enum TypeStep {
 /// Header expressions can call a function declared later in the module. Keep
 /// these declarations available for lookup while ports are bound in order.
 /// The body pass still declares each function, and diagnoses duplicates there.
-struct PortScope<'a> {
-    declared: &'a mut MapScope,
+struct HeaderFunctions<'a> {
+    module: &'a ast::ModuleDecl,
     functions: BTreeMap<String, ast::FunctionDecl>,
+    resolved_ports: MapScope,
+}
+
+struct PortScope<'a> {
+    declared: &'a MapScope,
+    header: &'a HeaderFunctions<'a>,
+    lexical: RefCell<BTreeMap<String, Rc<MapScope>>>,
+}
+
+impl HeaderFunctions<'_> {
+    fn scope<'a>(&'a self, declared: &'a MapScope) -> PortScope<'a> {
+        PortScope {
+            declared,
+            header: self,
+            lexical: RefCell::default(),
+        }
+    }
 }
 
 impl Resolver for PortScope<'_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else { return None };
         self.declared.get(name).cloned().or_else(|| {
-            self.functions
+            self.header
+                .functions
                 .get(identifier_key(name))
                 .cloned()
                 .map(Binding::Function)
         })
+    }
+
+    fn bindings_at_function(&self, function: &ast::FunctionDecl) -> Option<Rc<MapScope>> {
+        let name = identifier_key(function.name()?);
+        if self.header.functions.get(name) != Some(function) {
+            return None;
+        }
+        if let Some(bindings) = self.lexical.borrow().get(name) {
+            return Some(Rc::clone(bindings));
+        }
+        let mut bindings = self.declared.clone();
+        bindings.include_resolved_ports(&self.header.resolved_ports);
+        // Replay the ordinary declaration reader up to this function. The
+        // module body pass owns diagnostics for these declarations.
+        let mut diags = Diagnostics::new();
+        for unit in self.header.module.timeunits() {
+            bindings.add_item(&ast::Item::Timeunit(unit), &mut diags);
+        }
+        for item in self.header.module.items() {
+            if matches!(&item, ast::Item::Function(decl) if decl == function) {
+                break;
+            }
+            bindings.add_item(&item, &mut diags);
+        }
+        let bindings = Rc::new(bindings);
+        self.lexical
+            .borrow_mut()
+            .insert(name.to_owned(), Rc::clone(&bindings));
+        Some(bindings)
     }
 
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
@@ -1555,7 +1604,8 @@ impl MapScope {
     /// that writes a kind or data type can inherit the direction alone.
     /// Enum names are bound before an initializer reads them (§6.19).
     /// Input defaults must be constant and are checked against the port type.
-    /// Output initializers use the ordinary variable initializer checks.
+    /// Output variable initializers must be constant in Verilog-2005
+    /// (A.2.1.2). SystemVerilog allows them to read signals.
     /// Inout and ref ports cannot have a default. Header expressions can
     /// call functions declared in the module body.
     /// A header of names declares no port here and a `.name` port binds
@@ -1576,10 +1626,57 @@ impl MapScope {
                 }
             }
         }
-        let scope = PortScope {
-            declared: self,
+        let mut header = HeaderFunctions {
+            module,
             functions,
+            resolved_ports: MapScope::new(),
         };
+        if header.functions.is_empty() {
+            self.read_ports(&ports, &header, diags);
+            return;
+        }
+
+        // A function can query the type of a later port. Retry an unresolved
+        // header only while another port type or enum member becomes known.
+        // Only callees see these forward bindings. The header itself and
+        // duplicate diagnostics still use declaration order.
+        let initial = self.clone();
+        loop {
+            let mut pass = Diagnostics::new();
+            self.read_ports(&ports, &header, &mut pass);
+            if !pass.has_errors() || !header.resolved_ports.include_resolved_ports(self) {
+                diags.extend(pass);
+                break;
+            }
+            self.clone_from(&initial);
+        }
+    }
+
+    fn include_resolved_ports(&mut self, other: &MapScope) -> bool {
+        let mut added = false;
+        for (name, binding) in other.bindings() {
+            let Binding::Value { ty, .. } = binding else {
+                continue;
+            };
+            if *ty == DataType::Error || self.get(name).is_some() {
+                continue;
+            }
+            if other.is_net(name) {
+                self.insert_net(name, ty.clone());
+            } else {
+                self.insert(name, binding.clone());
+            }
+            added = true;
+        }
+        added
+    }
+
+    fn read_ports(
+        &mut self,
+        ports: &ast::PortList,
+        header: &HeaderFunctions<'_>,
+        diags: &mut Diagnostics,
+    ) {
         // What the declaration before a name alone declared.
         let mut inherited: Option<(PortDirection, DataType, Kind)> = None;
         for node in ports.ports() {
@@ -1591,12 +1688,15 @@ impl MapScope {
                 .or_else(|| inherited.as_ref().map(|port| port.0))
                 .unwrap_or(PortDirection::Inout);
             let net_type = decl.net_type();
-            let (ty, kind) = if scope.declared.port_is_interface(&decl) {
+            let (ty, kind) = if self.port_is_interface(&decl) {
                 diags.unsupported(node.text_range(), "an interface port");
                 (DataType::Error, Kind::Variable)
             } else {
                 let written = (!decl.is_explicit_port())
-                    .then(|| Evaluator::new(&scope, diags).type_in(&node))
+                    .then(|| {
+                        let scope = header.scope(self);
+                        Evaluator::new(&scope, diags).type_in(&node)
+                    })
                     .flatten();
                 let alone = written_direction.is_none()
                     && written.is_none()
@@ -1620,22 +1720,23 @@ impl MapScope {
             inherited = Some((direction, ty.clone(), kind));
             // The names of an enum written as the type of the ports are the
             // scope's before a default value reads them (§6.19).
-            scope.declared.bind_enum(&node, &ty, diags);
+            self.bind_enum(&node, &ty, diags);
             for item in decl.names() {
+                let scope = header.scope(self);
                 let mut evaluator = Evaluator::new(&scope, diags);
                 let item_type = evaluator.with_dimensions(&ty, &item);
                 if let Some(value) = item.value().filter(|_| item_type != DataType::Error) {
                     match direction {
-                        PortDirection::Input => {
+                        PortDirection::Output if node.language().is_systemverilog() => {
+                            evaluator.check_variable_initializer(&value, &item_type)
+                        }
+                        PortDirection::Input | PortDirection::Output => {
                             let evaluated = evaluator.with_elaboration_constant(|evaluator| {
                                 evaluator.evaluate(&value, Some(&item_type))
                             });
                             if evaluated.is_some() {
                                 evaluator.check_constant_expression(&value);
                             }
-                        }
-                        PortDirection::Output => {
-                            evaluator.check_variable_initializer(&value, &item_type)
                         }
                         PortDirection::Inout => diags.error(
                             value.text_range(),
@@ -1647,13 +1748,13 @@ impl MapScope {
                 }
                 if let Some(name) = item.name() {
                     let at = name_range(item.syntax());
-                    if scope.declared.declared_twice(name, at, diags) {
+                    if self.declared_twice(name, at, diags) {
                         continue;
                     }
                     match kind {
-                        Kind::Net => scope.declared.insert_net(name, item_type),
+                        Kind::Net => self.insert_net(name, item_type),
                         Kind::Variable | Kind::Const => {
-                            scope.declared.insert(name, Binding::variable(item_type));
+                            self.insert(name, Binding::variable(item_type));
                         }
                     }
                 }

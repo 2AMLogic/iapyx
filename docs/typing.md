@@ -423,11 +423,13 @@ In `output logic [7:0] a, wire b, c`, the written `wire` starts a scalar
 net declaration and `c` inherits it. A visible typedef can supply the data
 type when direction is inherited, as in `output logic a, word_t b`.
 Input defaults must be constant expressions and assignment-compatible
-with the port type (IEEE 1800-2017 §23.2.2.4). Output initializers are
-checked as ordinary initializers and can read signals. An `inout` or `ref`
+with the port type (IEEE 1800-2017 §23.2.2.4). Verilog-2005 output
+variable initializers require constant expressions (IEEE 1364-2005 A.2.1.2). SystemVerilog
+output variable initializers can read signals. An `inout` or `ref`
 port cannot have a default. A first net port with no direction defaults to
 `inout`. Header ranges and input defaults can call constant functions
-declared in the module body. A port that shares a name with a later function
+declared in the module body. Each callee reads the module constants visible
+at its declaration. A port that shares a name with a later function
 keeps its binding, and the function declaration receives the diagnostic.
 The type of a port then answers `$bits` and the array query functions where
 a constant expression is read; its value is not a constant's to read. A

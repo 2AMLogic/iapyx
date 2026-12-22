@@ -16974,8 +16974,16 @@ fn int_enum(names: &[(&str, u128)]) -> DataType {
 /// Builds the scope of a module whose header lists `ports`, with what
 /// reading the header and the body `declarations` reports.
 fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    ports_reporting_in(Language::SystemVerilog, ports, declarations)
+}
+
+fn ports_reporting_in(
+    language: Language,
+    ports: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
     let source = format!("module m({ports});\n{declarations}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
+    let parse = language.parse(&source);
     assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
     let mut scope = MapScope::new();
     let mut diagnostics = Diagnostics::new();
@@ -17101,6 +17109,84 @@ fn port_ranges_and_input_defaults_can_call_module_functions() {
         scope.get("d"),
         Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
     );
+}
+
+#[test]
+fn port_header_calls_read_constants_at_the_callee_declaration() {
+    let scope = scope_of_sv_ports(
+        "input logic [3:0] a, input wire [width()-1:0] d = seven()",
+        "localparam int W = 2 * $bits(a);
+         function automatic int width(); return W; endfunction
+         localparam int V = W - 1;
+         function automatic logic [7:0] seven(); return V; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "seven()").to_i128(), Some(7));
+}
+
+#[test]
+fn a_port_header_call_resolves_nested_calls_at_their_own_declarations() {
+    let scope = scope_of_sv_ports(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return nested(); endfunction
+         localparam int W = 8;
+         function automatic int nested(); return W; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(8));
+
+    for ports in ["input wire [width()-1:0] d", "input wire [7:0] d = width()"] {
+        let (_, diagnostics, source) = ports_reporting(
+            ports,
+            "function automatic int nested(); return LATE; endfunction
+             localparam int LATE = 8;
+             function automatic int width(); return nested(); endfunction",
+        );
+        assert!(
+            diagnostics.errors().iter().any(|error| {
+                error.range.start.as_usize() == source.find("LATE").unwrap()
+                    && error.message.contains("LATE")
+            }),
+            "{ports}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn port_header_functions_can_query_later_port_types() {
+    let scope = scope_of_sv_ports(
+        "input wire [first()-1:0] a, input wire [second()-1:0] b, input wire [7:0] c",
+        "localparam int W = $bits(b);
+         function automatic int first(); return W; endfunction
+         function automatic int second(); return $bits(c); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(b)").to_i128(), Some(8));
+
+    let (_, diagnostics, _) = ports_reporting(
+        "input wire [width()-1:0] d",
+        "function automatic int width(); return $bits(d); endfunction",
+    );
+    assert!(diagnostics.has_errors(), "circular width was accepted");
+}
+
+#[test]
+fn verilog_output_port_initializers_require_constants() {
+    let ports = "input a, output reg b = a, c = a, d = 1";
+    let (_, diagnostics, source) = ports_reporting_in(Language::Verilog2005, ports, "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 2, "{:?}", diagnostics.messages());
+    for (error, (offset, _)) in errors.iter().zip(source.match_indices("= a")) {
+        assert_eq!(error.range.start.as_usize(), offset + 2);
+        assert_eq!(error.range.end.as_usize(), offset + 3);
+        assert!(
+            error.message.contains("constant expression"),
+            "{}",
+            error.message
+        );
+    }
+    let (_, diagnostics, _) = ports_reporting(ports, "");
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
 }
 
 #[test]

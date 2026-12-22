@@ -2328,13 +2328,14 @@ fn names_declared_afresh_in_a_function_match_both_references() {
 /// Icarus Verilog 13.0 stops on an assertion there.
 const PORT_TYPES: Fixture = Fixture {
     language: Language::SystemVerilog,
-    declarations: "",
-    functions: "function automatic integer width(); width = 8; endfunction",
+    declarations: "localparam integer W = 2 * $bits(y);",
+    functions: "function automatic integer width(); width = W; endfunction
+        function automatic logic [7:0] seven(); return W - 1; endfunction",
 };
 
 /// The header the cases of the ports read.
 const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [width()-1:0] d, \
-    input logic [3:0][2:0] m, input byte n = width(), output logic [3:0] y, wire b, c, \
+    input logic [3:0][2:0] m, input byte n = seven(), output logic [3:0] y, wire b, c, \
     output logic [7:0] z, tri e, f";
 
 #[test]
