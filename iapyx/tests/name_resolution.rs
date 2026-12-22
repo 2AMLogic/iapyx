@@ -18221,17 +18221,17 @@ fn an_interface_class_checks_every_extends_target_for_cycles() {
         "A#(int)",
         &["`A` extends itself: a class cannot be its own base class"],
     );
-    error_at(
-        concat!(
-            "module top;\n",
-            "  interface class Root; endclass\n",
-            "  interface class A extends Root, B; endclass\n",
-            "  interface class B extends A; endclass\n",
-            "endmodule\n",
-        ),
-        3,
-        "B;",
-        &["`A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+    let design = resolve(concat!(
+        "module top;\n",
+        "  interface class Root; endclass\n",
+        "  interface class A extends Root, B; endclass\n",
+        "  interface class B extends A; endclass\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        cycles_only(&design),
+        ["t.sv:3:35: error: `A` extends `B`, which extends `A`: a class cannot extend a class derived from it"],
+        "{design}"
     );
 }
 
@@ -18308,6 +18308,16 @@ fn a_diamond_of_specialized_interface_bases_is_legal() {
     );
 }
 
+/// The diagnostics of the design but those of an interface class extended
+/// before its declaration (§8.26.4): a cycle of interface classes has one,
+/// and it is reported beside the cycle, which is what these tests count.
+fn cycles_only(design: &Design) -> Vec<String> {
+    rendered(design)
+        .into_iter()
+        .filter(|error| !error.contains("§8.26.4"))
+        .collect()
+}
+
 #[test]
 fn overlapping_interface_extends_cycles_are_reported_once() {
     // The two paths from A to D close different cycles through one set of
@@ -18323,7 +18333,7 @@ fn overlapping_interface_extends_cycles_are_reported_once() {
         "endmodule\n",
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         ["t.sv:2:29: error: `A` extends `B`, which extends `D`, which extends `A`: a class cannot extend a class derived from it; `C` is in the same cycle"],
     );
     // The cycle named is the shortest, not the first a walk of the bases
@@ -18337,7 +18347,7 @@ fn overlapping_interface_extends_cycles_are_reported_once() {
         "endmodule\n"
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         ["t.sv:2:32: error: `A` extends `C`, which extends `A`: a class cannot extend a class derived from it; `B` and `D` are in the same cycle"],
     );
 }
@@ -18386,7 +18396,7 @@ fn a_cluster_of_classes_that_extend_each_other_is_reported_once() {
     // whose count follows its classes and never its cycles: the shortest
     // cycle through the class declared first, then each other class.
     for k in 2..=12 {
-        let errors = rendered(&resolved(&cluster(k)));
+        let errors = cycles_only(&resolved(&cluster(k)));
         assert_eq!(errors.len(), 1, "k = {k}: {errors:#?}");
         let others = (2..k)
             .map(|index| format!("`C{index}`"))
@@ -18426,7 +18436,7 @@ fn each_set_of_classes_that_extend_one_another_is_reported_once() {
         "package q; class C extends p::C; endclass endpackage\n",
     ));
     assert_eq!(
-        rendered(&design),
+        cycles_only(&design),
         [
             "t.sv:3:22: error: `A` is a second base class of `A`; a class or a virtual class extends at most one other class (§8.26.2)",
             "t.sv:3:22: error: `A` extends itself: a class cannot be its own base class; `B` is in the same cycle",
@@ -24068,6 +24078,315 @@ fn an_interface_class_inherits_through_later_bases_at_each_level() {
         );
     }
     assert_eq!(target(&design, "c.b2"), Target::Member(members["b2"]));
+}
+
+// ---- forward typedefs (§6.18, §8.27) and where an interface class is declared (§8.26.4)
+
+/// The line and column of the first `at` of line `line` of `program`.
+fn position_of(program: &str, line: usize, at: &str) -> String {
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    format!("{line}:{column}")
+}
+
+/// The diagnostic of a definition of the type `name` that does not conform
+/// to the basic data type its forward declaration names (IEEE 1800 §6.18):
+/// the later declaration is at the diagnostic, and the earlier one is at
+/// `position`.
+fn forward_mismatch(name: &str, later: &str, earlier: &str, position: &str) -> String {
+    format!(
+        "`{name}` is {later}, but it is {earlier} at {position}; the actual type definition of a forward typedef shall conform to the basic data type its forward declaration names (§6.18)"
+    )
+}
+
+/// A forward typedef of a name nothing defines in its scope (IEEE 1800
+/// §6.18): the diagnostic is at the forward declaration.
+const UNDEFINED_FORWARD: &str =
+    "is declared forward as a typedef, and no definition of the type is declared in the scope; the actual data type definition of a forward typedef shall be resolved within the same local scope (§6.18)";
+
+/// The diagnostic of the interface class `name` that the class `derived`
+/// implements or extends before its declaration (IEEE 1800 §8.26.4).
+fn declared_after(name: &str, derived: &str, verb: &str) -> String {
+    format!(
+        "`{name}` is declared after `{derived}`, which {verb} it; an interface class shall be declared before it is implemented or extended (§8.26.4)"
+    )
+}
+
+/// The diagnostic of the forward typedef `name` of an interface class that
+/// the class `derived` implements or extends (IEEE 1800 §8.26.4).
+fn forward_interface(name: &str, derived: &str, verb: &str) -> String {
+    format!(
+        "`{name}` is a forward typedef of an interface class, which `{derived}` {verb}; a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)"
+    )
+}
+
+#[test]
+fn a_forward_typedef_is_completed_by_the_definition_of_its_type() {
+    // "It shall be legal to have a forward type declaration in the same
+    // scope, either before or after the final type definition. It shall be
+    // legal to have multiple forward type declarations for the same type
+    // identifier in the same scope" (§6.18). A class is the definition of a
+    // forward class declaration, and `typedef class C;` is `typedef C;`
+    // (§8.27), so a name is declared from its forward declaration on: a
+    // reference between the two resolves. Before, the resolver reported
+    // every definition as a second declaration of the name and a reference
+    // between the two as used before its declaration. Verilator 5.054
+    // accepts each program, and Icarus Verilog 13.0 the ones without a class.
+    let design = resolve(concat!(
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef S;\n",
+        "module top; S s; initial $display(s.a); endmodule\n",
+        "typedef struct { int a; } S;\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "s.a"),
+        Target::Member(members_of(&design, "S")["a"])
+    );
+    clean(&resolve(concat!(
+        "typedef enum { ONE, TWO } E;\n",
+        "typedef E;\n",
+        "typedef enum E;\n",
+        "module top; E e = ONE; initial $display(e); endmodule\n",
+    )));
+    // The example of §8.27: two classes that each hold a handle to the
+    // other.
+    let design = resolve(concat!(
+        "typedef class C2;\n",
+        "class C1; C2 c; endclass\n",
+        "class C2; C1 c; endclass\n",
+        "module top; initial $display(1); endmodule\n",
+    ));
+    clean(&design);
+    let c2 = element(&design, "C2");
+    let c1 = element(&design, "C1");
+    assert!(matches!(
+        design.symbol(design.lookup(body(&design, "C1"), "C2").unwrap()).kind,
+        SymbolKind::Element(found) if found == c2
+    ));
+    assert!(matches!(
+        design.symbol(design.lookup(body(&design, "C2"), "C1").unwrap()).kind,
+        SymbolKind::Element(found) if found == c1
+    ));
+    // A name is declared from its forward declaration on, at the
+    // compilation unit too.
+    clean(&resolve(concat!(
+        "typedef class C;\n",
+        "C h;\n",
+        "class C; int x; endclass\n",
+        "module top; initial $display(h.x); endmodule\n",
+    )));
+    // In a scope read in order: a package, a module and a class.
+    clean(&resolve(concat!(
+        "package p;\n",
+        "  typedef class H;\n",
+        "  class K; H h; endclass\n",
+        "  class H; K k; int y; endclass\n",
+        "endpackage\n",
+        "module top; p::H h; initial $display(h.y, h.k); endmodule\n",
+    )));
+    // A forward typedef to a class may refer to a class with a parameter
+    // port list (§8.27).
+    clean(&resolve(concat!(
+        "module top;\n",
+        "  typedef class C;\n",
+        "  C#(1, real) v2;\n",
+        "  C#(.p(2), .T(real)) v3;\n",
+        "  class C #(parameter p = 2, type T = int);\n",
+        "  endclass\n",
+        "endmodule\n",
+    )));
+    // A forward declaration after the definition declares nothing new, and
+    // a forward declaration of an interface class after its declaration
+    // leaves it declared before the class that implements it (§8.26.4).
+    clean(&resolve(concat!(
+        "interface class D; pure virtual function bit f(); endclass\n",
+        "typedef interface class D;\n",
+        "class B implements D; virtual function bit f(); return 0; endfunction endclass\n",
+        "module top; endmodule\n",
+    )));
+}
+
+#[test]
+fn a_forward_typedef_no_definition_completes_is_reported_at_its_declaration() {
+    // "The actual data type definition of a forward typedef declaration
+    // shall be resolved within the same local scope or generate block. It
+    // shall be an error if the type_identifier does not resolve to a data
+    // type" (§6.18). Verilator 5.054 accepts a forward declaration nothing
+    // completes and refuses a use of it; the resolver reports the
+    // declaration.
+    error_at(
+        "typedef S;\nmodule top; initial $display(1); endmodule\n",
+        1,
+        "S;",
+        &[&format!("`S` {UNDEFINED_FORWARD}")],
+    );
+    // The definition is read in the scope of the forward declaration, not
+    // in one that encloses it.
+    error_at(
+        "class C; endclass\nmodule top; typedef class C; C c; endmodule\n",
+        2,
+        "C;",
+        &[&format!("`C` {UNDEFINED_FORWARD}")],
+    );
+}
+
+#[test]
+fn a_forward_typedef_and_a_definition_of_another_basic_data_type_are_reported() {
+    // "It shall be an error if a basic data type was specified by the
+    // forward type declaration and the actual type definition does not
+    // conform to the specified basic data type" (§6.18). The later of the
+    // two declarations is reported, wherever it stands. Icarus Verilog 13.0
+    // refuses the class defined after a forward declaration as a struct.
+    let program = concat!(
+        "typedef class S;\n",
+        "typedef struct { int a; } S;\n",
+        "typedef enum { A, B } E;\n",
+        "typedef class E;\n",
+        "typedef struct S2;\n",
+        "class S2; int a; endclass\n",
+        "typedef union S3;\n",
+        "typedef class S3;\n",
+        "typedef union { bit a; } S3;\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    let at = |line: usize, text: &str| position_of(program, line, text);
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                at(2, "S;"),
+                forward_mismatch(
+                    "S",
+                    "defined as a struct",
+                    "declared forward as a class",
+                    &at(1, "S;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(4, "E;"),
+                forward_mismatch(
+                    "E",
+                    "declared forward as a class",
+                    "defined as an enum",
+                    &at(3, "E;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(6, "S2;"),
+                forward_mismatch(
+                    "S2",
+                    "defined as a class",
+                    "declared forward as a struct",
+                    &at(5, "S2;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(8, "S3;"),
+                forward_mismatch(
+                    "S3",
+                    "declared forward as a class",
+                    "declared forward as a union",
+                    &at(7, "S3;")
+                )
+            ),
+        ],
+        "{design}"
+    );
+    // A name a variable declares is not a type: a forward typedef of it
+    // is a second declaration, as any typedef would be, and nothing
+    // completes it.
+    let program = "typedef S;\nint S;\nmodule top; endmodule\n";
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!("t.sv:1:9: error: `S` {UNDEFINED_FORWARD}"),
+            "t.sv:2:5: error: `S` is already declared in this scope as a type; the first declaration is at 1:1".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn an_interface_class_is_declared_before_it_is_implemented_or_extended() {
+    // "A class shall not implement a forward typedef for an interface class.
+    // An interface class shall not extend from a forward typedef of an
+    // interface class. An interface class shall be declared before it is
+    // implemented or extended" (§8.26.4). A scope read in order binds the
+    // name to a class declared later; the clause is reported at the name.
+    // Verilator 5.054 reads each of these programs.
+    let program = concat!(
+        "package p;\n",
+        "  class B implements A; virtual function bit f(); return 0; endfunction endclass\n",
+        "  interface class C extends A; endclass\n",
+        "  interface class A; pure virtual function bit f(); endclass\n",
+        "endpackage\n",
+        "module top;\n",
+        "  class D implements E; virtual function bit g(); return 0; endfunction endclass\n",
+        "  interface class E; pure virtual function bit g(); endclass\n",
+        "endmodule\n",
+    );
+    let design = resolve(program);
+    let error_at =
+        |line: usize, text: &str| format!("t.sv:{}: error: ", position_of(program, line, text));
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "{}{}",
+                error_at(2, "A;"),
+                declared_after("A", "B", "implements")
+            ),
+            format!(
+                "{}{}",
+                error_at(3, "A;"),
+                declared_after("A", "C", "extends")
+            ),
+            format!(
+                "{}{}",
+                error_at(7, "E;"),
+                declared_after("E", "D", "implements")
+            ),
+        ],
+        "{design}"
+    );
+    // A forward typedef of an interface class names a class declared
+    // later, at the compilation unit and in a package alike.
+    let program = concat!(
+        "typedef interface class D;\n",
+        "class B implements D; virtual function bit f(); return 0; endfunction endclass\n",
+        "interface class E extends D; endclass\n",
+        "interface class D; pure virtual function bit f(); endclass\n",
+        "package p;\n",
+        "  typedef interface class F;\n",
+        "  class G implements F; virtual function bit g(); return 0; endfunction endclass\n",
+        "  interface class F; pure virtual function bit g(); endclass\n",
+        "endpackage\n",
+        "module top; endmodule\n",
+    );
+    let design = resolve(program);
+    assert_eq!(
+        rendered(&design),
+        [
+            format!(
+                "t.sv:2:20: error: {}",
+                forward_interface("D", "B", "implements")
+            ),
+            format!(
+                "t.sv:3:27: error: {}",
+                forward_interface("D", "E", "extends")
+            ),
+            format!(
+                "t.sv:7:22: error: {}",
+                forward_interface("F", "G", "implements")
+            ),
+        ],
+        "{design}"
+    );
 }
 
 // ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)

@@ -2173,6 +2173,7 @@ impl Builder {
         self.resolve_configs();
         self.check_wildcard_conflicts();
         self.check_specialized_receivers();
+        self.check_forward_typedefs();
     }
 
     /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
@@ -6619,12 +6620,42 @@ impl Builder {
             );
             return None;
         };
+        // The name the clause wrote the class with, when it wrote it with
+        // the name of a forward typedef of the class.
+        let forward =
+            matches!(&named, Base::Class(symbol, _) if self.forward_typedefs.contains_key(symbol));
         let (target, arguments) =
             self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
         // An interface class extends interface classes only; a class or a
         // virtual class does not extend an interface class, and implements
         // interface classes only (§8.26.2).
         let target_interface = self.elements[target].interface_class;
+        // An interface class shall be declared before it is implemented or
+        // extended; a class shall not implement a forward typedef for an
+        // interface class, nor shall an interface class extend one
+        // (§8.26.4).
+        if target_interface && (clause == Clause::Implements || interface) {
+            let declared = &self.elements[target];
+            let verb = match clause {
+                Clause::Implements => "implements",
+                Clause::Extends => "extends",
+            };
+            let derived = &self.elements[element].name;
+            let message = if forward {
+                format!(
+                    "`{}` is a forward typedef of an interface class, which `{derived}` {verb}; a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)",
+                    last.text
+                )
+            } else {
+                format!(
+                    "`{}` is declared after `{derived}`, which {verb} it; an interface class shall be declared before it is implemented or extended (§8.26.4)",
+                    last.text
+                )
+            };
+            if !Use::at(file, path.syntax()).follows(declared.file, &declared.node) {
+                self.error(file, range, message);
+            }
+        }
         let (what, rule) = match (clause, interface, target_interface) {
             (Clause::Extends, true, false) => (
                 "is a class, not an interface class",

@@ -331,6 +331,12 @@ pub(crate) struct Builder {
     /// type parameter is given its type (IEEE 1800 §8.25), by where it is
     /// written, so that a type read again declares its members once.
     pub(super) inline_aggregates: HashMap<(FileId, TextRange), Option<ScopeId>>,
+    /// Each name a forward typedef declares, which stays one symbol
+    /// whether a definition completes it (IEEE 1800 §6.18): whether a
+    /// definition has completed it, and the basic data type the declaration
+    /// names, the latest forward declaration's until then and the
+    /// definition's after, `None` for a forward declaration by name alone.
+    pub(super) forward_typedefs: BTreeMap<SymbolId, (bool, Option<&'static str>)>,
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
@@ -522,6 +528,7 @@ impl Builder {
             named_types: BTreeMap::new(),
             virtual_interfaces: BTreeMap::new(),
             union_members: BTreeSet::new(),
+            forward_typedefs: BTreeMap::new(),
             inline_aggregates: HashMap::new(),
             deferred_types: Vec::new(),
             scoped_members: BTreeMap::new(),
@@ -715,6 +722,34 @@ impl Builder {
             );
             if both_imports {
                 return Some(first);
+            }
+            // A class is the definition of a forward typedef of its name
+            // declared before it in the scope (IEEE 1800 §6.18, §8.27): the
+            // forward declaration stays the symbol, declared where it is.
+            if let SymbolKind::Element(element) = kind {
+                if self.elements[element].kind == ElementKind::Class
+                    && self
+                        .forward_typedefs
+                        .get(&first)
+                        .is_some_and(|(complete, _)| !*complete)
+                {
+                    let defined = if self.elements[element].interface_class {
+                        "interface class"
+                    } else {
+                        "class"
+                    };
+                    let (earlier_file, earlier_node) =
+                        (self.symbols[first].file, self.symbols[first].node.clone());
+                    let declared = self.forward_typedefs[&first].1;
+                    self.conform(
+                        name,
+                        (earlier_file, &earlier_node, true, declared),
+                        (file, &node, false, Some(defined)),
+                    );
+                    self.forward_typedefs.insert(first, (true, Some(defined)));
+                    self.symbols[first].kind = kind;
+                    return Some(first);
+                }
             }
             let first = &self.symbols[first];
             let message = if matches!(&first_kind, SymbolKind::Imported { .. })
@@ -1880,19 +1915,206 @@ impl Builder {
         }
     }
 
+    /// Reports a declaration of the type `name` that names another basic
+    /// data type than a declaration of it before (IEEE 1800 §6.18): "It
+    /// shall be an error if a basic data type was specified by the forward
+    /// type declaration and the actual type definition does not conform to
+    /// the specified basic data type." Each of `earlier`, the declaration
+    /// at `earlier_node`, and `later`, the declaration at `node`, says
+    /// whether it is a forward declaration and the basic data type it
+    /// names; a declaration naming none conforms to any.
+    fn conform(
+        &mut self,
+        name: &str,
+        earlier: (FileId, &SyntaxNode, bool, Option<&'static str>),
+        later: (FileId, &SyntaxNode, bool, Option<&'static str>),
+    ) {
+        // The classes of the compilation unit are declared before its
+        // typedefs; the report is at whichever declaration is later.
+        let at = |file: FileId, node: &SyntaxNode| resolve::Use {
+            file,
+            start: node.text_range().start,
+        };
+        let (later, earlier) = if at(later.0, later.1) < at(earlier.0, earlier.1) {
+            (earlier, later)
+        } else {
+            (later, earlier)
+        };
+        let (file, node, _, _) = later;
+        let (earlier_file, earlier_node, _, _) = earlier;
+        let (Some(before), Some(now)) = (earlier.3, later.3) else {
+            return;
+        };
+        if before == now {
+            return;
+        }
+        let said = |forward: bool, basic: &'static str| {
+            let article = if basic.starts_with(['a', 'e', 'i', 'o']) {
+                "an"
+            } else {
+                "a"
+            };
+            let verb = if forward {
+                "declared forward as"
+            } else {
+                "defined as"
+            };
+            format!("{verb} {article} {basic}")
+        };
+        self.error(
+            file,
+            named_range(node),
+            format!(
+                "`{name}` is {}, but it is {} at {}; the actual type definition of a forward typedef shall conform to the basic data type its forward declaration names (§6.18)",
+                said(later.2, now),
+                said(earlier.2, before),
+                self.position(earlier_file, named_range(earlier_node))
+            ),
+        );
+    }
+
+    /// A forward typedef nothing completes in its scope (IEEE 1800 §6.18):
+    /// "The actual data type definition of a forward typedef declaration
+    /// shall be resolved within the same local scope or generate block. It
+    /// shall be an error if the type_identifier does not resolve to a data
+    /// type." Each is reported at its declaration.
+    pub(super) fn check_forward_typedefs(&mut self) {
+        let incomplete: Vec<(FileId, SyntaxNode, String)> = self
+            .forward_typedefs
+            .iter()
+            .filter(|(_, (complete, _))| !complete)
+            .map(|(&symbol, _)| {
+                let declaration = &self.symbols[symbol];
+                (
+                    declaration.file,
+                    declaration.node.clone(),
+                    declaration.name.clone(),
+                )
+            })
+            .collect();
+        for (file, node, name) in incomplete {
+            self.error(
+                file,
+                named_range(&node),
+                format!(
+                    "`{name}` is declared forward as a typedef, and no definition of the type is declared in the scope; the actual data type definition of a forward typedef shall be resolved within the same local scope (§6.18)"
+                ),
+            );
+        }
+    }
+
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
         let Some(name) = typedef.name().map(str::to_owned) else {
             return;
         };
-        let Some(symbol) = self.declare(
-            scope,
-            &name,
-            SymbolKind::Typedef { members: None },
-            typedef.syntax().clone(),
-            file,
-        ) else {
+        let forward = typedef.is_forward();
+        let basic = typedef.basic_data_type();
+        let node = typedef.syntax().clone();
+        // A forward typedef of a name its scope declares as a type already
+        // is another forward declaration of that type, before or after the
+        // definition, and a definition of a name a forward typedef declared
+        // completes it: the forward declaration stays the symbol, declared
+        // where it is (IEEE 1800 §6.18, §8.27).
+        let mut completed = None;
+        if let Some(&existing) = self.scopes[scope].symbols.get(&name) {
+            let (earlier_file, earlier_node, class) = {
+                let symbol = &self.symbols[existing];
+                let class = match symbol.kind {
+                    SymbolKind::Element(element)
+                        if self.elements[element].kind == ElementKind::Class =>
+                    {
+                        Some(element)
+                    }
+                    _ => None,
+                };
+                (symbol.file, symbol.node.clone(), class)
+            };
+            match self.forward_typedefs.get(&existing).copied() {
+                Some((false, declared)) => {
+                    self.conform(
+                        &name,
+                        (earlier_file, &earlier_node, true, declared),
+                        (file, &node, forward, basic),
+                    );
+                    self.forward_typedefs.insert(
+                        existing,
+                        (!forward, if forward { declared.or(basic) } else { basic }),
+                    );
+                    if forward {
+                        return;
+                    }
+                    completed = Some(existing);
+                }
+                Some((true, defined)) if forward => {
+                    self.conform(
+                        &name,
+                        (earlier_file, &earlier_node, false, defined),
+                        (file, &node, true, basic),
+                    );
+                    return;
+                }
+                None if forward && class.is_some() => {
+                    let defined = if self.elements[class.unwrap()].interface_class {
+                        "interface class"
+                    } else {
+                        "class"
+                    };
+                    self.conform(
+                        &name,
+                        (earlier_file, &earlier_node, false, Some(defined)),
+                        (file, &node, true, basic),
+                    );
+                    // The name is declared from its first forward
+                    // declaration on (§8.27).
+                    let here = resolve::Use {
+                        file,
+                        start: node.text_range().start,
+                    };
+                    let there = resolve::Use {
+                        file: earlier_file,
+                        start: earlier_node.text_range().start,
+                    };
+                    if here < there {
+                        self.symbols[existing].node = node;
+                        self.symbols[existing].file = file;
+                        self.forward_typedefs
+                            .insert(existing, (true, Some(defined)));
+                    }
+                    return;
+                }
+                None if forward
+                    && matches!(self.symbols[existing].kind, SymbolKind::Typedef { .. }) =>
+                {
+                    let defined = ast::TypedefDecl::cast(earlier_node.clone())
+                        .and_then(|typedef| typedef.basic_data_type());
+                    self.conform(
+                        &name,
+                        (earlier_file, &earlier_node, false, defined),
+                        (file, &node, true, basic),
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let symbol = match completed {
+            Some(symbol) => Some(symbol),
+            None => self.declare(
+                scope,
+                &name,
+                SymbolKind::Typedef { members: None },
+                node,
+                file,
+            ),
+        };
+        let Some(symbol) = symbol else {
             return;
         };
+        if forward {
+            self.forward_typedefs
+                .entry(symbol)
+                .or_insert((false, basic));
+        }
         let data_type = typedef.data_type();
         if let Some(named) = data_type.as_ref().and_then(DataType::type_name) {
             self.types[scope].push(PendingType {
