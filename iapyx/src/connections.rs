@@ -5,163 +5,160 @@
 //! What each layer does with a connection, resolving its actual or lowering
 //! it, stays in the layer.
 
+use std::collections::{HashMap, HashSet};
+
 use iapyx_syntax::ast;
 
-/// What a connection of an instantiation reaches in the element it
-/// instantiates.
+/// Where the connection points by its spelling, independently of whether
+/// it mixes forms or repeats a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reached {
-    /// The port at this position of the header (§23.3.2.1).
     Port(usize),
-    /// The wildcard `.*`, which connects each named port no connection
-    /// that connects reaches (§23.3.2.4).
     Wildcard,
+    UnknownName,
+    PastLast(usize),
+    /// A named connection for which the parser could not read a name.
+    MissingName,
 }
 
-/// Why a connection of an instantiation is refused (IEEE 1800 §23.3.2).
+/// The primary diagnostic for a connection refused during elaboration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// Positional and named port connections shall not be mixed in one
-    /// instantiation. Every connection written in the other form than the
-    /// first is refused; the first of them is the one to report.
     Mixed,
-    /// The element declares no port of the name the connection writes.
     Unnamed,
-    /// An ordered connection past the last position of the header, at its
-    /// ordinal among the ordered connections.
-    PastLast(usize),
-    /// A connection that connects reaches the port already.
+    PastLast,
     Twice,
 }
 
-/// One connection of an instantiation and what it reaches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Matched {
     pub connection: ast::PortConnection,
-    /// What the connection reaches by its form: the port at its position
-    /// or of its name, or `.*`. A mixed connection and a second one to a
-    /// port name the port they would reach; a connection to a name the
-    /// element does not declare, past the last port, or whose name the
-    /// parser did not read, reaches nothing.
-    pub target: Option<Reached>,
-    /// Why the connection is refused; `None` when it connects.
-    pub refusal: Option<Refusal>,
+    pub target: Reached,
+    pub mixed: bool,
+    /// A repeated written name, including one absent from the header.
+    pub repeated_name: bool,
 }
 
-/// The `.*` connection of an instantiation and the ports it connects.
+impl Matched {
+    pub(crate) fn refusal(&self) -> Option<Refusal> {
+        if self.mixed {
+            return Some(Refusal::Mixed);
+        }
+        match self.target {
+            Reached::UnknownName => Some(Refusal::Unnamed),
+            Reached::PastLast(_) => Some(Refusal::PastLast),
+            _ if self.repeated_name => Some(Refusal::Twice),
+            _ => None,
+        }
+    }
+}
+
+/// The last written wildcard and the named ports without an explicit name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wildcard {
-    pub connection: ast::PortConnection,
-    /// The positions of the named ports no connection that connects
-    /// reaches.
+    pub index: usize,
     pub ports: Vec<usize>,
 }
 
-/// The connections of an instantiation matched to the ports of its
-/// element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Matches {
-    /// Each connection, in order, with what it reaches.
     pub connections: Vec<Matched>,
-    /// The `.*` connection when one is written and connects.
     pub wildcard: Option<Wildcard>,
+    /// The actual used to resolve each port, indexed by header position.
+    pub by_port: Vec<Option<usize>>,
 }
 
 impl Matches {
-    /// The first connection written in the other form than the first one,
-    /// the connection an instantiation that mixes positional and named
-    /// connections reports (§23.3.2).
     pub(crate) fn mixing(&self) -> Option<&Matched> {
-        self.connections
-            .iter()
-            .find(|matched| matched.refusal == Some(Refusal::Mixed))
+        self.connections.iter().find(|matched| matched.mixed)
+    }
+
+    /// Elaboration expands only a wildcard that can connect.
+    pub(crate) fn connecting_wildcard(&self) -> Option<&Wildcard> {
+        self.wildcard
+            .as_ref()
+            .filter(|wildcard| !self.connections[wildcard.index].mixed)
     }
 }
 
-/// Matches the connections of an instantiation to the ports of the element
-/// it instantiates (IEEE 1800 §23.3.2). `ports` holds, by position in the
-/// header, the name an instance connects a port by, or `None` for a
-/// position whose port has no name and connects by position alone. A name
-/// a connection writes and the name of a port are the same port when
-/// `same_name(written, port)` says so: each caller keys the names as it
-/// does. The result is data; the wording and the position of each refusal
-/// are the caller's.
+/// Match the instance against the optional external name of each port in
+/// header order (§23.3.2). The caller supplies the header names already
+/// keyed and the corresponding key function for names in the actual list.
 pub(crate) fn match_connections(
     connections: &ast::PortConnections,
     ports: &[Option<&str>],
-    same_name: impl Fn(&str, &str) -> bool,
+    name_key: impl Fn(&str) -> &str,
 ) -> Matches {
-    let mut matched = Vec::new();
-    let mut reached = vec![false; ports.len()];
-    // Whether the connections are by name; positional and named
-    // connections are not mixed in one instantiation (§23.3.2).
-    let mut by_name: Option<bool> = None;
-    let mut ordered = 0;
-    let mut wildcard = None;
-    for connection in connections.connections() {
-        let named = connection.is_named();
-        let mixed = by_name.is_some_and(|first| first != named);
-        by_name.get_or_insert(named);
-        // The port an ordered connection reaches is the one at its
-        // position in the header (§23.3.2.1).
-        let by_form = if connection.is_wildcard() {
-            Some(Reached::Wildcard)
-        } else if named {
-            let Some(written) = connection.name() else {
-                matched.push(Matched {
-                    connection,
-                    target: None,
-                    refusal: None,
-                });
-                continue;
-            };
-            ports
-                .iter()
-                .position(|port| port.is_some_and(|port| same_name(written, port)))
-                .map(Reached::Port)
-        } else {
-            let index = ordered;
-            ordered += 1;
-            Some(Reached::Port(index))
-        };
-        let (target, refusal) = match by_form {
-            Some(Reached::Port(index)) if index >= ports.len() => (
-                None,
-                Some(if mixed {
-                    Refusal::Mixed
-                } else {
-                    Refusal::PastLast(index)
-                }),
-            ),
-            _ if mixed => (by_form, Some(Refusal::Mixed)),
-            None => (None, Some(Refusal::Unnamed)),
-            Some(Reached::Port(index)) if reached[index] => (by_form, Some(Refusal::Twice)),
-            _ => (by_form, None),
-        };
-        if refusal.is_none() {
-            match target {
-                Some(Reached::Port(index)) => reached[index] = true,
-                Some(Reached::Wildcard) => wildcard = Some(connection.clone()),
-                None => {}
-            }
+    let mut positions = HashMap::new();
+    for (index, port) in ports.iter().enumerate() {
+        if let Some(name) = port {
+            positions.entry(*name).or_insert(index);
         }
+    }
+
+    let mut matched = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut by_port = vec![None; ports.len()];
+    let mut by_name = None;
+    let mut wildcard = None;
+    for (index, connection) in connections.connections().enumerate() {
+        let named = connection.is_named();
+        let mixed = *by_name.get_or_insert(named) != named;
+        let mut repeated_name = false;
+        let target = if connection.is_wildcard() {
+            wildcard = Some(index);
+            Reached::Wildcard
+        } else if let Some(written) = connection.name() {
+            let name = name_key(written);
+            repeated_name = !seen_names.insert(name.to_owned());
+            match positions.get(name) {
+                Some(&port) => {
+                    // Name resolution recovers the first explicit named actual
+                    // even in a mixed list, ahead of a positional candidate.
+                    if !repeated_name {
+                        by_port[port] = Some(index);
+                    }
+                    Reached::Port(port)
+                }
+                None => Reached::UnknownName,
+            }
+        } else if named {
+            Reached::MissingName
+        } else if index < ports.len() {
+            // Ordered recovery uses the source ordinal, including named entries.
+            by_port[index].get_or_insert(index);
+            Reached::Port(index)
+        } else {
+            Reached::PastLast(index)
+        };
         matched.push(Matched {
             connection,
             target,
-            refusal,
+            mixed,
+            repeated_name,
         });
     }
-    let wildcard = wildcard.map(|connection| Wildcard {
-        connection,
-        ports: ports
-            .iter()
-            .enumerate()
-            .filter_map(|(index, name)| name.filter(|_| !reached[index]).map(|_| index))
-            .collect(),
+
+    let wildcard = wildcard.map(|index| {
+        let mut implicit = Vec::new();
+        for (port, name) in ports.iter().enumerate() {
+            if name.is_some_and(|name| !seen_names.contains(name)) {
+                implicit.push(port);
+                // A refused positional actual cannot displace an accepted .*.
+                if !matched[index].mixed || by_port[port].is_none() {
+                    by_port[port] = Some(index);
+                }
+            }
+        }
+        Wildcard {
+            index,
+            ports: implicit,
+        }
     });
     Matches {
         connections: matched,
         wildcard,
+        by_port,
     }
 }
 
@@ -190,11 +187,11 @@ mod tests {
         let list = ast::Instance::from_syntax(instance)
             .connections()
             .expect("the connections");
-        match_connections(&list, ports, |written, port| written == port)
+        match_connections(&list, ports, |written| written)
     }
 
     /// What one connection reaches and why it is refused.
-    type Read = (Option<Reached>, Option<Refusal>);
+    type Read = (Reached, Option<Refusal>);
     /// What a list of connections comes to: each connection, then the
     /// ports `.*` connects, `None` when no `.*` is written or none connects.
     type Verdict = (Vec<Read>, Option<Vec<usize>>);
@@ -204,21 +201,17 @@ mod tests {
             matches
                 .connections
                 .iter()
-                .map(|matched| (matched.target, matched.refusal))
+                .map(|matched| (matched.target, matched.refusal()))
                 .collect(),
             matches
-                .wildcard
-                .as_ref()
+                .connecting_wildcard()
                 .map(|wildcard| wildcard.ports.clone()),
         )
     }
 
     /// What connections that connect reach, in order.
     fn connects(reached: Vec<Reached>) -> Vec<Read> {
-        reached
-            .into_iter()
-            .map(|reached| (Some(reached), None))
-            .collect()
+        reached.into_iter().map(|reached| (reached, None)).collect()
     }
 
     #[test]
@@ -240,56 +233,26 @@ mod tests {
             (".a(p), .*", (connects(vec![a, star]), Some(vec![1, 2]))),
             (
                 "p, .b(q), .y(r)",
-                (
-                    vec![
-                        (Some(a), None),
-                        (Some(b), Some(Mixed)),
-                        (Some(y), Some(Mixed)),
-                    ],
-                    None,
-                ),
+                (vec![(a, None), (b, Some(Mixed)), (y, Some(Mixed))], None),
             ),
-            (
-                ".*, p",
-                (vec![(Some(star), None), (Some(a), Some(Mixed))], all()),
-            ),
-            (
-                "p, .*",
-                (vec![(Some(a), None), (Some(star), Some(Mixed))], None),
-            ),
+            (".*, p", (vec![(star, None), (b, Some(Mixed))], all())),
+            ("p, .*", (vec![(a, None), (star, Some(Mixed))], None)),
             (
                 ".a(p), q, r",
-                (
-                    vec![
-                        (Some(a), None),
-                        (Some(a), Some(Mixed)),
-                        (Some(b), Some(Mixed)),
-                    ],
-                    None,
-                ),
+                (vec![(a, None), (b, Some(Mixed)), (y, Some(Mixed))], None),
             ),
             (
                 "p, .a(q), .y(r)",
-                (
-                    vec![
-                        (Some(a), None),
-                        (Some(a), Some(Mixed)),
-                        (Some(y), Some(Mixed)),
-                    ],
-                    None,
-                ),
+                (vec![(a, None), (a, Some(Mixed)), (y, Some(Mixed))], None),
             ),
             (
                 ".a(p), .a(q), .y(r)",
-                (
-                    vec![(Some(a), None), (Some(a), Some(Twice)), (Some(y), None)],
-                    None,
-                ),
+                (vec![(a, None), (a, Some(Twice)), (y, None)], None),
             ),
             (
                 ".a(p), .c(q), .y(r)",
                 (
-                    vec![(Some(a), None), (None, Some(Unnamed)), (Some(y), None)],
+                    vec![(a, None), (Reached::UnknownName, Some(Unnamed)), (y, None)],
                     None,
                 ),
             ),
@@ -297,10 +260,10 @@ mod tests {
                 "p, q, r, p",
                 (
                     vec![
-                        (Some(a), None),
-                        (Some(b), None),
-                        (Some(y), None),
-                        (None, Some(PastLast(3))),
+                        (a, None),
+                        (b, None),
+                        (y, None),
+                        (Reached::PastLast(3), Some(PastLast)),
                     ],
                     None,
                 ),
@@ -319,19 +282,16 @@ mod tests {
         assert_eq!(
             verdict(&matched(&ports, "x, y")),
             (
-                vec![
-                    (Some(Reached::Port(0)), None),
-                    (Some(Reached::Port(1)), None)
-                ],
+                vec![(Reached::Port(0), None), (Reached::Port(1), None)],
                 None
             )
         );
         assert_eq!(
             verdict(&matched(&ports, ".*")),
-            (vec![(Some(Reached::Wildcard), None)], Some(vec![1]))
+            (vec![(Reached::Wildcard, None)], Some(vec![1]))
         );
         assert_eq!(
-            matched(&ports, ".x(y)").connections[0].refusal,
+            matched(&ports, ".x(y)").connections[0].refusal(),
             Some(Refusal::Unnamed)
         );
     }
@@ -339,7 +299,7 @@ mod tests {
     #[test]
     fn names_are_compared_as_the_caller_keys_them() {
         let source =
-            "module leaf(input logic A); endmodule\nmodule top; leaf u(.a(x)); endmodule\n";
+            "module leaf(input logic a); endmodule\nmodule top; leaf u(.\\a (x)); endmodule\n";
         let parsed = iapyx_syntax::parse_systemverilog(source);
         let instance = parsed
             .syntax()
@@ -349,13 +309,13 @@ mod tests {
         let list = ast::Instance::from_syntax(instance)
             .connections()
             .expect("the connections");
-        let ports = [Some("A")];
-        let exact = match_connections(&list, &ports, |written, port| written == port);
-        assert_eq!(exact.connections[0].refusal, Some(Refusal::Unnamed));
-        let keyed = match_connections(&list, &ports, |written, port| {
-            written.eq_ignore_ascii_case(port)
+        let ports = [Some("a")];
+        let exact = match_connections(&list, &ports, |written| written);
+        assert_eq!(exact.connections[0].refusal(), Some(Refusal::Unnamed));
+        let keyed = match_connections(&list, &ports, |written| {
+            written.strip_prefix('\\').unwrap_or(written)
         });
-        assert_eq!(keyed.connections[0].target, Some(Reached::Port(0)));
-        assert_eq!(keyed.connections[0].refusal, None);
+        assert_eq!(keyed.connections[0].target, Reached::Port(0));
+        assert_eq!(keyed.connections[0].refusal(), None);
     }
 }

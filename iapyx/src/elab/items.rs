@@ -379,25 +379,23 @@ impl Elaborator<'_> {
         };
         let names: Vec<Option<&str>> = ports
             .iter()
-            .map(|port| (!port.name.is_empty()).then_some(port.name.as_str()))
+            .map(|port| (!port.name.is_empty()).then(|| identifier_key(&port.name)))
             .collect();
-        let matched = match_connections(&list, &names, |written, port| {
-            identifier_key(written) == identifier_key(port)
-        });
+        let matched = match_connections(&list, &names, identifier_key);
         if let Some(mixed) = matched.mixing() {
             self.refused_connection(def, &ports, mixed);
         }
         for matched in &matched.connections {
             let node = matched.connection.syntax();
             let loc = self.loc(node);
-            if let Some(refusal) = matched.refusal {
+            if let Some(refusal) = matched.refusal() {
                 if refusal != Refusal::Mixed {
                     self.refused_connection(def, &ports, matched);
                 }
                 continue;
             }
             let index = match matched.target {
-                Some(Reached::Port(index)) => index,
+                Reached::Port(index) => index,
                 _ => continue,
             };
             let driven = ports[index]
@@ -425,8 +423,8 @@ impl Elaborator<'_> {
                 _ => expr,
             };
         }
-        if let Some(wildcard) = &matched.wildcard {
-            let loc = self.loc(wildcard.connection.syntax());
+        if let Some(wildcard) = matched.connecting_wildcard() {
+            let loc = self.loc(matched.connections[wildcard.index].connection.syntax());
             for &index in &wildcard.ports {
                 let port = &ports[index];
                 if let Some(object) = self.resolve(ctx, &port.name, loc) {
@@ -460,7 +458,7 @@ impl Elaborator<'_> {
     fn refused_connection(&mut self, def: DefId, ports: &[Port], matched: &Matched) {
         let module = self.design().def(def).name.clone();
         let loc = self.loc(matched.connection.syntax());
-        let message = match matched.refusal {
+        let message = match matched.refusal() {
             Some(Refusal::Mixed) => format!(
                 "positional and named port connections shall not be mixed in one instantiation of `{module}`"
             ),
@@ -468,12 +466,12 @@ impl Elaborator<'_> {
                 "the module `{module}` has no port `{}`",
                 matched.connection.name().unwrap_or_default()
             ),
-            Some(Refusal::PastLast(_)) => format!(
+            Some(Refusal::PastLast) => format!(
                 "the instance has more connections than the module `{module}` has ports"
             ),
             Some(Refusal::Twice) => {
                 let port = match matched.target {
-                    Some(Reached::Port(index)) => &ports[index],
+                    Reached::Port(index) => &ports[index],
                     _ => unreachable!("a connection to a port reached twice names the port"),
                 };
                 format!("the port `{}` is connected twice", port.name)
