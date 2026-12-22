@@ -415,11 +415,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         (
             "sv_expressions",
             SV_UNREAD(concat!(
-                "module top; int x, y; int a[4];\n",
+                "module top; int x, y;\n",
                 "  let max2(a, b) = (a > b) ? a : b;\n",
                 "  initial begin\n",
                 "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
-                "    x = {a, 1};\n",
                 "  end\n",
                 "endmodule\n",
             )),

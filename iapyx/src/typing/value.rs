@@ -327,14 +327,9 @@ impl Value {
     /// every bit is known and it fits in 128.
     pub fn to_i128(&self) -> Option<i128> {
         let bits = self.bits()?;
-        let magnitude = bits.to_u128()?;
         match self {
-            Value::Int(_, Sign::Signed)
-                if bits.width() < 128 && magnitude >> (bits.width() - 1) & 1 == 1 =>
-            {
-                Some(magnitude as i128 - (1i128 << bits.width()))
-            }
-            _ => Some(magnitude as i128),
+            Value::Int(_, Sign::Signed) => signed_i128(bits),
+            _ => Some(bits.to_u128()? as i128),
         }
     }
 
@@ -848,6 +843,25 @@ pub(crate) fn bytes_of(bits: &Vec4) -> Vec<u8> {
         .collect()
 }
 
+/// The bits of a signed integral value as an `i128`, read as two's
+/// complement in their own width (IEEE 1364-2005 §5.5.1): the sign bit
+/// fills the bits above the value, and a value of 128 bits keeps its bits,
+/// its top bit the sign. `None` for an `x` or a `z` bit or a value wider
+/// than 128 bits ([`Vec4::to_u128`]). The caller reads an unsigned value
+/// by its bits itself.
+pub(crate) fn signed_i128(bits: &Vec4) -> Option<i128> {
+    let unsigned = bits.to_u128()?;
+    let width = bits.width();
+    if width == 128 {
+        return Some(unsigned as i128);
+    }
+    if width > 0 && unsigned >> (width - 1) & 1 == 1 {
+        Some((unsigned | (!0u128 << width)) as i128)
+    } else {
+        Some(unsigned as i128)
+    }
+}
+
 impl core::fmt::Display for Value {
     /// What `%b` prints for an integral value inside its width, `width'b`
     /// and its bits; a real as Rust prints it; a string in quotes; an
@@ -901,6 +915,54 @@ mod tests {
         assert!(Value::unknown(4, Sign::Signed).is_unknown());
         assert_eq!(Value::unknown(4, Sign::Signed).width(), Some(4));
         assert_eq!(Value::unknown(4, Sign::Signed).sign(), Some(Sign::Signed));
+        // The sign bit is read at every width a value may have: -1 is every
+        // bit set, at one bit as at 128, and a value of no bit is 0.
+        for width in [1, 31, 32, 63, 64, 65, 126, 127, 128] {
+            assert_eq!(
+                Value::int(-1, width, Sign::Signed).to_i128(),
+                Some(-1),
+                "signed, {width} bits"
+            );
+        }
+        for width in [0, 1, 126, 127, 128] {
+            assert_eq!(
+                Value::int(0, width, Sign::Signed).to_i128(),
+                Some(0),
+                "signed, {width} bits"
+            );
+        }
+        assert_eq!(
+            Value::int(-(1 << 126), 127, Sign::Signed).to_i128(),
+            Some(-(1 << 126))
+        );
+        assert_eq!(
+            Value::int(i128::MIN, 128, Sign::Signed).to_i128(),
+            Some(i128::MIN)
+        );
+        assert_eq!(
+            Value::int(i128::MAX, 128, Sign::Signed).to_i128(),
+            Some(i128::MAX)
+        );
+        // An unsigned value is read by its bits whatever its top bit: a
+        // value of 128 bits is read as the `i128` of the same bits.
+        assert_eq!(Value::int(-1, 8, Sign::Unsigned).to_i128(), Some(255));
+        assert_eq!(
+            Value::int(-1, 127, Sign::Unsigned).to_i128(),
+            Some(i128::MAX)
+        );
+        assert_eq!(Value::int(-1, 128, Sign::Unsigned).to_i128(), Some(-1));
+        assert_eq!(Value::int(0, 0, Sign::Unsigned).to_i128(), Some(0));
+        // An unknown bit or a width past 128 gives no number.
+        for width in [1, 127, 128] {
+            assert_eq!(
+                Value::unknown(width, Sign::Signed).to_i128(),
+                None,
+                "unknown, {width} bits"
+            );
+        }
+        assert_eq!(Value::int(-1, 129, Sign::Signed).to_i128(), None);
+        assert_eq!(Value::int(-1, 129, Sign::Unsigned).to_i128(), None);
+        assert_eq!(Value::unknown(129, Sign::Signed).to_i128(), None);
     }
 
     #[test]

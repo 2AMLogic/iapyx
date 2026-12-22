@@ -899,7 +899,11 @@ impl Elaborator<'_> {
         let lhs = self.lvalue_of(ctx, node);
         let rhs = match (stands_for, value) {
             (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
-            (None, Some(value)) => self.lower_expr(ctx, &value),
+            (None, Some(value)) => {
+                let rhs = self.lower_expr(ctx, &value);
+                self.check_assignment_type(ctx, lhs, &value, rhs);
+                rhs
+            }
             (None, None) => {
                 self.unsupported(Section::Statements, loc, "an assignment without a value");
                 self.unread_expr(loc)
