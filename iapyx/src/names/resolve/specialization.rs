@@ -949,16 +949,6 @@ impl Builder {
             let class = self.scopes[scope]
                 .element
                 .filter(|&class| self.elements[class].kind == ElementKind::Class)?;
-            // A parameterized class is named with its specialization outside
-            // the class (§8.25.1).
-            let previous = index.checked_sub(1).map(|index| &names[index]);
-            if previous.is_some_and(|previous| {
-                previous.assignment.is_none()
-                    && !self.class_parameters(class).is_empty()
-                    && !self.written_in_class(held.scope, held.file, &previous.node, class)
-            }) {
-                return None;
-            }
             if segment.assignment.is_some() {
                 return None;
             }
@@ -991,7 +981,16 @@ impl Builder {
                 });
             }
             match &self.symbols[symbol].kind {
-                SymbolKind::Element(inner) => scope = self.elements[*inner].scope,
+                SymbolKind::Element(inner) => {
+                    // A bare class name used before `::` needs a specialization
+                    // outside the class. An alias already denotes one (§8.25.1).
+                    if !self.class_parameters(*inner).is_empty()
+                        && !self.written_in_class(held.scope, held.file, &segment.node, *inner)
+                    {
+                        return None;
+                    }
+                    scope = self.elements[*inner].scope;
+                }
                 _ => selected = Some(symbol),
             }
         }

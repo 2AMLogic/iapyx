@@ -24942,6 +24942,44 @@ fn a_type_read_through_a_type_parameter_is_given_to_an_instance_in_each_instanti
 }
 
 #[test]
+fn a_dependent_type_override_uses_the_specialization_named_by_an_alias() {
+    use nested_type_actual::{specialized_parameter, specialized_typedef, TWO_TYPEDEF_INSTANCES};
+
+    for program in [
+        specialized_typedef("T::Via::TD", TWO_TYPEDEF_INSTANCES),
+        specialized_parameter(),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        for (path, class, field) in [("a.u.v.b", "B", "b"), ("d.u.v.b2", "B2", "b2")] {
+            assert_eq!(
+                target(&design, path),
+                Target::Member(symbol_of(&design, class, field))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_dependent_type_override_uses_the_default_specialization_named_by_a_typedef() {
+    use nested_type_actual::default_specialization;
+
+    clean(&resolve(&default_specialization("")));
+    one_error(
+        &resolve(&default_specialization("int value = U::p;")),
+        &["`U` is `int`, which is not a scope"],
+    );
+}
+
+#[test]
+fn a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier() {
+    let program = nested_type_actual::bare_class();
+    one_error_at(&program, 6, "Inner::TD", &[
+        "`Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)`".to_owned(),
+    ]);
+}
+
+#[test]
 fn a_value_read_through_a_type_parameter_is_not_a_type_actual() {
     // An override gives a type parameter a type (IEEE 1800 §6.20.3): a static
     // variable or a class parameter named through a type parameter of the
