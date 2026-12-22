@@ -619,6 +619,18 @@ impl Builder {
         self.check_dependent_scopes(found);
     }
 
+    /// Whether the type parameter `symbol` is declared where nothing gives
+    /// it another type, in a package or at the compilation unit, which are
+    /// instantiated nowhere (§6.20.1, A.1.1): a path held at it is read
+    /// from the default it declares.
+    fn keeps_its_default(&self, symbol: SymbolId) -> bool {
+        let scope = self.symbols[symbol].scope;
+        scope == self.unit
+            || self.scopes[scope]
+                .element
+                .is_some_and(|element| self.elements[element].kind == ElementKind::Package)
+    }
+
     /// Read each path held at a type parameter in every specialization of
     /// the generic class, or instantiation of the element, it is written in
     /// that the design uses: from the class the parameter is given there
@@ -638,14 +650,13 @@ impl Builder {
             self.used_specializations(held.scope, found, |instance, enclosing| {
                 readings.push((instance, enclosing.clone()));
             });
-            // A package has no instance or specialization, and its type
-            // parameter cannot be overridden (§6.20.1): read its default.
+            // A package and the compilation unit have no instance or
+            // specialization, and a type parameter declared in one cannot
+            // be overridden (§6.20.1): read its default.
             let prefix_symbol = &self.symbols[held.prefix];
             if readings.is_empty()
                 && matches!(prefix_symbol.kind, SymbolKind::TypeParam { .. })
-                && self.scopes[prefix_symbol.scope]
-                    .element
-                    .is_some_and(|element| self.elements[element].kind == ElementKind::Package)
+                && self.keeps_its_default(held.prefix)
             {
                 readings.push((None, ClassBindings::new()));
             }
