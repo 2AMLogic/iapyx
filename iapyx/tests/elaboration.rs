@@ -28237,6 +28237,53 @@ fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module(
     assert_eq!(top_parameter(&found, "Q"), Some(Const::int(9, 32, true)));
 }
 
+/// Two calls that are typed but not run each check a default they leave
+/// out with their own arguments: the calls share the syntax of the default,
+/// and the arm its condition leaves for `f(0)` is the arm `f(1)` reads. The
+/// read of a variable there is an error whichever call comes first, and
+/// `f(0)` alone stays legal (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3).
+/// The module's `a` is 1, and the default reads the argument (§23.9).
+#[test]
+fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
+    for (initializer, legal) in [
+        ("0 && f(0)", true),
+        ("0 && (f(0) + f(0))", true),
+        ("0 && f(1)", false),
+        ("f(0) + f(1)", false),
+        ("0 && (f(0) + f(1))", false),
+        ("0 && (f(1) + f(0))", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam int a = 1; int signal; \
+             function automatic int f(input int a, input int b = a ? signal : 1); \
+               return b; endfunction \
+             localparam int Q = {initializer}; endmodule"
+        ));
+        if legal {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{initializer}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(Const::int(0, 32, true)),
+                "{initializer}"
+            );
+        } else {
+            let errors = problems(&found, Severity::Error);
+            assert!(
+                !errors.is_empty()
+                    && errors
+                        .iter()
+                        .all(|error| error.contains("`signal` is a variable")),
+                "{initializer}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// A default is a subroutine's, and a subroutine is declared in each
 /// instance: the default of an instance names the parameters and the
 /// variables of that instance.

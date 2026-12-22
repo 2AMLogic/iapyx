@@ -19394,6 +19394,99 @@ fn validating_a_default_reuses_the_resolved_argument_type() {
     }
 }
 
+/// Two calls of one function share the syntax of its defaults, and each
+/// binds the arguments before a default to its own values. In an operand
+/// that is typed but not run, what the arguments of one call leave unread in
+/// a default those of another may read, so each call is checked for itself,
+/// whichever comes first (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3): the
+/// arm a conditional leaves, a query that needs a value, the default of a
+/// call the default makes, the body of a call it makes and a query whose
+/// dimension an argument selects. The module's `a` is 1, and each default
+/// reads the argument (§23.9).
+#[test]
+fn each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself() {
+    let scope = scope_of_sv(
+        "localparam int a = 1; int signal; string s; int q [$][4]; \
+         function automatic int by_arm(input int a, input int b = a ? signal : 1); \
+           return b; endfunction \
+         function automatic int by_query(input int a, input int b = a ? $bits(s) : 1); \
+           return b; endfunction \
+         function automatic int by_default(input int a, input int b = by_arm(a)); \
+           return b; endfunction \
+         function automatic int size_of(input int a); return $size(q, a); endfunction \
+         function automatic int by_body(input int a, input int b = size_of(a)); \
+           return b; endfunction \
+         function automatic int by_dimension(input int a, input int b = $size(q, a)); \
+           return b; endfunction",
+    );
+    // The argument that leaves the read out, the one that makes it, and the
+    // read that is no constant. `computed` adds the calls whose argument is
+    // an operation, which has a value only when the predicates of the
+    // operand are folded.
+    for (f, legal, illegal, reported, computed) in [
+        ("by_arm", 0, 1, "`signal` is a variable", true),
+        ("by_query", 0, 1, "`s` is a variable", true),
+        ("by_default", 0, 1, "`signal` is a variable", true),
+        ("by_body", 2, 1, "is not constant", true),
+        ("by_dimension", 2, 1, "`q` is a variable", false),
+    ] {
+        let (ok, bad) = (format!("{f}({legal})"), format!("{f}({illegal})"));
+        let mut legal_calls = vec![
+            format!("0 && {ok}"),
+            format!("0 && ({ok} + {ok})"),
+            // A call in an arm the operand leaves reads nothing, and takes
+            // no read from the call in the other arm.
+            format!("0 && (0 ? {bad} : {ok})"),
+            format!("0 && (1 ? {ok} : {bad})"),
+        ];
+        let mut illegal_calls = vec![
+            format!("0 && {bad}"),
+            format!("0 && ({ok} + {bad})"),
+            format!("0 && ({bad} + {ok})"),
+            format!("1 || ({ok} + {bad})"),
+            format!("0 -> ({bad} + {ok})"),
+            format!("0 && (1 ? {bad} : {ok})"),
+        ];
+        if computed {
+            let (ok, bad) = (format!("{f}({legal} + 0)"), format!("{f}({illegal} + 0)"));
+            legal_calls.push(format!("0 && ({ok} + {ok})"));
+            illegal_calls.push(format!("0 && ({ok} + {bad})"));
+            illegal_calls.push(format!("0 && ({bad} + {ok})"));
+        }
+        for call in legal_calls {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+            assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+            assert_eq!(value.and_then(|v| v.to_i128()), Some(0), "{call}");
+        }
+        for call in illegal_calls {
+            let mut diagnostics = Diagnostics::new();
+            assert!(
+                eval_sv_diags(&scope, &call, &mut diagnostics).is_none(),
+                "{call}"
+            );
+            assert!(
+                diagnostics
+                    .messages()
+                    .iter()
+                    .any(|message| message.contains(reported)),
+                "{call}: {diagnostics:?}"
+            );
+        }
+    }
+    // The value one call returns is the argument of another, which reads
+    // the default with that value.
+    for (call, legal) in [
+        ("0 && by_arm(by_arm(0) - 1)", true),
+        ("0 && by_arm(by_arm(0))", false),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert_eq!(diagnostics.is_empty(), legal, "{call}: {diagnostics:?}");
+        assert_eq!(value.is_some(), legal, "{call}");
+    }
+}
+
 #[test]
 fn function_defaults_follow_the_declared_type() {
     let scope = scope_of_sv(

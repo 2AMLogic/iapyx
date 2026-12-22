@@ -343,10 +343,18 @@ fn referenced_bodies(
             .and_then(|(reads, path)| reads.default_formals(path, &call.node))
             .unwrap_or_default();
         for (index, default) in call.defaults {
+            // Each call reads a default it uses with its own arguments, and
+            // typing recorded what it found there for this call alone. An
+            // arm one call leaves is read by another that binds the
+            // condition otherwise, so only the same use is checked once.
+            let frame = caller.as_ref().map(|(reads, path)| {
+                let path = SkippedReads::default_use(path, &default, &call.node);
+                (*reads, path)
+            });
             let key = (
                 default.clone(),
                 call.access,
-                caller.as_ref().map(|(_, path)| path.clone()),
+                frame.as_ref().map(|(_, path)| path.clone()),
             );
             if !checked_defaults.contains(&key) {
                 checked_defaults.push(key);
@@ -374,16 +382,17 @@ fn referenced_bodies(
                     earlier,
                     &default_scope,
                     WalkSite::FunctionBody(
-                        caller
+                        frame
                             .as_ref()
                             .map(|(reads, path)| (*reads, Some(path.as_slice()))),
                     ),
                     Some(&mut callees),
                 )?;
+                // A call in the default is made by this use of it.
+                for callee in callees.drain(..) {
+                    reach(callee, frame.clone());
+                }
             }
-        }
-        for callee in callees {
-            reach(callee, caller.clone());
         }
     }
     Ok(functions)

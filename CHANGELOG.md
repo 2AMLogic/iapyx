@@ -290,12 +290,15 @@ The entry format and the release steps are in
   the argument: `x = f(7);` beside `int P [0:7];` was refused with a
   mismatch of types for `b` and elaborates. A call that is typed but not
   run, `0 && f(7)` beside `int P;`, was refused as a read of a variable
-  and is legal. An argument hides a function of its name in a default,
-  as lowering reads it. An argument declared after the default still
-  leaves the name to the scope (§6.5). Verilator 5.054 runs the calls of
-  a process as iapyx reads them and Icarus Verilog 13.0 stops in `vvp`;
-  both refuse the constant call, and `docs/elaboration-coverage.md`
-  records each.
+  and is legal. Each such call checks the default with its own
+  arguments: with `input int a, input int b = a ? signal : 1`, `0 &&
+  f(0)` is legal and `0 && (f(0) + f(1))` is refused at the variable
+  `signal`, whichever call comes first. An argument hides a function of
+  its name in a default, as lowering reads it. An argument declared after
+  the default still leaves the name to the scope (§6.5). Verilator 5.054
+  runs the calls of a process as iapyx reads them and Icarus Verilog 13.0
+  stops in `vvp`; both refuse the constant call, and
+  `docs/elaboration-coverage.md` records each.
 - A type query of a function a generate block declares, `logic
   [$bits(f())-1:0] w;` in the block or in a task of the block, elaborates:
   the query reads the type the function returns and calls nothing (IEEE

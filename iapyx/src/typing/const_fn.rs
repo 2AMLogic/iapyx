@@ -952,20 +952,32 @@ impl<'a> Evaluator<'a> {
                 parent: declaring_scope,
                 bound: &variables,
             };
-            let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
-                let default = port.default_value()?;
+            let read_default = |evaluator: &mut Self, default: &SyntaxNode| -> Evaluated {
                 let probing_constant = evaluator.probing_constant;
                 let mut default_in = evaluator.in_scope(&default_scope);
                 default_in.probing_constant = probing_constant;
-                Some(
-                    default_in
-                        .assignment_pattern(&default, Some(&port_type), want)
-                        .unwrap_or_else(|| default_in.value_of_node(&default, ctx, want)),
-                )
+                default_in
+                    .assignment_pattern(default, Some(&port_type), want)
+                    .unwrap_or_else(|| default_in.value_of_node(default, ctx, want))
             };
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
-                None => read_default(self, want)?,
+                None => {
+                    let default = port.default_value()?;
+                    // This call's arguments decide what the default reads,
+                    // so what typing finds in it is recorded for this call
+                    // alone: another call of the function reads the same
+                    // syntax with its own arguments.
+                    let outer = self
+                        .skipped_reads
+                        .as_ref()
+                        .map(|reads| reads.borrow_mut().enter_default(&default, node));
+                    let evaluated = read_default(self, &default);
+                    if let (Some(reads), Some(outer)) = (&self.skipped_reads, outer) {
+                        reads.borrow_mut().path = outer;
+                    }
+                    evaluated
+                }
             };
             if evaluated.ty == DataType::Error {
                 return None;

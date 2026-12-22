@@ -327,6 +327,30 @@ impl SkippedReads {
             .map(|(_, site)| site)
     }
 
+    /// The path of one use of a default: `call`, made at `path`, leaves an
+    /// argument out and reads `default` for it. Two calls of one function
+    /// share the syntax of its defaults and may bind the arguments before a
+    /// default to different values, so what typing finds in a default (an
+    /// arm its condition leaves, a query that needs a value) is found for
+    /// one call and recorded here, apart from the site of the caller and
+    /// from the body of the call.
+    pub fn default_use(
+        path: &[SyntaxNode],
+        default: &SyntaxNode,
+        call: &SyntaxNode,
+    ) -> Vec<SyntaxNode> {
+        let mut frame = path.to_vec();
+        frame.extend([default.clone(), call.clone()]);
+        frame
+    }
+
+    /// Record what follows for `call`'s use of `default`. Returns the path
+    /// to restore when the default has been read.
+    pub fn enter_default(&mut self, default: &SyntaxNode, call: &SyntaxNode) -> Vec<SyntaxNode> {
+        let frame = Self::default_use(&self.path, default, call);
+        std::mem::replace(&mut self.path, frame)
+    }
+
     pub fn record_default_formals(&mut self, call: &SyntaxNode, types: &[Option<DataType>]) {
         let formals = &mut self.site().default_formals;
         if !formals.iter().any(|(node, _)| node == call) {
@@ -367,10 +391,13 @@ impl SkippedReads {
     /// Bind function-local dimensions and fold selectors of queries that the
     /// enclosing expression reads. Resolve conditional reachability first.
     pub fn fold_deferred_dimensions(&mut self) -> bool {
+        // Before the fold every site is typed with no call bound: the
+        // skipped expression's own and the uses of defaults.
         if !self.fold_predicates
             && (self
-                .at(&[])
-                .is_some_and(|site| !site.deferred_dimensions.is_empty())
+                .sites
+                .iter()
+                .any(|(_, site)| !site.deferred_dimensions.is_empty())
                 || (self.has_deferred_predicate
                     && !self.pending_call_site_selectors.borrow().is_empty()))
         {
@@ -392,8 +419,13 @@ impl SkippedReads {
 
     fn begin_predicate_fold(&mut self) {
         self.fold_predicates = true;
-        if let Some(index) = self.sites.iter().position(|(path, _)| path.is_empty()) {
-            self.unbound = self.sites.swap_remove(index).1;
+        // What typing found with no call bound, in the skipped expression
+        // and in each use of a default, is what a read with no frame has.
+        for (_, site) in self.sites.drain(..) {
+            self.unbound.value_query_args.extend(site.value_query_args);
+            self.unbound
+                .deferred_dimensions
+                .extend(site.deferred_dimensions);
         }
         self.clear_visits();
     }
