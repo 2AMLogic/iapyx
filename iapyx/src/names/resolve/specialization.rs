@@ -175,15 +175,16 @@ pub(in crate::names) struct DependentNew {
 pub(in crate::names) struct DependentScope {
     /// The name of the type parameter.
     pub(super) range: TextRange,
-    /// The segment of the path that names the type parameter.
+    /// The segment to resume from once its type is known.
     pub(super) start: usize,
     pub(super) scope: ScopeId,
     pub(super) file: FileId,
     pub(super) node: SyntaxNode,
     pub(super) parsed: super::Path,
     pub(super) usage: super::PathUse,
-    /// The type parameter.
-    pub(super) parameter: SymbolId,
+    /// The parameter itself or the first class qualifier with forwarded arguments.
+    pub(super) prefix: SymbolId,
+    pub(super) bindings: ClassBindings,
     pub(super) text: String,
     /// The argument list of a call, whose named arguments name the formals
     /// of the method each specialization selects.
@@ -295,11 +296,14 @@ impl Builder {
         };
         match &self.symbols[named].kind {
             SymbolKind::TypeParam { .. } => {
-                let given = reference
-                    .arguments
-                    .iter()
-                    .chain(bindings)
-                    .any(|(parameter, _)| *parameter == named);
+                // In a qualified type such as Box#(U)::T the binding for
+                // T is written at the use. Its actual can itself be free.
+                if let Some((_, arg)) = reference.arguments.iter().find(|(id, _)| *id == named) {
+                    return arg.as_type().map_or_else(Vec::new, |ty| {
+                        self.type_parameters_read(ty, bindings, scope, depth + 1)
+                    });
+                }
+                let given = bindings.iter().any(|(parameter, _)| *parameter == named);
                 let declared = &self.scopes[self.symbols[named].scope];
                 let enclosing = match declared.kind {
                     ScopeKind::Class => declared.element.is_some_and(|owner| {
@@ -601,9 +605,10 @@ impl Builder {
             });
             // A package has no instance or specialization, and its type
             // parameter cannot be overridden (§6.20.1): read its default.
-            let declared = &self.scopes[self.symbols[held.parameter].scope];
+            let prefix_symbol = &self.symbols[held.prefix];
             if readings.is_empty()
-                && declared
+                && matches!(prefix_symbol.kind, SymbolKind::TypeParam { .. })
+                && self.scopes[prefix_symbol.scope]
                     .element
                     .is_some_and(|element| self.elements[element].kind == ElementKind::Package)
             {
@@ -611,22 +616,20 @@ impl Builder {
             }
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
-            let parameter = TypeRef {
+            let prefix = TypeRef {
                 shape: Default::default(),
-                name: TypeName::Symbol(held.parameter),
-                arguments: Vec::new(),
+                name: TypeName::Symbol(held.prefix),
+                arguments: held.bindings,
             };
             for (instance, enclosing) in &readings {
                 let before = self.diagnostics.len();
                 // Type substitution retains the dimensions on typedefs.
                 // The scope of an array's element cannot qualify the path.
-                let actual = self.substituted(&parameter, enclosing, 0);
+                let actual = self.substituted(&prefix, enclosing, 0);
                 let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
                 let scope = (!array).then(|| self.denoted(&actual, &[])).flatten();
                 let (resolved, descended) = if let Some((members, bindings)) = scope {
                     let cursor = super::Cursor::Scope(members, None);
-                    self.type_parameter_qualifier =
-                        Some(Use::at(held.file, &held.parsed.segments[held.start].node));
                     let resolved = self.follow_from(
                         held.start + 1,
                         (cursor, None),
@@ -641,8 +644,8 @@ impl Builder {
                             iterations: &[],
                         },
                         bindings,
+                        Some(enclosing),
                     );
-                    self.type_parameter_qualifier = None;
                     // Members selected through the parameter are checked
                     // here, where both specializations are known.
                     for (at, member) in std::mem::take(&mut self.scoped_members) {
@@ -667,9 +670,7 @@ impl Builder {
                     }
                     (resolved.target, resolved.instance)
                 } else {
-                    if let Some(message) =
-                        self.not_a_scope(held.parameter, &actual, enclosing, &held.text)
-                    {
+                    if let Some(message) = self.not_a_scope(held.prefix, &actual, &held.text) {
                         self.error(held.file, held.range, message);
                     }
                     (None, None)

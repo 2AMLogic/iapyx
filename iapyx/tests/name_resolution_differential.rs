@@ -12167,7 +12167,7 @@ fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
             "{classes}class Box #(type T = C); T item; function void make(); {body} endfunction endclass\nmodule top; {top} endmodule\n"
         )
     };
-    let statics = "class C; parameter P = 3; static int S = 1; local static int l = 1; static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass\nclass D; endclass\n";
+    let statics = "class C; parameter P = 3; static int S = 1; local static int l = 1; static function int f(int y); return y; endfunction function int g(); return 5; endfunction endclass\nclass D; static int d; endclass\n";
     let members = |body: &str, top: &str| {
         format!(
             "{statics}class Box #(type T = C);\n  function void make(); int a; {body} endfunction\nendclass\nmodule top; {top} endmodule\n"
@@ -12191,6 +12191,24 @@ fn names_after_a_type_parameter_and_a_class_name_agree_with_verilator() {
             &through("C c; c = Box#(C)::T::new();", "Box#(V) b = new; initial b.make();"),
             &[],
             &[],
+        ),
+        (
+            "forwarding_the_receiver_parameter_to_a_constructor",
+            &through("item = Box#(T)::T::new();", "Box#(V) b = new; initial b.make();"),
+            &[refused],
+            &[&typed_virtual("Box#(T)::T::new")],
+        ),
+        (
+            "a_static_property_of_the_forwarded_class",
+            &members("a = Box#(T)::T::d;", "Box#(D) b = new; initial b.make();"),
+            &[],
+            &[],
+        ),
+        (
+            "a_static_property_only_the_default_class_declares",
+            &members("a = Box#(T)::T::S;", "Box#(D) b = new; initial b.make();"),
+            &["Can't find definition of scope/variable/func: 'S'"],
+            &["`S` is not declared in class `D` (Box#(T)::T::S)"],
         ),
         (
             "the_default_specialization_written",

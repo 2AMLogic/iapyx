@@ -25407,3 +25407,115 @@ fn a_type_parameter_is_not_reached_after_the_unadorned_name_outside_the_class() 
         &["`Box` is a parameterized class; outside the class, `::` needs a specialization, `Box#()` or `Box#(...)` (Box::T::new)"],
     );
 }
+
+#[test]
+fn forwarded_scope_arguments_are_read_in_the_enclosing_specialization() {
+    let classes = "class C; static int c; endclass\nclass D; static int d; endclass\n";
+    let box_decl = "class Box #(type T=C); endclass\n";
+    let instantiate = "module top; Reader#(D) r=new; initial r.f(); endmodule";
+    let reader = |declarations: &str, statement: &str| {
+        format!("{box_decl}class Reader #(type U=C); {declarations} function int f(); {statement} endfunction endclass\n{instantiate}")
+    };
+    for (context, prefix) in [
+        ("class Box #(type T=C); function int f(); return EXPR; endfunction endclass\nmodule top; Box#(D) b=new; initial b.f(); endmodule".to_owned(), "Box#(T)::T"),
+        (reader("", "return EXPR;"), "Box#(U)::T"),
+        (format!("{box_decl}module reader #(type U=C); int a=EXPR; endmodule\nmodule top; reader#(D) r(); endmodule"), "Box#(U)::T"),
+        (reader("typedef Box#(U) B;", "return EXPR;"), "B::T"),
+        (reader("typedef Box#(U) B;", "return EXPR;"), "Box#(B)::T::T"),
+        (reader("class Outer #(type W=C); typedef Box#(W) B; endclass", "return EXPR;"), "Outer#(U)::B::T"),
+        (reader("typedef Box#(U)::T A;", "return EXPR;"), "Box#(A)::T"),
+    ] {
+        let program = |member: &str| format!("{classes}{}", context.replace("EXPR", &format!("{prefix}::{member}")));
+        let design = resolve(&program("d"));
+        clean(&design);
+        assert_eq!(
+            target(&design, &format!("{prefix}::d")),
+            Target::Symbol(design.symbols_of(body(&design, "D"))["d"])
+        );
+        one_error(&resolve(&program("c")), &["`c` is not declared in class `D`"]);
+    }
+
+    // Discovering the class through a qualified typedef must not introduce
+    // its default specialization either: the body of Box is read for D alone.
+    clean(&resolve(concat!(
+        "class C; endclass\nclass D; static int d; endclass\n",
+        "class Box #(type T=C); function int f(); return T::d; endfunction endclass\n",
+        "class Outer #(type W=C); typedef Box#(W) Alias; endclass\n",
+        "class Reader #(type U=C); function int f(); return Outer#(U)::Alias::T::d; endfunction endclass\n",
+        "module top; Reader#(D) r=new; initial r.f(); endmodule",
+    )));
+
+    // A package can declare the qualifier even when no specialization of
+    // the class containing the reference is used.
+    clean(&resolve(concat!(
+        "class C; endclass\n",
+        "package p; class Box #(type T=C); endclass endpackage\n",
+        "class Reader #(type U=C); function int f(); return p::Box#(U)::T::missing; endfunction endclass\n",
+        "module top; endmodule",
+    )));
+
+    // The same substitution determines the type of a declared variable.
+    let declared = |member: &str| {
+        format!(
+            "{classes}{}",
+            reader("", &format!("Box#(U)::T v; return v.{member};"))
+        )
+    };
+    clean(&resolve(&declared("d")));
+    one_error(
+        &resolve(&declared("c")),
+        &["has no member `c` where `U` is `D`"],
+    );
+
+    // The first parameter was already resolved when the second qualifier
+    // forwards U. Both qualifiers must use the same enclosing specialization.
+    clean(&resolve(concat!(
+        "class C; endclass\n",
+        "class D; static int d; class N #(type T=C); endclass endclass\n",
+        "class Reader #(type U=C); function int f(); return U::N#(U)::T::d; endfunction endclass\n",
+        "module top; Reader#(D) r=new; initial r.f(); endmodule",
+    )));
+    error_at(
+        &through_type_parameter(
+            "C",
+            "item = Box#(T)::T::new();",
+            "Box#(V) b = new; initial b.make();",
+        ),
+        7,
+        "new()",
+        &[&typed_construction(
+            "Box#(T)::T::new",
+            "V",
+            "Box#(T)::T::new",
+            false,
+        )],
+    );
+}
+
+#[test]
+fn invalid_bare_class_prefix_stops_before_looking_up_its_type_parameter() {
+    for tail in ["new()", "missing"] {
+        let program = format!(
+            "virtual class V; endclass\nclass Box #(type T=V); endclass\nmodule top; V v; initial v=Box::T::{tail}; endmodule"
+        );
+        error_at(
+            &program,
+            3,
+            "Box::T",
+            &["`Box` is a parameterized class; outside the class, `::` needs a specialization"],
+        );
+        let path = format!("Box::T::{}", tail.trim_end_matches("()"));
+        assert_eq!(reference(&resolve(&program), &path).target, None);
+    }
+}
+
+#[test]
+fn defaulted_non_scope_type_is_reported_at_its_parameter() {
+    for (decl, prefix) in [
+        ("class Box #(type T=int); endclass", "Box#()"),
+        ("package p; parameter type T=int; endpackage", "p"),
+    ] {
+        let program = format!("{decl}\nmodule top; int a={prefix}::T::P; endmodule");
+        error_at(&program, 2, "T::P", &["`T` is `int`, which is not a scope"]);
+    }
+}
