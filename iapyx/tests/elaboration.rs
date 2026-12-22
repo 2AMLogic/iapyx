@@ -10876,9 +10876,8 @@ fn string_methods_report_a_misused_call_and_keep_other_methods_unread() {
 /// evaluator over the elaboration scope, in a parameter initializer as in a
 /// constant function. The elaborator's own evaluator reported every method
 /// but `len` as a call it does not read, where the typing evaluator and
-/// Verilator 5.054 read each (the “String methods” row the measurement of
-/// `docs/constant-evaluators.md` held for #511): for `S = "abc"`,
-/// `S.getc(0)`, `S.getc(5)` and `S.getc(-1)` read 97, 0 and 0,
+/// Verilator 5.054 read each (#525): for `S = "abc"`, `S.getc(0)`,
+/// `S.getc(5)` and `S.getc(-1)` read 97, 0 and 0,
 /// `S.toupper()` and `S.tolower()` the string in its case,
 /// `S.compare("abc")` and `S.icompare("ABC")` 0, and `S.substr(1, 2)`
 /// `"bc"`. `getc` gives a signed `byte` (§6.16.3, §6.11.1); the empty string
@@ -22916,9 +22915,7 @@ fn a_constant_function_gives_the_parameter_s_value(
 /// The same holds for number, string and unbased literals (#513):
 /// `number_string_and_unbased_literals_give_one_value_in_each_place_a_constant_expression_is_read`
 /// reads them in a parameter, in a constant function, in a range bound, in
-/// a condition and in a probe. The families where the evaluators differ,
-/// with the clause each difference turns on, are the table of
-/// `docs/constant-evaluators.md`.
+/// a condition and in a probe.
 ///
 /// The index of a string is a family elaboration no longer reads itself
 /// (#516): it has the typing layer's evaluator read `S[i]` over the scope
