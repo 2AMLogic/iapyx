@@ -29622,6 +29622,10 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
                            function automatic int f(input int b=P ? v : 3); return b; endfunction";
     let chosen_variable = "int v;\n\
                            function automatic int f(input int b=1 ? v : 3); return b; endfunction";
+    let untaken = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                   function automatic int f(input int a); return 1 ? a : g(a); endfunction";
+    let untaken_statement = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                             function automatic int f(input int a); if (0) return g(a); return a; endfunction";
     for (prefix, skipped_value) in [
         ("", None),
         ("0 && ", Some(0)),
@@ -29646,6 +29650,8 @@ fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
             assert_eq!(top_parameter(&found, "Q"), None);
         }
         for (declarations, call, direct_value) in [
+            (untaken, "f(4)", 4),
+            (untaken_statement, "f(4)", 4),
             (shadow, "f(4,9)", 9),
             (shadow, "f(4)", 8),
             (conditional, "f(9)", 9),

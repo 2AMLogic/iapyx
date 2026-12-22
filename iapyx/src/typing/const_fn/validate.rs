@@ -180,7 +180,7 @@ pub(super) fn skipped_operand(
     node: &SyntaxNode,
     site: &dyn Resolver,
     reads: &SkippedReads,
-    check_defaults: &mut DefaultCheck<'_>,
+    check_defaults: Option<&mut DefaultCheck<'_>>,
 ) -> Result<Vec<ast::FunctionDecl>, BodyError> {
     let mut calls = Vec::new();
     walk(
@@ -190,7 +190,7 @@ pub(super) fn skipped_operand(
         WalkSite::Expression(Some((reads, Some(&[])))),
         Some(&mut calls),
     )?;
-    referenced_bodies(calls, site, Some(reads), Some(check_defaults))
+    referenced_bodies(calls, site, Some(reads), check_defaults)
 }
 
 /// The expression checker has already typed this operand's arguments in
@@ -276,6 +276,7 @@ fn referenced_bodies(
     let mut checked = Vec::new();
     let mut functions = Vec::new();
     let mut checked_defaults = Vec::new();
+    let mut checked_constant_defaults = Vec::new();
     while let Some((call, scope, caller, constant_context)) =
         pending.pop().or_else(|| queried.pop())
     {
@@ -286,9 +287,10 @@ fn referenced_bodies(
         // Reading a nested call for its value makes its callee a constant
         // function too. Its actuals can still read the calling frame's locals.
         let constant_call = constant_context && !in_query && needs_body_values;
-        if constant_call {
-            if let Some(check) = &mut check_defaults {
+        if let Some(check) = &mut check_defaults {
+            if constant_call && !checked_constant_defaults.contains(&call.function) {
                 check(&call.function, lexical.resolver())?;
+                checked_constant_defaults.push(call.function.clone());
             }
         }
         let body = caller.as_ref().and_then(|(reads, path)| {

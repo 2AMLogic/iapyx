@@ -449,31 +449,25 @@ impl<'a> Evaluator<'a> {
         reads: &RefCell<super::evaluator::SkippedReads>,
         active_defaults: &mut Vec<ast::FunctionDecl>,
     ) -> Result<bool, validate::BodyError> {
-        // The two walks can discover different calls after the bodies have
-        // been typed. A default is independent of the call's actuals.
-        let mut checked_defaults = Vec::new();
-        let mut check = |evaluator: &mut Self| {
-            validate::skipped_operand(
-                node,
-                evaluator.scope,
-                &reads.borrow(),
-                &mut |function, scope| {
-                    if !checked_defaults.contains(function) {
-                        evaluator.check_skipped_defaults(function, scope, active_defaults)?;
-                        checked_defaults.push(function.clone());
-                    }
-                    Ok(())
-                },
-            )
-        };
-        let bodies = check(self)?;
-        if !reads.borrow().fold_predicates {
-            // Type each declaration once before trying any call-specific
-            // predicates. This also keeps skipped recursion unevaluated.
+        let fold_predicates = reads.borrow().fold_predicates;
+        if !fold_predicates {
+            // Type the bodies first. A nested call can be in an untaken arm,
+            // and typing records the predicates needed to decide which
+            // defaults need constant values. Skipped recursion stays unevaluated.
+            let bodies = validate::skipped_operand(node, self.scope, &reads.borrow(), None)?;
             if !self.check_call_bodies(Ok(bodies)) {
                 return Ok(false);
             }
-            check(self)?;
+        }
+        let bodies = validate::skipped_operand(
+            node,
+            self.scope,
+            &reads.borrow(),
+            Some(&mut |function, scope| {
+                self.check_skipped_defaults(function, scope, active_defaults)
+            }),
+        )?;
+        if !fold_predicates {
             return Ok(true);
         }
         // Recursive references and type-only calls can have no call-specific
