@@ -434,11 +434,41 @@ keeps its binding, and the function declaration receives the diagnostic.
 The type of a port then answers `$bits` and the array query functions where
 a constant expression is read; its value is not a constant's to read. A
 `.name` port binds nothing. An interface port is reported as unsupported,
-and it and its bare continuations are bound to the error type. The parameter
-ports of a header and the port declarations of a module with a non-ANSI
-header, which a net or a variable
-declaration of the body completes, are not read by a flat scope: name
-resolution's scope tree reads those.
+and it and its bare continuations are bound to the error type.
+
+The parameters of the header's `#( ... )` list are read before its ports
+(IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+§6.20.3), by `read_parameters`, which the same `MapScope::add_ports` calls
+first. Each is bound as the body binds a parameter declaration, through
+`add_parameters` and `bind_parameters`: by its name, with the type it
+writes and its default value, a type parameter as a type. An element of the
+list that writes `parameter` or `localparam` or a full data type starts a
+new type declaration; a name alone inherits the preceding type. The
+keyword remains in effect until the next explicit `parameter` or
+`localparam`, even across a change of data type. A signing or packed
+dimension without a base type requires an explicit parameter keyword. Thus
+`#(parameter int W = 8, N = W + 1)` makes `N` an `int` too. A default reads
+the parameters before it, and can call a constant function of the body as a
+port's range can. The ports and the items of the body then read every
+parameter. An inline enum used as a type parameter's default binds its names
+in the module's scope (§6.19). Header defaults use the module's time unit and
+precision (§3.14.2, §5.8), including on retries. An overridable parameter
+with no default has the type it writes and no value. Unpacked dimensions
+give an otherwise untyped parameter an implicit logic element type even
+without a default. A value parameter with no written type, unpacked
+dimensions or default is reported as unsupported at its name, since an
+instance gives it both type and value. A localparam with no default reports
+an error at its name (§6.20.1). A value parameter requires a constant
+expression as its default, and a type parameter requires a data type
+(§6.20.2, §6.20.3). A type parameter takes no unpacked dimensions after
+its name (§A.2.4): one is reported where it is written, in a header, in a
+body and in a constant function, and the name is bound to the error type.
+Read as Verilog-2005, the first element of the list requires `parameter`
+(IEEE 1364-2005 §12.2.1): a list that starts with a name is reported at
+that name, and its names are still bound. The port declarations of a module
+with a non-ANSI header, which a net or a variable declaration of the body
+completes, are still not read by a flat scope: name resolution's scope tree
+reads those.
 
 A name is declared once in a scope. `MapScope::add_item` reports a second
 declaration of a name at the second declaration and keeps the first
