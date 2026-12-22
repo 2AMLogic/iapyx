@@ -1512,6 +1512,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a wildcard import of the target is visible without the directive making it locally visible;
 - and the declarations of `$unit` are not seen, which is said at the name.
 - A package is none of them: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names a package before `::` and reads a value, a type or a port connection through it (§26.3).
+- What the directive gives the parameters of the instance it binds is read before the names of the design are, so a hierarchical name reads a variable of that instance with the type the directive gives its type parameter wherever the name is written, before the directive as after it (§23.6).
 - The connections are checked as those of any instantiation (§23.3.2, §23.10), and a checker is bound as a checker is instantiated (§17.3), its instance not in the static instance tree.
 - A target that is an interface, a scope or an instance, is bound an interface or a checker only.
 - A directive shall not bind an instantiation underneath the scope of another bind instantiation: a target scope that is an element instantiated inside one a directive binds, and a target instance that is one a directive binds or is underneath one, are reported.
@@ -1540,6 +1541,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `instances_to_bind`
 - `declare_bound_instances`
 - `check_nested_binds`
+- `check_bind_parameters`
 - `resolve_bind`
 - `check_connections`
 - `scope_link`
@@ -1550,6 +1552,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_names_of_a_bind_are_read_from_the_viewpoint_of_its_target`
 - `tests/name_resolution.rs::a_declaration_of_the_compilation_unit_is_not_seen_by_a_bind`
 - `tests/name_resolution.rs::a_name_read_through_a_package_is_seen_by_a_bind`
+- `tests/name_resolution.rs::a_bound_instance_is_read_before_and_after_its_bind`
 - `tests/name_resolution.rs::a_bind_reads_the_parameters_and_the_imports_of_its_target`
 - `tests/name_resolution.rs::a_hierarchical_name_of_a_bind_is_read_from_the_target`
 - `tests/name_resolution.rs::a_bind_target_scope_is_a_module_or_an_interface`
@@ -2947,6 +2950,7 @@ Verilator agrees with the resolver on these probes:
 | `bind cpu sub s(top.z)` read in `top.c`, where `top` declares `z`, and where it does not | A hierarchical actual is read from the target, in each instance of it (§23.6, §23.8). | Accept; reject, `Can't find definition of 'z' in dotted variable/method: 'top.z'` |
 | `bind cpu sub #(.W(P)) s(V)` reading a parameter of `cpu` and a name its wildcard import exports | The parameters and the wildcard imports of the target are read there. | Accept |
 | `bind m child #(.W(p::N)) u()`, `#(.U(p::t_t))` and `u(.i(p::sig))` for a parameter, a type and a variable of a package `p` | A package is not a declaration of `$unit`: the package name space is apart from that of the compilation-unit scope (§3.13), so the directive names the package and reads the name after `::` in it (§26.3). | Accept |
+| `initial $display(a.u.v.c);` written in `top` before `bind m child #(.U(p::t_t)) u();`, and after it | A hierarchical name is read in the instance tree, where the bound instance is wherever its directive is written (§23.6, §23.11): it reads the type the directive gives the type parameter in either order. | Accept |
 | A checker and an interface bound into every instance of their target | A checker is bound as it is instantiated (§17.3); an interface is bound an interface (Syntax 23-9). | Accept |
 | `bind cpu sub s1(a), s2(a)`, and the directive written before its target and before the instantiated element, or in a module | The order of declarations does not apply to the target name; the directive can be in a module. | Accept |
 | `bind cpu sub s(.y(a))`, `s(a, a)`, `s(a, .y(a))` and `sub #(.Z(1))` | The connections are checked as those of any instantiation (§23.3.2, §23.10). | Reject, `Pin not found: 'y'`, `'__pinNumber2'`, `Mixing positional and .*/named instantiation connection` and `Parameter not found: 'Z'` |
