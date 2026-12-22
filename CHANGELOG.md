@@ -11,6 +11,18 @@ The entry format and the release steps are in
 
 ### Added
 
+- The `size` method of an associative array counts its entries, as `num`
+  does, in a constant expression and in a constant function (IEEE
+  1800-2017 §7.9.1), where it was reported as not supported yet. `first`,
+  `last`, `next` and `prev` of an associative array with the wildcard index
+  type `*`, and a `foreach` over one, are errors at the method name and at
+  the loop variable (§7.8.1), where they were reported as not supported
+  yet; Verilator 5.054 refuses each. `first`, `last`, `next` and `prev`
+  give -1, and the key truncated, where their argument is of an integral
+  type narrower than the index type (§7.9.8), where they gave 1. Verilator
+  5.054 reads no such call and Icarus Verilog 13.0 reads no associative
+  array, so that result is checked against the standard alone.
+
 - A blocking and a nonblocking assignment and a variable initializer, at
   the module level, in a named block and in the header of a `for`, take a
   value assignment-compatible with the type of the target (IEEE 1800
@@ -215,6 +227,21 @@ The entry format and the release steps are in
   type selected in its own instance (IEEE 1800 §6.20.3, §8.25.1). An alias
   of an array of a specialization is reported where it is written, as an
   array type that is no scope, and gives the child no type (§8.23).
+- The override an instance records for a named parameter override,
+  `Override::value`, is what its parentheses hold, as it is for a
+  positional one, where it was the first expression found anywhere below
+  them. A data type with an expression below it records none, as
+  `#(bit [3:0])` and `.T(int)` do (IEEE 1800-2017 §6.20.3, §23.10):
+  `.T(bit [3:0])` recorded the bound `3` of its packed dimension, and a
+  struct with a dimensioned member, an enumeration with a base type and a
+  specialized class type, `.T(C#(8))`, recorded an expression of theirs
+  the same way. A conditional, `.W(P ? A : B)`, is recorded whole, where
+  only the operand after its `?` was, and an implication `->` or an
+  equivalence `<->` whole, where only its left operand was. The value and
+  the type on the instantiated parameter were right before and are
+  unchanged. A name that the bound of such a dimension does not know,
+  `.T(bit [Q:0])`, is reported once, where it was reported twice at the
+  same place.
 - A comma before the `)` that closes a parameter port list, as in
   `module m #(parameter N = 2,)();`, is a syntax error at the `)`, where
   the parser read the header without a diagnostic in Verilog-2005 and in

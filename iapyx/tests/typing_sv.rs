@@ -5471,28 +5471,13 @@ fn a_constant_function_iterates_with_foreach() {
         }
     }
 
-    // The values of an associative array with the wildcard index type are
-    // not iterated, in the first dimension the loop variables name or in
-    // one nested in another: a loop variable for such a dimension is
-    // reported where it is written. A dynamic array or a queue nested
-    // after an empty loop variable is reported too: the empty slot names
-    // no index of the dimension before it to select the elements of the
-    // nested one.
+    // A dynamic array or a queue nested after an empty loop variable is
+    // reported where its loop variable is written: the empty slot names no
+    // index of the dimension before it to select the elements of the
+    // nested one. An associative array with the wildcard index type takes
+    // no loop variable at all, an error of the language
+    // (`the_wildcard_index_type_takes_no_key_iterator_and_no_foreach`).
     for (locals, statement, context, construct, nested) in [
-        (
-            "int a[*]; int n = 0;",
-            "foreach (a[i]) n++;",
-            "foreach (a[",
-            "an associative array with the index type `*`",
-            "",
-        ),
-        (
-            "int a[2][*]; int n = 0;",
-            "foreach (a[i, j]) n++;",
-            "foreach (a[i, ",
-            "an associative array with the index type `*`",
-            "",
-        ),
         (
             "int a[2][]; int n = 0;",
             "foreach (a[, j]) n++;",
@@ -21277,13 +21262,13 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         (
             "int a[2][*];",
             "a[i, j]",
-            "associative array with the index type `*`",
+            "shall not iterate an associative array with the wildcard index type `*`",
             "j",
         ),
         (
             "int a[*];",
             "a[i]",
-            "associative array with the index type `*`",
+            "shall not iterate an associative array with the wildcard index type `*`",
             "i",
         ),
     ] {
@@ -25284,9 +25269,10 @@ fn associative_array_iterators_report_packed_selects_of_qualified_variables() {
     }
 }
 
-/// A wildcard-indexed associative array has no one key type, so a key
-/// iterator in a runtime initializer is unsupported at the method name,
-/// as it is in a constant function (IEEE 1800-2017 §7.8.1).
+/// An associative array with the wildcard index type shall not be used
+/// with a method that gives an index (IEEE 1800-2017 §7.8.1): a key iterator
+/// in a runtime initializer is an error at the method name, as it is in a
+/// constant function.
 #[test]
 fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializer() {
     for method in ["first", "last", "next", "prev"] {
@@ -25298,15 +25284,485 @@ fn associative_array_iterators_report_a_wildcard_receiver_in_a_runtime_initializ
         for element in common::module_items(&parse) {
             scope.add_item(&element, &mut diagnostics);
         }
-        let [reported] = diagnostics.all()[..] else {
+        let [reported] = diagnostics.errors() else {
             panic!("{source}: {diagnostics:?}");
         };
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{source}: {diagnostics:?}"
+        );
         let (start, end) = reported.range.as_usize();
         assert_eq!(&parse.source()[start..end], method, "{source}");
         assert!(
             reported.message.contains("index type `*`"),
             "{source}: {reported:?}"
         );
+    }
+}
+
+/// The wildcard index type takes no method that gives an index and no
+/// `foreach` (IEEE 1800-2017 §7.8.1): `first`, `last`, `next` and `prev`
+/// are errors at the method name and a `foreach` at the loop variable of
+/// the dimension, each a rule of the language and no gap of this crate,
+/// so no construct is reported as unsupported. The array is a local, an
+/// argument, a member of a struct or an element of an array; the call is a
+/// statement, `void'( ... )`, an operand or a condition, in a function a
+/// constant reads, in one a conditional does not take and in one the
+/// initializer of a runtime variable calls. The error comes before any
+/// check of the arguments, as for a name that is no method of its
+/// receiver. The other methods of the array, and its elements, are read.
+#[test]
+fn the_wildcard_index_type_takes_no_key_iterator_and_no_foreach() {
+    const WILDCARD: &str = "the wildcard index type `*`";
+    let method = |name: &str| {
+        format!(
+            "the `{name}` method gives an index, and shall not be used with an associative \
+             array with {WILDCARD}"
+        )
+    };
+    let foreach = format!("a `foreach` shall not iterate an associative array with {WILDCARD}");
+    for (locals, body, construct, message) in [
+        (
+            "int a[*]; int k;",
+            "return a.first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "return a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        ("int a[*]; int k;", "a.first(k);", "first", method("first")),
+        (
+            "int a[*]; int k;",
+            "void'(a.next(k));",
+            "next",
+            method("next"),
+        ),
+        (
+            "int a[*]; int k;",
+            "if (a.last(k)) return 2;",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[*]; int k; int r;",
+            "r = 1 + a.prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // Before the arguments are counted or read, and without parentheses.
+        ("int a[*];", "return a.first();", "first", method("first")),
+        ("int a[*];", "return a.first;", "first", method("first")),
+        ("int a[*];", "return a.next(1, 2);", "next", method("next")),
+        ("int a[*];", "return a.last(7);", "last", method("last")),
+        (
+            "int a[*]; string s;",
+            "return a.prev(s);",
+            "prev",
+            method("prev"),
+        ),
+        // Whatever holds the array.
+        (
+            "int a[2][*]; int k;",
+            "return a[1].first(k);",
+            "first",
+            method("first"),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int k;",
+            "return h.a.next(k);",
+            "next",
+            method("next"),
+        ),
+        (
+            "typedef int w_t[*]; w_t a; int k;",
+            "return a.last(k);",
+            "last",
+            method("last"),
+        ),
+        (
+            "int a[string][*]; int k;",
+            "return a[\"x\"].prev(k);",
+            "prev",
+            method("prev"),
+        ),
+        // A `foreach`, in the first dimension and in one nested in another.
+        (
+            "int a[*]; int n = 0;",
+            "foreach (a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[2][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "int a[*][2]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+        (
+            "int a[string][*]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "j",
+            foreach.clone(),
+        ),
+        (
+            "typedef struct { int a[*]; } h_t; h_t h; int n = 0;",
+            "foreach (h.a[i]) n++;",
+            "i",
+            foreach.clone(),
+        ),
+    ] {
+        for item in [
+            "localparam int R = f();",
+            "localparam int R = 1 ? 0 : f();",
+            "int R = f();",
+        ] {
+            let source = format!(
+                "module m; function automatic int f(); {locals} {body} return 1; endfunction \
+                 {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            // The rule is an error, and nothing is a gap of this crate.
+            assert!(
+                diagnostics.unsupported_constructs().is_empty(),
+                "{source}: {diagnostics:?}"
+            );
+            let every = diagnostics.errors();
+            // A condition is read for its type and again for its value.
+            let condition = body.starts_with("if ");
+            assert!(
+                if condition {
+                    !every.is_empty()
+                } else {
+                    every.len() == 1
+                },
+                "{source}: {every:?}"
+            );
+            let start = source.find(body).unwrap()
+                + body
+                    .find(&format!(".{construct}"))
+                    .map_or_else(|| body.rfind(construct).unwrap(), |dot| dot + 1);
+            for reported in every {
+                assert!(
+                    reported.message.contains(&message),
+                    "{source}: {}",
+                    reported.message
+                );
+                assert_eq!(
+                    reported.range.as_usize(),
+                    (start, start + construct.len()),
+                    "{source}"
+                );
+            }
+        }
+    }
+    // A function of an argument that is a wildcard array is checked alike.
+    let (message, at) = one_diagnostic(
+        "function automatic int g(input int a[*]); int k; return a.first(k); endfunction \
+         function automatic int f(); int a[*]; a[1] = 1; return g(a); endfunction \
+         localparam int R = f();",
+    );
+    assert!(message.contains(&method("first")), "{message}");
+    assert_eq!(at, "first");
+
+    // What gives no index is read: an element by its key, `num`, `size`,
+    // `exists` and `delete`, and a `foreach` over the dimensions of an
+    // element of the array.
+    let scope = scope_of_sv(
+        "function automatic int read();
+           int a[*][2]; int n = 0;
+           a[8'd3][0] = 1; a[3][1] = 2; a[100][0] = 4;
+           foreach (a[3][j]) n = n * 10 + a[3][j];
+           a.delete(100);
+           return n * 1000 + a.num() * 100 + a.size() * 10 + a.exists(8'd3);
+         endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "read()", &mut diagnostics).and_then(|value| value.to_i128()),
+        Some(12_111),
+        "{:?}",
+        diagnostics.all()
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+}
+
+/// `size` gives the number of entries an associative array holds, as `num`
+/// does (IEEE 1800-2017 §7.9.1): an `int`, with or without its parentheses,
+/// of an array that holds none and after each write, `delete` and pattern,
+/// of every index type, over a local, an argument, a member of a struct, an
+/// element of an array and a local parameter, where the function runs and
+/// where no value is read. It takes no argument.
+#[test]
+fn size_counts_the_entries_of_an_associative_array() {
+    let scope = scope_of_sv(&format!(
+        "{}\nint v[string]; int w[*];\n\
+         localparam int A[string] = '{{\"x\": 5, \"y\": 6, default: 7}};\n\
+         localparam int E[int] = '{{}};\n\
+         localparam int N = A.size();",
+        common::ASSOCIATIVE_SIZES
+    ));
+    for (text, expected) in common::ASSOCIATIVE_SIZE_RESULTS {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // A local parameter holds its entries, which neither reference reads.
+    for (text, expected) in [
+        ("A.size()", 2),
+        ("A.size", 2),
+        ("A.size() == A.num()", 1),
+        ("E.size()", 0),
+        ("N", 2),
+        ("$bits(A.size())", 32),
+        // An `int` is signed: three less than two entries is negative.
+        ("A.size() - 3 < 0", 1),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    // The call is an `int` where no value is read, of a variable too.
+    for text in ["v.size()", "v.size", "w.size()", "A.size()"] {
+        assert_eq!(typed_sv(&scope, text), DataType::int(), "{text}");
+    }
+
+    // In a call a conditional does not take and in the initializer of a
+    // runtime variable, the call is checked and gives no diagnostic.
+    for (item, typed) in [
+        ("localparam int R = 1 ? 0 : f();", Some(0)),
+        ("localparam int R = f();", Some(20)),
+        ("int R = f();", None),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); int a[string]; int w[*]; \
+             a[\"k\"] = 1; a[\"l\"] = 2; return a.size() * 10 + w.size; endfunction {item} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for element in common::module_items(&parse) {
+            scope.add_item(&element, &mut diagnostics);
+        }
+        assert!(diagnostics.is_empty(), "{source}: {:?}", diagnostics.all());
+        assert_eq!(
+            scope
+                .get("R")
+                .and_then(Binding::value)
+                .and_then(Value::to_i128),
+            typed,
+            "{source}"
+        );
+    }
+
+    // `size` takes no argument and no `with` clause: the errors stand where
+    // they are written.
+    for (body, construct, message) in [
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+        ),
+        (
+            "return w.size(1, 2);",
+            "w.size(1, 2)",
+            "the `size` method of an associative array takes no arguments, not 2",
+        ),
+        (
+            "return a.size() with (item > 0);",
+            "with (item > 0)",
+            "`size` does not accept a `with` clause",
+        ),
+    ] {
+        for item in ["localparam int R = f();", "int R = f();"] {
+            let source = format!(
+                "module m; function automatic int f(); int a[string]; int w[*]; {body} \
+                 return 1; endfunction {item} endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for element in common::module_items(&parse) {
+                scope.add_item(&element, &mut diagnostics);
+            }
+            let every = diagnostics.all();
+            let [reported] = every.as_slice() else {
+                panic!("{source}: {every:?}");
+            };
+            assert!(
+                reported.message.contains(message),
+                "{source}: {}",
+                reported.message
+            );
+            let (start, end) = reported.range.as_usize();
+            assert_eq!(&parse.source()[start..end], construct, "{source}");
+        }
+    }
+}
+
+/// A key iterator whose argument is of an integral type smaller than the
+/// index type gives -1 where it finds a key, and the argument takes the
+/// low bits of the key (IEEE 1800-2017 §7.9.8, whose example is the first
+/// case: `status` -1 and `ix` the low eight bits of 1000, 232). An argument
+/// as wide as the index type or wider gives 1, a call that finds no key
+/// gives 0 and leaves its argument, and `next` and `prev` start from the
+/// value the argument reads, extended to the index type.
+#[test]
+fn a_key_iterator_gives_minus_one_for_an_argument_narrower_than_the_index_type() {
+    let scope = scope_of_sv(
+        r#"typedef enum int { NE0, NE1 = 300 } ne_t;
+           typedef struct { byte b; int i; } pair_t;
+           function automatic int example();
+             string aa[int]; byte ix; int status;
+             aa[1000] = "a";
+             status = aa.first(ix);
+             return status * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int fits();
+             int a[int]; byte ix; int status;
+             a[5] = 1;
+             status = a.first(ix);
+             return status * 1000 - ix;
+           endfunction
+           function automatic int each();
+             int a[int]; byte ix = 0; int r;
+             a[5] = 1; a[1000] = 2;
+             r = a.last(ix);
+             r = r * 10 + a.prev(ix);
+             r = r * 10 + a.first(ix);
+             r = r * 10 + a.next(ix);
+             return r;
+           endfunction
+           function automatic int none();
+             int a[int]; byte ix = 9; int r;
+             r = a.first(ix);
+             r = r * 10 + a.last(ix);
+             a[3] = 1; ix = 3;
+             r = r * 10 + a.next(ix);
+             r = r * 10 + a.prev(ix);
+             return r * 100 + ix;
+           endfunction
+           function automatic int wide_enough();
+             int a[int]; int same; longint wider; int unsigned other_sign; int r;
+             a[7] = 1;
+             r = a.first(same);
+             r = r * 10 + a.first(wider);
+             r = r * 10 + a.last(other_sign);
+             return r * 10 + int'(wider);
+           endfunction
+           function automatic int from_narrow();
+             int a[int]; byte ix = -1; int r;
+             a[-5] = 1; a[200] = 2; a[255] = 3;
+             r = a.next(ix);
+             return r * 1000 - (ix & 8'hff);
+           endfunction
+           function automatic int bits_and_longs();
+             int a[longint]; int k; shortint s; int r;
+             a[64'h1_0000_0005] = 1;
+             r = a.first(k);
+             r = r * 10 + k;
+             r = r * 10 + a.last(s);
+             return r * 10 - s;
+           endfunction
+           function automatic int packed_key();
+             int a[logic [11:0]]; logic [7:0] k; logic [11:0] full; int r;
+             a[12'hABC] = 1;
+             r = a.first(k);
+             r = r * 1000 - k;
+             return r * 10 + a.first(full);
+           endfunction
+           function automatic int enum_key();
+             int a[ne_t]; ne_t e; int r;
+             a[NE1] = 1;
+             r = a.first(e);
+             return r * 1000 + int'(e);
+           endfunction
+           function automatic int in_a_condition();
+             int a[int]; byte ix; int n = 0;
+             a[1] = 1; a[2] = 2; a[3] = 3;
+             if (a.first(ix)) do n++; while (a.next(ix));
+             return n;
+           endfunction
+           function automatic int strings();
+             int a[string]; string k;
+             a["x"] = 1;
+             return a.first(k);
+           endfunction
+           function automatic int member_and_element();
+             int a[int]; pair_t p; byte ks[2]; int r;
+             a[4] = 1;
+             r = a.first(p.b);
+             r = r * 10 + a.first(p.i);
+             return r * 10 + a.first(ks[1]);
+           endfunction"#,
+    );
+    for (text, expected) in [
+        // -1 and 232, as the example of §7.9.8 gives.
+        ("example()", -1232),
+        // The type decides, whether or not this key fits.
+        ("fits()", -1005),
+        // `last` 1000 -> -1; `prev` from -24 finds none -> 0; `first` 5 ->
+        // -1; `next` from 5 -> 1000 -> -1.
+        ("each()", -1011),
+        ("none()", 3),
+        ("wide_enough()", 1117),
+        // From -1, the next key is 200, whose low byte is 200.
+        ("from_narrow()", -1200),
+        ("bits_and_longs()", -515),
+        ("packed_key()", -11_879),
+        // An enum variable has the width of the index type.
+        ("enum_key()", 1300),
+        ("in_a_condition()", 3),
+        ("strings()", 1),
+        ("member_and_element()", -91),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
     }
 }
 
@@ -25419,8 +25875,8 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
             "int a[*]; int k;",
             "return a.first(k);",
             "first",
-            "the `first` method of an associative array with the index type `*` in a constant \
-             function is not supported yet",
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
         ),
     ] {
         for item in ["localparam int R = f();", "int R = f();"] {
@@ -25518,10 +25974,10 @@ fn finding_a_key_and_foreach_are_checked_where_no_value_is_read() {
 /// value where a value is read, a wrong number of arguments, an empty or a
 /// named argument, a key of another type than the index type, a key that is
 /// not integral for the wildcard `*`, an index of another type, a method of
-/// another kind of array, and a write to a `const` array. What is not read
-/// is unsupported where it is written: `first`, `last`, `next` and `prev`
-/// and a `foreach` for the index type `*`, `size` and a `delete` without
-/// parentheses.
+/// another kind of array, a write to a `const` array, and `first`, `last`,
+/// `next` and `prev` and a `foreach` for the wildcard index type `*`
+/// (§7.8.1). What is not read is unsupported where it is written: a
+/// `delete` without parentheses.
 #[test]
 fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
     for (body, construct, message, unsupported) in [
@@ -25734,15 +26190,27 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
         (
             "int i; return w.first(i);",
             "first",
-            "the `first` method of an associative array with the index type `*` in a constant \
-             function is not supported yet",
-            true,
+            "the `first` method gives an index, and shall not be used with an associative \
+             array with the wildcard index type `*`",
+            false,
         ),
         (
             "int n = 0; foreach (w[i]) n++;",
             "i",
-            "`foreach` over an associative array with the index type `*` in a constant function \
-             is not supported yet",
+            "a `foreach` shall not iterate an associative array with the wildcard index type `*`",
+            false,
+        ),
+        (
+            "return a.size(1);",
+            "a.size(1)",
+            "the `size` method of an associative array takes no arguments, not 1",
+            false,
+        ),
+        (
+            "a.delete;",
+            "delete",
+            "the `delete` method of an associative array called without parentheses in a \
+             constant function is not supported yet",
             true,
         ),
         (
