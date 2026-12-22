@@ -26830,6 +26830,145 @@ fn a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_in
 }
 
 #[test]
+fn a_dependent_class_override_binds_the_final_class_in_each_instance() {
+    let program = nested_type_actual::class_override(
+        "type X = s_t",
+        "child #(.U(T::Inner#(.X(A)))) u(); child #(.U(T::Inner#())) v();",
+        "m a(); m #(Outer, d_t) b();",
+        "a.u.h.f.c + b.u.h.f.d + a.v.h.f.a",
+    );
+    let design = resolve(&program);
+    clean(&design);
+    for (read, ty, field) in [
+        ("a.u.h.f.c", "t_t", "c"),
+        ("b.u.h.f.d", "d_t", "d"),
+        ("a.v.h.f.a", "s_t", "a"),
+    ] {
+        let symbol = design.symbols_of(design.unit())[ty];
+        let fields = design.symbol(symbol).members.unwrap();
+        assert_eq!(
+            target(&design, read),
+            Target::Member(design.symbols_of(fields)[field])
+        );
+    }
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "A")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_dependent_class_override_checks_the_final_class_arguments() {
+    let program = |actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U(T::Inner#({actual}))) u();"),
+            "m a();",
+            read,
+        )
+    };
+    clean(&resolve(&program("t_t", "a.u.h.f.c")));
+    one_error(
+        &resolve(&program("Missing", "0")),
+        &["`Missing` is not declared"],
+    );
+    one_error(
+        &resolve(&program("", "0")),
+        &["`Inner` has no default specialization", "(Inner#())"],
+    );
+    one_error(
+        &resolve(&program("t_t, byte", "0")),
+        &["`Inner` has 1 overridable parameter and its assignment gives more"],
+    );
+}
+
+#[test]
+fn a_dependent_class_override_reports_what_an_inline_argument_declares_once() {
+    // A struct, a union or an enum written in place as the argument of the
+    // final class declares its members where it is written (IEEE 1800 §7.2,
+    // §7.3, §6.19). What declaring them reports is said once, at the
+    // declaration, however many instances read the override, as when the
+    // class is named without the type parameter.
+    let variable = "`z` is already declared in this scope as a variable";
+    let literal = "`Z` is already declared in this scope as an enum literal";
+    let range = "expanding the range of enum literal `Z` requires constant evaluation";
+    let program = |qualifier: &str, actual: &str, read: &str| {
+        nested_type_actual::class_override(
+            "type X",
+            &format!("child #(.U({qualifier}::Inner#({actual}))) u();"),
+            "m a(), b();",
+            read,
+        )
+    };
+    for (actual, read, at, expected) in [
+        (
+            "struct packed {int z; int z;}",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        ("union packed {int z; int z;}", "a.u.h.f.z", "z;}", variable),
+        ("enum {Z, Z}", "a.u.h.f", "Z}", literal),
+        ("enum {Z[2]}", "a.u.h.f", "[2]", range),
+        (
+            ".X(struct packed {int z; int z;})",
+            "a.u.h.f.z",
+            "z;}",
+            variable,
+        ),
+        // The argument of a class the argument names declares its own.
+        (
+            "Outer::Inner#(struct packed {int z; int z;})",
+            "a.u.h.f.f.z",
+            "z;}",
+            variable,
+        ),
+    ] {
+        for qualifier in ["T", "Outer"] {
+            one_error_at(
+                &program(qualifier, actual, read),
+                6,
+                at,
+                &[expected.to_owned()],
+            );
+        }
+    }
+    // A member declared once is the one a name read through the child names.
+    for qualifier in ["T", "Outer"] {
+        let design = resolve(&program(
+            qualifier,
+            "struct packed {int z; int w;}",
+            "a.u.h.f.w + b.u.h.f.z",
+        ));
+        clean(&design);
+        for (read, field) in [("a.u.h.f.w", "w"), ("b.u.h.f.z", "z")] {
+            let Target::Member(member) = target(&design, read) else {
+                panic!("{read} names a member");
+            };
+            assert_eq!(design.symbol(member).name, field, "{qualifier} {read}");
+        }
+    }
+    // A class named before the last name of the path is given its argument
+    // the same way, `T::Inner#(X)::TD`.
+    one_error_at(
+        &through_a_specialized_class(
+            "type X = s_t",
+            "",
+            "child #(.U(T::Inner#(struct packed {int z; int z;})::TD)) u();",
+            "m a(), b();",
+            "a.u.v.z",
+        ),
+        10,
+        "z;}",
+        &[variable.to_owned()],
+    );
+}
+
+#[test]
 fn an_override_through_a_specialized_class_of_a_type_parameter_names_a_type() {
     // The example of the form (IEEE 1800 §6.20.3, §8.25.1): the override
     // resolves to the typedef of the nested class, as one written without a
