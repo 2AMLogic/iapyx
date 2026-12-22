@@ -2451,6 +2451,81 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
     }
 }
 
+/// A parameter declared `shortreal` keeps its element through resolution
+/// (IEEE 1800-2017 §6.3.3, §6.20.2): a scalar, each element of an array and
+/// a parameter whose type is a type parameter given `shortreal`, by default
+/// and from an override, and its value is rounded to single precision, as a
+/// `shortreal` variable's is. A `realtime` parameter keeps its element too,
+/// and a `real` parameter's value is not rounded.
+#[test]
+fn a_shortreal_parameter_keeps_its_element_through_resolution() {
+    use super::param::ResolvedType;
+    use crate::design::Element;
+
+    let design = design(concat!(
+        "module child #(parameter shortreal P[2] = '{1.1, 2.0}, parameter shortreal Q = 1.1)();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  localparam shortreal A[2] = '{1.1, 2.0}, S = 1.1;\n",
+        "  parameter type T = shortreal;\n",
+        "  localparam T X = 1.1;\n",
+        "  localparam real R = 1.1;\n",
+        "  localparam realtime RT = 1.1;\n",
+        "  child d();\n",
+        "  child #(.P('{3.3, 4.0}), .Q(2.2)) o();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let single = |real: f64| f64::from(real as f32);
+    let parameter =
+        |path: &str, name: &str| design.parameter(design.find(path).unwrap(), name).unwrap();
+    for (path, name, element, value) in [
+        ("top", "S", Element::ShortReal, single(1.1)),
+        ("top", "X", Element::ShortReal, single(1.1)),
+        ("top", "R", Element::Real, 1.1),
+        ("top", "RT", Element::RealTime, 1.1),
+        ("top.d", "Q", Element::ShortReal, single(1.1)),
+        ("top.o", "Q", Element::ShortReal, single(2.2)),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Real(found),
+                value: Value::Real(found_value),
+                ..
+            } => assert_eq!((*found, *found_value), (element, value), "{path}.{name}"),
+            found => panic!("{path}.{name} is {:?}, not a real parameter", found.ty),
+        }
+    }
+    for (path, name, first, second) in [
+        ("top", "A", single(1.1), 2.0),
+        ("top.d", "P", single(1.1), 2.0),
+        ("top.o", "P", single(3.3), 4.0),
+    ] {
+        match parameter(path, name) {
+            super::Parameter {
+                ty: ResolvedType::Array { element, .. },
+                value: Value::Array { elements, .. },
+                ..
+            } => {
+                assert!(
+                    matches!(**element, ResolvedType::Real(Element::ShortReal)),
+                    "{path}.{name}: {element:?}"
+                );
+                assert_eq!(
+                    elements,
+                    &[Value::Real(first), Value::Real(second)],
+                    "{path}.{name}"
+                );
+            }
+            found => panic!("{path}.{name} is {:?}, not an array of reals", found.ty),
+        }
+    }
+}
+
 #[test]
 fn casts_are_read_as_the_typing_layer_reads_them() {
     let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));

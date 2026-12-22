@@ -16885,6 +16885,102 @@ endmodule"#,
     }
 }
 
+/// A parameter declared `shortreal` keeps that element through elaboration
+/// (IEEE 1800-2017 §6.3.3, §6.20.2): the design lists it as `shortreal`,
+/// `type(x) == type(shortreal)` is true of it and its value is rounded to
+/// single precision, as a `shortreal` variable's is. The same for an
+/// element of an array, for a parameter whose type is a type parameter
+/// given `shortreal`, and for an instance override. A `real` parameter is
+/// not a `shortreal`, and a `realtime` parameter still matches `type(real)`
+/// and `type(realtime)` (§6.22.1). No reference separates the two types:
+/// Verilator 5.054 promotes `shortreal` to `real` and Icarus Verilog 13.0
+/// refuses an unpacked array parameter, so this is read from the standard.
+#[test]
+fn a_shortreal_parameter_keeps_its_element_type() {
+    let found = systemverilog(
+        r#"module child #(parameter shortreal P[2] = '{1.0, 2.0}, parameter shortreal Q = 1.0)();
+  if (type(P[0]) == type(shortreal)) begin : p_shortreal end else begin : p_other end
+  if (type(Q) == type(shortreal)) begin : q_shortreal end else begin : q_other end
+endmodule
+module top;
+  localparam shortreal A[2] = '{1.0, 2.0};
+  localparam shortreal S = 1.1;
+  parameter type T = shortreal;
+  localparam T X = 1.0;
+  localparam real R[2] = '{1.0, 2.0};
+  localparam realtime RT = 1.0;
+  if (type(A[0]) == type(shortreal)) begin : array_shortreal end else begin : array_other end
+  if (type(S) == type(shortreal)) begin : scalar_shortreal end else begin : scalar_other end
+  if (type(X) == type(shortreal)) begin : named_shortreal end else begin : named_other end
+  if (type(R[0]) == type(shortreal)) begin : real_is_shortreal end else begin : real_not_shortreal end
+  if (type(RT) == type(real)) begin : realtime_is_real end else begin : realtime_not_real end
+  if (type(RT) == type(realtime)) begin : realtime_is_realtime end else begin : realtime_not_realtime end
+  if (S == 1.1) begin : value_is_double end else begin : value_is_single end
+  if (S == shortreal'(1.1)) begin : value_is_shortreal end else begin : value_is_other end
+  child d();
+  child #(.P('{3.0, 4.0}), .Q(2.0)) o();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for scope in [
+        "top.array_shortreal",
+        "top.scalar_shortreal",
+        "top.named_shortreal",
+        "top.real_not_shortreal",
+        "top.realtime_is_real",
+        "top.realtime_is_realtime",
+        "top.value_is_single",
+        "top.value_is_shortreal",
+        "top.d.p_shortreal",
+        "top.d.q_shortreal",
+        "top.o.p_shortreal",
+        "top.o.q_shortreal",
+    ] {
+        assert!(
+            matches!(found.design.find(scope), Some(Found::Scope(_))),
+            "no block `{scope}`:\n{}",
+            found.render()
+        );
+    }
+    for scope in [
+        "top.array_other",
+        "top.scalar_other",
+        "top.named_other",
+        "top.real_is_shortreal",
+        "top.realtime_not_real",
+        "top.realtime_not_realtime",
+        "top.value_is_double",
+        "top.value_is_other",
+        "top.d.p_other",
+        "top.d.q_other",
+        "top.o.p_other",
+        "top.o.q_other",
+    ] {
+        assert!(
+            found.design.find(scope).is_none(),
+            "the block `{scope}` was elaborated:\n{}",
+            found.render()
+        );
+    }
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    for path in [
+        "top.A", "top.S", "top.X", "top.d.P", "top.d.Q", "top.o.P", "top.o.Q",
+    ] {
+        assert_eq!(ty(path).element, Element::ShortReal, "{path}");
+    }
+    assert_eq!(ty("top.A").to_string(), "shortreal [0:1]");
+    assert_eq!(ty("top.R").to_string(), "real [0:1]");
+    assert_eq!(ty("top.RT").to_string(), "realtime");
+    assert_eq!(real_at(&found, "top.S"), f64::from(1.1f32));
+    assert_eq!(real_at(&found, "top.o.Q"), 2.0);
+}
+
 /// A string's entire unsigned magnitude is rounded to a real once, as
 /// Icarus Verilog 13.0 reads it, in a parameter initializer and a cast.
 #[test]
