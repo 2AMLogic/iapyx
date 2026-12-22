@@ -90,10 +90,14 @@ impl ArrayShape {
 
     /// A simple built-in typedef writes the type directly in its declaration.
     pub(super) fn of_node(scope: ScopeId, node: &SyntaxNode) -> Self {
+        Self::of_packed(scope, node.child_nodes(DIMENSION).collect())
+    }
+
+    /// The packed dimensions written after a type in `scope`, in the order
+    /// they are written.
+    pub(super) fn of_packed(scope: ScopeId, dimensions: Vec<SyntaxNode>) -> Self {
         Self {
-            packed: node
-                .child_nodes(DIMENSION)
-                .collect::<Vec<_>>()
+            packed: dimensions
                 .into_iter()
                 .rev()
                 .map(|node| PackedDimension::Written { scope, node })

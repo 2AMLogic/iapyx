@@ -10000,8 +10000,8 @@ impl Builder {
     /// Checks the outer type of an override (§6.20.3): `argument` holds the
     /// data type or the expression given to a type parameter, the argument
     /// of a `.name(value)`. Returns the type reference including its
-    /// specialization, or what [`Self::inline_type`] reads for a type
-    /// written in place.
+    /// specialization and the packed dimensions written after its name, or
+    /// what [`Self::inline_type`] reads for a type written in place.
     fn check_type_value(
         &mut self,
         scope: ScopeId,
@@ -10044,9 +10044,20 @@ impl Builder {
             target?,
             scope_arguments,
         )?;
-        if let Some(node) = data_type {
-            ty.shape = ArrayShape::of_node(scope, &node);
-        }
+        ty.shape = match data_type {
+            Some(node) => ArrayShape::of_node(scope, &node),
+            // The grammar reads a named type an override gives as an
+            // expression: the packed dimensions written after the name
+            // (§6.20.3, §7.4.1) are the selects of its path.
+            None => ArrayShape::of_packed(
+                scope,
+                parsed
+                    .segments
+                    .last()
+                    .map(|name| name.selects.clone())
+                    .unwrap_or_default(),
+            ),
+        };
         Some(ty)
     }
 
