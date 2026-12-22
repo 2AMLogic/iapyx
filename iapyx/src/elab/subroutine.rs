@@ -13,10 +13,12 @@ use super::decl::View;
 use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
     Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
-    ObjectId, Scope, ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
+    ObjectId, Scope, ScopeId, Section, Select, Stmt, StmtKind, Subroutine, SubroutineId,
+    SubroutineKind,
 };
 use crate::elab::Diagnostic;
 use crate::typing::scope::identifier_key;
+use crate::typing::{ArrayDimension, DataType, Range};
 
 /// A task or a function whose declaration elaboration read. Its body is
 /// lowered once every subroutine of the scope is declared, so that a body
@@ -454,8 +456,17 @@ impl Elaborator<'_> {
         record.initializers = initializers
             .into_iter()
             .map(|initializer| {
+                let reports = self.report_attempts;
                 let value = self.lower_expr(inner, &initializer.value);
-                self.check_initializer_type(inner, initializer.object, &initializer.value, value);
+                let quiet = reports == self.report_attempts;
+                self.check_initializer_type(
+                    inner,
+                    id,
+                    initializer.object,
+                    &initializer.value,
+                    value,
+                    quiet,
+                );
                 Initializer {
                     object: initializer.object,
                     value,
@@ -481,50 +492,69 @@ impl Elaborator<'_> {
     /// A declaration assignment has the assignment compatibility rules
     /// of IEEE 1800 §6.22 and §7.6. Use the lowered object's type and the
     /// typing evaluator's runtime expression type in this lexical scope.
+    /// The evaluator also finds type errors inside the expression that
+    /// lowering does not; `quiet` says lowering reported nothing, so they
+    /// are reported here.
     fn check_initializer_type(
         &mut self,
         ctx: Ctx,
+        owner: SubroutineId,
         object: ObjectId,
         node: &SyntaxNode,
         value: ExprId,
+        quiet: bool,
     ) {
         let target = self.design().r#type(self.design().object(object).ty);
-        if target.is_error() {
+        if target.is_error() || matches!(self.design().expr(value).kind, ExprKind::Unsupported) {
             return;
         }
         let target = plan::data_type(target);
         let loc = self.loc(node);
+        // The braces give the elements of an unpacked array (§10.10),
+        // which the lowered concatenation of bits does not hold.
+        if matches!(target, DataType::Array(_)) && self.is_concatenation(value) {
+            self.unsupported(
+                Section::TasksFunctions,
+                loc,
+                "an unpacked array concatenation as an initializer",
+            );
+            return;
+        }
+        let site = plan::Site {
+            reference: Some(loc),
+            in_specparam: true,
+            declaration: &|name| self.procedural_declaration(ctx, name, loc),
+        };
+        let queried = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, node, site);
+        // The evaluator does not read a slice of an unpacked array, and reads
+        // the name of a function inside it as its return variable, so what
+        // it says of an expression with a slice or a recursive call is not
+        // an error of the source. What it does not support is not one either.
+        if let Err(found) = &queried {
+            if quiet && !self.evaluator_cannot_read(value, owner) {
+                for diagnostic in found {
+                    if diagnostic.code != Code::Unsupported {
+                        let loc = diagnostic.loc.unwrap_or(loc);
+                        self.error(Code::Assignment, loc, diagnostic.message.clone());
+                    }
+                }
+            }
+        }
         let source = match &self.design().expr(value).kind {
-            ExprKind::Ref(id) => Some(self.design().object(*id).ty),
             ExprKind::Call {
                 callee: Callee::Function(id),
                 ..
             } => match self.design().subroutine(*id).kind {
-                SubroutineKind::Function { returns: Some(id) } => Some(self.design().object(id).ty),
+                SubroutineKind::Function { returns: Some(id) } => Some(plan::data_type(
+                    self.design().r#type(self.design().object(id).ty),
+                )),
                 _ => None,
             },
-            ExprKind::Unsupported => return,
-            _ => None,
+            _ => self.stored_type(value),
         };
-        let source = if let Some(ty) = source {
-            let ty = self.design().r#type(ty);
-            if ty.is_error() {
-                return;
-            }
-            plan::data_type(ty)
-        } else {
-            let site = plan::Site {
-                reference: Some(loc),
-                in_specparam: true,
-                declaration: &|name| self.procedural_declaration(ctx, name, loc),
-            };
-            // Expression lowering already reports unread forms and names.
-            // Only report an assignment mismatch for a known source type.
-            let Ok(ty) = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, node, site)
-            else {
-                return;
-            };
-            ty
+        // Only report an assignment mismatch for a known source type.
+        let Some(source) = source.or_else(|| queried.ok()) else {
+            return;
         };
         if target.incompatible_assignment_from(&source) {
             self.error(
@@ -536,6 +566,72 @@ impl Elaborator<'_> {
                 ),
             );
         }
+    }
+
+    /// Whether the value is written in braces, or a branch of it is.
+    fn is_concatenation(&self, expr: ExprId) -> bool {
+        match &self.design().expr(expr).kind {
+            ExprKind::Concat(_) | ExprKind::Replicate { .. } => true,
+            ExprKind::Conditional {
+                then, otherwise, ..
+            } => self.is_concatenation(*then) || self.is_concatenation(*otherwise),
+            _ => false,
+        }
+    }
+
+    /// The type of an object, or of the elements or the slice a select of
+    /// an unpacked array of fixed size takes from one (§7.4.5, §7.4.6).
+    fn stored_type(&self, expr: ExprId) -> Option<DataType> {
+        match &self.design().expr(expr).kind {
+            ExprKind::Ref(id) => Some(plan::data_type(
+                self.design().r#type(self.design().object(*id).ty),
+            )),
+            ExprKind::Select { base, select } => {
+                let DataType::Array(mut array) = self.stored_type(*base)? else {
+                    return None;
+                };
+                let ArrayDimension::Fixed(_) = array.dims.first()? else {
+                    return None;
+                };
+                let constant = |expr: &ExprId| self.design_constant(*expr);
+                let length = match select {
+                    Select::Bit(_) => return Some(array.element_type()),
+                    Select::Part { left, right } => constant(left)?
+                        .checked_sub(constant(right)?)?
+                        .checked_abs()?
+                        .checked_add(1)?,
+                    Select::Up { width, .. } | Select::Down { width, .. } => constant(width)?,
+                };
+                array.dims[0] = ArrayDimension::Fixed(Range {
+                    left: 0,
+                    right: length.checked_sub(1).filter(|right| *right >= 0)?,
+                });
+                Some(DataType::Array(array))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the expression takes a slice of an unpacked array or calls
+    /// `owner`, the subroutine it is written in.
+    fn evaluator_cannot_read(&self, expr: ExprId, owner: SubroutineId) -> bool {
+        let found = self.design().expr(expr);
+        let unread = match &found.kind {
+            ExprKind::Select {
+                base,
+                select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
+            } => matches!(self.stored_type(*base), Some(DataType::Array(_))),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => *id == owner,
+            _ => false,
+        };
+        unread
+            || found
+                .operands()
+                .into_iter()
+                .any(|operand| self.evaluator_cannot_read(operand, owner))
     }
 
     /// The arguments an ANSI-style header lists (IEEE 1364-2001 §10.2.1,

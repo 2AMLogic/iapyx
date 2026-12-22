@@ -537,7 +537,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   redeclared. An initializer on a `ref` argument is not supported, and a
   second variable declaration of a name is a duplicate. The initializer's
   expression must be assignment-compatible with the variable's type
-  (IEEE 1800 §6.22, §7.6).
+  (IEEE 1800 §6.22, §7.6), and a type error inside it is reported. An
+  unpacked array concatenation as the value (§10.10) is not elaborated
+  yet.
   A `static` subroutine applies them once, before the processes start
   ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
   each call, which is the kernel's. Read as Verilog-2005, the `=` is a

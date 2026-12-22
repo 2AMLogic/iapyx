@@ -12610,6 +12610,8 @@ fn subroutine_initializer_type_checks_agree_with_references() {
         ("int a[2] = 1;", "", Code::Assignment),
         ("int a[2]; int b = a;", "", Code::Assignment),
         ("int a[2]; int b[3] = a;", "", Code::Assignment),
+        ("real r = 1.0; int a = r[0];", "", Code::Assignment),
+        ("real r = 1.0; int a = r[1:0];", "", Code::Assignment),
     ] {
         let source = format!("module top;\n  task automatic t;\n    {declarations}\n  endtask\n  int v; initial t({actual});\nendmodule\n");
         let parsed = Language::SystemVerilog.parse(&source);
@@ -12644,6 +12646,7 @@ fn subroutine_initializer_type_checks_agree_with_references() {
     for (declarations, actual, accepted_by_icarus, code) in [
         ("output var q; reg q = 1;", "v", true, Some(Code::Duplicate)),
         ("int a[2]; int b[2] = a;", "", false, None),
+        ("int a[3]; int b[2] = a[0:1];", "", false, None),
     ] {
         let source = format!("module top;\n  task automatic t;\n    {declarations}\n    $display(\"called\");\n  endtask\n  reg v; initial t({actual});\nendmodule\n");
         let parsed = Language::SystemVerilog.parse(&source);
@@ -12685,6 +12688,37 @@ fn subroutine_initializer_type_checks_agree_with_references() {
                 "{simulator} {version}: {declarations}: {stderr}"
             );
         }
+    }
+    // Braces give the elements of an unpacked array (§10.10). Verilator
+    // reads them; Icarus Verilog 13.0 reports an internal error and leaves
+    // the elements zero.
+    let source = concat!(
+        "module top;\n",
+        "  task automatic t;\n",
+        "    int a[2] = {32'd1, 32'd2}; $display(\"values=%0d,%0d\", a[0], a[1]);\n",
+        "  endtask\n",
+        "  initial t();\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .any(|d| d.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
+    let path = work.path().join("concatenation.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let (printed, expected) = match *simulator {
+            "iverilog" => (run_iverilog(&path, work.path(), 0), "values=0,0"),
+            _ => (run_verilator(&path, work.path(), 0), "values=1,2"),
+        };
+        let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&printed), [expected], "{simulator} {version}");
     }
 }
 

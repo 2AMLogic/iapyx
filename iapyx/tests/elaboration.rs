@@ -28026,6 +28026,58 @@ fn subroutine_initializers_require_assignment_compatible_types() {
     assert!(!found.has_errors(), "{}", found.render());
 }
 
+/// A type error inside the value is reported at it, and braces give the
+/// elements of an unpacked array, which is not read yet (§10.10). A slice
+/// of an unpacked array has the type of the elements it takes.
+#[test]
+fn a_subroutine_initializer_reports_errors_inside_its_value() {
+    for (declarations, code) in [
+        ("real v = 1.0; int a = v[0];", Code::Assignment),
+        ("real v = 1.0; int a = v[1:0];", Code::Assignment),
+        ("real v = 1.0; int a = v[0 +: 1];", Code::Assignment),
+        ("real v = 1.0; int a = 1 + v[0];", Code::Assignment),
+        ("int w[3]; int a[3] = w[0:1];", Code::Assignment),
+        ("int w[3]; int a = w[0:1];", Code::Assignment),
+        ("int a[2] = {32'd1, 32'd2};", Code::Unsupported),
+        ("int a[2] = {32'd1, 32'd2, 32'd3};", Code::Unsupported),
+        (
+            "int w[2]; int n; int a[2] = n ? {1, 2} : w;",
+            Code::Unsupported,
+        ),
+    ] {
+        for (lifetime, call) in [("automatic", "initial t();"), ("static", "")] {
+            let found = systemverilog(&format!(
+                "module top;\n  task {lifetime} t();\n    {declarations}\n  endtask\n  {call}\nendmodule\n"
+            ));
+            assert_eq!(
+                found.diagnostics.len(),
+                1,
+                "{declarations}: {}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics[0].code, code, "{}", found.render());
+            assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+        }
+    }
+    for declarations in [
+        "int w[3]; int a[2] = w[0:1];",
+        "int w[3]; int n; int a[2] = w[n +: 2];",
+        "int m[2][3]; int a[2] = m[1][0:1];",
+        "int m[2][3]; int a[1][3] = m[0:0];",
+        "int w[3]; int a = first(w[0:1]);",
+        "logic [7:0] b; logic [15:0] a = {b, b};",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  function automatic int first(input int a[2]); return a[0]; endfunction\n  task automatic t();\n    {declarations}\n  endtask\n  initial t();\nendmodule\n"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{declarations}: {}",
+            found.render()
+        );
+    }
+}
+
 /// A startup initializer can query the type of a formal or the return
 /// variable. Errors in those types must be reported even without a call.
 #[test]

@@ -253,6 +253,9 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics of a subroutine declaration or automatic initializer,
     /// held back until a call reaches it.
     deferring: Option<Vec<Diagnostic>>,
+    /// The calls of [`Self::report`], held, repeated or published, so a
+    /// caller can tell whether lowering an expression reported anything.
+    report_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
 }
@@ -303,6 +306,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         called: std::collections::HashSet::new(),
         deferred: HashMap::new(),
         deferring: None,
+        report_attempts: 0,
         subroutine_nodes: HashMap::new(),
     };
     elaborator.run();
@@ -446,6 +450,7 @@ impl Elaborator<'_> {
     /// Reports a diagnostic. A module elaborated for several instances
     /// reports each of its constructs once. Returns true on the first report.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
+        self.report_attempts += 1;
         // Deferred diagnostics report only if a call reaches the subroutine.
         if let Some(deferred) = &mut self.deferring {
             // Reported once when a call reaches the subroutine.

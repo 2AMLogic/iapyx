@@ -33,6 +33,8 @@ The entry format and the release steps are in
   an initializer can name and of an initialized variable written `static`.
   `docs/elaboration-coverage.md` records the references' disagreements,
   including reads by a static initializer and initialization of an `input` or an `inout`.
+  A type error inside such an initializer is reported, and an unpacked
+  array concatenation as one is not elaborated yet.
 
 - The default value of an input argument of a task or a function is read
   (IEEE 1800 §13.5.4), where it was reported as not elaborated yet. The
