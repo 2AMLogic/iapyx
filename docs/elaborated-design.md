@@ -26,7 +26,7 @@ syntax, so running one never looks at the text it came from.
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
-| subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
+| subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -511,12 +511,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   result through, of the type its header writes and a bit when it writes
   none, with the name of the function, in the scope of the subroutine, so
   inside the body the name is the variable and a call of it still names
-  the function; a function declared `void` has none. A variable or an
-  event the body declares is an object of the scope of the subroutine,
-  `top.f.c` for a `c` declared in `f`; its block labels are names of that
-  scope, so a `disable` in the body finds them. The lifetime written in
-  the declaration is held, and the lifetime of an `automatic` module is
-  inherited. The body is lowered once a call the design lowers reaches
+  the function; a function declared `void` has none. The default value
+  of an input argument (IEEE 1800 §13.5.4) is lowered once per
+  declaration, in the scope of the subroutine and as the body is, so it
+  names an argument, a variable of the body and the objects of the
+  instance as a statement of the body does; `Argument::default` holds it.
+  A default on an `output`, an `inout` or a `ref` argument is not read. A
+  variable or an event the body declares is an object of the scope of the
+  subroutine, `top.f.c` for a `c` declared in `f`; its block labels are
+  names of that scope, so a `disable` in the body finds them. The lifetime
+  written in the declaration is held, and the lifetime of an `automatic`
+  module is inherited. The body is lowered once a call the design lowers reaches
   the subroutine, from a process or from another body, as a process is
   lowered, in the scope of the subroutine: its statement, or a block
   without a name over its statements. A subroutine no call reaches keeps
@@ -527,10 +532,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   declaration supplies it; a task called without parentheses, `nop;`, is
   a call with no arguments. A named argument binds to the argument of its
   name, and the call holds its actuals in the order the declaration lists
-  its arguments. A call gives each argument once and in no other number:
-  an argument it does not have, one given twice or not given, a name
-  after a named argument and a count the declaration does not take are
-  errors at the call. An actual of an output or an inout argument shall
+  its arguments. An argument a call leaves out takes the default of its
+  declaration (IEEE 1800 §13.5.4): by position, `f(5)`, by name,
+  `f(.c(7))`, with an empty argument, `f(, 6)`, an empty named argument,
+  `f(1, .b())`, or a comma that ends the list, `f(5, 6,)`, which both
+  references read as an argument left out; the call holds the default as
+  the actual of the argument. A call gives each argument once and in no
+  other number: an argument it does not have, one given twice or left out
+  with no default, a name after a named argument and a count the
+  declaration does not take, which a comma after a full list gives, are
+  errors at the call. Read as Verilog-2005, a default value is a syntax
+  error at the default, reported with the declaration whether or not a
+  call reaches the subroutine, as Icarus Verilog refuses it where Verilator
+  reads it. An actual of an output or an inout argument shall
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. A task
@@ -545,7 +559,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   keeps between calls is the kernel's. The regressions are
   `tests/elaboration.rs::a_task_and_a_function_are_held_in_the_design_and_their_calls_name_them`
   and
-  `tests/elaboration_differential.rs::tasks_and_functions_run_as_the_references_run_them`.
+  `tests/elaboration_differential.rs::tasks_and_functions_run_as_the_references_run_them`;
+  a default value of an argument is checked by
+  `tests/elaboration.rs::a_default_value_of_an_argument_is_read_in_the_scope_of_the_subroutine_and_used_by_a_call_that_omits_it`
+  and
+  `tests/elaboration_differential.rs::default_argument_values_run_as_the_references_run_them`.
   Constant calls require input ports. In `input integer a, b`, both
   formals are integers. In `input integer a, input b`, `b` is one bit.
   A timing control, parallel block, nonblocking assignment, hierarchical
