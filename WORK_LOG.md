@@ -10,8 +10,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #717**: refactor: drop ten SyntaxKind node variants the parser never builds
+- **PR #712**: feat(elab): read a default value of an input argument of a subroutine
+- **Issue #716** (closed): Remove the ten syntax node kinds the parser never builds
+
 ### 2026-12-21
 
+- **PR #709**: fix(names): report a super.new() that is not first in a constructor
+- **Issue #704** (closed): A super.new() call that is not the first statement of a constructor is accepted
 - **PR #705**: feat(elab): list generate and named blocks in elaborate --tree
 - **PR #708**: refactor(elab): drop three uncalled methods of the constant Value
 - **PR #697**: feat(names): report an object of an abstract class as constructed
