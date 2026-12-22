@@ -293,6 +293,10 @@ impl Resolver for BoundArguments<'_> {
         self.parent.enter_constant_function(function)
     }
 
+    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
+        self.parent.enter_queried_function(function);
+    }
+
     fn is_constant_function(&self) -> bool {
         self.parent.is_constant_function()
     }
