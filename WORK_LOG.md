@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-22
 
+- **PR #765**: docs: move the long cells of the coverage tables into a block per row
+- **PR #813**: fix: read a type query of a generate-block function for its type
+- **PR #830**: refactor(typing): share discarded-call handling in constant functions
+- **Issue #758** (closed): Coverage tables: move the long cells out of the rows, one statement and one test name per line
+- **Issue #801** (closed): A type query of a function a generate block declares, `$bits(f())` in a declaration range, is refused as a constant call
+- **Issue #829** (closed): Share discarded-call handling between ordinary statements and void casts in constant functions
 - **PR #824**: test: parse workspace members and benchmark names with toml_edit
 - **PR #827**: test(typing): build a typing test's scope and diagnostics in one helper
 - **PR #814**: fix: preserve a shortreal parameter's element through elaboration

@@ -218,6 +218,8 @@ use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
 mod differential_common;
+#[path = "common/nested_function_query.rs"]
+mod nested_function_query;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
@@ -7508,7 +7510,7 @@ endmodule
 "
         )
     };
-    for (index, (items, variable)) in [
+    let simple_queries = [
         (
             r#"logic [$bits(f())-1:0] w;
     initial begin w = f(); $display("w=%0d b=%0d", w, $bits(w)); end"#,
@@ -7525,9 +7527,11 @@ endmodule
         ),
     ]
     .into_iter()
-    .enumerate()
-    {
-        let program = in_block(items);
+    .map(|(items, variable)| (variable, in_block(items), "w=1 b=7"));
+    let nested_queries = nested_function_query::cases()
+        .into_iter()
+        .map(|(variable, program)| (variable, program, "w=14 b=7"));
+    for (index, (variable, program, expected)) in simple_queries.chain(nested_queries).enumerate() {
         let parsed = Language::SystemVerilog.parse(&program);
         assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
         let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
@@ -7549,7 +7553,11 @@ endmodule
                 run_verilator(&source, work.path(), index)
             };
             let printed = printed.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
-            assert_eq!(lines(&printed), ["w=1 b=7"], "{simulator} {version}");
+            assert_eq!(
+                lines(&printed),
+                [expected],
+                "{simulator} {version}: {program}"
+            );
         }
     }
 

@@ -17,6 +17,8 @@ use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed
 use iapyx_syntax::{parse, Language};
 use iapyx_value::{Bit, Vec4};
 
+#[path = "common/nested_function_query.rs"]
+mod nested_function_query;
 #[path = "typing_common/mod.rs"]
 mod typing;
 
@@ -9962,6 +9964,47 @@ fn a_type_query_reads_a_function_declared_inside_a_generate_block() {
             "{declaration}"
         );
     }
+}
+
+#[test]
+fn a_type_query_resolves_nested_calls_in_their_declaring_blocks() {
+    for (variable, program) in nested_function_query::cases() {
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}\n{}",
+            found.render()
+        );
+        let w = found.design.object(object(&found, variable));
+        assert_eq!(
+            found.design.r#type(w.ty).packed,
+            [Dim::new(6, 0)],
+            "{variable}"
+        );
+    }
+}
+
+#[test]
+fn a_type_query_checks_callees_shadowed_at_the_query_site() {
+    let found = systemverilog(
+        "module top;
+  localparam int W = 7;
+  function automatic [W-1:0] from_module(); return W; endfunction
+  if (1) begin : g
+    int W;
+    localparam int P = 1;
+    function automatic int leaf(); return P; endfunction
+    function automatic [6:0] f(); return leaf() + from_module(); endfunction
+    if (1) begin : h
+      localparam int leaf = 0;
+      logic [$bits(f())-1:0] w;
+    end
+  end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let w = found.design.object(object(&found, "top.g.h.w"));
+    assert_eq!(found.design.r#type(w.ty).packed, [Dim::new(6, 0)]);
 }
 
 /// A call for a value is a constant function call, with a type query of the
