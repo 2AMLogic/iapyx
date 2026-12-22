@@ -4132,6 +4132,69 @@ fn assignment_patterns_are_read_in_the_types_of_their_elements() {
 }
 
 #[test]
+fn assignment_patterns_initialize_large_unpacked_parameter_tables() {
+    let found = systemverilog(
+        r#"module leaf #(parameter logic [255:0] A[4097] = '{default: 3})();
+  if (A[0] == 1 && A[4096] == 7) begin : selected wire ok; end
+  if (A[0] == 3 && A[4096] == 3) begin : from_default wire ok; end
+endmodule
+module top;
+  localparam logic [255:0] AT_LIMIT[4096] = '{4096{2}};
+  localparam logic [31:0] ROM[65536] = '{65535: 9, default: 0};
+  localparam int ROWS[2][32769] = '{default: '{int: 4}};
+  if (AT_LIMIT[4095] == 2 && ROM[0] == 0 && ROM[65535] == 9 && ROWS[1][32768] == 4)
+    begin : selected wire ok; end
+  leaf d();
+  leaf #(.A('{4096{1}, 7})) u();
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    object(&found, "top.selected.ok");
+    object(&found, "top.u.selected.ok");
+    object(&found, "top.d.from_default.ok");
+}
+
+#[test]
+fn parameter_patterns_keep_the_constant_width_limit_for_function_arguments() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int first(input int words[32769]); return words[0]; endfunction
+  localparam int TABLE[2] = '{default: first('{default: 1})};
+endmodule"#,
+    );
+    assert_eq!(
+        found
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>(),
+        ["the constant would be 1048608 bits wide: the widest a value may be is 1048576"]
+    );
+}
+
+#[test]
+fn parameter_patterns_bound_packed_words_and_string_payloads() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [1048576:0] WORD[1] = '{default: 0};
+  localparam string LABELS[4097] = '{default: "0123456789abcdef0123456789abcdef"};
+endmodule"#,
+    );
+    let messages: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "the constant would be 1048577 bits wide: the widest a value may be is 1048576",
+            "the constant would be 1048832 bits wide: the widest a value may be is 1048576",
+        ]
+    );
+}
+
+#[test]
 fn a_type_key_gives_parameters_and_constant_function_locals_the_same_elements() {
     let found = systemverilog(
         r#"module leaf #(parameter int A[1:0] = '{int: 7}); endmodule

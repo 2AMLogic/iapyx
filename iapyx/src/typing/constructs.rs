@@ -1389,7 +1389,7 @@ impl Evaluator<'_> {
         mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
     ) -> Result<Keyed<'i>, Evaluated> {
         let node = pattern.syntax();
-        let declared_bits = target.value_bits();
+        let declared_bits = self.pattern_origin.declared_bits(target);
         let bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
             return Err(self.error(node.text_range(), message));
@@ -1816,7 +1816,7 @@ impl Evaluator<'_> {
             Ok(placed) => placed,
             Err(reported) => return reported,
         };
-        let declared_bits = target.value_bits();
+        let declared_bits = self.pattern_origin.declared_bits(target);
         // A variable-size aggregate has no declared width: what it stores is
         // counted instead.
         let mut bits = declared_bits.unwrap_or(0);
@@ -2018,7 +2018,9 @@ impl Evaluator<'_> {
     /// §10.9.2).
     fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
         if let Some(inner) = value.node() {
-            if let Some(evaluated) = self.assignment_pattern(inner, Some(ty), want) {
+            if let Some(evaluated) =
+                self.assignment_pattern_in(inner, Some(ty), want, self.pattern_origin)
+            {
                 return evaluated;
             }
         }

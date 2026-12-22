@@ -377,7 +377,11 @@ member of a struct constant is the value stored for it. An index outside the ran
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
-2^20 bits. A keyed pattern counts the string bytes in each element before
+2^20 bits. An assignment pattern for a fixed unpacked numeric parameter
+array uses the elaborator's bound of 100,000 elements across all unpacked
+dimensions. Each numeric element may hold up to 2^20 bits. For example,
+a table of 65,536 32-bit words can be initialized by a pattern, including
+in a named instance override. A keyed pattern counts the string bytes in each element before
 copying a default into the array, and in each member before copying a
 default into the struct. An element or member assignment in a constant
 function checks the size of the resulting array or struct, including

@@ -1585,8 +1585,7 @@ fn read_typed(
             // A read in the type of the target is a constant expression of
             // elaboration too: it records the functions its type queries name.
             let value = match target {
-                Some(_) => evaluator
-                    .with_elaboration_constant(|evaluator| evaluator.evaluate(node, target)),
+                Some(target) => evaluator.evaluate_parameter(node, target),
                 None => {
                     evaluator
                         .with_elaboration_constant(|evaluator| {

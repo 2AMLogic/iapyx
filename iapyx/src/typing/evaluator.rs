@@ -474,6 +474,28 @@ impl SkippedReads {
     }
 }
 
+/// Only a parameter declaration and patterns directly initializing its parts
+/// inherit elaboration's bounds on the number of unpacked elements.
+#[derive(Clone, Copy)]
+pub(super) enum PatternOrigin {
+    Expression,
+    Parameter,
+}
+
+impl PatternOrigin {
+    pub(super) fn declared_bits(self, target: &DataType) -> Option<u128> {
+        if let (Self::Parameter, DataType::Array(array)) = (self, target) {
+            let element = array.base_element();
+            if element.is_integral() || matches!(element, DataType::Real(_)) {
+                // Elaboration bounded the table's shape. Check the width
+                // of each word, which is the same for every element.
+                return element.value_bits();
+            }
+        }
+        target.value_bits()
+    }
+}
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -490,6 +512,7 @@ pub struct Evaluator<'a> {
     /// A constant expression delegated by elaboration records functions
     /// used only in type queries.
     pub(super) in_elaboration_constant: bool,
+    pub(super) pattern_origin: PatternOrigin,
     /// Share the type pass's findings with the constant-read walk, including
     /// in the declaration scopes of default arguments and function bodies.
     pub(super) skipped_reads: Option<Rc<RefCell<SkippedReads>>>,
@@ -546,6 +569,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            pattern_origin: PatternOrigin::Expression,
             skipped_reads: None,
             skipped_call_probe: None,
             in_type_reference: false,
@@ -586,7 +610,28 @@ impl<'a> Evaluator<'a> {
     /// constant, reports a diagnostic or is a value that cannot be assigned
     /// to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
-        if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
+        self.evaluate_assignment(expr, target, PatternOrigin::Expression)
+    }
+
+    /// Read a parameter initializer against its resolved declaration. The
+    /// target shape has already passed elaboration's parameter size checks.
+    pub(crate) fn evaluate_parameter(
+        &mut self,
+        expr: &SyntaxNode,
+        target: &DataType,
+    ) -> Option<Value> {
+        self.with_elaboration_constant(|this| {
+            this.evaluate_assignment(expr, Some(target), PatternOrigin::Parameter)
+        })
+    }
+
+    fn evaluate_assignment(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        origin: PatternOrigin,
+    ) -> Option<Value> {
+        if let Some(evaluated) = self.assignment_pattern_in(expr, target, true, origin) {
             return evaluated.value;
         }
         if let Some(evaluated) = self.new_array(expr, target, true) {
@@ -655,6 +700,16 @@ impl<'a> Evaluator<'a> {
         target: Option<&DataType>,
         want: bool,
     ) -> Option<Evaluated> {
+        self.assignment_pattern_in(expr, target, want, PatternOrigin::Expression)
+    }
+
+    pub(super) fn assignment_pattern_in(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+        origin: PatternOrigin,
+    ) -> Option<Evaluated> {
         let mut expr = expr.clone();
         let start_depth = self.spendings.depth.get();
         for depth in start_depth..self.options.max_depth {
@@ -667,7 +722,9 @@ impl<'a> Evaluator<'a> {
             }
             let pattern = ast::AssignPattern::cast(node)?;
             self.spendings.depth.set(depth + 1);
+            let previous = std::mem::replace(&mut self.pattern_origin, origin);
             let evaluated = self.assign_pattern(&pattern, target, want);
+            self.pattern_origin = previous;
             self.spendings.depth.set(start_depth);
             return Some(evaluated);
         }
@@ -695,6 +752,7 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_constant: false,
             in_elaboration_constant: false,
+            pattern_origin: PatternOrigin::Expression,
             skipped_reads: self.skipped_reads.clone(),
             skipped_call_probe: self.skipped_call_probe,
             in_type_reference: false,
