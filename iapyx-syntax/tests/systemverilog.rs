@@ -1005,6 +1005,29 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
 }
 
 #[test]
+fn a_typedef_declaration_names_the_basic_data_type_it_writes() {
+    for (declaration, basic) in [
+        ("typedef s;", None),
+        ("typedef class c;", Some("class")),
+        ("typedef interface class ic;", Some("interface class")),
+        ("typedef struct s2;", Some("struct")),
+        ("typedef enum e3;", Some("enum")),
+        ("typedef union u4;", Some("union")),
+        ("typedef struct { int member; } s2;", Some("struct")),
+        ("typedef enum { Value } e3;", Some("enum")),
+        ("typedef union { int member; } u4;", Some("union")),
+        ("typedef existing_t alias_t;", None),
+        ("typedef int x;", None),
+        ("typedef logic [3:0] x;", None),
+        ("typedef int x [3];", None),
+    ] {
+        let parsed = ok(&format!("module m; {declaration} endmodule"));
+        let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+        assert_eq!(typedef.basic_data_type(), basic, "{declaration}");
+    }
+}
+
+#[test]
 fn event_is_a_data_type() {
     // §A.2.2.1 lists `event` among the alternatives of `data_type`, so a
     // typedef names the event type (§15.5), and a port takes it as its type

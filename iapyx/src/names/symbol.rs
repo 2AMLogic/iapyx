@@ -425,12 +425,28 @@ pub struct Symbol {
     /// The scope the name is declared in.
     pub scope: ScopeId,
     pub file: FileId,
-    /// The declaration of the name.
+    /// The declaration of the name. For a type a forward typedef declares
+    /// (IEEE 1800 §6.18), the definition of the type once one completes it.
     pub node: SyntaxNode,
+    /// The first forward typedef of the name, with its file, when one is
+    /// written before the definition of the type that `node` is (IEEE 1800
+    /// §6.18, §8.27): the name is declared from there on.
+    pub forward: Option<(FileId, SyntaxNode)>,
     /// The scope of the declared type's members or of a subprogram's locals.
     pub members: Option<ScopeId>,
     /// Whether the name is declared as an unpacked array.
     pub array: bool,
+}
+
+impl Symbol {
+    /// Where the name is declared from: its first forward typedef when one
+    /// is written before the definition of its type (IEEE 1800 §6.18), its
+    /// declaration otherwise.
+    pub fn declared_from(&self) -> (FileId, &SyntaxNode) {
+        self.forward
+            .as_ref()
+            .map_or((self.file, &self.node), |(file, node)| (*file, node))
+    }
 }
 
 /// One instantiation in the static instance tree. A module instance, an
