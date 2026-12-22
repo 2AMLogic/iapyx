@@ -2,7 +2,7 @@
 //! what a declaration elaborates to, how a call binds its arguments to the
 //! subroutine it names, and `return`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
@@ -10,7 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::inherits_port_type;
 use super::decl::View;
-use super::{direction_of, Ctx, Elaborator, JumpScope, NonValueName};
+use super::{direction_of, plan, Ctx, Elaborator, JumpScope, NonValueName};
 use crate::design::{
     Argument, Callee, Code, Direction, Expr, ExprId, ExprKind, Initializer, Loc, ObjKind, Object,
     ObjectId, Scope, ScopeId, Section, Stmt, StmtKind, Subroutine, SubroutineId, SubroutineKind,
@@ -49,6 +49,9 @@ struct Formal {
     name: String,
     direction: Direction,
     view: View,
+    /// A direction declaration with an implicit type can be completed by
+    /// a separate variable declaration.
+    can_complete: bool,
     /// The default value the header writes for an input (IEEE 1800
     /// §13.5.4), read as IEEE 1800.
     default: Option<SyntaxNode>,
@@ -311,11 +314,13 @@ impl Elaborator<'_> {
         }
         let mut arguments = Vec::new();
         let mut defaults = Vec::new();
+        let mut incomplete = HashMap::new();
         for formal in formals {
             let Formal {
                 name,
                 direction,
                 view,
+                can_complete,
                 default,
             } = formal;
             let loc = view.loc;
@@ -330,6 +335,9 @@ impl Elaborator<'_> {
                 loc,
             });
             if let Some(object) = object {
+                if can_complete {
+                    incomplete.insert(object, view);
+                }
                 if let Some(default) = default {
                     defaults.push((arguments.len(), default));
                 }
@@ -377,7 +385,7 @@ impl Elaborator<'_> {
             SubroutineKind::Task => None,
         };
         let (initializers, mut startup) =
-            self.body_variables(inner, node, automatic, header.ports.is_none(), returns);
+            self.body_variables(inner, node, automatic, incomplete, returns);
         // Startup initializers can also name arguments and the return
         // variable, whose types were constructed before the body declarations.
         if !automatic && !initializers.is_empty() {
@@ -445,10 +453,14 @@ impl Elaborator<'_> {
         };
         record.initializers = initializers
             .into_iter()
-            .map(|initializer| Initializer {
-                object: initializer.object,
-                value: self.lower_expr(inner, &initializer.value),
-                loc: self.initializer_loc(&initializer.declaration, &initializer.value),
+            .map(|initializer| {
+                let value = self.lower_expr(inner, &initializer.value);
+                self.check_initializer_type(inner, initializer.object, &initializer.value, value);
+                Initializer {
+                    object: initializer.object,
+                    value,
+                    loc: self.initializer_loc(&initializer.declaration, &initializer.value),
+                }
             })
             .collect();
         self.builder.set_subroutine(id, record);
@@ -463,6 +475,66 @@ impl Elaborator<'_> {
             id,
             own,
             initializer_calls,
+        }
+    }
+
+    /// A declaration assignment has the assignment compatibility rules
+    /// of IEEE 1800 §6.22 and §7.6. Use the lowered object's type and the
+    /// typing evaluator's runtime expression type in this lexical scope.
+    fn check_initializer_type(
+        &mut self,
+        ctx: Ctx,
+        object: ObjectId,
+        node: &SyntaxNode,
+        value: ExprId,
+    ) {
+        let target = self.design().r#type(self.design().object(object).ty);
+        if target.is_error() {
+            return;
+        }
+        let target = plan::data_type(target);
+        let loc = self.loc(node);
+        let source = match &self.design().expr(value).kind {
+            ExprKind::Ref(id) => Some(self.design().object(*id).ty),
+            ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } => match self.design().subroutine(*id).kind {
+                SubroutineKind::Function { returns: Some(id) } => Some(self.design().object(id).ty),
+                _ => None,
+            },
+            ExprKind::Unsupported => return,
+            _ => None,
+        };
+        let source = if let Some(ty) = source {
+            let ty = self.design().r#type(ty);
+            if ty.is_error() {
+                return;
+            }
+            plan::data_type(ty)
+        } else {
+            let site = plan::Site {
+                reference: Some(loc),
+                in_specparam: true,
+                declaration: &|name| self.procedural_declaration(ctx, name, loc),
+            };
+            // Expression lowering already reports unread forms and names.
+            // Only report an assignment mismatch for a known source type.
+            let Ok(ty) = plan::expression_type_resolved(self.hierarchy, ctx.plan_scope, node, site)
+            else {
+                return;
+            };
+            ty
+        };
+        if target.incompatible_assignment_from(&source) {
+            self.error(
+                Code::Assignment,
+                loc,
+                format!(
+                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
+                    node.text()
+                ),
+            );
         }
     }
 
@@ -529,114 +601,83 @@ impl Elaborator<'_> {
                 name,
                 direction,
                 view: View { loc, ..view },
+                can_complete: false,
                 default,
             });
         }
     }
 
-    /// The arguments declared in the body (IEEE 1364-2005 §10.2.1,
-    /// §10.3.1): a direction declaration gives each name its direction
-    /// and, for an input, its type. An output or an inout takes the type
-    /// of the variable declaration of the body that names it, `output
-    /// [7:0] q; reg [7:0] q;`, and a bit when none does.
+    /// The direction declarations of a non-ANSI task or function (IEEE
+    /// 1800 §13.3, §13.4). A separate variable declaration completes an
+    /// implicit type when the body is read in declaration order.
     fn body_arguments(&mut self, ctx: Ctx, node: &SyntaxNode, formals: &mut Vec<Formal>) {
-        let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
-        // A local can share a declaration with an output or inout. Its
-        // unpacked dimensions are resolved after the preceding parameters.
-        let typed: HashSet<String> = items
-            .iter()
-            .filter_map(|item| item.child_node(TF_PORT).map(ast::TfPort::from_syntax))
-            .filter(|port| {
-                matches!(
-                    port.direction().and_then(direction_of),
-                    Some(Direction::Output | Direction::Inout)
-                )
-            })
-            .flat_map(|port| {
-                port.syntax()
-                    .child_nodes(DECL_ITEM)
-                    .filter_map(|decl| decl.child_node(NAME))
-                    .chain(port.syntax().child_nodes(NAME))
-                    .filter_map(|name| {
-                        name.first_token_text()
-                            .map(|text| identifier_key(text).to_owned())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let mut variables = Vec::new();
-        for item in &items {
-            if let Some(decl) = item.child_node(VAR_DECL) {
-                variables.extend(
-                    self.declaration_views(ctx, &decl, |name| typed.contains(identifier_key(name))),
-                );
-            }
-        }
-        for item in &items {
-            let Some(port) = item.child_node(TF_PORT).map(ast::TfPort::from_syntax) else {
-                continue;
-            };
-            let direction = port
-                .direction()
-                .and_then(direction_of)
-                .unwrap_or(Direction::Input);
-            let scan = self.scan(port.syntax());
-            let base = self.view(ctx, port.syntax(), &scan, None);
-            // Read as Verilog-2005, a name of the declaration is a node
-            // of its own; read as IEEE 1800, it is inside a `DECL_ITEM`.
-            let names: Vec<(SyntaxNode, SyntaxNode)> = port
-                .syntax()
-                .child_nodes(DECL_ITEM)
-                .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
-                .collect();
-            let names = if names.is_empty() {
-                port.syntax()
-                    .child_nodes(NAME)
-                    .map(|name| (name.clone(), name))
-                    .collect()
-            } else {
-                names
-            };
-            for (decl, name_node) in names {
-                let name = name_node.first_token_text().unwrap_or_default().to_owned();
-                // The variable declaration of a body gives an output or an
-                // inout its type; `output [7:0] q; reg [7:0] q;` writes it
-                // twice, and either gives it.
-                let view = match (
-                    direction,
-                    variables
-                        .iter()
-                        .find(|(declared, _)| identifier_key(declared) == identifier_key(&name)),
-                ) {
-                    (Direction::Output | Direction::Inout, Some((_, view))) => view.clone(),
-                    _ => self.with_unpacked(ctx, &base, &decl),
-                };
-                let loc = self.loc(&name_node);
-                formals.push(Formal {
-                    name,
-                    direction,
-                    view: View { loc, ..view },
-                    default: None,
+        for item in node.child_nodes(BLOCK_ITEM) {
+            let mut previous: Option<(Direction, View, bool)> = None;
+            for port in item.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+                let direction = port
+                    .direction()
+                    .and_then(direction_of)
+                    .or(previous.as_ref().map(|(direction, _, _)| *direction))
+                    .unwrap_or(Direction::Input);
+                let inherits = inherits_port_type(port.syntax())
+                    || (!port.syntax().language().is_systemverilog()
+                        && port
+                            .syntax()
+                            .children_with_tokens()
+                            .all(|part| part.is_trivia() || part.kind() == NAME));
+                let (base, can_complete) = if inherits {
+                    previous
+                        .as_ref()
+                        .map(|(_, view, complete)| (view.clone(), *complete))
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    let scan = self.scan(port.syntax());
+                    let base = self.view(ctx, port.syntax(), &scan, None);
+                    let implicit = !base.typed
+                        && !base.reg
+                        && !port
+                            .syntax()
+                            .children_with_tokens()
+                            .any(|part| part.kind() == KW_var);
+                    (base, implicit)
                 });
+                previous = Some((direction, base.clone(), can_complete));
+                // Read as Verilog-2005, the name is a node of its own.
+                let names: Vec<_> = port
+                    .syntax()
+                    .child_nodes(DECL_ITEM)
+                    .filter_map(|decl| Some((decl.clone(), decl.child_node(NAME)?)))
+                    .chain(
+                        port.syntax()
+                            .child_nodes(NAME)
+                            .map(|name| (name.clone(), name)),
+                    )
+                    .collect();
+                for (decl, name_node) in names {
+                    let name = name_node.first_token_text().unwrap_or_default().to_owned();
+                    let loc = self.loc(&name_node);
+                    let view = self.with_unpacked(ctx, &base, &decl);
+                    formals.push(Formal {
+                        name,
+                        direction,
+                        view: View { loc, ..view },
+                        can_complete,
+                        default: None,
+                    });
+                }
             }
         }
     }
 
-    /// Resolves the shared type once, when the first selected name needs it.
-    fn declaration_views(
-        &mut self,
-        ctx: Ctx,
-        decl: &SyntaxNode,
-        include: impl Fn(&str) -> bool,
-    ) -> Vec<(String, View)> {
+    /// Resolves the shared type once for the declarators of this declaration.
+    fn declaration_views(&mut self, ctx: Ctx, decl: &SyntaxNode) -> Vec<(String, View)> {
         let mut base = None;
         decl.child_nodes(DECL_ITEM)
             .filter_map(|item| {
                 let name_node = item.child_node(NAME)?;
                 let name = name_node.first_token_text()?;
-                if !include(name) {
-                    return None;
-                }
                 let base = base.get_or_insert_with(|| self.view(ctx, decl, &self.scan(decl), None));
                 let view = self.with_unpacked(ctx, base, &item);
                 let loc = self.loc(&name_node);
@@ -645,11 +686,11 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The variables and events the body declares. One variable declaration
-    /// may name the return variable of a function, or an argument declared
-    /// in the body, and its initializer is then that of the existing
-    /// object; on a `ref` argument it is not supported. A second one is a
-    /// duplicate. An initializer is read as IEEE 1800 and
+    /// The variables and events the body declares. A variable declaration
+    /// may complete an implicitly typed non-ANSI argument or name the return
+    /// variable of a function, and its initializer is then that of the existing
+    /// object; on a `ref` argument it is not supported. A second variable
+    /// declaration is a duplicate. An initializer is read as IEEE 1800 and
     /// returned with the variable it initializes, to be lowered in the
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
@@ -666,7 +707,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         automatic: bool,
-        separate_arguments: bool,
+        mut incomplete: HashMap<ObjectId, View>,
         returns: Option<ObjectId>,
     ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
         let mut initializers = Vec::new();
@@ -685,22 +726,7 @@ impl Elaborator<'_> {
                     let explicit_static = decl
                         .children_with_tokens()
                         .any(|part| part.kind() == KW_static);
-                    let views = self.declaration_views(ctx, &decl, |_| true);
-                    // The type of an output or an inout was resolved with
-                    // the arguments, and its diagnostics are held from there.
-                    let resolved_as_arguments = separate_arguments
-                        && !explicit_static
-                        && views.iter().all(|(name, _)| {
-                            self.design().lookup(ctx.scope, name).is_some_and(|object| {
-                                matches!(
-                                    self.design().object(object).port,
-                                    Some(Direction::Output | Direction::Inout)
-                                )
-                            })
-                        });
-                    if resolved_as_arguments {
-                        self.take_diagnostics_from(held);
-                    }
+                    let views = self.declaration_views(ctx, &decl);
                     for (name, view) in views {
                         let written = decl
                             .child_nodes(DECL_ITEM)
@@ -711,8 +737,8 @@ impl Elaborator<'_> {
                             Some(object) => {
                                 let existing = self.design().object(object);
                                 let (port, first) = (existing.port, existing.loc);
-                                let formal = separate_arguments && port.is_some();
-                                if !(formal || returns == Some(object))
+                                let completion = incomplete.remove(&object);
+                                if !(completion.is_some() || returns == Some(object))
                                     || !declared_variables.insert(object)
                                 {
                                     // The program's error and not the
@@ -735,6 +761,11 @@ impl Elaborator<'_> {
                                         startup.extend(self.take_diagnostics_from(before));
                                     }
                                     continue;
+                                }
+                                if let Some(direction) = completion {
+                                    let before = self.held_diagnostics();
+                                    self.complete_argument(object, &direction, &view);
+                                    startup.extend(self.take_diagnostics_from(before));
                                 }
                                 Some(object)
                             }
@@ -804,6 +835,43 @@ impl Elaborator<'_> {
             deferred.append(&mut declarations);
         }
         (initializers, startup)
+    }
+
+    /// Complete the existing argument with the variable type resolved at
+    /// its declaration, after any preceding local parameters. The two
+    /// declarations must agree on ranges and signing supplied by both.
+    fn complete_argument(&mut self, object: ObjectId, direction: &View, data: &View) {
+        let port = self.design().object(object);
+        let port_ty = self.design().r#type(direction.ty);
+        let data_ty = self.design().r#type(data.ty);
+        if port_ty.is_error() {
+            return;
+        }
+        if !data_ty.is_error()
+            && ((direction.ranged && port_ty.packed != data_ty.packed)
+                || (!port_ty.unpacked.is_empty() && port_ty.unpacked != data_ty.unpacked)
+                || (direction.signing.is_some()
+                    && data.signing.is_some()
+                    && direction.signing != data.signing))
+        {
+            self.error(
+                Code::Port,
+                data.loc,
+                format!(
+                    "the argument `{}` is declared as `{port_ty}` and as `{data_ty}`",
+                    port.name
+                ),
+            );
+            return;
+        }
+        let ty = if let Some(signed) = direction.signing.filter(|_| data.signing.is_none()) {
+            let mut ty = data_ty.clone();
+            ty.signed = signed;
+            self.builder.add_type(ty)
+        } else {
+            data.ty
+        };
+        self.builder.set_object_type(object, ty);
     }
 
     /// How many diagnostics the declaration being read holds back.

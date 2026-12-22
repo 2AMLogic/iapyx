@@ -27930,6 +27930,102 @@ fn a_local_array_can_share_a_declaration_with_a_task_argument() {
     }
 }
 
+/// A separate port declaration resolves its type at the variable declaration,
+/// even when a local parameter shadows one at module scope.
+#[test]
+fn a_separate_argument_initializer_uses_the_task_local_bound() {
+    for direction in ["output", "inout"] {
+        for module_parameter in ["", "localparam W = 3;"] {
+            let found = systemverilog(&format!(
+                "module top; {module_parameter}\n  task static t;\n    {direction} [7:0] q;\n    localparam W = 8;\n    reg [W-1:0] q = 7;\n  endtask\nendmodule\n"
+            ));
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            let (task, _) = subroutine(&found, "t");
+            let q = task.arguments[0].object;
+            assert_eq!(task.initializers[0].object, q);
+            assert_eq!(
+                found.design.r#type(found.design.object(q).ty).packed,
+                [Dim::new(7, 0)]
+            );
+        }
+        let found = systemverilog(&format!(
+            "module top;\n  task static t;\n    {direction} [7:0] q;\n    reg [MISSING:0] q = 7;\n  endtask\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:4:10: `MISSING` is not a name this scope knows"],
+            "{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn an_explicitly_typed_argument_cannot_be_redeclared() {
+    for (direction, data) in [
+        ("output int", "int"),
+        ("input reg", "reg"),
+        ("inout reg", "reg"),
+        ("output var", "reg"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  task automatic t;\n    {direction} q;\n    {data} q = 1;\n  endtask\nendmodule\n"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].starts_with("top.sv:4:9:"), "{}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Duplicate);
+    }
+    let found = systemverilog(
+        "module top;\n  task static t;\n    output [7:0] q;\n    reg [3:0] q = 1;\n  endtask\nendmodule\n"
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].code, Code::Port);
+    assert!(
+        found.render().contains("top.sv:4:15: error:"),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn subroutine_initializers_require_assignment_compatible_types() {
+    for (declarations, compatible) in [
+        ("int a[2] = 1;", false),
+        ("int a[2]; int b = a;", false),
+        ("int a[2]; int b[3] = a;", false),
+        ("int a[2]; int b[2] = a;", true),
+        ("int a[2][2]; int b = a[0];", false),
+        ("int a[2][2]; int b[2] = a[0];", true),
+        ("int a[2]; int b = a[0];", true),
+        ("int a = 1; logic [7:0] b = a;", true),
+    ] {
+        for (lifetime, call) in [("automatic", "initial t();"), ("static", "")] {
+            let found = systemverilog(&format!(
+                "module top;\n  task {lifetime} t();\n    {declarations}\n  endtask\n  {call}\nendmodule\n"
+            ));
+            if compatible {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{declarations}: {}",
+                    found.render()
+                );
+            } else {
+                assert_eq!(
+                    found.diagnostics.len(),
+                    1,
+                    "{declarations}: {}",
+                    found.render()
+                );
+                assert_eq!(found.diagnostics[0].code, Code::Assignment);
+                assert!(found.render().contains("top.sv:3:"), "{}", found.render());
+            }
+        }
+    }
+    let found = systemverilog("module top; task automatic t; int a[2] = 1; endtask endmodule");
+    assert!(!found.has_errors(), "{}", found.render());
+}
+
 /// A startup initializer can query the type of a formal or the return
 /// variable. Errors in those types must be reported even without a call.
 #[test]

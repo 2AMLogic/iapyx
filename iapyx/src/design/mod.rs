@@ -615,6 +615,11 @@ impl Builder {
         id
     }
 
+    /// Completes the type of an already declared object.
+    pub fn set_object_type(&mut self, id: ObjectId, ty: TypeId) {
+        self.design.objects[id.index()].ty = ty;
+    }
+
     pub fn add_expr(&mut self, expr: Expr) -> ExprId {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);

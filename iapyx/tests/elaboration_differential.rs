@@ -12546,6 +12546,148 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Separate formal declarations and declaration assignments agree with the
+/// references on both legal types and conflicting types.
+#[test]
+fn subroutine_initializer_type_checks_agree_with_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "subroutine-initializer-types");
+    let source = concat!(
+        "module top;\n",
+        "  localparam W = 3;\n",
+        "  task static out_task;\n",
+        "    output [7:0] q; localparam W = 8; reg [W-1:0] q = 7;\n",
+        "    $display(\"output=%0d\", $bits(q));\n",
+        "  endtask\n",
+        "  task static io_task;\n",
+        "    inout [7:0] q; localparam W = 8; reg [W-1:0] q = 7;\n",
+        "    $display(\"inout=%0d\", $bits(q));\n",
+        "  endtask\n",
+        "  task automatic array_element();\n",
+        "    int a[2]; int b = a[0]; $display(\"element=%0d\", $bits(b));\n",
+        "  endtask\n",
+        "  reg [7:0] v;\n",
+        "  initial begin out_task(v); io_task(v); array_element(); end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(source);
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(
+        !found.has_errors() && found.design.is_complete(),
+        "{}",
+        found.render()
+    );
+    for name in ["out_task", "io_task"] {
+        let task = found
+            .design
+            .subroutines()
+            .iter()
+            .find(|task| task.name == name)
+            .unwrap();
+        let object = found.design.object(task.arguments[0].object);
+        assert_eq!(found.design.r#type(object.ty).width(), Some(8));
+        assert_eq!(task.initializers[0].object, task.arguments[0].object);
+    }
+    let path = work.path().join("accepted.sv");
+    fs::write(&path, source).expect("the source");
+    for (simulator, _, version) in &references {
+        let printed = match *simulator {
+            "iverilog" => run_iverilog(&path, work.path(), 0),
+            _ => run_verilator(&path, work.path(), 0),
+        }
+        .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(
+            lines(&printed),
+            ["element=32", "inout=8", "output=8"],
+            "{simulator} {version}"
+        );
+    }
+    for (declarations, actual, code) in [
+        ("output int q; int q = 1;", "v", Code::Duplicate),
+        ("input reg q; reg q = 1;", "v[0]", Code::Duplicate),
+        ("inout reg q; reg q = 1;", "v[0]", Code::Duplicate),
+        ("output [7:0] q; reg [3:0] q = 1;", "v[7:0]", Code::Port),
+        ("int a[2] = 1;", "", Code::Assignment),
+        ("int a[2]; int b = a;", "", Code::Assignment),
+        ("int a[2]; int b[3] = a;", "", Code::Assignment),
+    ] {
+        let source = format!("module top;\n  task automatic t;\n    {declarations}\n  endtask\n  int v; initial t({actual});\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.diagnostics.iter().any(|d| d.code == code),
+            "{declarations}: {}",
+            found.render()
+        );
+        let path = work.path().join("rejected.sv");
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) =
+                reference_stderr(simulator, flags, &path, &work.path().join("rejected.vvp"));
+            assert!(
+                !accepted,
+                "{simulator} {version} accepted {declarations}: {stderr}"
+            );
+        }
+    }
+    // The references disagree about these two declaration forms.
+    for (declarations, actual, accepted_by_icarus, code) in [
+        ("output var q; reg q = 1;", "v", true, Some(Code::Duplicate)),
+        ("int a[2]; int b[2] = a;", "", false, None),
+    ] {
+        let source = format!("module top;\n  task automatic t;\n    {declarations}\n    $display(\"called\");\n  endtask\n  reg v; initial t({actual});\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match code {
+            Some(code) => assert!(
+                found.diagnostics.iter().any(|d| d.code == code),
+                "{}",
+                found.render()
+            ),
+            None => assert!(!found.has_errors(), "{}", found.render()),
+        }
+        let path = work.path().join("disagreement.sv");
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags: &[&str] = match *simulator {
+                "iverilog" => &["-g2012", "-s", "top"],
+                _ => &[
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ],
+            };
+            let (accepted, stderr) = reference_stderr(
+                simulator,
+                flags,
+                &path,
+                &work.path().join("disagreement.vvp"),
+            );
+            assert_eq!(
+                accepted,
+                if *simulator == "iverilog" {
+                    accepted_by_icarus
+                } else {
+                    !accepted_by_icarus
+                },
+                "{simulator} {version}: {declarations}: {stderr}"
+            );
+        }
+    }
+}
+
 /// A call that does not fit the task or the function it names: the wrong
 /// number of arguments, an argument it does not have, an actual of an
 /// output argument that is no lvalue, a task or a function declared `void`

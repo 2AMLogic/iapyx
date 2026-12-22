@@ -529,9 +529,15 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   items of the scope, so they name the implicit nets declared above it.
   `Subroutine::initializers` holds each with its variable, in the order
   of the declarations. An initializer on the one variable declaration of
-  a function's return variable, or of an input, output or inout argument
-  declared in the body, initializes that object; on a `ref` argument it is
-  not supported, and a second declaration of a name is a duplicate.
+  a function's return variable, or of an implicitly typed input, output or
+  inout argument declared in the body, initializes that object. The separate
+  variable declaration supplies the argument's type in declaration order,
+  including bounds that name preceding local parameters. Conflicting ranges
+  and signing are errors, and an explicitly typed argument cannot be
+  redeclared. An initializer on a `ref` argument is not supported, and a
+  second variable declaration of a name is a duplicate. The initializer's
+  expression must be assignment-compatible with the variable's type
+  (IEEE 1800 §6.22, §7.6).
   A `static` subroutine applies them once, before the processes start
   ([scheduling.md](specs/scheduling.md) §S4), and an `automatic` one at
   each call, which is the kernel's. Read as Verilog-2005, the `=` is a
