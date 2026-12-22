@@ -232,6 +232,12 @@ pub trait Resolver {
         Ok(())
     }
 
+    /// Records a function named in the operand of a type query. The query
+    /// reads the type the function returns and runs nothing (IEEE 1800-2017
+    /// §20.6.2), so the function is not called as a constant function and the
+    /// scope asks none of the rules of one.
+    fn enter_queried_function(&self, _function: &FunctionDecl) {}
+
     /// Whether this is the scope of a constant function's body, where a
     /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
     fn is_constant_function(&self) -> bool {
@@ -327,6 +333,10 @@ impl Resolver for &dyn Resolver {
 
     fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
         (**self).enter_constant_function(function)
+    }
+
+    fn enter_queried_function(&self, function: &FunctionDecl) {
+        (**self).enter_queried_function(function);
     }
 
     fn bindings_at_function(&self, function: &FunctionDecl) -> Option<Rc<MapScope>> {

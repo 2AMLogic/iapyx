@@ -25599,6 +25599,12 @@ fn associative_arrays_report_what_breaks_a_rule_where_it_is_written() {
             false,
         ),
         (
+            "void'(q.num());",
+            "num",
+            "`num` is not a method of a value of type `int $ [$]`",
+            false,
+        ),
+        (
             "d.exists(0);",
             "exists",
             "`exists` is not a method of a value of type `int $ []`",
