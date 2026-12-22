@@ -2108,28 +2108,9 @@ impl Frame<'_> {
                 "a procedural continuous assignment in a constant function",
             ),
             ast::StmtKind::Task(task) => {
-                // A method of a string that writes it is called as a
-                // statement (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
                 if let Some(call) = task.call() {
-                    if let Some(flow) = self.method_statement(evaluator, &call)? {
+                    if let Some(flow) = self.discarded_call(evaluator, &call)? {
                         return Ok(flow);
-                    }
-                    // A call of a function the scope knows is a statement
-                    // too: the function runs and its value is done without
-                    // (IEEE 1800-2017 §13.4, A.6.10).
-                    let callee = call.callee();
-                    if self.call_statement(
-                        evaluator,
-                        call.syntax(),
-                        callee.clone(),
-                        call.args().as_ref(),
-                    )? {
-                        return Ok(Flow::Next);
-                    }
-                    if let Some(callee) = callee {
-                        if self.array_method(evaluator, &callee)? {
-                            return Err(());
-                        }
                     }
                 } else if let Some(callee) = task
                     .syntax()
@@ -2168,27 +2149,13 @@ impl Frame<'_> {
                 Err(())
             }
             ast::StmtKind::Expr(statement) => {
-                // `void'(s.itoa(5));` calls the method as a statement does
-                // (IEEE 1800-2017 §6.24, §13.4), and so `void'(f(x));`
-                // calls a function the scope knows: it runs and the value
-                // the cast does without is not read (A.6.10).
+                // `void'(s.itoa(5));` and `void'(f(x));` call the method or
+                // the function as a statement does (IEEE 1800-2017 §6.24,
+                // §13.4): the call runs and the value the cast does without
+                // is not read (A.6.10).
                 if let Some(call) = void_call(statement) {
-                    if let Some(flow) = self.method_statement(evaluator, &call)? {
+                    if let Some(flow) = self.discarded_call(evaluator, &call)? {
                         return Ok(flow);
-                    }
-                    let callee = call.callee();
-                    if self.call_statement(
-                        evaluator,
-                        call.syntax(),
-                        callee.clone(),
-                        call.args().as_ref(),
-                    )? {
-                        return Ok(Flow::Next);
-                    }
-                    if let Some(callee) = callee {
-                        if self.array_method(evaluator, &callee)? {
-                            return Err(());
-                        }
                     }
                 }
                 evaluator
@@ -3236,6 +3203,42 @@ impl Frame<'_> {
         let written = Value::Str(string_written(writing, bytes, &args));
         self.store(evaluator, &name, &path, written, at)
             .map(|_| Some(Flow::Next))
+    }
+
+    /// A call a statement of a constant function makes and does without the
+    /// value of (IEEE 1800-2017 §13.4, A.6.10), written `f(x);` or
+    /// `void'(f(x));`. A method that updates the frame is tried first, then
+    /// a function the scope knows, and a method of a local array that is
+    /// neither is reported where it stands. `Ok(None)` when the call is none
+    /// of these: the statement reports it in its own words.
+    fn discarded_call(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        call: &ast::Call,
+    ) -> Result<Option<Flow>, ()> {
+        // A method of a string that writes it is called as a statement
+        // (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+        if let Some(flow) = self.method_statement(evaluator, call)? {
+            return Ok(Some(flow));
+        }
+        // A call of a function the scope knows is a statement too: the
+        // function runs and its value is done without (IEEE 1800-2017
+        // §13.4, A.6.10).
+        let callee = call.callee();
+        if self.call_statement(
+            evaluator,
+            call.syntax(),
+            callee.clone(),
+            call.args().as_ref(),
+        )? {
+            return Ok(Some(Flow::Next));
+        }
+        if let Some(callee) = callee {
+            if self.array_method(evaluator, &callee)? {
+                return Err(());
+            }
+        }
+        Ok(None)
     }
 
     /// A call of a function the scope knows, written as a statement (IEEE
