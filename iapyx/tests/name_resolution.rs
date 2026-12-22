@@ -24312,6 +24312,586 @@ fn a_forward_typedef_and_a_definition_of_another_basic_data_type_are_reported() 
 }
 
 #[test]
+fn a_completed_forward_typedef_is_the_definition_of_its_type() {
+    // The definition of the type completes a forward typedef (§6.18): the
+    // name stays declared from its first forward declaration, and what the
+    // type is, is read from the definition. Before, the name kept the
+    // syntax of the forward declaration, which writes no dimension, so an
+    // element of an array type was read as the array: `s[0].a` was
+    // reported as a member of a variable that has none, where the same
+    // program without `typedef S;` resolved. Verilator 5.054 accepts each
+    // program.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef struct { int a; } S[2];\n",
+        "module top; S s; initial $display(s[0].a); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(
+        target(&design, "s[0].a"),
+        Target::Member(members_of(&design, "S")["a"])
+    );
+    // The symbol of the name is the definition, declared from the forward
+    // declaration on.
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert_eq!(
+        symbol.node.text().to_string(),
+        "typedef struct { int a; } S[2];"
+    );
+    let (_, from) = symbol.declared_from();
+    assert_eq!(from.text().to_string().trim(), "typedef S;");
+    // Without a forward declaration before it, a name is declared from its
+    // definition.
+    let design = resolve(concat!(
+        "typedef struct { int a; } S[2];\n",
+        "typedef S;\n",
+        "module top; S s; initial $display(s[0].a); endmodule\n",
+    ));
+    clean(&design);
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert!(symbol.forward.is_none());
+    assert_eq!(symbol.declared_from().1, &symbol.node);
+    // The dimension of a typedef of a named type, in the scope of a module,
+    // of a generate block and of a class, and the element of each array is
+    // the struct.
+    for program in [
+        concat!(
+            "typedef struct { int a; } T;\n",
+            "typedef S;\n",
+            "typedef T S[2];\n",
+            "module top; S s; initial $display(s[0].a); endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  typedef S;\n",
+            "  typedef struct { int a; } S[2];\n",
+            "  S s;\n",
+            "  initial $display(s[0].a);\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  if (1) begin : g\n",
+            "    typedef S;\n",
+            "    typedef struct { int a; } S[2];\n",
+            "    S s;\n",
+            "    initial $display(s[1].a);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "class K;\n",
+            "  typedef T;\n",
+            "  T x;\n",
+            "  typedef struct { int a; } T[2];\n",
+            "  function int f(); return x[0].a; endfunction\n",
+            "endclass\n",
+            "module top; endmodule\n",
+        ),
+    ] {
+        clean(&resolve(program));
+    }
+    // The index type of an associative array type is read from the
+    // definition too, written in place or named: the iterator of a locator
+    // method has the members of the index (§7.12.1).
+    for key in ["struct packed { int k; }", "K"] {
+        let program = format!(
+            "typedef struct packed {{ int k; }} K;\ntypedef Map;\ntypedef int Map[{key}];\nmodule top; Map map; int q[$]; initial q = map.find() with (item.index.k > 0); endmodule\n"
+        );
+        clean(&resolve(&program));
+        one_error_at(
+            &program.replace(".index.k", ".index.missing"),
+            4,
+            "missing",
+            &["the iterator index has no member `missing`".into()],
+        );
+    }
+    // The array is not the struct: a member of it, without an index, is
+    // reported as it is without the forward declaration.
+    for forward in ["typedef S;\n", ""] {
+        let program = format!(
+            "{forward}typedef struct {{ int a; }} S[2];\nmodule top; S s; initial $display(s.a); endmodule\n"
+        );
+        let design = resolve(&program);
+        assert_eq!(rendered(&design).len(), 1, "{design}");
+    }
+    // A use before the first forward declaration is before the declaration
+    // of the name, which the diagnostic gives.
+    one_error(
+        &resolve(concat!(
+            "S s;\n",
+            "typedef S;\n",
+            "typedef struct { int a; } S;\n",
+            "module top; endmodule\n",
+        )),
+        &["t.sv:1:1: error: `S` is used before its declaration: the type is declared at 2:1"],
+    );
+    // A second definition is a second declaration of the name, and so is a
+    // variable; each names the first declaration.
+    for (second, at) in [("typedef int S;", "3:1"), ("int S;", "3:5")] {
+        let program = format!("typedef S;\ntypedef int S;\n{second}\nmodule top; endmodule\n");
+        one_error(
+            &resolve(&program),
+            &[&format!(
+                "t.sv:{at}: error: `S` is already declared in this scope as a type; the first declaration is at 1:1"
+            )],
+        );
+    }
+}
+
+#[test]
+fn a_forward_typedef_is_completed_by_a_definition_in_a_later_file() {
+    // The files of a compilation unit are one scope (§3.12.1), so a
+    // definition in a later file completes a forward typedef (§6.18), and
+    // the names the definition writes are read where it is written. Before,
+    // they were read in the file of the forward declaration: `T`, declared
+    // and used in `b.sv`, was reported in `a.sv` as used before its
+    // declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef S;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            "typedef int T; typedef T S; module top; S s; endmodule\n",
+        ),
+    ]);
+    clean(&design);
+    let symbol = design.symbol(design.symbols_of(design.unit())["S"]);
+    assert_eq!(design.file_name(symbol.file), "b.sv");
+    let (from, _) = symbol.declared_from();
+    assert_eq!(design.file_name(from), "a.sv");
+    // The members of a struct and of a class defined in the later file, read
+    // through a variable the first file declares after the forward
+    // declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef S;\ntypedef class C;\nS s;\nC h;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            concat!(
+                "typedef struct { int a; } S;\n",
+                "class C; int x; endclass\n",
+                "module top; initial $display(s.a, h.x); endmodule\n",
+            ),
+        ),
+    ]);
+    clean(&design);
+    // A use in a file before the one of the forward declaration is before
+    // the declaration of the name, and the diagnostic names that file.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "S s;\n"),
+        SourceFile::systemverilog("b.sv", "typedef S;\n"),
+        SourceFile::systemverilog("c.sv", "typedef int S;\nmodule top; endmodule\n"),
+    ]);
+    one_error(
+        &design,
+        &["a.sv:1:1: error: `S` is used before its declaration: the type is declared at b.sv:1:1"],
+    );
+    // A definition of another basic data type in a later file names the
+    // file of the forward declaration.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "typedef struct S;\n"),
+        SourceFile::systemverilog(
+            "b.sv",
+            "typedef enum { A } S;\nmodule top; S s; endmodule\n",
+        ),
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "b.sv:1:20: error: {}",
+            forward_mismatch(
+                "S",
+                "defined as an enum",
+                "declared forward as a struct",
+                "a.sv:1:16"
+            )
+        )],
+    );
+}
+
+#[test]
+fn a_forward_typedef_of_an_escaped_identifier_is_the_identifier() {
+    // An escaped identifier is the identifier it escapes (§5.6.1), so a
+    // forward typedef and the definition of its type are one name however
+    // each writes it. Before, the definition written `\S ` was reported as
+    // a second declaration of `S`, and the forward declaration as one
+    // nothing completes. Both pinned references accept each program.
+    for program in [
+        "typedef S;\ntypedef int \\S ;\nmodule top; S s; endmodule\n",
+        "typedef \\S ;\ntypedef int S;\nmodule top; S s; endmodule\n",
+        "typedef int \\S ;\ntypedef S;\nmodule top; S s; endmodule\n",
+        "typedef class \\C ;\nclass C; int x; endclass\nmodule top; C c; endmodule\n",
+        "typedef class C;\nclass \\C ; int x; endclass\nmodule top; C c; endmodule\n",
+        concat!(
+            "package p;\n",
+            "  typedef class \\H ;\n",
+            "  class K; H h; endclass\n",
+            "  class \\H ; K k; endclass\n",
+            "endpackage\n",
+            "module top; endmodule\n",
+        ),
+    ] {
+        clean(&resolve(program));
+    }
+    // The rules of a forward typedef name the identifier.
+    error_at(
+        "typedef \\S ;\nmodule top; endmodule\n",
+        1,
+        "\\S ;",
+        &[&format!("`S` {UNDEFINED_FORWARD}")],
+    );
+    error_at(
+        "typedef struct \\S ;\ntypedef enum { A } S;\nmodule top; endmodule\n",
+        2,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "defined as an enum",
+            "declared forward as a struct",
+            "1:16",
+        )],
+    );
+}
+
+#[test]
+fn a_definition_conforms_to_the_basic_data_type_a_forward_typedef_names() {
+    // "It shall be an error if a basic data type was specified by the
+    // forward type declaration and the actual type definition does not
+    // conform to the specified basic data type" (§6.18). The definition is
+    // read for what it defines: a built-in type is none of the basic data
+    // types, a typedef of a named type defines what that type is, through
+    // each typedef in turn, and a definition with a dimension defines an
+    // array. Before, only a struct, a union, an enum and a class written in
+    // the definition were compared, so each of these was accepted. Icarus
+    // Verilog 13.0 refuses each one it reads, and Verilator 5.054 accepts
+    // them all.
+    for (name, program, line, at, later, earlier, position) in [
+        // A built-in type, after the forward declaration and before it.
+        (
+            "S",
+            "typedef struct S;\ntypedef int S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "defined as a type that is not a struct",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "S",
+            "typedef int S;\ntypedef struct S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "declared forward as a struct",
+            "defined as a type that is not a struct",
+            "1:13",
+        ),
+        (
+            "E",
+            "typedef enum E;\ntypedef logic [3:0] E;\nmodule top; endmodule\n",
+            2,
+            "E;",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "1:14",
+        ),
+        (
+            "C",
+            "typedef class C;\ntypedef string C;\nmodule top; endmodule\n",
+            2,
+            "C;",
+            "defined as a type that is not a class",
+            "declared forward as a class",
+            "1:15",
+        ),
+        // A typedef of a named type: of a built-in type, of a struct where
+        // an enum is named, of a struct through two typedefs, and of a
+        // class where a struct is named.
+        (
+            "E",
+            "typedef int T;\ntypedef enum E;\ntypedef T E;\nmodule top; endmodule\n",
+            3,
+            "E;",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "2:14",
+        ),
+        (
+            "S",
+            "typedef struct { int a; } T;\ntypedef T S;\ntypedef enum S;\nmodule top; endmodule\n",
+            3,
+            "S;",
+            "declared forward as an enum",
+            "defined as a struct",
+            "2:11",
+        ),
+        (
+            "U",
+            "typedef struct { int a; } A;\ntypedef A B;\ntypedef union U;\ntypedef B U;\nmodule top; endmodule\n",
+            4,
+            "U;",
+            "defined as a struct",
+            "declared forward as a union",
+            "3:15",
+        ),
+        (
+            "S",
+            "class C; endclass\ntypedef struct S;\ntypedef C S;\nmodule top; endmodule\n",
+            3,
+            "S;",
+            "defined as a class",
+            "declared forward as a struct",
+            "2:16",
+        ),
+        (
+            "I",
+            "class C #(type T = int); endclass\ntypedef interface class I;\ntypedef C#(real) I;\nmodule top; endmodule\n",
+            3,
+            "I;",
+            "defined as a class",
+            "declared forward as an interface class",
+            "2:25",
+        ),
+        // An array of the basic data type named: an unpacked and a packed
+        // dimension of the definition, and a typedef of an array type.
+        (
+            "S",
+            "typedef struct S;\ntypedef struct { int a; } S[2];\nmodule top; endmodule\n",
+            2,
+            "S[2];",
+            "defined as an array",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "S",
+            "typedef struct S;\ntypedef struct packed { int a; } [1:0] S;\nmodule top; endmodule\n",
+            2,
+            "S;",
+            "defined as an array",
+            "declared forward as a struct",
+            "1:16",
+        ),
+        (
+            "E",
+            "typedef enum { A, B } T[2];\ntypedef enum E;\ntypedef T E;\nmodule top; endmodule\n",
+            3,
+            "E;",
+            "defined as an array",
+            "declared forward as an enum",
+            "2:14",
+        ),
+        // A virtual interface is no class.
+        (
+            "V",
+            "interface bus; endinterface\ntypedef class V;\ntypedef virtual bus V;\nmodule top; endmodule\n",
+            3,
+            "V;",
+            "defined as a type that is not a class",
+            "declared forward as a class",
+            "2:15",
+        ),
+    ] {
+        error_at(
+            program,
+            line,
+            at,
+            &[&forward_mismatch(name, later, earlier, position)],
+        );
+    }
+    // A definition that conforms: the basic data type itself, with a base
+    // type and with members of any type, a typedef of a named type that is
+    // one, through two typedefs, and a typedef of a class.
+    for program in [
+        "typedef enum E;\ntypedef enum logic [1:0] { A, B } E;\nmodule top; E e; endmodule\n",
+        "typedef struct S;\ntypedef struct packed { logic [3:0] a; } S;\nmodule top; S s; endmodule\n",
+        "typedef union U;\ntypedef union packed { logic [3:0] a; } U;\nmodule top; U u; endmodule\n",
+        "typedef struct { int a; } T;\ntypedef struct S;\ntypedef T S;\nmodule top; S s; initial $display(s.a); endmodule\n",
+        "typedef enum { A, B } T;\ntypedef T U;\ntypedef U E;\ntypedef enum E;\nmodule top; E e; endmodule\n",
+        "class C; int x; endclass\ntypedef class S;\ntypedef C S;\nmodule top; S s; initial $display(s.x); endmodule\n",
+        "class C #(type T = int); T x; endclass\ntypedef class S;\ntypedef C#(real) S;\nmodule top; S s; endmodule\n",
+    ] {
+        clean(&resolve(program));
+    }
+    // A forward declaration by name alone names no basic data type, and
+    // any definition completes it.
+    for definition in [
+        "typedef int S;",
+        "typedef logic [3:0] S;",
+        "typedef struct { int a; } S[2];",
+        "typedef T S;",
+        "typedef T S[2];",
+        "typedef C S;",
+        "typedef virtual bus S;",
+    ] {
+        let program = format!(
+            "typedef int T;\nclass C; endclass\ninterface bus; endinterface\ntypedef S;\n{definition}\nmodule top; endmodule\n"
+        );
+        clean(&resolve(&program));
+    }
+    // What a definition defines is not known here when its type is a type
+    // parameter or the type of an expression, so neither is reported.
+    clean(&resolve(concat!(
+        "module top #(type T = int);\n",
+        "  int x;\n",
+        "  typedef struct S;\n",
+        "  typedef T S;\n",
+        "  typedef enum E;\n",
+        "  typedef type(x) E;\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_forward_typedef_mismatch_names_the_declaration_that_says_the_other_type() {
+    // Each declaration of a type is held to the basic data type the
+    // declarations written before it name (§6.18), and the diagnostic gives
+    // where that one is written. Before, it gave the first declaration of
+    // the name, whatever that one said: here `typedef S;`, at 1:9, which
+    // names no basic data type.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef enum { A } S;\n",
+        "module top; endmodule\n",
+    );
+    error_at(
+        program,
+        3,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "defined as an enum",
+            "declared forward as a struct",
+            &position_of(program, 2, "S;"),
+        )],
+    );
+    // The definition is what the type is: a forward declaration after it is
+    // held to the definition, where it is written.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef enum { A } S;\n",
+        "typedef struct S;\n",
+        "module top; endmodule\n",
+    );
+    error_at(
+        program,
+        3,
+        "S;",
+        &[&forward_mismatch(
+            "S",
+            "declared forward as a struct",
+            "defined as an enum",
+            &position_of(program, 2, "S;"),
+        )],
+    );
+    // Until the definition, the first forward declaration that names a
+    // basic data type holds the others, and after it the definition does.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef S;\n",
+        "typedef struct S;\n",
+        "typedef union S;\n",
+        "typedef enum { A } S;\n",
+        "typedef struct S;\n",
+        "module top; endmodule\n",
+    );
+    let at = |line: usize| position_of(program, line, "S;");
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                at(4),
+                forward_mismatch(
+                    "S",
+                    "declared forward as a union",
+                    "declared forward as a struct",
+                    &at(3)
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(5),
+                forward_mismatch(
+                    "S",
+                    "defined as an enum",
+                    "declared forward as a struct",
+                    &at(3)
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                at(6),
+                forward_mismatch(
+                    "S",
+                    "declared forward as a struct",
+                    "defined as an enum",
+                    &at(5)
+                )
+            ),
+        ]
+    );
+    // A class of the compilation unit, which is read before its typedefs,
+    // and one of a package, which is read in order: the later of the two
+    // declarations is reported, and the earlier one is where it is written.
+    let program = concat!(
+        "typedef S;\n",
+        "typedef class S;\n",
+        "interface class S; endclass\n",
+        "package p;\n",
+        "  typedef T;\n",
+        "  typedef struct T;\n",
+        "  class T; endclass\n",
+        "endpackage\n",
+        "module top; endmodule\n",
+    );
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!(
+                "t.sv:{}: error: {}",
+                position_of(program, 3, "S;"),
+                forward_mismatch(
+                    "S",
+                    "defined as an interface class",
+                    "declared forward as a class",
+                    &position_of(program, 2, "S;")
+                )
+            ),
+            format!(
+                "t.sv:{}: error: {}",
+                position_of(program, 7, "T;"),
+                forward_mismatch(
+                    "T",
+                    "defined as a class",
+                    "declared forward as a struct",
+                    &position_of(program, 6, "T;")
+                )
+            ),
+        ]
+    );
+    // Forward declarations of two basic data types that nothing completes:
+    // the second is held to the first, and the name is reported as one
+    // nothing defines, at its first declaration.
+    let program = "typedef struct S;\ntypedef enum S;\nmodule top; endmodule\n";
+    assert_eq!(
+        rendered(&resolve(program)),
+        [
+            format!("t.sv:1:16: error: `S` {UNDEFINED_FORWARD}"),
+            format!(
+                "t.sv:2:14: error: {}",
+                forward_mismatch(
+                    "S",
+                    "declared forward as an enum",
+                    "declared forward as a struct",
+                    "1:16"
+                )
+            ),
+        ]
+    );
+}
+
+#[test]
 fn an_interface_class_is_declared_before_it_is_implemented_or_extended() {
     // "A class shall not implement a forward typedef for an interface class.
     // An interface class shall not extend from a forward typedef of an

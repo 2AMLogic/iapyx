@@ -13342,13 +13342,19 @@ module top; T item; initial item = TD::new(); endmodule
 /// A forward typedef is completed by the definition of its type in the
 /// same scope (IEEE 1800 §6.18, §8.27), and a forward declaration nothing
 /// completes is an error. Both references accept a definition after its
-/// forward declaration; neither refuses a forward declaration nothing
-/// completes until it is used, and Icarus Verilog 13.0 refuses a class
-/// defined after a forward declaration as a struct, and a forward
+/// forward declaration, with the dimensions the definition writes and
+/// whichever of the two writes the name as an escaped identifier; neither
+/// refuses a forward declaration nothing completes until it is used, and
+/// Icarus Verilog 13.0 refuses a definition that does not conform to the
+/// basic data type a forward declaration names, a built-in type, a typedef
+/// of a type that is another and an array among them, and a forward
 /// declaration in a module completed only by a class of the compilation
-/// unit, as the standard does. Verilator 5.054 reads both. The resolver
+/// unit, as the standard does. Verilator 5.054 reads them all. The resolver
 /// follows the standard: it reports the forward declaration nothing
-/// completes and the definition of another basic data type. Before, it
+/// completes and the definition of another basic data type, naming the
+/// declaration that says the other type where Icarus names the first of
+/// the name. Icarus reads no unpacked struct, so the program whose
+/// definition is an array of one has Verilator alone. Before, the resolver
 /// reported every definition after a forward declaration as a second
 /// declaration of the name.
 #[test]
@@ -13435,6 +13441,183 @@ module top; typedef class C; C c; endmodule
             verilator: "",
             iverilog: "Undefined type `C`",
             ours: &[&format!("`C` {undefined}")],
+        },
+        // The definition gives the type its dimensions: an element of the
+        // array is the struct. Icarus reads no unpacked struct.
+        Typed {
+            name: "an_array_of_structs_defined_after_its_forward_declaration",
+            program: "typedef S;
+typedef struct { int a; } S[2];
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "sorry: Unpacked structs not supported",
+            ours: &[],
+        },
+        Typed {
+            name: "a_packed_array_of_structs_defined_after_its_forward_declaration",
+            program: "typedef S;
+typedef struct packed { int a; } [1:0] S;
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        // An escaped identifier is the identifier it escapes.
+        Typed {
+            name: "a_definition_written_as_an_escaped_identifier",
+            program: "typedef S;
+typedef int \\S ;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_forward_class_declaration_written_as_an_escaped_identifier",
+            program: "typedef class \\C ;
+class C; int x; endclass
+module top; C c; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        // A definition of no basic data type does not conform to a forward
+        // declaration that names one, before it or after it.
+        Typed {
+            name: "a_built_in_type_defined_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+typedef int S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as a type that is not a struct, but it is declared forward as a struct at 1:16"],
+        },
+        Typed {
+            name: "a_built_in_type_defined_before_a_forward_declaration_as_a_struct",
+            program: "typedef int S;
+typedef struct S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is declared forward as a struct, but it is defined as a type that is not a struct at 1:13"],
+        },
+        Typed {
+            name: "a_built_in_type_defined_after_a_forward_declaration_as_a_class",
+            program: "typedef class S;
+typedef int S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `class`",
+            ours: &["`S` is defined as a type that is not a class, but it is declared forward as a class at 1:15"],
+        },
+        // A typedef of a named type defines what that type is.
+        Typed {
+            name: "a_typedef_of_a_built_in_type_after_a_forward_declaration_as_an_enum",
+            program: "typedef int T;
+typedef enum E;
+typedef T E;
+module top; E e; initial $display(e); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`E` is defined as a type that is not an enum, but it is declared forward as an enum at 2:14"],
+        },
+        Typed {
+            name: "a_typedef_of_a_struct_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct packed { int a; } T;
+typedef struct S;
+typedef T S;
+module top; S s; initial $display(s.a); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typedef_of_an_enum_after_a_forward_declaration_as_a_struct",
+            program: "typedef enum { A, B } T;
+typedef struct S;
+typedef T S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an enum, but it is declared forward as a struct at 2:16"],
+        },
+        Typed {
+            name: "a_typedef_of_a_class_after_a_forward_declaration_as_a_class",
+            program: "typedef class S;
+class C; int x; endclass
+typedef C S;
+module top; S s; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_typedef_of_a_class_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+class C; int x; endclass
+typedef C S;
+module top; S s; initial $display(1); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as a class, but it is declared forward as a struct at 1:16"],
+        },
+        // An array of the basic data type named is not that type.
+        Typed {
+            name: "an_array_of_enums_defined_after_a_forward_declaration_as_an_enum",
+            program: "typedef enum S;
+typedef enum { A, B } S[2];
+module top; S s; initial $display(s[0]); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`S` is defined as an array, but it is declared forward as an enum at 1:14"],
+        },
+        Typed {
+            name: "a_packed_array_of_structs_defined_after_a_forward_declaration_as_a_struct",
+            program: "typedef struct S;
+typedef struct packed { int a; } [1:0] S;
+module top; S s; initial $display(s[0].a); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an array, but it is declared forward as a struct at 1:16"],
+        },
+        // The declaration that names the other basic data type is the one
+        // the resolver gives: the second line of each, where Icarus gives
+        // the first declaration of the name.
+        Typed {
+            name: "an_enum_defined_after_a_forward_declaration_by_name_and_one_as_a_struct",
+            program: "typedef S;
+typedef struct S;
+typedef enum { A } S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is defined as an enum, but it is declared forward as a struct at 2:16"],
+        },
+        Typed {
+            name: "a_forward_declaration_as_a_struct_after_the_definition_of_an_enum",
+            program: "typedef S;
+typedef enum { A } S;
+typedef struct S;
+module top; S s; initial $display(s); endmodule
+",
+            verilator: "",
+            iverilog: "It was forward declared as `struct`",
+            ours: &["`S` is declared forward as a struct, but it is defined as an enum at 2:20"],
         },
     ];
     check_typed("forward-typedefs", &programs);

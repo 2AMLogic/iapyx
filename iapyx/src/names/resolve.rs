@@ -1225,7 +1225,9 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
         return used.follows(*file, node);
     }
-    if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
+    // A type is declared from its first forward typedef on (§6.18, §8.27).
+    let (declared_file, declared_node) = declaration.declared_from();
+    if declaration.scope != scope || used.follows(declared_file, declared_node) {
         return true;
     }
     let global = |element: ElementId| {
@@ -2880,12 +2882,12 @@ impl Builder {
             .strip_prefix("an ")
             .or_else(|| kind.strip_prefix("a "))
             .unwrap_or(kind);
-        let range = declaration.node.text_range();
-        let where_ = self.position(declaration.file, range);
-        let where_ = if declaration.file == file {
+        let (declared_file, declared_node) = declaration.declared_from();
+        let where_ = self.position(declared_file, declared_node.text_range());
+        let where_ = if declared_file == file {
             where_
         } else {
-            format!("{}:{where_}", self.files[declaration.file].name)
+            format!("{}:{where_}", self.files[declared_file].name)
         };
         format!(
             "`{}` is used before its declaration: the {kind} is declared at {where_}",
@@ -4198,6 +4200,7 @@ impl Builder {
                 target: None,
                 gate: false,
             },
+            forward: None,
             members: None,
             array: parsed.array().is_some(),
         });
@@ -6623,7 +6626,7 @@ impl Builder {
         // The name the clause wrote the class with, when it wrote it with
         // the name of a forward typedef of the class.
         let forward =
-            matches!(&named, Base::Class(symbol, _) if self.forward_typedefs.contains_key(symbol));
+            matches!(&named, Base::Class(symbol, _) if self.symbols[*symbol].forward.is_some());
         let (target, arguments) =
             self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
         // An interface class extends interface classes only; a class or a
