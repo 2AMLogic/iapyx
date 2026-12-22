@@ -4343,7 +4343,7 @@ impl Builder {
         }
         let in_bind = self.in_bind;
         self.in_bind = InBind::Instance;
-        let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
+        let resolved = self.resolve_hierarchical(scope, file, node, &parsed, PathUse::Value, None);
         self.in_bind = in_bind;
         let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
         let Resolved {
@@ -7163,8 +7163,7 @@ impl Builder {
                     // the name it calls resolves there.
                     let scoped = callee
                         .as_ref()
-                        .and_then(|path| path.child_nodes(PATH_NAME).next())
-                        .map(|first| Use::at(file, &first))
+                        .map(|path| source_loc(file, path))
                         .filter(|at| self.dependent_scopes.contains_key(at));
                     let held = match callee
                         .and_then(|path| path.child_nodes(PATH_NAME).last())
@@ -10694,7 +10693,7 @@ impl Builder {
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
                     Ok(symbol) if self.bound.contains_key(&symbol) => {
                         let mut resolved =
-                            self.resolve_hierarchical(scope, file, parsed, usage, site);
+                            self.resolve_hierarchical(scope, file, node, parsed, usage, site);
                         // A simple expression names its declaration, including when
                         // a different bind supplies it in each enclosing instance.
                         let declaration =
@@ -10776,7 +10775,7 @@ impl Builder {
                 },
             };
         }
-        self.resolve_hierarchical(scope, file, parsed, usage, site)
+        self.resolve_hierarchical(scope, file, node, parsed, usage, site)
     }
 
     /// A path of two names or more: its first name is searched where the
@@ -10788,6 +10787,7 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
+        node: &SyntaxNode,
         parsed: &Path,
         usage: PathUse,
         site: Option<InstanceId>,
@@ -10846,7 +10846,7 @@ impl Builder {
                 return Resolved::single(None, None);
             }
             _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, &text, first, parsed, usage))
+                Head::Lexical(self.scope_link(scope, file, node, parsed, usage, &text))
             }
             _ => self.head(scope, file, &text, first, site),
         };
@@ -10876,6 +10876,7 @@ impl Builder {
                 text,
                 usage,
                 ReadIn { sites, ..read_in },
+                Vec::new(),
             )
         };
         match head {
@@ -10919,6 +10920,7 @@ impl Builder {
     /// The names after the first, read from where the first name got to.
     /// `read_in` is where the name is written: an instance select is read
     /// there, in each instance that reads the name.
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         (head, upward_owner): PathStart,
@@ -10927,6 +10929,7 @@ impl Builder {
         text: &str,
         usage: PathUse,
         read_in: ReadIn<'_>,
+        mut scope_arguments: ClassBindings,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut array_receiver = None;
@@ -10934,7 +10937,6 @@ impl Builder {
         // read through denote (§8.25). A module value takes its initial
         // bindings from the instance that supplied its declaration.
         let mut bindings = Vec::new();
-        let mut scope_arguments = Vec::new();
         // Preserve the declarations along a handle path. A generic method's
         // lexical bindings are only known when its specialization is checked.
         let mut handles = Vec::new();
@@ -11091,10 +11093,13 @@ impl Builder {
             let stepped = match link {
                 Link::Scope => {
                     self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
+                    let parameter =
+                        self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
                     // A bare qualifier naming the receiver class denotes
                     // the current specialization, including its bases.
                     explicit_scope_assignment |= previous.assignment.is_some();
-                    let current_specialization = !explicit_scope_assignment
+                    let current_specialization = !parameter
+                        && !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
                             && self.scopes[scope].element.is_some_and(|class| self.written_in_class(read_in.scope, file, &previous.node, class)));
@@ -11122,8 +11127,6 @@ impl Builder {
                     if let Some(class) = class {
                         // A type parameter names a class in each
                         // specialization, none in the one written.
-                        let parameter =
-                            self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
                         if self.wildcard_uses.is_none() && !current_specialization && !parameter {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
                                 self.class_type_uses.insert(
@@ -13500,11 +13503,12 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
-        text: &str,
-        first: &Segment,
+        node: &SyntaxNode,
         parsed: &Path,
         usage: PathUse,
+        text: &str,
     ) -> Option<Cursor> {
+        let first = &parsed.segments[0];
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(element)
@@ -13532,13 +13536,13 @@ impl Builder {
                     if self.wildcard_uses.is_none()
                         && self.scopes[self.symbols[symbol].scope].element.is_some() =>
                 {
-                    let at = Use::at(file, &first.node);
                     self.dependent_scopes
-                        .entry(at)
+                        .entry(source_loc(file, node))
                         .or_insert_with(|| DependentScope {
                             range: first.node.text_range(),
                             scope,
                             file,
+                            node: node.clone(),
                             parsed: parsed.clone(),
                             usage,
                             parameter: symbol,

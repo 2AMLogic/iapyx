@@ -175,6 +175,7 @@ pub(in crate::names) struct DependentScope {
     pub(super) range: TextRange,
     pub(super) scope: ScopeId,
     pub(super) file: FileId,
+    pub(super) node: SyntaxNode,
     pub(super) parsed: super::Path,
     pub(super) usage: super::PathUse,
     /// The type parameter.
@@ -570,28 +571,35 @@ impl Builder {
     /// (§8.25, §6.20.3), as the path is read from a class named by its
     /// name. A report is made once for each distinct diagnostic, as the
     /// specializations that give the same class say the same; a type that
-    /// is no scope is reported at the parameter. The path is one reference,
-    /// which resolves to what its last name denotes in the first of them
-    /// that resolves.
+    /// is no scope is reported at the parameter. A generic class's path
+    /// keeps the first successful target. A module's path keeps the first
+    /// instance's target and records each site when targets differ.
     fn check_dependent_scopes(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
-        let mut targets = Vec::new();
-        for (at, held) in std::mem::take(&mut self.dependent_scopes) {
+        let mut targets = HashMap::new();
+        for (path, held) in std::mem::take(&mut self.dependent_scopes) {
             let mut reported: Vec<crate::names::Diagnostic> = Vec::new();
             let mut target = None;
+            let mut sites = Vec::new();
             let mut readings = Vec::new();
-            self.used_specializations(held.scope, found, |_, enclosing| {
-                readings.push(enclosing.clone());
+            self.used_specializations(held.scope, found, |instance, enclosing| {
+                readings.push((instance, enclosing.clone()));
             });
-            for enclosing in &readings {
+            let parameter = TypeRef {
+                shape: Default::default(),
+                name: TypeName::Symbol(held.parameter),
+                arguments: Vec::new(),
+            };
+            for (instance, enclosing) in &readings {
                 let before = self.diagnostics.len();
-                let reference = TypeRef {
-                    shape: Default::default(),
-                    name: TypeName::Symbol(held.parameter),
-                    arguments: Vec::new(),
-                };
-                if let Some((members, _)) = self.denoted(&reference, enclosing) {
+                // Type substitution retains the dimensions on typedefs.
+                // The scope of an array's element cannot qualify the path.
+                let actual = self.substituted(&parameter, enclosing, 0);
+                let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+                let scope = (!array).then(|| self.denoted(&actual, &[])).flatten();
+                let (resolved, descended) = if let Some((members, bindings)) = scope {
                     let cursor = super::Cursor::Scope(members, None);
-                    self.type_parameter_qualifier = Some(at);
+                    self.type_parameter_qualifier =
+                        Some(Use::at(held.file, &held.parsed.segments[0].node));
                     let resolved = self.follow(
                         (cursor, None),
                         &held.parsed,
@@ -600,33 +608,46 @@ impl Builder {
                         held.usage,
                         super::ReadIn {
                             scope: held.scope,
-                            sites: &[],
+                            sites: instance.as_slice(),
                             iterations: &[],
                         },
+                        bindings,
                     );
                     self.type_parameter_qualifier = None;
                     if let Some(arguments) = &held.arguments {
                         let callees = super::Callees::from_receivers(&resolved.calls);
                         self.named_arguments(held.scope, held.file, arguments, &callees);
                     }
-                    if target.is_none() {
-                        target = Some(resolved.target);
+                    (resolved.target, resolved.instance)
+                } else {
+                    let given = if array {
+                        Some("an array type".to_owned())
+                    } else {
+                        enclosing
+                            .iter()
+                            .find(|(parameter, _)| *parameter == held.parameter)
+                            .and_then(|(_, given)| given.as_type())
+                            .and_then(|given| self.spelled_type(given))
+                            .map(|given| format!("`{given}`"))
+                    };
+                    if let Some(given) = given {
+                        self.error(
+                            held.file,
+                            held.range,
+                            format!(
+                                "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({})",
+                                self.symbols[held.parameter].name, held.text
+                            ),
+                        );
                     }
-                } else if let Some(given) = enclosing
-                    .iter()
-                    .find(|(parameter, _)| *parameter == held.parameter)
-                    .and_then(|(_, given)| given.as_type())
-                    .and_then(|given| self.spelled_type(given))
-                {
-                    self.error(
-                        held.file,
-                        held.range,
-                        format!(
-                            "`{}` is `{given}`, which is not a scope; `::` needs a package, a type or a class ({})",
-                            self.symbols[held.parameter].name, held.text
-                        ),
-                    );
-                }
+                    (None, None)
+                };
+                target = target.or(resolved);
+                sites.extend(instance.map(|instance| Site {
+                    instance,
+                    target: resolved,
+                    descended,
+                }));
                 // Each specialization that reads the path says the same of a
                 // class it shares with another: the report is made once.
                 for diagnostic in self.diagnostics.drain(before..) {
@@ -636,28 +657,24 @@ impl Builder {
                 }
             }
             self.diagnostics.append(&mut reported);
-            if let Some(target) = target.flatten() {
-                targets.push((held.range, target));
-            }
+            let instance = sites.first().copied().and_then(|first| {
+                target = first.target;
+                super::compact_lexical_sites(&mut sites, target);
+                first.descended
+            });
+            targets.insert(path, (held.node, target, instance, sites));
         }
-        // The path is one reference: the smallest path containing the name
-        // of the parameter. A declared type is the typing's, read once.
-        for (range, target) in targets {
-            let reference = self
-                .references
-                .iter()
-                .enumerate()
-                .filter(|(_, reference)| {
-                    let node = reference.node.text_range();
-                    reference.node.kind() == PATH_EXPR
-                        && node.contains(range.start)
-                        && range.end <= node.end
-                        && !self.typed.contains(&reference.node)
-                })
-                .map(|(index, reference)| (index, reference.node.text_range().len()))
-                .min_by_key(|(_, len)| *len);
-            if let Some((index, _)) = reference {
-                self.references[index].target = Some(target);
+        if !targets.is_empty() {
+            for reference in &mut self.references {
+                let at = super::source_loc(reference.file, &reference.node);
+                if let Some((node, target, instance, sites)) = targets.get(&at) {
+                    // The declared type is read by the typing pass.
+                    if &reference.node == node && !self.typed.contains(node) {
+                        reference.target = *target;
+                        reference.instance = *instance;
+                        reference.sites.clone_from(sites);
+                    }
+                }
             }
         }
     }

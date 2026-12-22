@@ -11815,6 +11815,18 @@ fn names_after_a_type_parameter_agree_with_verilator() {
             &[],
         ),
         (
+            "the_type_of_a_static_property_uses_the_actual_class_arguments",
+            "class A; int a; endclass\nclass B; int b; endclass\nclass C #(type U = A); static U obj; endclass\nclass Box #(type T = C#(B));\n  function int read(); return T::obj.b; endfunction\nendclass\nmodule top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_array_of_class_handles_cannot_qualify_a_constructor",
+            "class C; endclass\ntypedef C A[2];\nclass Box #(type T = C);\n  function void make(); C x; x = T::new(); endfunction\nendclass\nmodule top; Box#(A) box = new; initial box.make(); endmodule\n",
+            &["dotted expressions in parameters"],
+            &["`T` is an array type, which is not a scope"],
+        ),
+        (
             "a_static_method_after_the_type_parameter",
             "class C; static function int f(); return 4; endfunction endclass\nclass Box #(type T = C);\n  function void make(); int a; a = T::f(); endfunction\nendclass\nmodule top; Box#(C) b = new; initial b.make(); endmodule\n",
             &[],

@@ -362,7 +362,7 @@ pub(crate) struct Builder {
     /// Paths whose first name is a type parameter of a generic class or of
     /// an element with a type parameter, `T::new` and `T::P` (§8.25,
     /// §6.20.3), read in each specialization or instantiation used.
-    pub(super) dependent_scopes: BTreeMap<resolve::Use, resolve::DependentScope>,
+    pub(super) dependent_scopes: BTreeMap<crate::design::Loc, resolve::DependentScope>,
     /// The type parameter a held path is being read after, while it is.
     pub(super) type_parameter_qualifier: Option<resolve::Use>,
     /// The declaration reached by a path in each instance and the parameters

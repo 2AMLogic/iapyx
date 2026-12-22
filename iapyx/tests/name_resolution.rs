@@ -24530,3 +24530,155 @@ fn a_type_parameter_of_a_module_qualifies_the_names_after_it_in_each_instance() 
         &["`T` is a type; `::` needs a package, a type or a class (T::new)"],
     );
 }
+
+#[test]
+fn a_deferred_scope_updates_the_path_in_its_own_file() {
+    let qualified = concat!(
+        "class C; static int P; endclass\n",
+        "module m #(type T = C); int value; initial value = T::P; endmodule\n",
+        "module top; m#(C) u(); endmodule\n",
+    );
+    let prefix = "module other; int x, value; initial value = ";
+    let offset = qualified.find("T::P").unwrap();
+    let bare = format!(
+        "{prefix}{}x; endmodule\n",
+        " ".repeat(offset - prefix.len())
+    );
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", &bare),
+        SourceFile::systemverilog("b.sv", qualified),
+    ]);
+    clean(&design);
+    let x = reference(&design, "x");
+    let qualified = reference(&design, "T::P");
+    assert_eq!(x.node.text_range().start, qualified.node.text_range().start);
+    assert_eq!(design.file_name(x.file), "a.sv");
+    assert_eq!(design.file_name(qualified.file), "b.sv");
+    assert_eq!(
+        x.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "other"), "x").unwrap()
+        ))
+    );
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "C"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_carries_class_arguments_through_a_static_property() {
+    let program = concat!(
+        "class A; int a; endclass\n",
+        "class B; int b; endclass\n",
+        "class C #(type U = A); static U obj; endclass\n",
+        "class Box #(type T = C#(B));\n",
+        "  function int read(); return T::obj.b; endfunction\n",
+        "endclass\n",
+        "module top; Box#(C#(B)) box = new; initial $display(box.read()); endmodule\n",
+    );
+    let design = resolve(program);
+    clean(&design);
+    let b = design.lookup(body(&design, "B"), "b").unwrap();
+    assert_eq!(target(&design, "T::obj.b"), Target::Member(b));
+
+    let design = resolve(&program.replace("T::obj.b", "T::obj.a"));
+    one_error(&design, &["has no member `a`", "(T::obj.a)"]);
+    assert_eq!(reference(&design, "T::obj.a").target, None);
+}
+
+#[test]
+fn a_deferred_scope_rejects_an_array_of_class_handles() {
+    let program = concat!(
+        "class C; endclass\n",
+        "typedef C A[2];\n",
+        "class Box #(type T = C);\n",
+        "  function void make(); C x; x = T::new(); endfunction\n",
+        "endclass\n",
+        "module top; Box#(A) box = new; initial box.make(); endmodule\n",
+    );
+    error_at(
+        program,
+        4,
+        "T::new",
+        &["`T` is an array type, which is not a scope"],
+    );
+    assert_eq!(reference(&resolve(program), "T::new").target, None);
+}
+
+#[test]
+fn a_deferred_scope_keeps_the_targets_of_module_instances_in_order() {
+    let classes = "class C; static int P; endclass\nclass D; static int P; endclass\n";
+    let module = "module m #(type T = C); int value; initial value = T::P; endmodule\n";
+    for (first, second) in [("D", "C"), ("C", "C")] {
+        let design = resolve(&format!(
+            "{classes}{module}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        clean(&design);
+        let class_target = |class| {
+            Some(Target::Symbol(
+                design.lookup(body(&design, class), "P").unwrap(),
+            ))
+        };
+        let qualified = reference(&design, "T::P");
+        assert_eq!(qualified.target, class_target(first));
+        assert_eq!(qualified.instance, None);
+        if first == second {
+            assert!(qualified.sites.is_empty());
+        } else {
+            assert_eq!(
+                qualified.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: class_target(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: class_target(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
+
+    let design = resolve(&format!(
+        "{classes}class Missing; endclass\n{module}module top; m#(Missing) u(); m#(D) v(); endmodule"
+    ));
+    one_error(&design, &["`P` is not declared in class `Missing`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(qualified.target, None);
+    assert_eq!(qualified.sites.len(), 2);
+    assert_eq!(qualified.sites[0].instance, instance_at(&design, "top.u"));
+    assert_eq!(qualified.sites[0].target, None);
+    assert_eq!(qualified.sites[1].instance, instance_at(&design, "top.v"));
+    assert_eq!(
+        qualified.sites[1].target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+}
+
+#[test]
+fn a_deferred_scope_uses_the_first_successful_class_specialization() {
+    let design = resolve(concat!(
+        "class C; endclass\n",
+        "class D; static int P; endclass\n",
+        "class Box #(type T = C); function int read(); return T::P; endfunction endclass\n",
+        "module top; Box#(C) c = new; Box#(D) d = new; endmodule\n",
+    ));
+    one_error(&design, &["`P` is not declared in class `C`"]);
+    let qualified = reference(&design, "T::P");
+    assert_eq!(
+        qualified.target,
+        Some(Target::Symbol(
+            design.lookup(body(&design, "D"), "P").unwrap()
+        ))
+    );
+    assert!(qualified.sites.is_empty());
+}
