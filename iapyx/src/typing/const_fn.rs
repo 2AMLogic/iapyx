@@ -897,6 +897,24 @@ impl<'a> Evaluator<'a> {
         ports: &[ast::TfPort],
         declaring_scope: &dyn Resolver,
     ) -> Option<Vec<Option<DataType>>> {
+        // Elaboration already read the arguments of a function it lowered,
+        // each with the declaration of the body that completes it.
+        let lowered = self
+            .lowered_formals
+            .iter()
+            .find(|(declaration, _)| declaration == function.syntax());
+        if let Some((_, lowered)) = lowered {
+            let types: Option<Vec<_>> = ports
+                .iter()
+                .map(|port| match port.name() {
+                    Some(name) => lowered.get(identifier_key(name)).cloned().map(Some),
+                    None => Some(None),
+                })
+                .collect();
+            if types.is_some() {
+                return types;
+            }
+        }
         // What the body declares, by name: a port with no type of its own
         // has the type of its declaration in the body, as `input n;
         // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).

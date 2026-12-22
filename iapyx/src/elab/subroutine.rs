@@ -520,7 +520,9 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let queried = match self.initializer_query(ctx, node, |evaluator| evaluator.type_of(node)) {
+        let queried =
+            self.initializer_query(ctx, &[value], node, |evaluator| evaluator.type_of(node));
+        let queried = match queried {
             Ok(ty) => Some(ty),
             Err(found) => {
                 if quiet {
@@ -556,9 +558,12 @@ impl Elaborator<'_> {
 
     /// Query an initializer or one of its bounds in its lexical scope. Calls
     /// and reads of a function's return variable have separate lookups (§13.4).
+    /// A function `lowered` calls takes its actuals in the types its
+    /// declaration elaborated to.
     fn initializer_query<T>(
         &self,
         ctx: Ctx,
+        lowered: &[ExprId],
         node: &SyntaxNode,
         read: impl FnOnce(&mut crate::typing::Evaluator<'_>) -> T,
     ) -> Result<T, Vec<Diagnostic>> {
@@ -568,13 +573,54 @@ impl Elaborator<'_> {
             in_specparam: true,
             declaration: &|name| self.procedural_declaration(ctx, name, loc),
         };
+        let mut formals = Vec::new();
+        for expr in lowered {
+            self.called_formals(*expr, &mut formals);
+        }
         plan::query_expression_resolved(
             self.hierarchy,
             ctx.plan_scope,
             site,
-            &self.initializer_slices,
+            plan::Lowered {
+                fixed_slices: &self.initializer_slices,
+                formals: &formals,
+            },
             read,
         )
+    }
+
+    /// The types of the arguments of each function the expression calls, as
+    /// its declaration elaborated them: a body declaration that completes
+    /// one reads the parameters of the body (IEEE 1800 §13.3, §13.4).
+    fn called_formals(&self, expr: ExprId, formals: &mut Vec<plan::Formals>) {
+        let found = self.design().expr(expr);
+        if let ExprKind::Call {
+            callee: Callee::Function(id),
+            ..
+        } = &found.kind
+        {
+            if let Some(node) = self.subroutine_nodes.get(id) {
+                if !formals.iter().any(|(known, _)| known == node) {
+                    let types = self
+                        .design()
+                        .subroutine(*id)
+                        .arguments
+                        .iter()
+                        .map(|argument| {
+                            let ty = self.design().object(argument.object).ty;
+                            (
+                                identifier_key(&argument.name).to_owned(),
+                                plan::data_type(self.design().r#type(ty)),
+                            )
+                        })
+                        .collect();
+                    formals.push((node.clone(), types));
+                }
+            }
+        }
+        for operand in found.operands() {
+            self.called_formals(operand, formals);
+        }
     }
 
     /// A slice of an unpacked array of fixed size has constant bounds in
@@ -603,29 +649,41 @@ impl Elaborator<'_> {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
-            let queried = self.initializer_query(ctx, bound, |evaluator| evaluator.type_of(bound));
-            if let Err(found) = queried {
-                let mut failed = false;
-                for diagnostic in found {
-                    if diagnostic.code != Code::Unsupported {
-                        let loc = diagnostic.loc.unwrap_or(loc);
-                        self.error(Code::Range, loc, diagnostic.message);
-                        failed = true;
+            let queried = self.initializer_query(ctx, &[*operand], bound, |evaluator| {
+                evaluator.type_of(bound)
+            });
+            let at = self.loc(bound);
+            match queried {
+                Err(found) => {
+                    let mut failed = false;
+                    for diagnostic in found {
+                        if diagnostic.code != Code::Unsupported {
+                            let loc = diagnostic.loc.unwrap_or(loc);
+                            self.error(Code::Range, loc, diagnostic.message);
+                            failed = true;
+                        }
+                    }
+                    if failed {
+                        return;
                     }
                 }
-                if failed {
-                    return;
+                // The base of an indexed part select may vary at run time,
+                // and is an integer as an index is (IEEE 1800 §11.5.1).
+                Ok(ty) if indexed && position == 0 => {
+                    if ty != DataType::Error && !ty.is_integral() {
+                        self.error(Code::Range, at, format!("`{ty}` is not an integer"));
+                        return;
+                    }
                 }
+                Ok(_) => {}
             }
-            // The base of an indexed part select may vary at run time.
             if indexed && position == 0 {
                 continue;
             }
-            let at = self.loc(bound);
             // A fixed-size type query needs only its operand's declared
             // type. Value reads elsewhere in the bound must still be constant.
             let value = self
-                .initializer_query(ctx, bound, |evaluator| {
+                .initializer_query(ctx, &[*operand], bound, |evaluator| {
                     let value = evaluator.evaluate(bound, None)?.to_i128()?;
                     evaluator.check_constant_expression(bound).then_some(value)
                 })
@@ -663,18 +721,21 @@ impl Elaborator<'_> {
             );
             return;
         }
-        let last = match constants.as_slice() {
-            [width] => width - 1,
-            [left, right] => match i128::try_from(left.abs_diff(*right)) {
-                Ok(last) => last,
-                Err(_) => {
+        // A slice keeps the bounds it writes, which an array query of it
+        // reads (§20.7); an indexed one, whose base may vary at run time,
+        // is numbered from 0.
+        let range = match constants.as_slice() {
+            [width] => Range::new(0, width - 1),
+            [left, right] => {
+                if i128::try_from(left.abs_diff(*right)).is_err() {
                     self.error(Code::Range, loc, "the slice is too wide".to_owned());
                     return;
                 }
-            },
+                Range::new(*left, *right)
+            }
             _ => return,
         };
-        array.dims[0] = ArrayDimension::Fixed(Range::new(0, last));
+        array.dims[0] = ArrayDimension::Fixed(range);
         self.initializer_slices
             .push((node.clone(), DataType::Array(array)));
     }

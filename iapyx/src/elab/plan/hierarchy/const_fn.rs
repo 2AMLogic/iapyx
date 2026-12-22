@@ -475,7 +475,7 @@ impl Scopes<'_, '_> {
 
 #[derive(Default)]
 struct Evaluation<'a> {
-    fixed_slices: &'a [(SyntaxNode, DataType)],
+    lowered: Lowered<'a>,
     lookup_site: RefCell<Option<LookupSite>>,
     /// Whether the read met a parameter or a specparam whose value could not
     /// be evaluated: its own diagnostic stands, and the read gives no value
@@ -521,7 +521,8 @@ impl ScopeView<'_, '_> {
                 .insert(at, escape);
         };
         let mut evaluator = Evaluator::new(self, diagnostics);
-        evaluator.fixed_slices = self.evaluation.fixed_slices;
+        evaluator.fixed_slices = self.evaluation.lowered.fixed_slices;
+        evaluator.lowered_formals = self.evaluation.lowered.formals;
         evaluator.on_undefined_escape = Some(&report);
         evaluator.lookup_site = Some(&self.evaluation.lookup_site);
         evaluate(&mut evaluator)
@@ -1326,21 +1327,37 @@ pub(in crate::elab) fn expression_type_resolved(
     node: &SyntaxNode,
     site: Site<'_>,
 ) -> Result<DataType, Vec<Diagnostic>> {
-    query_expression_resolved(plan, scope, site, &[], |evaluator| evaluator.type_of(node))
+    query_expression_resolved(plan, scope, site, Lowered::default(), |evaluator| {
+        evaluator.type_of(node)
+    })
 }
 
-/// Run a procedural expression query with the fixed-size slices already
-/// checked in this instance. The enclosing operator or formal gets their
-/// unpacked types through the ordinary expression checker.
+/// The types of the arguments of a function, by the key of each name, with
+/// the declaration they were elaborated from.
+pub(in crate::elab) type Formals = (SyntaxNode, BTreeMap<String, DataType>);
+
+/// What lowering already holds of the expression a query reads.
+#[derive(Clone, Copy, Default)]
+pub(in crate::elab) struct Lowered<'a> {
+    /// The fixed-size slices already checked in this instance.
+    pub fixed_slices: &'a [(SyntaxNode, DataType)],
+    /// The arguments of the functions the expression calls.
+    pub formals: &'a [Formals],
+}
+
+/// Run a procedural expression query with what lowering holds of it. The
+/// enclosing operator or formal gets the unpacked type of a checked slice
+/// through the ordinary expression checker, and a call checks its actuals
+/// against the arguments its function elaborated to.
 pub(in crate::elab) fn query_expression_resolved<T>(
     plan: &Plan,
     scope: ScopeId,
     site: Site<'_>,
-    fixed_slices: &[(SyntaxNode, DataType)],
+    lowered: Lowered<'_>,
     read: impl FnOnce(&mut Evaluator<'_>) -> T,
 ) -> Result<T, Vec<Diagnostic>> {
     let evaluation = Evaluation {
-        fixed_slices,
+        lowered,
         ..Evaluation::default()
     };
     let mut diagnostics = Diagnostics::new();

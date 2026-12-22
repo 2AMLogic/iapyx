@@ -12575,10 +12575,28 @@ fn subroutine_initializer_slice_expressions_match_verilator() {
          endtask initial t(1);"
     )
     };
+    // An array query reads the bounds a slice writes (§20.7).
+    let query = |array, declaration| {
+        format!(
+            "task automatic q(); {array}; {declaration}; $display(res[0]); endtask initial q();"
+        )
+    };
     for (items, compatible) in [
         (call("w[0:1], b"), true),
         (call("w[0:1], w"), false),
         (call("n ? w[0:1] : 0, b"), false),
+        (
+            query("int arr[8]", "int res[2] = arr[0 +: $left(arr[2:4])]"),
+            true,
+        ),
+        (
+            query("int arr[8]", "int res[3] = arr[0 +: $right(arr[2:4]) + 1]"),
+            false,
+        ),
+        (
+            query("int arr[7:0]", "int res[4] = arr[0 +: $left(arr[4:2])]"),
+            true,
+        ),
         (
             "function automatic bit f(input bit n);
             int w[4]; int a[2] = w[0 +: $bits(f(n)) + 1]; return n;

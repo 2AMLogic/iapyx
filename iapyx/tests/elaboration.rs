@@ -28515,6 +28515,123 @@ fn an_initializer_slice_width_can_compute_with_the_type_of_a_call() {
     }
 }
 
+/// A call in an initializer checks its actual against the argument as the
+/// declaration of the function elaborated it: a declaration of the body
+/// that completes the argument reads a parameter of the body (IEEE 1800
+/// §13.3, §13.4), which the scope of the call does not know.
+#[test]
+fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
+    let read = |actual: &str| {
+        systemverilog(&format!(
+            "module top;\n  function automatic int first;\n    input [1:0] a;\n    \
+             localparam N = 2;\n    reg [N-1:0] a;\n    return a[0];\n  endfunction\n  \
+             task automatic t();\n    reg [1:0] v;\n    int bad[2];\n    \
+             int x = first({actual});\n    $display(\"x=%0d\", x);\n  endtask\n  \
+             initial t();\nendmodule\n"
+        ))
+    };
+    let found = read("v");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let found = read("bad");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:11:19: the argument `a` of `first` is a value of type `int $ [0:1]`, and the \
+          port has type `logic [1:0]`"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A slice keeps the bounds it writes, which an array query of it reads
+/// (IEEE 1800 §7.4.6, §20.7): a lower bound that is not 0, and a slice of
+/// a descending array.
+#[test]
+fn an_initializer_slice_keeps_its_bounds_for_an_array_query() {
+    for (array, declaration, expected) in [
+        ("int arr[8]", "int res[2] = arr[0 +: $left(arr[2:4])]", None),
+        (
+            "int arr[8]",
+            "int res[5] = arr[0 +: $right(arr[2:4]) + 1]",
+            None,
+        ),
+        (
+            "int arr[8]",
+            "int res[3] = arr[0 +: $right(arr[2:4]) + 1]",
+            Some(Code::Assignment),
+        ),
+        ("int arr[8]", "int res[2] = arr[0 +: $low(arr[2:4])]", None),
+        (
+            "int arr[7:0]",
+            "int res[4] = arr[0 +: $left(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[2] = arr[0 +: $right(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[4] = arr[0 +: $high(arr[4:2])]",
+            None,
+        ),
+        (
+            "int arr[7:0]",
+            "int res[2] = arr[0 +: $left(arr[4:2])]",
+            Some(Code::Assignment),
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; task automatic t();
+                {array}; {declaration}; $display(res[0]);
+             endtask initial t(); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{array}; {declaration}: {}",
+            found.render()
+        );
+    }
+}
+
+/// The base of an indexed slice is an integer, as an index is (IEEE 1800
+/// §11.5.1): one that varies at run time is read, and an unpacked array is
+/// reported where it stands.
+#[test]
+fn an_indexed_initializer_slice_takes_an_integer_base() {
+    for operator in ["+:", "-:"] {
+        let read = |base: &str| {
+            systemverilog(&format!(
+                "module top;\n  task automatic t();\n    int arr[4];\n    {base};\n    \
+                 int res[2] = arr[pos {operator} 2];\n    $display(res[0]);\n  endtask\n  \
+                 initial t();\nendmodule\n"
+            ))
+        };
+        let found = read("int pos");
+        assert!(
+            found.diagnostics.is_empty(),
+            "{operator}: {}",
+            found.render()
+        );
+        let found = read("int pos[2]");
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:5:22: `int $ [0:1]` is not an integer".to_owned()],
+            "{operator}: {}",
+            found.render()
+        );
+        let [error] = found.diagnostics.as_slice() else {
+            panic!("{operator}: {}", found.render());
+        };
+        assert_eq!(error.code, Code::Range);
+    }
+}
+
 /// A call of its own function inside an initializer does not hide what
 /// else the value gets wrong.
 #[test]
