@@ -1137,6 +1137,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of the parameter is reached after `::` the same way: `Box#(C)::TD::P` in the class the specialization written gives, `Box::TD::P` written in `Box` in each specialization used, and the typedef a class derived from the one that declares the parameter inherits, or a class nested in it reads, in the specialization the `extends` clause supplies.
 - A type named through a type parameter and given to a type parameter of an instantiation, `.U(T::TD)` in `m #(type T)`, is read in each instantiation of the element that writes it: it is the type `TD` names in the class that instantiation gives `T` (§6.20.3), by name as by position, through a typedef, a nested class and a type parameter that is itself given through one, so a member of a value of that type is read in the instance of the instantiated element with the arguments its own instantiation gives;
 - a value so named is reported as not a type, once for each distinct report, and is no target of the override in the instantiations that refuse it.
+- When the override ends at a nested class, as in `.U(T::Inner#(A))`, the child receives that class specialized with the argument from its enclosing instance (§6.20.3, §8.25.1).
+- An empty `T::Inner#()` selects the class defaults.
+- A struct, a union or an enum an argument of the path writes in place declares its members where it is written (§7.2, §6.19), and what declaring them reports, a name declared twice, is reported once at the declaration, as when the class is named without the type parameter.
 - A nested class the path names may write a parameter assignment, `.U(T::Inner#(X)::TD)`: the type is the one `TD` names in that specialization of the class (§8.25.1), each argument given to the parameter it names, or the one at its position, in the class that instantiation selects, and read where the override is written against what the instantiation gives the type parameters there, so two specializations give two instances their own types, an argument that forwards a type parameter of the instantiating element gives what each instance of it gives that parameter, and the empty `Inner#()` gives the defaults;
 - what the assignment gives wrongly is reported once, as where it is written on the name of the class.
 - A name the instantiation of a `bind` directive reads through a type parameter of its target is read in the instances the directive names alone (§23.11): what another instance of the target gives the parameter is not read and is no site of the name.
@@ -1235,7 +1238,6 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Cycles through `implements` clauses are not reported.
 - A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once.
 - A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path is a typedef of a parameterized class, `T::Via::TD` with `typedef Box#(B) Via;` ([#751](https://github.com/2AMLogic/iapyx/issues/751)), or a typedef that writes a parameter assignment, `T::Alias#(X)::TD` with `typedef Inner Alias;`.
-- A parameter assignment after the last name of such a path, `.U(T::Inner#(X))`, is not read: the override gives the default specialization of the class ([#770](https://github.com/2AMLogic/iapyx/issues/770)).
 - A name an argument of a parameter assignment writes in a path held at a type parameter, `A` in `T::Inner#(A)::TD`, is read by the walk and again where the path is read, so it is two references and a problem with it is reported twice.
 - Verilator 5.054 refuses a path through a type parameter that writes a parameter assignment in an override, which the resolver reads;
 - see the probes of the form below.
@@ -1439,6 +1441,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_override_read_through_a_type_parameter_names_what_each_instantiation_selects`
 - `tests/name_resolution.rs::a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation`
 - `tests/name_resolution.rs::a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_instance`
+- `tests/name_resolution.rs::a_dependent_class_override_binds_the_final_class_in_each_instance`
+- `tests/name_resolution.rs::a_dependent_class_override_checks_the_final_class_arguments`
+- `tests/name_resolution.rs::a_dependent_class_override_reports_what_an_inline_argument_declares_once`
 - `tests/name_resolution.rs::an_override_through_a_specialized_class_of_a_type_parameter_names_a_type`
 - `tests/name_resolution.rs::a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_a_bound_instance`
 - `tests/name_resolution.rs::a_parameter_assignment_in_a_held_override_is_checked_against_its_class`
@@ -3675,6 +3680,20 @@ Verilator 5.054 refuses every path through the type parameter that writes
 a parameter assignment, whatever the path names, so no reference reads
 the first four rows; written through the class it reads them, and gives
 each instance the type the resolver gives it through either spelling.
+
+When the override ends at the class, `.U(T::Inner#(A))` gives the child
+that specialization of `Inner` (§6.20.3, §8.25.1). The probe
+`a_dependent_class_override_selects_the_written_specialization` reads
+`h.f` through the child and checks the selected field for two children,
+two instantiations forwarding different types, and the empty assignment.
+Verilator 5.054 stops on each spelling through `T` with the internal error
+`REFDTYPE 'Inner' not linked to type`. It accepts `a.u.h.f.c` when the
+override is written as `.U(Outer::Inner#(t_t))`. A struct the argument
+writes in place declares its fields where it is written (§7.2): for
+`struct packed {int z; int z;}` the resolver reports the second `z` once,
+through `T::Inner#(...)` as through `Outer::Inner#(...)`, and Verilator
+5.054 refuses both with `Duplicate declaration of MEMBERDTYPE 'z'`. Icarus
+Verilog 13.0 reports a syntax error on the nested class in all nine probes.
 
 ## Array typedef scope probes against the pinned simulators
 

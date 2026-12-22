@@ -11,3 +11,17 @@ pub fn program(default: &str, given: &str) -> String {
          module top; m a(); endmodule\n"
     )
 }
+
+/// An override can specialize the nested class it gives to the child
+/// (IEEE 1800 §6.20.3, §8.25.1). Each candidate field type has a distinct member.
+pub fn class_override(inner_params: &str, children: &str, instances: &str, read: &str) -> String {
+    format!(
+        "typedef struct packed {{int a;}} s_t;\n\
+         typedef struct packed {{int c;}} t_t;\n\
+         typedef struct packed {{int d;}} d_t;\n\
+         class Outer; class Inner #({inner_params}); X f; endclass endclass\n\
+         module child #(type U = int); U h; endmodule\n\
+         module m #(type T = Outer, type A = t_t); {children} endmodule\n\
+         module top; {instances} int y; initial y = {read}; endmodule\n"
+    )
+}
