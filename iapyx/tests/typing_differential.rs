@@ -2227,6 +2227,83 @@ fn cases_of(texts: &[&str]) -> Vec<Case> {
         .collect()
 }
 
+/// Names that one scope of a constant function does not declare twice: a
+/// port the body declares without a type and the declaration that gives it
+/// its type (IEEE 1364-2005 §10.3.1), the name of the function as a local,
+/// a block, each arm of a branch, a loop variable and the variable of a
+/// `foreach` declaring their names afresh, and an argument beside a
+/// variable of the module. Both references read these forms alike.
+const NAMES_ANEW: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "function integer na_fact; input n; integer n; \
+        begin if (n <= 1) na_fact = 1; else na_fact = n * na_fact(n - 1); end endfunction \
+        function integer na_ports; input n, m; integer n; integer m; na_ports = n * 10 + m; \
+        endfunction \
+        function automatic integer na_range; input [7:0] a, n; reg [7:0] n; na_range = a + n; endfunction \
+        function automatic integer na_signed; input signed n; reg signed n; na_signed = n; endfunction \
+        function automatic integer na_integer; input signed n; integer n; na_integer = n; endfunction \
+        function automatic int na_own(); int na_own = 2; return na_own; endfunction \
+        function automatic int na_block(); int x = 1; begin int x = 2; x = x + 1; end return x; \
+        endfunction \
+        function automatic int na_arms(); int x; if (1) begin int x; x = 2; end else begin int x; \
+        x = 3; end return x; endfunction \
+        function automatic int na_loop(); int i = 5; for (int i = 0; i < 2; i++) i = 1; return i; \
+        endfunction \
+        function automatic int na_foreach(); int s = 3; int q[2]; q[0] = 1; q[1] = 2; \
+        foreach (q[s]) s += q[s]; return s; endfunction \
+        int x; function automatic int na_arg(input int x); return x + 1; endfunction \
+        localparam int na_scope = na_arg(4);",
+    functions: "",
+};
+
+#[test]
+fn names_declared_afresh_in_a_function_match_both_references() {
+    let needs_both = "the run compares names a scope of a constant function does not declare twice with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "na_fact(5)",
+        "na_fact(0)",
+        "na_ports(1, 2)",
+        "na_range(1, 7)",
+        "na_signed(1)",
+        "na_integer(7)",
+        "na_own()",
+        "na_block()",
+        "na_arms()",
+        "na_loop()",
+        "na_foreach()",
+        "na_scope",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "names-anew");
+    let source = module(&NAMES_ANEW, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "names_anew", &source)),
+        ("verilator", run_verilator(&dir, "names_anew", &source)),
+    ] {
+        let (found, count) = compare(name, &NAMES_ANEW, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of names a scope does not declare twice, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
 /// The assignment patterns for a packed value that both references read
 /// (IEEE 1800-2017 §10.9): a positional pattern for a packed struct, one
 /// value per member, and for a vector, one value per bit. Icarus Verilog
