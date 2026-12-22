@@ -4,8 +4,9 @@
 
 use super::{
     lookup, path, ArrayShape, Builder, Callees, ClassArgument, ClassBindings, Cursor, ElementId,
-    FileId, InstanceId, ResultReceiver, ResultTail, ScopeId, ScopeKind, Site, Substitution,
-    SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual, TypeName, TypeRef, Use,
+    FileId, HeldArgument, HeldAssignments, InstanceId, ResultReceiver, ResultTail, ScopeId,
+    ScopeKind, Site, Substitution, SymbolId, SymbolKind, SyntaxNode, Target, TextRange, TypeActual,
+    TypeName, TypeRef, Use,
 };
 use crate::names::build::{PackedDimension, UnpackedDimension};
 use crate::names::ElementKind;
@@ -695,18 +696,20 @@ impl Builder {
             {
                 readings.push((None, ClassBindings::new()));
             }
-            // The dimensions an override writes around this path, when it is
-            // the type the override gives a type parameter of an
-            // instantiation (§6.20.3).
+            // The dimensions an override writes around this path and what
+            // the parameter assignments on its names give, when it is the
+            // type the override gives a type parameter of an instantiation
+            // (§6.20.3).
             let type_actual = self
                 .module_type_actuals
                 .iter()
                 .find_map(|((_, scope), actual)| match actual {
-                    TypeActual::Held { path: held, shape }
-                        if *scope == read_in
-                            && super::source_loc(held.file, &held.node) == path =>
-                    {
-                        Some(shape.clone())
+                    TypeActual::Held {
+                        path: held,
+                        shape,
+                        assignments,
+                    } if *scope == read_in && super::source_loc(held.file, &held.node) == path => {
+                        Some((shape.clone(), assignments.clone()))
                     }
                     _ => None,
                 });
@@ -860,7 +863,7 @@ impl Builder {
         held: &DependentScope,
         target: Option<Target>,
         scope_arguments: &ClassBindings,
-        actual_shape: Option<&ArrayShape>,
+        type_actual: Option<&(ArrayShape, HeldAssignments)>,
         enclosing: &ClassBindings,
     ) {
         let Some(target) = target else {
@@ -879,7 +882,7 @@ impl Builder {
             );
             return;
         }
-        let Some(shape) = actual_shape else {
+        let Some((shape, assignments)) = type_actual else {
             return;
         };
         let read = self.argument_type(
@@ -893,7 +896,7 @@ impl Builder {
         let mut array_at = None;
         if read.is_none()
             || self
-                .held_type_at(held, shape, enclosing, &mut array_at)
+                .held_type_at(held, shape, assignments, enclosing, &mut array_at)
                 .is_some()
         {
             return;
@@ -927,15 +930,22 @@ impl Builder {
     /// [`Self::check_dependent_scopes`] reads it, through the classes its
     /// names select, and is the type its last name selects in the last of
     /// them, read against the specialization of the class that declares it
-    /// (§8.25.1). `None` when a name selects no type or no scope, which that
-    /// reading reports, or when the path writes a parameter assignment.
+    /// (§8.25.1). A class a name selects is specialized by the parameter
+    /// assignment the name writes, `T::Inner#(X)::TD`, which `assignments`
+    /// holds by the segment of the name: each argument is read in this
+    /// instantiation, so one that forwards a type parameter of the element
+    /// gives what the instantiation gives that parameter. `None` when a
+    /// name selects no type or no scope, which that reading reports, or
+    /// when a parameter assignment is written on the last name of the path
+    /// or on a name that is not a class.
     fn held_type(
         &self,
         held: &DependentScope,
         shape: &ArrayShape,
+        assignments: &HeldAssignments,
         enclosing: &ClassBindings,
     ) -> Option<TypeRef> {
-        self.held_type_at(held, shape, enclosing, &mut None)
+        self.held_type_at(held, shape, assignments, enclosing, &mut None)
     }
 
     /// [`Self::held_type`], which also gives `array_at` the index in the path
@@ -946,6 +956,7 @@ impl Builder {
         &self,
         held: &DependentScope,
         shape: &ArrayShape,
+        assignments: &HeldAssignments,
         enclosing: &ClassBindings,
         array_at: &mut Option<usize>,
     ) -> Option<TypeRef> {
@@ -985,9 +996,6 @@ impl Builder {
             let class = self.scopes[scope]
                 .element
                 .filter(|&class| self.elements[class].kind == ElementKind::Class)?;
-            if segment.assignment.is_some() {
-                return None;
-            }
             let symbol = self.scopes[scope]
                 .symbols
                 .get(&segment.text)
@@ -1005,11 +1013,17 @@ impl Builder {
             {
                 return None;
             }
+            // A parameter assignment specializes the class its name
+            // selects, for the names after it (§8.25.1).
+            let last = index + 1 == names.len();
+            if segment.assignment.is_some() && (last || !is_class) {
+                return None;
+            }
             // What the qualifier's own defaults and its bases give the type
             // parameters belongs to the specialization its name is read in.
             self.bind_scope_type_defaults(class, &mut arguments);
             self.bind_class_bases(class, &mut arguments, 0, false, Substitution::Forwarding);
-            if index + 1 == names.len() {
+            if last {
                 return Some(TypeRef {
                     shape: shape.clone(),
                     name: TypeName::Symbol(symbol),
@@ -1020,12 +1034,18 @@ impl Builder {
                 SymbolKind::Element(inner) => {
                     // A bare class name used before `::` needs a specialization
                     // outside the class. An alias already denotes one (§8.25.1).
-                    if !self.class_parameters(*inner).is_empty()
+                    if segment.assignment.is_none()
+                        && !self.class_parameters(*inner).is_empty()
                         && !self.written_in_class(held.scope, held.file, &segment.node, *inner)
                     {
                         return None;
                     }
                     scope = self.elements[*inner].scope;
+                    if segment.assignment.is_some() {
+                        let written = assignments.get(&(held.start + 1 + index))?;
+                        arguments
+                            .extend(self.held_assignment(*inner, held.scope, written, enclosing)?);
+                    }
                 }
                 _ => selected = Some(symbol),
             }
@@ -1045,6 +1065,56 @@ impl Builder {
         };
         let actual = self.substituted(&reference, arguments, 0);
         !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty()
+    }
+
+    /// What the parameter assignment `written` on a name of a held path
+    /// gives the parameters of `class`, the class the name selects in one
+    /// instantiation (IEEE 1800 §8.25), as [`Self::class_assignment`] binds
+    /// an assignment where its class is known when it is written: each
+    /// argument goes to the parameter it names or the one at its position,
+    /// a type parameter taking the type the argument names in `scope`, where
+    /// the path is written, and a value parameter its expression, each read
+    /// against what `enclosing` gives the type parameters of the element
+    /// there. An argument given to no parameter of the class is left to the
+    /// reading of the path, which reports it. `None` when the assignment
+    /// leaves a parameter that has no default without a value, the name
+    /// then being no type, which that reading reports too.
+    fn held_assignment(
+        &self,
+        class: ElementId,
+        scope: ScopeId,
+        written: &[HeldArgument],
+        enclosing: &ClassBindings,
+    ) -> Option<ClassBindings> {
+        let overridable = self.overridable_parameters(class);
+        let mut given = BTreeSet::new();
+        let mut arguments = Vec::new();
+        for (position, argument) in written.iter().enumerate() {
+            let Ok(parameter) =
+                self.assigned_parameter(class, &overridable, position, argument.name.as_deref())
+            else {
+                continue;
+            };
+            let Some(node) = &argument.argument else {
+                continue;
+            };
+            given.insert(parameter);
+            if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
+                let ty = argument.ty.clone().unwrap_or(TypeRef {
+                    shape: Default::default(),
+                    name: TypeName::Unknown,
+                    arguments: Vec::new(),
+                });
+                arguments.push((parameter, ClassArgument::Type(ty)));
+            } else if let Some(expr) = node.child_node(EXPR) {
+                arguments.push((parameter, ClassArgument::Value { scope, expr }));
+            }
+        }
+        let complete = self
+            .class_parameters(class)
+            .into_iter()
+            .all(|parameter| self.has_default(parameter) || given.contains(&parameter));
+        complete.then(|| self.substituted_bindings(&arguments, enclosing, 0))
     }
 
     /// The named arguments of a call held at a type parameter. The formal a
@@ -1612,11 +1682,16 @@ impl Builder {
                     // is checked, and must not stand for the default.
                     let mut given = given.to_vec();
                     given.extend(held.iter().filter_map(|(symbol, actual)| {
-                        let TypeActual::Held { path, shape } = actual else {
+                        let TypeActual::Held {
+                            path,
+                            shape,
+                            assignments,
+                        } = actual
+                        else {
                             return None;
                         };
                         let ty = self
-                            .held_type(path, shape, &enclosing)
+                            .held_type(path, shape, assignments, &enclosing)
                             .unwrap_or_else(TypeRef::unknown);
                         Some((*symbol, ClassArgument::Type(ty)))
                     }));
@@ -1893,9 +1968,11 @@ impl Builder {
                             TypeActual::Read(ty) => self.substituted(ty, &enclosing, 0),
                             // A path through a type parameter of that scope
                             // names its type in the instantiation (§6.20.3).
-                            TypeActual::Held { path, shape } => {
-                                self.held_type(path, shape, &enclosing)?
-                            }
+                            TypeActual::Held {
+                                path,
+                                shape,
+                                assignments,
+                            } => self.held_type(path, shape, assignments, &enclosing)?,
                         })
                     })
                 };
@@ -2369,8 +2446,16 @@ impl Resolver for ArgumentScope<'_> {
                     .0
             }
             [package, name] => {
-                let (prefix, _) =
-                    lookup(&tables, self.scope, path::identifier_text(package), None).ok()?;
+                // A prefix the scope rules do not resolve is a package
+                // (§23.7.1).
+                let package = path::identifier_text(package);
+                let prefix = match lookup(&tables, self.scope, package, None) {
+                    Ok((prefix, _)) => prefix,
+                    Err(super::Miss::NotFound | super::Miss::DeclaredLater(_)) => {
+                        *self.builder.packages.get(package)?
+                    }
+                    Err(_) => return None,
+                };
                 let SymbolKind::Element(package) = self.builder.symbols[prefix].kind else {
                     return None;
                 };
@@ -2458,5 +2543,98 @@ mod tests {
         let one = vec![(0, specialized(1))];
         assert_eq!(Builder::agreed(zero.clone(), &zero), zero);
         assert!(Builder::agreed(zero, &one).is_empty());
+    }
+
+    /// The type each instance of the module `element` gives its type
+    /// parameter `parameter`, spelled once each typedef and type parameter
+    /// it is written through is replaced by what it names, with the
+    /// hierarchical name of the instance.
+    fn given_types(source: &str, element: &str, parameter: &str) -> Vec<(String, String)> {
+        let mut builder = Builder::collect(vec![crate::names::SourceFile::systemverilog(
+            "t.sv", source,
+        )]);
+        builder.resolve();
+        assert!(builder.diagnostics.is_empty(), "{:?}", builder.diagnostics);
+        let SymbolKind::Element(element) = builder.symbols[builder.definitions[element]].kind
+        else {
+            panic!("`{element}` is no design element");
+        };
+        let scope = builder.elements[element].scope;
+        let parameter = builder.scopes[scope].symbols[parameter];
+        let mut given: Vec<_> = builder
+            .instance_parameter_bindings(scope)
+            .into_iter()
+            .map(|(site, bindings)| {
+                let mut path: Vec<_> =
+                    std::iter::successors(site, |&id| builder.instances[id].parent)
+                        .map(|id| builder.instances[id].name.clone())
+                        .collect();
+                path.reverse();
+                let ty = bindings
+                    .iter()
+                    .find(|(id, _)| *id == parameter)
+                    .and_then(|(_, argument)| argument.as_type())
+                    .map(|ty| builder.substituted(ty, &[], 0))
+                    .and_then(|ty| builder.spelled_type(&ty));
+                (path.join("."), ty.unwrap_or_else(|| "?".to_owned()))
+            })
+            .collect();
+        given.sort();
+        given
+    }
+
+    #[test]
+    fn a_held_override_gives_the_type_its_specialized_qualifier_selects() {
+        // `T::Inner#(X)::TD` in an override names `TD` in the specialization
+        // of `Inner` the assignment writes (IEEE 1800 §6.20.3, §8.25.1): the
+        // type the instance is given is the one the argument names, which a
+        // built-in type shows only here, a value of it having no member to
+        // read. The empty assignment gives the default, and an argument that
+        // forwards a type parameter of the instantiating element gives what
+        // each instance of that element gives the parameter.
+        let program = |header: &str, body: &str, top: &str| {
+            format!(
+                "class Outer;\n\
+                 class Inner #(type X = int); typedef X TD; endclass\n\
+                 endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 module m #(type T = Outer{header}); {body} endmodule\n\
+                 module top; {top} endmodule\n"
+            )
+        };
+        let given = |header: &str, body: &str, top: &str| {
+            given_types(&program(header, body, top), "child", "U")
+        };
+        let named = |path: &str, ty: &str| (path.to_owned(), ty.to_owned());
+        assert_eq!(
+            given("", "child #(.U(T::Inner#(byte)::TD)) u();", "m a();"),
+            [named("$root.top.a.u", "byte")]
+        );
+        assert_eq!(
+            given("", "child #(.U(T::Inner#()::TD)) u();", "m a();"),
+            [named("$root.top.a.u", "int")]
+        );
+        assert_eq!(
+            given(
+                "",
+                "child #(.U(T::Inner#(byte)::TD)) u1(); child #(.U(T::Inner#(int)::TD)) u2();",
+                "m a();"
+            ),
+            [
+                named("$root.top.a.u1", "byte"),
+                named("$root.top.a.u2", "int")
+            ]
+        );
+        assert_eq!(
+            given(
+                ", type A = byte",
+                "child #(.U(T::Inner#(A)::TD)) u();",
+                "m a(); m #(.A(int)) b();"
+            ),
+            [
+                named("$root.top.a.u", "byte"),
+                named("$root.top.b.u", "int")
+            ]
+        );
     }
 }

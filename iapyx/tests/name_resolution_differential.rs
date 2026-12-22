@@ -395,6 +395,20 @@
 //! `types_named_through_a_type_parameter_agree_with_verilator` holds both
 //! to. Before, the resolver reported the override as unsupported.
 //!
+//! The programs whose override writes a parameter assignment on a name of
+//! that path, `child #(.U(T::Inner#(X)::TD))` (IEEE 1800 §6.20.3,
+//! §8.25.1), have no reference that reads them: Verilator 5.054 refuses
+//! each path through the type parameter, `Parameter type pin value isn't a
+//! type`, and then stops on an internal error, and Icarus Verilog 13.0
+//! stops at the nested class with a syntax error. The resolver follows
+//! the standard and gives `U` the type `TD` names in that specialization
+//! of `Inner`. Written through the
+//! class, `Outer::Inner#(X)::TD`, Verilator reads the same programs, and
+//! its verdicts are the resolver's for both spellings;
+//! `types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+//! holds each to its verdicts. Before, the resolver reported the override
+//! through the parameter as unsupported.
+//!
 //! The programs with a typedef of a type parameter (IEEE 1800 §6.18, §8.25)
 //! have a path written after the typedef, `TD::P` and `TD::new` for
 //! `typedef T TD;`. A typedef is another name of its type, so the path is
@@ -425,6 +439,21 @@
 //! one reference as well: it accepts each, and
 //! `interface_classes_declared_after_their_use_follow_the_standard` holds
 //! the resolver to the standard.
+//!
+//! The programs about the package name space (IEEE 1800 §3.13, §23.7.1)
+//! have a package `p` and another use of its name. Icarus Verilog 13.0
+//! reads `p::N` where nothing else is named `p`, which is in `ACCEPTED`,
+//! and answers `syntax error` to every other one, so Verilator 5.054 is
+//! their one reference. It finds no package by a simple name, as a value,
+//! as a type, after `$unit::` or as an actual of a `bind` directive, lets
+//! a declaration of the compilation unit share the name of a package, and
+//! reads a class of that name before `::`; the resolver agrees on each,
+//! which `package_names_agree_with_verilator` holds both to. It reads the
+//! package before `::` where the scope rules resolve the name to a
+//! variable or a parameter, which §23.7.1 makes the class scope
+//! resolution operator; the resolver reports the name, and
+//! `package_names_hidden_before_the_scope_operator_follow_the_standard`
+//! holds each to its own verdict.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -531,6 +560,15 @@ const ACCEPTED: &[(&str, &str)] = &[
             "package p; int v = 1; endpackage\n",
             "module m; import p::*; int v = 2; wire a = v; endmodule\n",
             "module top; m u(); endmodule\n",
+        ),
+    ),
+    // A package is named before `::` where nothing else has its name
+    // (§23.7.1, §26.3).
+    (
+        "a_package_named_before_the_scope_operator",
+        concat!(
+            "package p; parameter int N = 3; endpackage\n",
+            "module top; int x = p::N; initial $display(x); endmodule\n",
         ),
     ),
     (
@@ -7526,9 +7564,11 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
 /// directive is written in is not seen and a hierarchical name is read
 /// from the target; a package is named before `::` there, as the package
 /// name space is apart from that of the compilation unit (§3.13), and a
-/// value, a type and a port connection are read through it (§26.3); the
-/// connections are checked as those of any instantiation; and an instance
-/// name that clashes with a name of the target is refused.
+/// value, a type and a port connection are read through it (§26.3); a
+/// hierarchical name reads the type the directive gives a type parameter
+/// of the instance it binds, written before the directive as after it
+/// (§23.6); the connections are checked as those of any instantiation; and
+/// an instance name that clashes with a name of the target is refused.
 #[test]
 fn bind_directives_agree_with_verilator() {
     check_ports(
@@ -7633,6 +7673,30 @@ fn bind_directives_agree_with_verilator() {
                     "module m; endmodule\n",
                     "module top; m a(); endmodule\n",
                     "bind m child u(.i(p::sig));\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_before_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); initial $display(a.u.v.c);\n",
+                    "bind m child #(.U(p::t_t)) u(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_bound_instance_read_after_its_directive",
+                program: concat!(
+                    "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+                    "module child #(type U = int); U v; endmodule\n",
+                    "module m; endmodule\n",
+                    "module top; m a(); bind m child #(.U(p::t_t)) u();\n",
+                    "initial $display(a.u.v.c); endmodule\n",
                 ),
                 verilator: "",
                 ours: &[],
@@ -12628,6 +12692,171 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
     check_with_verilator("type-named-through-a-type-parameter", &programs);
 }
 
+/// A name of the path an override names its type through may write a
+/// parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`:
+/// a type parameter is given any data type (IEEE 1800 §6.20.3), and `::`
+/// after a specialization of a parameterized class reaches what the class
+/// declares, read in that specialization (§8.25.1), so `U` is the type `TD`
+/// names in `Inner#(X)` of the class each instantiation of `m` gives `T`.
+/// Verilator 5.054 refuses every such path through the type parameter,
+/// whatever it names: `Parameter type pin value isn't a type`, and then an
+/// internal error, `AstNode is not of expected type, but instead has type
+/// 'DOT'`. The resolver follows the standard: it reads two specializations
+/// with their own types, an argument that forwards a type parameter of `m`
+/// in each instance of `m`, and the default specialization written out,
+/// `Inner#()`; both refuse a value so named. Written through the class,
+/// `Outer::Inner#(X)::TD`, Verilator reads the same programs and gives each
+/// instance the type the resolver gives it through either spelling: a
+/// member the type has is read, and one it lacks is refused, `Member 'a'
+/// not found in structure`. A value named through the class ends in the
+/// same internal error. Icarus Verilog 13.0 stops at the nested class with
+/// a syntax error. Before, the resolver reported the override through the
+/// parameter as unsupported.
+#[test]
+fn types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs(
+) {
+    let classes = concat!(
+        "typedef struct packed {int a; int b;} s_t;\n",
+        "typedef struct packed {int c; int d;} t_t;\n",
+        "class Outer;\n",
+        "  class Inner #(type X = s_t); typedef X TD; static int V; endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+    );
+    let program = |header: &str, body: &str, instantiations: &str, read: &str| {
+        format!(
+            "{classes}module m #(type T = Outer{header}); {body} endmodule\nmodule top; {instantiations} int y = {read}; endmodule\n"
+        )
+    };
+    // One override, through the type parameter `T` or the class `Outer`.
+    let one = |through: &str, assignment: &str, member: &str, read: &str| {
+        program(
+            "",
+            &format!("child #(.U({through}::Inner{assignment}::{member})) u();"),
+            "m a();",
+            read,
+        )
+    };
+    let two = |through: &str| {
+        program(
+            "",
+            &format!(
+                "child #(.U({through}::Inner#(s_t)::TD)) u1(); child #(.U({through}::Inner#(t_t)::TD)) u2();"
+            ),
+            "m a();",
+            "a.u1.v.a + a.u2.v.c",
+        )
+    };
+    let forwarded = |through: &str, read: &str| {
+        program(
+            ", type A = s_t",
+            &format!("child #(.U({through}::Inner#(A)::TD)) u();"),
+            "m a(); m #(.A(t_t)) b();",
+            read,
+        )
+    };
+    // The program of the issue that asked for the form, as it is written.
+    let example = concat!(
+        "class Outer;\n",
+        "  class Inner #(type X = int);\n",
+        "    typedef X TD;\n",
+        "  endclass\n",
+        "endclass\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m #(type T = Outer); child #(.U(T::Inner#(byte)::TD)) u(); endmodule\n",
+        "module top; m a(); endmodule\n",
+    );
+    let (refused, internal, lacks) = (
+        "Parameter type pin value isn't a type",
+        "Internal Error",
+        "Member 'a' not found in structure",
+    );
+    let cases: [(&str, String, &[&str], &[&str]); 14] = [
+        ("the_example", example.to_owned(), &[refused, internal], &[]),
+        (
+            "a_specialization",
+            one("T", "#(t_t)", "TD", "a.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        ("two_specializations", two("T"), &[refused, internal], &[]),
+        (
+            "a_forwarded_argument",
+            forwarded("T", "a.u.v.a + b.u.v.c"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "the_default_specialization",
+            one("T", "#()", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &[],
+        ),
+        (
+            "a_value",
+            one("T", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`T::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks",
+            one("T", "#(t_t)", "TD", "a.u.v.a"),
+            &[refused, internal],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_specialization_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "two_specializations_through_the_class",
+            two("Outer"),
+            &[],
+            &[],
+        ),
+        (
+            "a_forwarded_argument_through_the_class",
+            forwarded("Outer", "a.u.v.a + b.u.v.c"),
+            &[],
+            &[],
+        ),
+        (
+            "the_default_specialization_through_the_class",
+            one("Outer", "#()", "TD", "a.u.v.a"),
+            &[],
+            &[],
+        ),
+        (
+            "a_value_through_the_class",
+            one("Outer", "#(t_t)", "V", "0"),
+            &[refused, internal],
+            &["`Outer::Inner::V` is a variable, not a type"],
+        ),
+        (
+            "a_member_the_type_lacks_through_the_class",
+            one("Outer", "#(t_t)", "TD", "a.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (a.u.v.a)"],
+        ),
+        (
+            "a_member_the_forwarded_type_lacks_through_the_class",
+            forwarded("Outer", "b.u.v.a"),
+            &[lacks],
+            &["`v` is a variable and has no member `a` (b.u.v.a)"],
+        ),
+    ];
+    let programs: Vec<_> = cases
+        .iter()
+        .map(|(name, program, verilator, ours)| (*name, program.as_str(), *verilator, *ours))
+        .collect();
+    check_with_verilator(
+        "type-named-through-a-specialized-class-of-a-type-parameter",
+        &programs,
+    );
+}
+
 #[test]
 fn dependent_type_overrides_through_class_aliases_follow_the_standard() {
     // A typedef or a type parameter supplies the class specialization
@@ -14252,4 +14481,133 @@ module top; endmodule
         ),
     ];
     check_with_verilator("interface-class-declared", programs);
+}
+
+/// The package name space is apart from the name spaces the search of a
+/// simple name reads (IEEE 1800 §3.13): a package is found by no simple
+/// name, a declaration of the compilation unit can share its name, and the
+/// name before `::` is the package where the scope rules do not resolve it
+/// (§23.7.1). Icarus Verilog 13.0 answers `syntax error` to each of these
+/// programs, so Verilator 5.054 is their one reference, and it agrees.
+#[test]
+fn package_names_agree_with_verilator() {
+    let simple = "`p` is a package, which a simple name does not refer to";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_package_name_as_a_value",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p; endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[&format!("top.sv:2:21: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_a_value_in_a_procedural_block",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x; initial begin x = p; $display(p); end endmodule\n",
+            &["Can't find definition of variable: 'p'"],
+            &[
+                &format!("top.sv:2:38: error: {simple}"),
+                &format!("top.sv:2:50: error: {simple}"),
+            ],
+        ),
+        (
+            "a_package_name_as_a_type",
+            "package p; parameter int N = 3; endpackage\nmodule top; p v; endmodule\n",
+            &["Can't find typedef/interface: 'p'"],
+            &[&format!("top.sv:2:13: error: {simple}")],
+        ),
+        (
+            "a_package_name_after_the_unit_scope",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = $unit::p::N; endmodule\n",
+            &["Package/class for ':: reference' not found: 'p'"],
+            &[&format!("top.sv:2:28: error: {simple}")],
+        ),
+        (
+            "a_package_name_as_an_actual_of_a_bind",
+            concat!(
+                "package p; parameter int N = 3; endpackage\n",
+                "module child #(int W = 1); endmodule\n",
+                "module m; endmodule\n",
+                "module top; m a(); endmodule\n",
+                "bind m child #(.W(p)) u();\n",
+            ),
+            &["Expecting expression to be constant, but variable isn't const: 'p'"],
+            &[&format!("top.sv:5:19: error: {simple}")],
+        ),
+        (
+            "a_package_name_before_a_dot",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p.N; initial $display(x); endmodule\n",
+            &["Can't find definition of scope/variable: 'p'"],
+            &["`p` is a package; its names are read with `::` (p.N)"],
+        ),
+        (
+            "a_variable_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nclass p; static int M = 7; endclass\nmodule top; int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; class p; static int M = 7; endclass int x = p::M; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "an_import_after_a_variable_with_the_name_of_the_package",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p; import p::*; int y = N; initial $display(x, y); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_package_is_named",
+            "package p; parameter int N = 3; endpackage\nmodule top; int x = p::N; int p; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_module_with_the_name_of_a_package",
+            "package p; parameter int N = 3; endpackage\nmodule p; endmodule\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[],
+        ),
+    ];
+    check_with_verilator("package-names-agree", programs);
+}
+
+/// "If the prefix name can be resolved using the normal scope resolution
+/// rules, the `::` shall denote the class scope resolution operator.
+/// Otherwise the `::` shall denote the package scope resolution operator"
+/// (IEEE 1800 §23.7.1), and the left operand of the class scope resolution
+/// operator is a class, a covergroup, a coverpoint, a cross, a typedef or
+/// a type parameter (§8.23): a variable or a parameter the scope rules
+/// find is none of them, though a package has its name. Verilator 5.054
+/// reads the package; the resolver reports the name before `::`.
+#[test]
+fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
+    let hidden = "`::` needs a package, a type or a class, and this declaration hides package `p`: a prefix the scope rules resolve is not looked up among the packages (§23.7.1) (p::N)";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_variable_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; int p; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:28: error: `p` is a variable; {hidden}")],
+        ),
+        (
+            "a_parameter_of_the_module",
+            "package p; parameter int N = 3; endpackage\nmodule top; parameter int p = 5; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:2:42: error: `p` is a parameter; {hidden}")],
+        ),
+        (
+            "a_variable_of_the_unit",
+            "package p; parameter int N = 3; endpackage\nint p;\nmodule top; int x = p::N; initial $display(x); endmodule\n",
+            &[],
+            &[&format!("top.sv:3:21: error: `p` is a variable; {hidden}")],
+        ),
+    ];
+    check_with_verilator("package-names-hidden", programs);
 }
