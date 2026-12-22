@@ -471,6 +471,23 @@ fn walk(
                     record_call(function, &[], None, &path, access, calls.as_deref_mut())?;
                     continue;
                 }
+                // A method that writes its array, called without parentheses
+                // (IEEE 1800-2017 Annex A.8.2), assigns to what precedes it in
+                // the path, as the call with parentheses does: a statement
+                // that is a path alone reads no member of a struct.
+                if let Some(path) = node.child_node(PATH_EXPR).filter(writes_array_by_name) {
+                    let access = if access == Access::Names {
+                        access
+                    } else {
+                        Access::Write
+                    };
+                    check_path(&path, access, &locals, scope, at_site)?;
+                    pending.extend(
+                        path.child_nodes(SELECT)
+                            .map(|select| Visit::Node(select, select_access(access))),
+                    );
+                    continue;
+                }
             }
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
@@ -845,6 +862,16 @@ fn call_children(
         pending.push(Visit::Node(arg.syntax().clone(), operand));
     }
     Ok(())
+}
+
+/// Whether a path ends in the name of a method that writes a dynamic array,
+/// a queue or an associative array, as `q.delete` does (IEEE 1800-2017
+/// §7.5.3, §7.9.2, §7.10.2). Its name alone tells it.
+fn writes_array_by_name(path: &SyntaxNode) -> bool {
+    dotted_method_name(&ast::PathExpr::from_syntax(path.clone())).is_some_and(|name| {
+        name.first_token_text()
+            .is_some_and(|text| ArrayMethod::writes_name(identifier_key(text)))
+    })
 }
 
 /// The function a statement calls by its name alone, `f;`, with the path

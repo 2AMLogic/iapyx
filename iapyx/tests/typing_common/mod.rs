@@ -1044,6 +1044,282 @@ pub const ASSOCIATIVE_SIZE_RESULTS: [(&str, i128); 11] = [
     ("sz_queue_entry()", 22),
 ];
 
+/// The functions that call a method that writes an array without its
+/// parentheses (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.9.2, §7.10.2):
+/// `delete` of a queue, a dynamic array and an associative array as a
+/// statement, and `pop_front` and `pop_back` as a statement, as the whole of
+/// the value an assignment, an initializer, a `return`, a compound assignment
+/// or a condition takes, and as an operand of a larger expression, over a
+/// local, an argument, a member of a struct, an element of an array and an
+/// entry of an associative array. Verilator 5.054 reads the same bodies at
+/// run time; [`BARE_ARRAY_WRITES_BOTH`] holds what Icarus Verilog 13.0 runs
+/// too. No expression pops twice: the references part on which of two pops
+/// of one expression comes first.
+pub const BARE_ARRAY_WRITES: &str = r#"typedef struct { int q[$]; int a[int]; } bw_rec_t;
+function automatic int bw_q_delete();
+  int q[$] = '{1, 2, 3};
+  q.delete;
+  return 10 + q.size();
+endfunction
+function automatic int bw_d_delete();
+  int d[] = '{1, 2, 3};
+  d.delete;
+  return 10 + d.size();
+endfunction
+function automatic int bw_a_delete();
+  int a[string];
+  a["k"] = 1; a["m"] = 2;
+  a.delete;
+  return 10 + a.num();
+endfunction
+function automatic int bw_pop_front_stmt();
+  int q[$] = '{1, 2, 3};
+  q.pop_front;
+  return 10 * q.size() + q[0];
+endfunction
+function automatic int bw_pop_back_stmt();
+  int q[$] = '{1, 2, 3};
+  q.pop_back;
+  return 10 * q.size() + q[$];
+endfunction
+function automatic int bw_pop_front_value();
+  int q[$] = '{4, 5, 6};
+  int x;
+  x = q.pop_front;
+  return 100 * x + 10 * q.size() + q[0];
+endfunction
+function automatic int bw_pop_back_init();
+  int q[$] = '{4, 5, 6};
+  int x = q.pop_back;
+  return 100 * x + 10 * q.size() + q[0];
+endfunction
+function automatic int bw_pop_return();
+  int q[$] = '{7, 8};
+  return q.pop_back;
+endfunction
+function automatic int bw_pop_compound();
+  int q[$] = '{7, 8};
+  int n = 1;
+  n += q.pop_front;
+  return 10 * n + q.size();
+endfunction
+function automatic int bw_pop_operand();
+  int q[$] = '{4, 5, 6};
+  int x;
+  x = q.pop_front + 10;
+  return 100 * x + q.size();
+endfunction
+function automatic int bw_pop_condition();
+  int q[$] = '{0, 5};
+  if (q.pop_front) return 1;
+  return 20 + q.size();
+endfunction
+function automatic int bw_pop_loop();
+  int q[$] = '{3, 4, 5};
+  int n = 0;
+  while (q.size() > 0) n += q.pop_back;
+  return n;
+endfunction
+function automatic int bw_pop_empty();
+  int q[$];
+  int x = 9;
+  x = q.pop_front;
+  return x;
+endfunction
+function automatic int bw_member();
+  bw_rec_t r;
+  r.q.push_back(1); r.q.push_back(2); r.a[3] = 4; r.a[5] = 6;
+  r.q.pop_front;
+  r.a.delete;
+  return 100 * r.q.size() + 10 * r.q[0] + r.a.num();
+endfunction
+function automatic int bw_element();
+  int qs[2][$];
+  int x;
+  qs[1].push_back(5); qs[1].push_back(6); qs[0].push_back(7);
+  x = qs[1].pop_front;
+  qs[1].pop_back;
+  qs[0].delete;
+  return 100 * x + 10 * qs[1].size() + qs[0].size();
+endfunction
+function automatic int bw_entry();
+  int a[string][$];
+  int x;
+  a["x"].push_back(3); a["x"].push_back(4); a["y"].push_back(5);
+  x = a["x"].pop_back;
+  a["y"].delete;
+  return 100 * x + 10 * a["x"].size() + a["y"].size();
+endfunction
+function automatic int bw_nested_assoc();
+  int a[2][string];
+  a[0]["p"] = 1; a[1]["q"] = 2; a[1]["r"] = 3;
+  a[1].delete;
+  return 10 * a[0].num() + a[1].num();
+endfunction
+function automatic int bw_argument(input int q[$]);
+  q.pop_front;
+  return q.pop_front;
+endfunction
+function automatic int bw_call();
+  int q[$] = '{4, 5, 6};
+  return 10 * bw_argument(q) + q.size();
+endfunction
+function automatic int bw_void();
+  int q[$] = '{1, 2, 3};
+  void'(q.pop_front);
+  return q.size();
+endfunction
+function automatic int bw_index();
+  int a[3] = '{10, 20, 30};
+  int q[$] = '{2, 1};
+  int x;
+  x = a[q.pop_front];
+  return x + q.size();
+endfunction
+function automatic int bw_conditional(input bit c);
+  int q[$] = '{4, 5, 6};
+  int x;
+  x = c ? q.pop_front : q.pop_back;
+  return 10 * x + q.size();
+endfunction
+function automatic int bw_short_circuit();
+  int q[$] = '{4, 5, 6};
+  int x = 0;
+  if (0 && q.pop_front) x = 1;
+  if (1 || q.pop_front) x += 2;
+  return 10 * x + q.size();
+endfunction
+function automatic int bw_untaken(input bit c);
+  int q[$] = '{4, 5, 6};
+  if (c) q.delete;
+  else q.pop_back;
+  return q.size();
+endfunction
+function automatic int bw_string_pop();
+  string q[$] = '{"ab", "cde"};
+  string s;
+  s = q.pop_back;
+  return 10 * s.len() + q.size();
+endfunction
+"#;
+
+/// What each function of [`BARE_ARRAY_WRITES`] gives.
+pub const BARE_ARRAY_WRITE_RESULTS: [(&str, i128); 26] = [
+    ("bw_q_delete()", 10),
+    ("bw_d_delete()", 10),
+    ("bw_a_delete()", 10),
+    ("bw_pop_front_stmt()", 22),
+    ("bw_pop_back_stmt()", 22),
+    ("bw_pop_front_value()", 425),
+    ("bw_pop_back_init()", 624),
+    ("bw_pop_return()", 8),
+    ("bw_pop_compound()", 81),
+    ("bw_pop_operand()", 1402),
+    ("bw_pop_condition()", 21),
+    ("bw_pop_loop()", 12),
+    ("bw_pop_empty()", 0),
+    ("bw_member()", 120),
+    ("bw_element()", 500),
+    ("bw_entry()", 410),
+    ("bw_nested_assoc()", 10),
+    ("bw_call()", 53),
+    ("bw_void()", 2),
+    ("bw_index()", 31),
+    ("bw_conditional(1)", 42),
+    ("bw_conditional(0)", 62),
+    ("bw_short_circuit()", 23),
+    ("bw_untaken(1)", 0),
+    ("bw_untaken(0)", 2),
+    ("bw_string_pop()", 31),
+];
+
+/// The functions of a queue and a dynamic array that both references run
+/// at run time, each calling a method that writes the array without its
+/// parentheses (IEEE 1800-2017 Annex A.8.2, §7.5.3, §7.10.2). Icarus
+/// Verilog 13.0 aborts on an assertion where it runs such a body in an
+/// automatic function, so each function has the static lifetime and gives
+/// its variables their values by assignments; it reads no associative array
+/// and no unpacked struct, which [`BARE_ARRAY_WRITES`] holds.
+pub const BARE_ARRAY_WRITES_BOTH: &str = r#"function int bs_q_delete();
+  int q[$];
+  q = '{1, 2, 3};
+  q.delete;
+  return 10 + q.size();
+endfunction
+function int bs_d_delete();
+  int d[];
+  d = new[3];
+  d.delete;
+  return 10 + d.size();
+endfunction
+function int bs_pop_front_stmt();
+  int q[$];
+  q = '{1, 2, 3};
+  q.pop_front;
+  return 10 * q.size() + q[0];
+endfunction
+function int bs_pop_back_stmt();
+  int q[$];
+  q = '{1, 2, 3};
+  q.pop_back;
+  return 10 * q.size() + q[$];
+endfunction
+function int bs_pop_front_value();
+  int q[$];
+  int x;
+  q = '{4, 5, 6};
+  x = q.pop_front;
+  return 100 * x + 10 * q.size() + q[0];
+endfunction
+function int bs_pop_back_value();
+  int q[$];
+  int x;
+  q = '{4, 5, 6};
+  x = q.pop_back;
+  return 100 * x + 10 * q.size() + q[0];
+endfunction
+function int bs_pop_return();
+  int q[$];
+  q = '{7, 8};
+  return q.pop_back;
+endfunction
+function int bs_pop_operand();
+  int q[$];
+  int x;
+  q = '{4, 5, 6};
+  x = q.pop_front + 10;
+  return 100 * x + q.size();
+endfunction
+function int bs_pop_condition();
+  int q[$];
+  q = '{0, 5};
+  if (q.pop_front) return 1;
+  return 20 + q.size();
+endfunction
+function int bs_pop_loop();
+  int q[$];
+  int n;
+  q = '{3, 4, 5};
+  n = 0;
+  while (q.size() > 0) n += q.pop_back;
+  return n;
+endfunction
+"#;
+
+/// What each function of [`BARE_ARRAY_WRITES_BOTH`] gives.
+pub const BARE_ARRAY_WRITE_BOTH_RESULTS: [(&str, i128); 10] = [
+    ("bs_q_delete()", 10),
+    ("bs_d_delete()", 10),
+    ("bs_pop_front_stmt()", 22),
+    ("bs_pop_back_stmt()", 22),
+    ("bs_pop_front_value()", 425),
+    ("bs_pop_back_value()", 624),
+    ("bs_pop_return()", 8),
+    ("bs_pop_operand()", 1402),
+    ("bs_pop_condition()", 21),
+    ("bs_pop_loop()", 12),
+];
+
 /// The functions that give an associative array its entries by an
 /// assignment pattern (IEEE 1800-2017 §10.9.2, §7.8), in a constant
 /// function: each entry `key: value` gives its key an entry, the key read in

@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 21] = [
+const PROBES: [Probe; 20] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -132,12 +132,6 @@ const PROBES: [Probe; 21] = [
         construct: "a select that appends",
         source: "function automatic int f(); int q[$][$]; q[q.size()].push_back(7); return 1; endfunction \
                  localparam P = f();",
-    },
-    Probe {
-        section: "§7.8, §7.9",
-        construct: "delete",
-        source: "function automatic int f(); int a[string]; a[\"k\"] = 1; a.delete; return a.num(); \
-                 endfunction localparam P = f();",
     },
     Probe {
         section: "§13.4",

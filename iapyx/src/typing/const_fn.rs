@@ -29,9 +29,9 @@ use crate::typing::expr::{
 };
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::methods::{
-    array_receiver, array_written, deferred_array_method, dotted_method_name, gives_no_value,
-    iterated_key, method_of, putc, sorted_keys, string_byte, string_written, writing_method,
-    ArrayMethod, Method,
+    array_receiver, array_written, bare_write_name, deferred_array_method, dotted_method_name,
+    gives_no_value, iterated_key, method_of, putc, sorted_keys, string_byte, string_written,
+    writing_method, ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
 use crate::typing::scope::{identifier_key, Binding, FunctionScope, Resolver};
@@ -356,7 +356,12 @@ impl<'a> Evaluator<'a> {
     pub(super) fn type_query_operand(&mut self, node: &SyntaxNode) -> Evaluated {
         // Calls in a query supply their declared types to the initializer.
         let initializer_calls = self.initializer_calls.take();
+        // The operand is not evaluated, so a method written there without
+        // parentheses writes no array, and is not checked for the one it
+        // would write.
+        let pops = self.pops.take();
         let operand = self.eval(node, SELF, false);
+        self.pops = pops;
         self.initializer_calls = initializer_calls;
         if self.in_elaboration_constant
             && operand.ty != DataType::Error
@@ -771,7 +776,7 @@ impl<'a> Evaluator<'a> {
                     | SyntaxKind::TASK_ENABLE
                     | SyntaxKind::EXPR_STMT
                     | SyntaxKind::ASSIGN_PATTERN
-            )
+            ) || bare_write(&node).is_some()
         }) {
             // Nested calls made while checking declarations share the same
             // allowance, including calls that check headers of their own.
@@ -1102,7 +1107,9 @@ impl<'a> Evaluator<'a> {
                 frame.bind(declared_name, Local::Variable(binding, None));
                 if let Some(init) = declared.value() {
                     if mode != FrameMode::Execute {
-                        if mode != FrameMode::CheckDeclarations {
+                        if mode == FrameMode::CheckDeclarations {
+                            frame.check_bare_writes(self, &init);
+                        } else {
                             frame.read_for_check(self, mode, |inner| {
                                 inner.check_assignment(&init, &item_type);
                             });
@@ -1365,8 +1372,10 @@ impl Frame<'_> {
         // queue while the expression is read (`pop_operand`), and `first`,
         // `last`, `next` and `prev` of an associative array write the key
         // they find into their argument (`iterator_operand`).
-        let pops =
-            |evaluator: &mut Evaluator<'_>, call: &ast::Call| self.pop_operand(evaluator, call);
+        let pops = |evaluator: &mut Evaluator<'_>,
+                    callee: &ast::PathExpr,
+                    call: Option<&ast::Call>,
+                    want: bool| self.pop_operand(evaluator, callee, call, want);
         inner.pops = Some(&pops);
         let iterator = |evaluator: &mut Evaluator<'_>,
                         method: ArrayMethod,
@@ -1728,8 +1737,22 @@ impl Frame<'_> {
                     self.read_for_check(evaluator, mode, |inner| inner.call(&call, false));
                 }
             }
+            self.check_bare_writes(evaluator, expression);
         } else {
             self.read_for_check(evaluator, mode, |inner| inner.type_of(expression));
+        }
+    }
+
+    /// A method written in `expression` without its parentheses is checked
+    /// for the array it writes whether or not its statement runs, as the
+    /// names of the body tell of a call with parentheses (`validate.rs`). A
+    /// variable of the function is one it writes, and what precedes the
+    /// name is typed for no other.
+    fn check_bare_writes(&self, evaluator: &mut Evaluator<'_>, expression: &SyntaxNode) {
+        for path in bare_writes(expression) {
+            if path.name().is_some_and(|base| !self.writable(base)) {
+                let _ = self.bare_write_target(evaluator, &path);
+            }
         }
     }
 
@@ -2013,6 +2036,11 @@ impl Frame<'_> {
                     .child_node(SyntaxKind::PATH_EXPR)
                     .and_then(ast::PathExpr::cast)
                 {
+                    // A method that writes an array takes its arguments in
+                    // parentheses, and none without them (Annex A.8.2).
+                    if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
+                        return Ok(flow);
+                    }
                     if self.array_method(evaluator, &callee)? {
                         return Err(());
                     }
@@ -2067,6 +2095,11 @@ impl Frame<'_> {
                         if self.array_method(evaluator, &callee)? {
                             return Err(());
                         }
+                    }
+                } else if let Some(callee) = void_path(statement) {
+                    // `void'(q.pop_front);`, the method without parentheses.
+                    if let Some(flow) = self.bare_array_write(evaluator, &callee)? {
+                        return Ok(flow);
                     }
                 }
                 evaluator
@@ -3236,23 +3269,8 @@ impl Frame<'_> {
         if ty.array().is_none() {
             return Ok(false);
         }
-        if let Some(writing) = method_of(&ty, text).and_then(Method::array_write) {
-            // The statement path reads a method that writes an array with
-            // its parentheses, where its arguments are (`array_write`). The
-            // spelling without them (§7.10.2) is not read yet.
-            evaluator.diags.unsupported(
-                method.text_range(),
-                format!(
-                    "the `{text}` method of {} called without parentheses in a constant function",
-                    if writing.pops() {
-                        "a queue"
-                    } else {
-                        array_receiver(&ty)
-                    }
-                ),
-            );
-            return Ok(true);
-        }
+        // A method that writes the array is read before this, with its
+        // parentheses and without them (`array_write`, `bare_array_write`).
         if ArrayMethod::iterates_name(text) {
             evaluator.diags.error(
                 method.text_range(),
@@ -3292,10 +3310,30 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<Flow>, ()> {
-        let Some(writing) = self.array_call(evaluator, call)? else {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
             return Ok(None);
         };
         self.write_array(evaluator, &writing, call.syntax().text_range())?;
+        Ok(Some(Flow::Next))
+    }
+
+    /// [`Self::array_write`] for a method written without its parentheses,
+    /// which takes no argument (IEEE 1800-2017 Annex A.8.2): `q.delete;`,
+    /// `d.delete;` and `a.delete;` remove every element (§7.5.3, §7.9.2,
+    /// §7.10.2), and `q.pop_front;` and `q.pop_back;` the element they give,
+    /// which is done without. `Ok(None)` when the path names no such method.
+    fn bare_array_write(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<Option<Flow>, ()> {
+        let Some(writing) = self.array_call(evaluator, callee, None)? else {
+            return Ok(None);
+        };
+        self.write_array(evaluator, &writing, callee.syntax().text_range())?;
         Ok(Some(Flow::Next))
     }
 
@@ -3308,7 +3346,10 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         call: &ast::Call,
     ) -> Result<Option<(Value, DataType)>, ()> {
-        let Some(writing) = self.array_call(evaluator, call)? else {
+        let Some(callee) = call.callee() else {
+            return Ok(None);
+        };
+        let Some(writing) = self.array_call(evaluator, &callee, Some(call))? else {
             return Ok(None);
         };
         // The other methods are called as statements (`array_write`).
@@ -3337,23 +3378,53 @@ impl Frame<'_> {
     /// expression of the function, read where it is written, before the
     /// selects of its receiver and the operands after it are read: the
     /// queue loses the element and the call gives it, in its type (IEEE
-    /// 1800-2017 §7.10.2). `Ok(None)` when the call pops no queue a
+    /// 1800-2017 §7.10.2). `callee` names the method and `call` is its call
+    /// when it is written with parentheses; without them the path is a pop
+    /// where it names a queue before the method, and a member of a struct
+    /// of the same name otherwise. A method without parentheses is checked
+    /// for the array it writes, and where no value is read (`want`)
+    /// nothing is removed. `Ok(None)` when the path pops no queue a
     /// variable of the function holds.
     fn pop_operand(
         &self,
         evaluator: &mut Evaluator<'_>,
-        call: &ast::Call,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        want: bool,
     ) -> Result<Option<Evaluated>, ()> {
-        if let Some(read) = self.read_only_pop(evaluator, call) {
+        if call.is_none() {
+            // Where a value is read, a pop of a `const` queue is read and
+            // nothing is written, as the call with parentheses is: the
+            // check of the body has refused the one a statement runs.
+            let read_only = want
+                && callee.name().is_some_and(|base| {
+                    matches!(
+                        self.bindings.borrow().get(identifier_key(base)),
+                        Some(Local::ReadOnly(_))
+                    )
+                });
+            let written = if read_only {
+                self.bare_written(evaluator, callee)?
+            } else {
+                self.bare_write_target(evaluator, callee)?
+            };
+            if !(want && written.is_some_and(ArrayMethod::pops)) {
+                return Ok(None);
+            }
+        }
+        if let Some(read) = self.read_only_pop(evaluator, callee, call) {
             return Ok(Some(read));
         }
-        let Some(writing) = self.array_call(evaluator, call)? else {
+        let Some(writing) = self.array_call(evaluator, callee, call)? else {
             return Ok(None);
         };
         if !writing.method.pops() {
             return Ok(None);
         }
-        let range = call.syntax().text_range();
+        let range = call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        );
         let popped = self.write_array(evaluator, &writing, range)?;
         let element = writing
             .ty
@@ -3504,9 +3575,13 @@ impl Frame<'_> {
     /// untouched. A `const` variable is never written, and a pop a body
     /// runs is rejected where the body is checked. `None` when the call is
     /// no such pop.
-    fn read_only_pop(&self, evaluator: &mut Evaluator<'_>, call: &ast::Call) -> Option<Evaluated> {
-        let callee = call.callee()?;
-        let method = dotted_method_name(&callee)?;
+    fn read_only_pop(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+    ) -> Option<Evaluated> {
+        let method = dotted_method_name(callee)?;
         let base = callee.name()?;
         if !matches!(
             self.bindings.borrow().get(identifier_key(base)),
@@ -3514,7 +3589,7 @@ impl Frame<'_> {
         ) {
             return None;
         }
-        let receiver = evaluator.path_before(&callee, SELF, true, Some(&method));
+        let receiver = evaluator.path_before(callee, SELF, true, Some(&method));
         if receiver.ty == DataType::Error {
             return Some(receiver);
         }
@@ -3528,8 +3603,11 @@ impl Frame<'_> {
                 ),
             ));
         };
-        if let Err(error) = evaluator.method_arguments(Method::Array(pop), &receiver.ty, call, true)
-        {
+        let arguments = match call {
+            Some(call) => evaluator.method_arguments(Method::Array(pop), &receiver.ty, call, true),
+            None => evaluator.no_arguments(Method::Array(pop), &receiver.ty, &method),
+        };
+        if let Err(error) = arguments {
             return Some(error);
         }
         let element = receiver.ty.array()?.element_type();
@@ -3548,23 +3626,93 @@ impl Frame<'_> {
         Some(Evaluated::new(element, held))
     }
 
+    /// The method that writes an array a path names without parentheses
+    /// (IEEE 1800-2017 Annex A.8.2), as `q.pop_front` and `q.delete` do:
+    /// the type of what precedes the name tells it from a member of a
+    /// struct of the same name, and is read without a value. `Ok(None)`
+    /// when the path names no such method, and `Err` after what precedes
+    /// the name reported an error.
+    fn bare_written(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<Option<ArrayMethod>, ()> {
+        let Some(method) = bare_write_name(callee) else {
+            return Ok(None);
+        };
+        let receiver = self.read_declarations(evaluator, |inner| {
+            inner.path_before(callee, SELF, false, Some(&method))
+        });
+        if receiver.ty == DataType::Error {
+            return Err(());
+        }
+        let text = identifier_key(method.first_token_text().unwrap_or_default());
+        Ok(method_of(&receiver.ty, text).and_then(Method::array_write))
+    }
+
+    /// The method of [`Frame::bare_written`], checked for the array it
+    /// writes: the method writes the array it is called on, so `Err`
+    /// reports an array that is not the function's to write, at the path: a
+    /// `const` variable (§6.20.6), and in a constant function a name that
+    /// is no variable of it, as the names of the body tell of the call with
+    /// parentheses (`validate.rs`); a function the initializer of a runtime
+    /// variable calls writes the variables of its scope, and no net.
+    /// `Ok(None)` when the path names no such method.
+    fn bare_write_target(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        callee: &ast::PathExpr,
+    ) -> Result<Option<ArrayMethod>, ()> {
+        let Some(written) = self.bare_written(evaluator, callee)? else {
+            return Ok(None);
+        };
+        let Some(base) = callee.segments().next() else {
+            return Ok(None);
+        };
+        if self.writable(&base) {
+            return Ok(Some(written));
+        }
+        let at = callee.syntax().text_range();
+        let read_only = matches!(
+            self.bindings.borrow().get(identifier_key(&base)),
+            Some(Local::ReadOnly(_))
+        );
+        if read_only {
+            return report(
+                evaluator,
+                at,
+                format!("cannot assign to const variable `{base}`"),
+            );
+        }
+        if self.constant_function {
+            return report(evaluator, at, invalid_target(&base));
+        }
+        if self.read_declarations(evaluator, |inner| inner.check_writable(callee)) {
+            Ok(Some(written))
+        } else {
+            Err(())
+        }
+    }
+
     /// What a call of a method that writes an array names (IEEE 1800-2017
-    /// §7.5, §7.10.2), as an [`ArrayCall`]. `Ok(None)` when the call names
-    /// no such method. An element a select appends to a queue is not read
-    /// as the array a method writes: what such a select gives the method
-    /// is not settled by the standard, and Verilator 5.054 reads it another
-    /// way.
+    /// §7.5, §7.10.2), as an [`ArrayCall`]: `callee` is the path that names
+    /// the method and `call` its call, with its arguments, when the method
+    /// is written with parentheses. Without them it takes no argument
+    /// (Annex A.8.2), and a method with one that may not be left out is an
+    /// error at its name. `Ok(None)` when the path names no such method. An
+    /// element a select appends to a queue is not read as the array a
+    /// method writes: what such a select gives the method is not settled by
+    /// the standard, and Verilator 5.054 reads it another way.
     fn array_call(
         &self,
         evaluator: &mut Evaluator<'_>,
-        call: &ast::Call,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
     ) -> Result<Option<ArrayCall>, ()> {
-        let Some(callee) = call.callee() else {
+        let Some(name_of_method) = dotted_method_name(callee) else {
             return Ok(None);
         };
-        let Some(method) = dotted_method_name(&callee) else {
-            return Ok(None);
-        };
+        let method = &name_of_method;
         let text = identifier_key(method.first_token_text().unwrap_or_default());
         if !ArrayMethod::writes_name(text) {
             return Ok(None);
@@ -3576,7 +3724,7 @@ impl Frame<'_> {
         if !self.writable(base) {
             return Ok(None);
         }
-        let (name, mut steps) = self.variable_of(evaluator, &callee)?;
+        let (name, mut steps) = self.variable_of(evaluator, callee)?;
         steps.pop();
         let (ty, path) = self.selection_path(evaluator, &name, &steps, false)?;
         let Some(Method::Array(method)) = method_of(&ty, text) else {
@@ -3599,8 +3747,9 @@ impl Frame<'_> {
             return Err(());
         }
         let args = self
-            .read(evaluator, |inner| {
-                inner.method_arguments(Method::Array(method), &ty, call, true)
+            .read(evaluator, |inner| match call {
+                Some(call) => inner.method_arguments(Method::Array(method), &ty, call, true),
+                None => inner.no_arguments(Method::Array(method), &ty, &name_of_method),
             })
             .map_err(|_| ())?;
         // A supplied argument that gives no value was reported where it was
@@ -4671,6 +4820,73 @@ fn void_call(statement: &ast::ExprStmt) -> Option<ast::Call> {
         return None;
     };
     ast::Call::cast(inner)
+}
+
+/// The path a statement `void'( path );` names: the expression of the
+/// statement is a cast to `void` of a path, as a method called without its
+/// parentheses is written (IEEE 1800-2017 §6.24, Annex A.8.2). `None` for
+/// any other expression.
+fn void_path(statement: &ast::ExprStmt) -> Option<ast::PathExpr> {
+    let cast = ast::CastExpr::cast(
+        statement
+            .syntax()
+            .child_node(SyntaxKind::EXPR)?
+            .child_node(SyntaxKind::CAST_EXPR)?,
+    )?;
+    if cast.type_text() != Some("void") {
+        return None;
+    }
+    let paren = cast.expression()?;
+    let Unwrapped::Node(inner) = Evaluator::unwrap(&ast::ParenExpr::cast(paren)?.inner()?) else {
+        return None;
+    };
+    ast::PathExpr::cast(inner)
+}
+
+/// The path `node` is when it ends in the name of a method that writes an
+/// array: the method written without its parentheses, where the path names
+/// an array before the name (IEEE 1800-2017 Annex A.8.2).
+fn bare_write(node: &SyntaxNode) -> Option<ast::PathExpr> {
+    ast::PathExpr::cast(node.clone()).filter(|path| bare_write_name(path).is_some())
+}
+
+/// Every path of `expression` that ends in the name of a method that writes
+/// an array, the expression itself included, outside the operand of a type
+/// query, which is not evaluated: of `type( ... )`, and the first argument
+/// of `$bits` and of an array query function (IEEE 1800-2017 §6.23, §20.6.2,
+/// §20.7).
+fn bare_writes(expression: &SyntaxNode) -> Vec<ast::PathExpr> {
+    let mut found = Vec::new();
+    let mut pending = vec![expression.clone()];
+    while let Some(node) = pending.pop() {
+        if node.kind() == SyntaxKind::TYPE_EXPR {
+            continue;
+        }
+        if let Some(call) = ast::Call::cast(node.clone()).filter(queries_a_type) {
+            pending.extend(
+                Evaluator::arguments(&call)
+                    .iter()
+                    .skip(1)
+                    .map(|argument| argument.syntax().clone()),
+            );
+            continue;
+        }
+        found.extend(bare_write(&node));
+        pending.extend(node.children());
+    }
+    found
+}
+
+/// Whether `call` is of `$bits` or of an array query function, whose first
+/// argument is read for its type alone.
+fn queries_a_type(call: &ast::Call) -> bool {
+    call.callee().is_some_and(|callee| {
+        callee.is_system()
+            && callee
+                .name()
+                .and_then(|name| name.strip_prefix('$'))
+                .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name))
+    })
 }
 
 /// Reports and fails.

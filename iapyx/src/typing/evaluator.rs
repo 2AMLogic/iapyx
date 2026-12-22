@@ -250,10 +250,17 @@ pub(crate) struct LookupSite {
 
 /// The pop of a queue a variable of a constant function holds, written as
 /// an operand of a larger expression (IEEE 1800-2017 §7.10.2): the element
-/// the method removes, in its type. `Ok(None)` when the call is no such
-/// pop; `Err` after its diagnostic.
-pub(super) type QueuePop<'a> =
-    &'a dyn Fn(&mut Evaluator<'_>, &ast::Call) -> Result<Option<Evaluated>, ()>;
+/// the method removes, in its type. The arguments are the path that names
+/// the method, its call when the method is written with parentheses, and
+/// whether a value is read: where none is, a pop written without
+/// parentheses is checked for the queue it writes and nothing is removed.
+/// `Ok(None)` when the path is no such pop; `Err` after its diagnostic.
+pub(super) type QueuePop<'a> = &'a dyn Fn(
+    &mut Evaluator<'_>,
+    &ast::PathExpr,
+    Option<&ast::Call>,
+    bool,
+) -> Result<Option<Evaluated>, ()>;
 
 /// A method that finds a key of an associative array a constant function's
 /// frame holds and writes it into the variable that is its argument (IEEE

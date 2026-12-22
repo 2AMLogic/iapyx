@@ -17,7 +17,8 @@ use crate::typing::evaluator::{
 };
 use crate::typing::literal;
 use crate::typing::methods::{
-    dotted_method_name, getc_index, string_byte, EnumMethod, Method, GETC_INDEX_WIDTH,
+    bare_pop_name, dotted_method_name, getc_index, string_byte, EnumMethod, Method,
+    GETC_INDEX_WIDTH,
 };
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
@@ -183,9 +184,13 @@ pub(crate) enum Selected {
     Key(Option<Value>),
 }
 
+/// Whether `node` holds a call, which can write a variable of the frame
+/// that reads it: a call with parentheses, or a pop written without them.
 pub(super) fn contains_call(node: &SyntaxNode) -> bool {
-    node.descendants()
-        .any(|child| child.kind() == SyntaxKind::CALL)
+    node.descendants().any(|child| {
+        child.kind() == SyntaxKind::CALL
+            || ast::PathExpr::cast(child).is_some_and(|path| bare_pop_name(&path).is_some())
+    })
 }
 
 /// The binding and already evaluated selections of a path into a function frame.
@@ -1011,6 +1016,11 @@ impl Evaluator<'_> {
             {
                 return self.leaf(result.ty, result.value, ctx);
             }
+        }
+        // A pop written without its parentheses writes its queue before the
+        // path that names it is read (IEEE 1800-2017 Annex A.8.2, §7.10.2).
+        if let Some(popped) = self.bare_array_write(path, want) {
+            return self.leaf(popped.ty, popped.value, ctx);
         }
         self.path_before(path, ctx, want, None)
     }
