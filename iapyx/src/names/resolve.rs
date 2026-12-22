@@ -25,8 +25,8 @@ use iapyx_syntax::SyntaxKind::*;
 
 use super::build::{
     self, ArrayShape, BindForm, BindTarget, BoundInstances, Builder, ClassArgument, ClassBindings,
-    HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed, TypeActual,
-    TypeName, TypeRef,
+    Declared, HeldArgument, HeldAssignments, InBind, PendingTarget, PendingType, Placed,
+    TypeActual, TypeName, TypeRef,
 };
 use super::instances::{ActiveBody, Declaration};
 use super::path::{Link, Path, Segment};
@@ -6789,7 +6789,9 @@ impl Builder {
     /// parameters of the class. `enclosing` is what a specialization written
     /// before the last `::` gives the type parameters the typedef is
     /// declared against (§8.25.1). A typedef of any other type names no
-    /// class.
+    /// class, and neither does a typedef of an array of a class type: the
+    /// clause takes a class type (§8.13, §8.26.2, A.1.2), which an array of
+    /// class handles is not (§7.4).
     fn base_named(
         &mut self,
         symbol: SymbolId,
@@ -6802,6 +6804,12 @@ impl Builder {
             SymbolKind::Typedef { .. } => {
                 let reference = self.typedef_reference(symbol)?;
                 let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
+                // A typedef on the way to the class that declares a
+                // dimension makes the type an array of the class (§6.18).
+                // Each of them is read by now, which `defined_as` follows.
+                if self.defined_as(symbol) == Some(Declared::Array) {
+                    return None;
+                }
                 Some(Base::Typedef(symbol, base, arguments))
             }
             _ => None,
@@ -14637,21 +14645,9 @@ impl Builder {
         written_in: ScopeId,
         qualifier: Option<(ElementId, &[(SymbolId, ClassArgument)])>,
     ) -> bool {
-        let declared = &self.symbols[symbol];
-        let Some(owner) = self.scopes[declared.scope]
-            .element
-            .filter(|&id| self.elements[id].kind == ElementKind::Class)
-        else {
+        let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        if !matches!(
-            declared.kind,
-            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
-        ) || self.is_static_member(symbol)
-            || self.is_constructor(symbol)
-        {
-            return false;
-        }
         if let Some(receiver) = self
             .receiver_class(written_in)
             .filter(|&class| self.derives_from(class, owner))
@@ -14716,6 +14712,27 @@ impl Builder {
                 .is_some_and(|token| token.kind() == KW_new)
     }
 
+    /// The class that declares a member which is read or called through an
+    /// object of that class or of a class derived from it only (IEEE 1800
+    /// §8.10, §8.23): a property, a function or a task that is not static.
+    /// `None` for a static member, which `::` reaches without an object,
+    /// for a constructor, which `C::new` calls on the object it creates
+    /// (§8.8), and for a name declared outside a class.
+    fn object_member_class(&self, symbol: SymbolId) -> Option<ElementId> {
+        let declared = &self.symbols[symbol];
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) || self.is_static_member(symbol)
+            || self.is_constructor(symbol)
+        {
+            return None;
+        }
+        self.scopes[declared.scope]
+            .element
+            .filter(|&id| self.elements[id].kind == ElementKind::Class)
+    }
+
     /// The static method a name written at `scope` is in, and its class
     /// (IEEE 1800 §8.10): `None` outside a method, in a method that is not
     /// static and in a property initializer. The body of a method declared
@@ -14751,24 +14768,13 @@ impl Builder {
         node: &SyntaxNode,
         text: &str,
     ) -> bool {
-        let declared = &self.symbols[symbol];
-        let Some(owner) = self.scopes[declared.scope]
-            .element
-            .filter(|&id| self.elements[id].kind == ElementKind::Class)
-        else {
+        let Some(owner) = self.object_member_class(symbol) else {
             return false;
         };
-        if !matches!(
-            declared.kind,
-            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
-        ) || self.is_static_member(symbol)
-            || self.is_constructor(symbol)
-        {
-            return false;
-        }
         let Some((method, _)) = self.static_method(written_in) else {
             return false;
         };
+        let declared = &self.symbols[symbol];
         let (what, verb) = if declared.kind == SymbolKind::Var {
             ("property", "read")
         } else {

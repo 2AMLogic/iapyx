@@ -348,6 +348,7 @@ fn systemverilog_cases() -> Vec<Case> {
         "(4'd15 + 4'd1) inside {8'd16}",
         "set_nested()",
         "default_locals()",
+        "shortreal_assigned()",
         "named_args(.b(8), .a(4))",
         "named_args(.b(8))",
         "u4 inside {[4'd5:4'd12]}",
@@ -1263,6 +1264,7 @@ const SV: Fixture = Fixture {
     functions: "function automatic logic [7:0] set_nested(); logic [1:0][3:0] v; \
                 v=0; v[1][2]=1'b1; return v; endfunction \
                 function automatic logic default_locals(); bit y; return y; endfunction \
+                function automatic integer shortreal_assigned(); shortreal s; s = 4'b1x01; return s; endfunction \
                 function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
 };
 
