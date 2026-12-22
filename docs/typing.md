@@ -414,18 +414,23 @@ The ports a module's ANSI header declares are the scope's too (IEEE
 1364-2005 §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3). `MapScope::add_ports`
 in [`declaration.rs`](../iapyx/src/typing/declaration.rs) declares each by
 its name with the type it writes before its names and the dimensions after
-them, as a net or as a variable: a variable when it is written `var` or
-`reg`, when its direction is `ref`, or when it is an output written with a
-data type and no net type, as `output logic q` is, and a net otherwise, as
-`output [7:0] q` and every input and inout are. This is the rule
-elaboration applies to a port (`port_view` in
-[`elab/decl.rs`](../iapyx/src/elab/decl.rs)). A declaration that is a name
-alone, the `b` of `input int a, b`, is the declaration before it over again.
+them. A port is a variable when its kind is explicitly `var`, its direction
+is `ref`, or it is an output with an explicit data type and no net kind.
+`input reg a` uses the default input net kind because `reg` names a data
+type. `input var logic a` declares a variable. `output logic q` and
+`output event ev` declare variables, and `output [7:0] q` declares a net.
+In `output logic [7:0] a, wire b, c`, the written `wire` starts a scalar
+net declaration and `c` inherits it. A visible typedef can supply the data
+type when direction is inherited, as in `output logic a, word_t b`.
+Input defaults must be constant expressions and assignment-compatible
+with the port type (IEEE 1800-2017 §23.2.2.4). Output initializers are
+checked as ordinary initializers and can read signals.
 The type of a port then answers `$bits` and the array query functions where
 a constant expression is read; its value is not a constant's to read. A
-`.name` port binds nothing and an interface port is reported as unsupported
-and bound to no type. The parameter ports of a header and the port
-declarations of a module with a non-ANSI header, which a net or a variable
+`.name` port binds nothing. An interface port is reported as unsupported,
+and it and its bare continuations are bound to the error type. The parameter
+ports of a header and the port declarations of a module with a non-ANSI
+header, which a net or a variable
 declaration of the body completes, are not read by a flat scope: name
 resolution's scope tree reads those.
 

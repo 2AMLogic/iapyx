@@ -2336,7 +2336,8 @@ const PORT_TYPES: Fixture = Fixture {
 
 /// The header the cases of the ports read.
 const PORT_HEADER: &str = "input enum { A, B = 5, C } p, input logic [7:0] d, \
-    input logic [3:0][2:0] m, input byte n, output logic [3:0] y";
+    input logic [3:0][2:0] m, input byte n, output logic [3:0] y, wire b, c, \
+    output logic [7:0] z, tri e, f";
 
 #[test]
 fn ports_of_a_header_match_both_references() {
@@ -2361,6 +2362,12 @@ fn ports_of_a_header_match_both_references() {
         "$bits(B)",
         "B == 5",
         "C == 6",
+        "$bits(y)",
+        "$bits(b)",
+        "$bits(c)",
+        "$bits(z)",
+        "$bits(e)",
+        "$bits(f)",
     ]);
     let dir = Scratch::new("iapyx-typing-differential", "ports");
     let source = module_with_ports(PORT_HEADER, &PORT_TYPES, &cases);

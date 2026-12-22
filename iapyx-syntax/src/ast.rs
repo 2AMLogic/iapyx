@@ -1277,16 +1277,12 @@ impl PortDecl {
         has_signed_keyword(&self.0)
     }
 
-    /// Whether the port is an interface port, `interface b` or
-    /// `bus.modport b` (IEEE 1800-2017 §25): it names an interface or a
-    /// modport before its own name and has no direction.
+    /// Whether the port has explicit interface syntax, `interface b` or
+    /// `bus.modport b` (IEEE 1800-2017 §25). Resolving the unqualified
+    /// name in `bus b` requires looking it up as a possible data type.
     pub fn is_interface_port(&self) -> bool {
         self.direction().is_none()
-            && (self.0.first_token_text() == Some("interface")
-                || self.0.child_node(NAME).is_some()
-                || self
-                    .data_type()
-                    .is_some_and(|ty| ty.child(PATH_EXPR).is_some()))
+            && (self.0.first_token_text() == Some("interface") || self.0.child_node(NAME).is_some())
     }
 
     /// Whether the port is written `direction . name ( [expr] )`, which

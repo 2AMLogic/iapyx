@@ -16994,11 +16994,11 @@ fn ports_reporting(ports: &str, declarations: &str) -> (MapScope, Diagnostics, S
 /// The ports of a module's header are declared in its scope (IEEE 1364-2005
 /// §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3): each by its name, with the
 /// type it declares, its packed and unpacked dimensions, as a net or as a
-/// variable. A port is a variable when it is written `var` or `reg`, when
-/// its direction is `ref`, or when it is an output written with a data type;
-/// otherwise it is a net. A name alone after a declaration is that
-/// declaration over again. The type of a port answers the query functions of
-/// a constant expression, and its value is no constant's to read.
+/// variable. A port is a variable when its kind is `var`, when its
+/// direction is `ref`, or when it is an output with an explicit data type
+/// and no net kind. Other ports use the default net kind. A bare name
+/// inherits the preceding declaration. A port's type answers query functions
+/// in constant expressions, where its signal value cannot be read.
 #[test]
 fn ports_of_a_module_header_are_declared_in_the_scope() {
     let scope = scope_of_sv_ports(
@@ -17092,6 +17092,98 @@ fn ports_of_a_module_header_are_declared_in_the_scope() {
             diagnostics.messages()
         );
     }
+}
+
+#[test]
+fn a_written_net_kind_starts_a_new_port_declaration() {
+    let scope = scope_of_sv_ports(
+        "output logic [7:0] a, wire b, c, output bit [3:0] d, tri e, f",
+        "",
+    );
+    for (name, width, is_net) in [
+        ("a", 8, false),
+        ("b", 1, true),
+        ("c", 1, true),
+        ("d", 4, false),
+        ("e", 1, true),
+        ("f", 1, true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(width),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn port_direction_and_written_kind_determine_whether_a_typed_port_is_a_net() {
+    let scope = scope_of_sv_ports(
+        "input reg a, input var logic b, output event ev, next_ev",
+        "",
+    );
+    for (name, ty, is_net) in [
+        ("a", DataType::logic(), true),
+        ("b", DataType::logic(), false),
+        ("ev", DataType::Event, false),
+        ("next_ev", DataType::Event, false),
+    ] {
+        assert_eq!(scope.get(name), Some(&Binding::variable(ty)), "{name}");
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_typedef_can_start_a_new_port_declaration_with_an_inherited_direction() {
+    let mut scope = scope_of_sv("typedef logic [15:0] word_t;");
+    let source = "module m(output logic a, word_t b, c, var word_t d, wire word_t e, f); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let list = common::module_decl(&parse)
+        .header()
+        .unwrap()
+        .ports()
+        .unwrap();
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&list, &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    for (name, is_net) in [
+        ("b", false),
+        ("c", false),
+        ("d", false),
+        ("e", true),
+        ("f", true),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(16),
+            "{name}"
+        );
+        assert_eq!(
+            iapyx::typing::Resolver::is_net(&scope, name),
+            is_net,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_input_default_is_constant_and_an_output_initializer_can_read_a_signal() {
+    let scope = scope_of_sv_ports(
+        "input logic [7:0] a, b = $bits(a) == 8, output logic q = a[0]",
+        "",
+    );
+    assert!(scope.get("b").is_some());
+    assert!(scope.get("q").is_some());
 }
 
 /// The ports of a Verilog-2005 header are declared alike (IEEE 1364-2005
@@ -17274,6 +17366,24 @@ fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
             "`b` is not a name this scope knows",
         ),
         (
+            "input logic a, input logic b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input logic a, b = a",
+            "",
+            "a",
+            "`a` is a variable: a constant expression may only read",
+        ),
+        (
+            "input enum { A, B } s = 3",
+            "",
+            "3",
+            "`3` is a value of type `logic signed [31:0]`, and the target has type `enum int { A, B }`",
+        ),
+        (
             "output enum { A, B } s = 3",
             "",
             "3",
@@ -17355,6 +17465,29 @@ fn ports_of_a_module_header_report_what_breaks_a_rule_where_it_is_written() {
             "{source}: the port is no unknown name"
         );
     }
+}
+
+#[test]
+fn bare_ports_inherit_the_error_type_of_an_unsupported_interface() {
+    let (scope, diagnostics, source) = ports_reporting(
+        "input logic [7:0] a, bus.master x, b[2], c, input logic d",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(diagnostics.unsupported_constructs().len(), 1, "{source}");
+    for name in ["x", "b", "c"] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::variable(DataType::Error)),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(1));
 }
 
 /// The names of an enum a declaration writes as its type are constants of

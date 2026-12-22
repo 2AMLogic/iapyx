@@ -1509,20 +1509,21 @@ impl MapScope {
     }
 
     /// Declares the ports a module's header lists (IEEE 1364-2005 §12.3.3;
-    /// IEEE 1800-2017 §23.2.2.2, §23.2.2.3), in the order of the list: each
+    /// IEEE 1800-2017 §23.2.2.2–4), in the order of the list: each
     /// port of an ANSI declaration by its name, with the type it declares
     /// and its dimensions, as a net or as a variable. A port is a variable
-    /// when it is written `var` or `reg`, when its direction is `ref`, or
-    /// when it is an output written with a data type and no net type, as
-    /// `output logic q` is; otherwise it is a net. A declaration that is a
-    /// name alone, the `b` of `input int a, b`, is the declaration before it
-    /// over again, with its direction, its type and its kind. The names of
-    /// an enum written as the type of the ports are the scope's before a
-    /// default value reads them (§6.19), and a default value is checked
-    /// against the port's type. A header of names declares no port here, a
-    /// `.name` port binds nothing, and an interface port is reported as
-    /// unsupported and binds its names to no type. A name the scope declares
-    /// already is reported at the port, and the first binding stands.
+    /// when its kind is explicitly `var`, its direction is `ref`, or it is
+    /// an output with an explicit data type and no net kind. In SystemVerilog
+    /// `reg` is a data type, so `input reg a` has the default input net kind.
+    /// A bare name inherits the preceding direction, type and kind. A port
+    /// that writes a kind or data type can inherit the direction alone.
+    /// Enum names are bound before an initializer reads them (§6.19).
+    /// Input defaults must be constant and are checked against the port type.
+    /// Output initializers use the ordinary variable initializer checks.
+    /// A header of names declares no port here and a `.name` port binds
+    /// nothing. An interface port is reported as unsupported and binds its
+    /// names and bare continuations to the error type. Duplicate names are
+    /// reported at the later binding and the first binding stands.
     pub fn add_ports(&mut self, ports: &ast::PortList, diags: &mut Diagnostics) {
         // What the declaration before a name alone declared.
         let mut inherited: Option<(Option<PortDirection>, DataType, Kind)> = None;
@@ -1530,43 +1531,34 @@ impl MapScope {
             let Some(decl) = ast::PortDecl::cast(node.clone()) else {
                 continue;
             };
-            if decl.is_interface_port() {
+            let written_direction = decl.direction().map(PortDirection::of);
+            let direction =
+                written_direction.or_else(|| inherited.as_ref().and_then(|port| port.0));
+            let net_type = decl.net_type();
+            let (ty, kind) = if self.port_is_interface(&decl) {
                 diags.unsupported(node.text_range(), "an interface port");
-                for item in decl.names() {
-                    if let Some(name) = item.name() {
-                        self.declare(
-                            name,
-                            Binding::variable(DataType::Error),
-                            name_range(item.syntax()),
-                            diags,
-                        );
+                (DataType::Error, Kind::Variable)
+            } else {
+                let written = (!decl.is_explicit_port())
+                    .then(|| Evaluator::new(self, diags).type_in(&node))
+                    .flatten();
+                let alone = written_direction.is_none()
+                    && written.is_none()
+                    && net_type.is_none()
+                    && !decl.is_var();
+                match inherited {
+                    Some((_, ty, kind)) if alone => (ty, kind),
+                    _ => {
+                        let variable = decl.is_var()
+                            || direction == Some(PortDirection::Ref)
+                            || (direction == Some(PortDirection::Output)
+                                && (net_type == Some("reg")
+                                    || (net_type.is_none() && writes_a_data_type(&node))));
+                        (
+                            written.unwrap_or_else(DataType::logic),
+                            if variable { Kind::Variable } else { Kind::Net },
+                        )
                     }
-                }
-                continue;
-            }
-            let mut evaluator = Evaluator::new(self, diags);
-            let written = (!decl.is_explicit_port())
-                .then(|| evaluator.type_in(&node))
-                .flatten();
-            let alone = decl.direction().is_none() && written.is_none() && !decl.is_var();
-            let (direction, ty, kind) = match inherited {
-                Some(previous) if alone => previous,
-                _ => {
-                    let direction = decl
-                        .direction()
-                        .map(PortDirection::of)
-                        .or_else(|| inherited.and_then(|previous| previous.0));
-                    let variable = decl.is_var()
-                        || decl.net_type() == Some("reg")
-                        || direction == Some(PortDirection::Ref)
-                        || (direction == Some(PortDirection::Output)
-                            && decl.net_type().is_none()
-                            && writes_a_data_type(&node));
-                    (
-                        direction,
-                        written.clone().unwrap_or_else(DataType::logic),
-                        if variable { Kind::Variable } else { Kind::Net },
-                    )
                 }
             };
             inherited = Some((direction, ty.clone(), kind));
@@ -1576,8 +1568,17 @@ impl MapScope {
             for item in decl.names() {
                 let mut evaluator = Evaluator::new(self, diags);
                 let item_type = evaluator.with_dimensions(&ty, &item);
-                if let Some(value) = item.value() {
-                    evaluator.check_variable_initializer(&value, &item_type);
+                if let Some(value) = item.value().filter(|_| item_type != DataType::Error) {
+                    if direction == Some(PortDirection::Input) {
+                        let evaluated = evaluator.with_elaboration_constant(|evaluator| {
+                            evaluator.evaluate(&value, Some(&item_type))
+                        });
+                        if evaluated.is_some() {
+                            evaluator.check_constant_expression(&value);
+                        }
+                    } else {
+                        evaluator.check_variable_initializer(&value, &item_type);
+                    }
                 }
                 if let Some(name) = item.name() {
                     let at = name_range(item.syntax());
@@ -1593,6 +1594,26 @@ impl MapScope {
                 }
             }
         }
+    }
+
+    /// An unqualified name can designate an interface or a visible typedef.
+    /// A written direction or kind, a scoped name, or packed dimensions
+    /// leave only the data type interpretation (Annex A.1.3).
+    fn port_is_interface(&self, decl: &ast::PortDecl) -> bool {
+        if decl.is_interface_port() {
+            return true;
+        }
+        if decl.direction().is_some() || decl.net_type().is_some() || decl.is_var() {
+            return false;
+        }
+        let Some(path) = decl
+            .data_type()
+            .and_then(|ty| ty.child(SyntaxKind::PATH_EXPR))
+        else {
+            return false;
+        };
+        matches!(path_of(&path).as_slice(), [name]
+            if decl.ranges().next().is_none() && !matches!(self.get(name), Some(Binding::Type(_))))
     }
 
     fn add_variables(
@@ -1836,6 +1857,8 @@ fn writes_a_data_type(node: &SyntaxNode) -> bool {
         .take_while(|element| element.kind() != SyntaxKind::DECL_ITEM)
         .any(|element| match element {
             SyntaxElement::Node(child) => child.kind() == SyntaxKind::DATA_TYPE,
-            SyntaxElement::Token(token) => token.kind().is_data_type_keyword(),
+            SyntaxElement::Token(token) => {
+                token.kind().is_data_type_keyword() || token.kind() == SyntaxKind::KW_event
+            }
         })
 }
