@@ -957,6 +957,93 @@ function automatic int temporary_key();
 endfunction
 "#;
 
+/// The functions that count the entries of an associative array with `size`
+/// (IEEE 1800-2017 §7.9.1), which gives what `num` gives: of a string, an
+/// `int`, a `byte` and a `longint` index type and of the wildcard `*`, over a
+/// local, an argument, a member of a struct, an element of an array and an
+/// entry that is a queue, with and without its parentheses, after a write, a
+/// `delete` and a pattern, and in a condition. Verilator 5.054 reads the same
+/// bodies at run time.
+pub const ASSOCIATIVE_SIZES: &str = r#"typedef struct { int a[string]; int z; } sz_holder_t;
+function automatic int sz_strings();
+  int a[string]; int r;
+  r = a.size();
+  a["x"] = 1; a["y"] = 2; a["x"] = 5;
+  return r * 100 + a.size() * 10 + a.num();
+endfunction
+function automatic int sz_wildcard();
+  int a[*];
+  a[3] = 1; a[8'd3] = 2; a[100] = 5;
+  return a.size() * 10 + a.num();
+endfunction
+function automatic int sz_bare();
+  int a[int];
+  a[3] = 1; a[4] = 2;
+  return a.size * 10 + a.num;
+endfunction
+function automatic int sz_deleted();
+  int a[int]; int r;
+  a[3] = 1; a[4] = 2; a[9] = 3;
+  a.delete(4);
+  r = a.size();
+  a.delete();
+  return r * 10 + a.size();
+endfunction
+function automatic int sz_member();
+  sz_holder_t h;
+  h.a["p"] = 1; h.a["q"] = 2; h.a["r"] = 3;
+  return h.a.size();
+endfunction
+function automatic int sz_nested();
+  int a[2][string];
+  a[1]["x"] = 1; a[1]["y"] = 2; a[0]["z"] = 3;
+  return a[0].size() * 10 + a[1].size();
+endfunction
+function automatic int sz_pattern();
+  int a[string] = '{"x": 1, "y": 2, default: 9};
+  return a.size();
+endfunction
+function automatic int sz_argument(input int a[string]);
+  return a.size();
+endfunction
+function automatic int sz_call();
+  int a[string];
+  a["k"] = 7; a["j"] = 6;
+  return sz_argument(a) * 10 + a.size();
+endfunction
+function automatic int sz_width();
+  int a[longint];
+  a[64'h1_0000_0000] = 1; a[0] = 2;
+  return $bits(a.size()) * 10 + a.size();
+endfunction
+function automatic int sz_condition();
+  int a[byte]; int n = 0;
+  while (a.size() < 3) begin a[n] = n; n++; end
+  if (a.size() == 3) n += 10;
+  return n;
+endfunction
+function automatic int sz_queue_entry();
+  int a[string][$];
+  a["x"].push_back(3); a["x"].push_back(4); a["y"].push_back(5);
+  return a.size() * 10 + a["x"].size();
+endfunction
+"#;
+
+/// What each function of [`ASSOCIATIVE_SIZES`] gives.
+pub const ASSOCIATIVE_SIZE_RESULTS: [(&str, i128); 11] = [
+    ("sz_strings()", 22),
+    ("sz_wildcard()", 22),
+    ("sz_bare()", 22),
+    ("sz_deleted()", 20),
+    ("sz_member()", 3),
+    ("sz_nested()", 12),
+    ("sz_pattern()", 2),
+    ("sz_call()", 22),
+    ("sz_width()", 322),
+    ("sz_condition()", 13),
+    ("sz_queue_entry()", 22),
+];
+
 /// The functions that give an associative array its entries by an
 /// assignment pattern (IEEE 1800-2017 §10.9.2, §7.8), in a constant
 /// function: each entry `key: value` gives its key an entry, the key read in

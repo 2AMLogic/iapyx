@@ -1,7 +1,8 @@
 //! The built-in methods of a string and of an enum value, read in a
 //! constant expression (IEEE 1800-2017 §6.16.1 to §6.16.15, §6.19.5), the
-//! methods of a dynamic array and of a queue (§7.5.3, §7.10.2), and `num`,
-//! `exists` and `delete` of an associative array (§7.8).
+//! methods of a dynamic array and of a queue (§7.5.3, §7.10.2), and the
+//! methods of an associative array (§7.9): `num` and `size`, `exists`,
+//! `delete`, and `first`, `last`, `next` and `prev`, which find a key.
 //!
 //! A method is called on a value: `s.len()`, `s.compare(t)`, `e.next`,
 //! `e.next(2)`. Each argument is read in the type of the method's formal
@@ -159,9 +160,9 @@ impl ArrayMethod {
     }
 
     /// The methods of the dimension `name` names: `size` and `delete` of a
-    /// dynamic array, the seven of a queue, and `num`, `exists`, `delete`,
-    /// `first`, `last`, `next` and `prev` of an associative array (IEEE
-    /// 1800-2017 §7.8).
+    /// dynamic array, the seven of a queue, and `num`, `size`, `exists`,
+    /// `delete`, `first`, `last`, `next` and `prev` of an associative array
+    /// (IEEE 1800-2017 §7.9), where `size` gives what `num` gives (§7.9.1).
     fn of(dimension: &ArrayDimension, name: &str) -> Option<Self> {
         match dimension {
             ArrayDimension::Dynamic => {
@@ -171,10 +172,23 @@ impl ArrayMethod {
                 Self::from_name(name).filter(|method| !method.associative_only())
             }
             ArrayDimension::Fixed(_) => None,
-            ArrayDimension::Any | ArrayDimension::Associative(_) => Self::from_name(name)
-                .filter(|method| method.associative_only() || *method == Self::Delete),
+            ArrayDimension::Any | ArrayDimension::Associative(_) => {
+                Self::from_name(name).filter(|method| {
+                    method.associative_only() || matches!(method, Self::Size | Self::Delete)
+                })
+            }
         }
     }
+}
+
+/// Whether a value of type `ty` is an associative array with the wildcard
+/// index type `*` (IEEE 1800-2017 §7.8.1), whose keys are integral values of
+/// no one type.
+pub(crate) fn wildcard_index(ty: &DataType) -> bool {
+    matches!(
+        ty.array().and_then(|array| array.dims.first()),
+        Some(ArrayDimension::Any)
+    )
 }
 
 /// What a method of an array is called on, for the diagnostics: an
@@ -253,11 +267,7 @@ impl Formal {
     /// The key of an associative array with the wildcard index type `*` is
     /// read on its own and shall be integral (IEEE 1800-2017 §7.8).
     fn any_integral(self, receiver: &DataType) -> bool {
-        self == Self::Index
-            && matches!(
-                receiver.array().and_then(|array| array.dims.first()),
-                Some(ArrayDimension::Any)
-            )
+        self == Self::Index && wildcard_index(receiver)
     }
 }
 
@@ -545,6 +555,23 @@ impl Evaluator<'_> {
                 format!("`{}` does not accept a `with` clause", method.name()),
             );
         }
+        // An associative array with the wildcard index type shall not be
+        // used with a method that gives an index (IEEE 1800-2017 §7.8.1):
+        // its keys have no one type for the variable that takes one. The
+        // rule is the receiver's, so it comes before any check of the
+        // arguments, as a name that is no method of its receiver does.
+        if let Some(iterating) = method.array_iterates() {
+            if wildcard_index(&receiver.ty) {
+                return self.error(
+                    name.text_range(),
+                    format!(
+                        "the `{}` method gives an index, and shall not be used with an \
+                         associative array with the wildcard index type `*`",
+                        Method::Array(iterating).name()
+                    ),
+                );
+            }
+        }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
         if call.is_none() && method.takes_arguments() {
@@ -741,25 +768,14 @@ impl Evaluator<'_> {
                 if declared == DataType::Error {
                     return Self::poison();
                 }
-                match receiver.ty.array().and_then(|array| array.dims.first()) {
-                    Some(ArrayDimension::Associative(index)) => {
-                        if !self.check_iterator_assignment(method, &path, &declared, index) {
-                            return Self::poison();
-                        }
+                // The wildcard index type is refused where the method is
+                // read (`method_call`, §7.8.1): an index type is declared.
+                if let Some(ArrayDimension::Associative(index)) =
+                    receiver.ty.array().and_then(|array| array.dims.first())
+                {
+                    if !self.check_iterator_assignment(method, &path, &declared, index) {
+                        return Self::poison();
                     }
-                    // The keys of a wildcard array have no one type to order
-                    // them by, and no integral variable is the type of each
-                    // (§7.8.1).
-                    Some(ArrayDimension::Any) => {
-                        return self.unsupported(
-                            name.text_range(),
-                            format!(
-                                "the `{}` method of an associative array with the index type `*`",
-                                Method::Array(method).name()
-                            ),
-                        );
-                    }
-                    _ => {}
                 }
                 Evaluated::new(DataType::int(), None)
             }
@@ -962,9 +978,9 @@ impl Evaluator<'_> {
 
 /// The result of a method of a dynamic array, of a queue or of an
 /// associative array: `size` is the number of elements the array holds
-/// (IEEE 1800-2017 §7.5.3, §7.10.2), `num` the number of entries an
-/// associative array holds, and `exists` whether the key of its argument
-/// names one of them (§7.8).
+/// (IEEE 1800-2017 §7.5.3, §7.10.2), `num` and `size` the number of entries
+/// an associative array holds (§7.9.1), and `exists` whether the key of its
+/// argument names one of them (§7.9.3).
 fn array_result(
     method: ArrayMethod,
     value: Option<&Value>,
@@ -972,18 +988,13 @@ fn array_result(
 ) -> Option<Value> {
     let count = |count: usize| Some(Value::int(count as i128, 32, Sign::Signed));
     match method {
-        ArrayMethod::Size => {
-            let Value::Array(elements) = value? else {
-                return None;
-            };
-            count(elements.len())
-        }
-        ArrayMethod::Num => {
-            let Value::Assoc(entries, _) = value? else {
-                return None;
-            };
-            count(entries.len())
-        }
+        // The receiver's type has already given the method its name: `num`
+        // is an associative array's alone.
+        ArrayMethod::Size | ArrayMethod::Num => match value? {
+            Value::Array(elements) => count(elements.len()),
+            Value::Assoc(entries, _) => count(entries.len()),
+            _ => None,
+        },
         ArrayMethod::Exists => {
             let Value::Assoc(entries, _) = value? else {
                 return None;
@@ -1455,14 +1466,6 @@ pub(super) fn deferred_array_method(ty: &DataType, name: &str) -> Option<String>
         "sum" | "product" | "and" | "or" | "xor" | "find" | "find_index" | "find_first"
         | "find_first_index" | "find_last" | "find_last_index" | "min" | "max" | "unique"
         | "unique_index" => false,
-        "size"
-            if matches!(
-                dimension,
-                ArrayDimension::Any | ArrayDimension::Associative(_)
-            ) =>
-        {
-            false
-        }
         _ => return None,
     };
     let action = if writes { ", which writes it," } else { "" };
