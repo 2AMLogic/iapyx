@@ -2545,8 +2545,11 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
 /// (IEEE 1800-2017 §6.3.3, §6.20.2): a scalar, each element of an array and
 /// a parameter whose type is a type parameter given `shortreal`, by default
 /// and from an override, and its value is rounded to single precision, as a
-/// `shortreal` variable's is. A `realtime` parameter keeps its element too,
-/// and a `real` parameter's value is not rounded.
+/// `shortreal` variable's is: once, so an integral value one above the
+/// midpoint of two `shortreal` values, 2**54 and 2**54 + 2**31, takes the
+/// upper one, where a `real` on the way would drop its low bit and leave the
+/// midpoint. A `realtime` parameter keeps its element too, and a `real`
+/// parameter's value is not rounded.
 #[test]
 fn a_shortreal_parameter_keeps_its_element_through_resolution() {
     use super::param::ResolvedType;
@@ -2561,6 +2564,8 @@ fn a_shortreal_parameter_keeps_its_element_through_resolution() {
         "  localparam T X = 1.1;\n",
         "  localparam real R = 1.1;\n",
         "  localparam realtime RT = 1.1;\n",
+        "  localparam shortreal W = 64'h0040_0000_4000_0001;\n",
+        "  localparam real RW = 64'h0040_0000_4000_0001;\n",
         "  child d();\n",
         "  child #(.P('{3.3, 4.0}), .Q(2.2)) o();\n",
         "endmodule\n",
@@ -2578,6 +2583,8 @@ fn a_shortreal_parameter_keeps_its_element_through_resolution() {
         ("top", "X", Element::ShortReal, single(1.1)),
         ("top", "R", Element::Real, 1.1),
         ("top", "RT", Element::RealTime, 1.1),
+        ("top", "W", Element::ShortReal, 18_014_400_656_965_632.0),
+        ("top", "RW", Element::Real, 18_014_399_583_223_808.0),
         ("top.d", "Q", Element::ShortReal, single(1.1)),
         ("top.o", "Q", Element::ShortReal, single(2.2)),
     ] {

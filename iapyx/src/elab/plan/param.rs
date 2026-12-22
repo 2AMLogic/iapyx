@@ -1343,11 +1343,8 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real(element) => match value.real() {
-            Some(real) => Value::Real(match element {
-                Element::ShortReal => f64::from(real as f32),
-                _ => real,
-            }),
+        ResolvedType::Real(element) => match value.real_of(*element) {
+            Some(real) => Value::Real(real),
             None => mismatch(cx, value, node, "a real parameter given"),
         },
     }
