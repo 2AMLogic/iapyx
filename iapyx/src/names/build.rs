@@ -2022,10 +2022,11 @@ impl Builder {
     /// each typedef in turn. A definition with a dimension defines an array
     /// of its element, and one of a built-in type none of the basic data
     /// types. `None` when the type is not known here: a type parameter, the
-    /// type of an expression, a name that did not resolve and a forward
-    /// declaration nothing completes.
+    /// type of an expression, a name that did not resolve, an alias cycle
+    /// or a forward declaration nothing completes.
     fn defined_as(&self, mut symbol: SymbolId) -> Option<Declared> {
-        for _ in 0..=32 {
+        let mut visited = BTreeSet::new();
+        while visited.insert(symbol) {
             let declaration = &self.symbols[symbol];
             match declaration.kind {
                 SymbolKind::Element(element) => {
@@ -2205,12 +2206,9 @@ impl Builder {
     }
 
     fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
-        // An escaped identifier is the identifier it escapes (IEEE 1800
-        // §5.6.1), which is how the names of a scope are kept.
-        let Some(name) = typedef
-            .name()
-            .map(|name| path::identifier_text(name).to_owned())
-        else {
+        // Keep the written spelling for `declare`, which strips the escape
+        // when inserting the name into the scope (IEEE 1800 §5.6.1).
+        let Some(name) = typedef.name() else {
             return;
         };
         let forward = typedef.is_forward();
@@ -2227,7 +2225,7 @@ impl Builder {
         // completes it: the name stays one symbol, declared from its first
         // forward declaration on (IEEE 1800 §6.18, §8.27).
         let mut completed = None;
-        if let Some(&existing) = self.scopes[scope].symbols.get(&name) {
+        if let Some(&existing) = self.scopes[scope].symbols.get(path::identifier_text(name)) {
             let is_type = match self.symbols[existing].kind {
                 SymbolKind::Typedef { .. } => true,
                 SymbolKind::Element(element) => self.elements[element].kind == ElementKind::Class,
@@ -2258,7 +2256,7 @@ impl Builder {
             Some(symbol) => Some(symbol),
             None => self.declare(
                 scope,
-                &name,
+                name,
                 SymbolKind::Typedef { members: None },
                 node,
                 file,

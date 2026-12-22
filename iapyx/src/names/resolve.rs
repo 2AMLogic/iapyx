@@ -1170,9 +1170,9 @@ fn compact_lexical_sites(sites: &mut Vec<Site>, target: Option<Target>) {
 enum Base {
     /// The base class, and the name it is written with.
     Class(SymbolId, ElementId),
-    /// A typedef of a class type (§6.18): the class its own type names and
-    /// what that type gives the type parameters of the class.
-    Typedef(ElementId, ClassBindings),
+    /// The typedef named in the clause (§6.18), the class it denotes and
+    /// the arguments its declaration gives the class.
+    Typedef(SymbolId, ElementId, ClassBindings),
 }
 
 struct Tables<'a> {
@@ -6636,10 +6636,9 @@ impl Builder {
             );
             return None;
         };
-        // The name the clause wrote the class with, when it wrote it with
-        // the name of a forward typedef of the class.
-        let forward =
-            matches!(&named, Base::Class(symbol, _) if self.symbols[*symbol].forward.is_some());
+        let symbol = match &named {
+            Base::Class(symbol, _) | Base::Typedef(symbol, ..) => *symbol,
+        };
         let (target, arguments) =
             self.base_specialization(element, &path, assignment.as_ref(), named, scope_arguments);
         // An interface class extends interface classes only; a class or a
@@ -6657,18 +6656,19 @@ impl Builder {
                 Clause::Extends => "extends",
             };
             let derived = &self.elements[element].name;
-            let message = if forward {
-                format!(
+            let used = Use::at(file, path.syntax());
+            let written = &self.symbols[symbol];
+            if written.forward.is_some() && !used.follows(written.file, &written.node) {
+                let message = format!(
                     "`{}` is a forward typedef of an interface class, which `{derived}` {verb}; a class shall not implement a forward typedef for an interface class, nor shall an interface class extend one (§8.26.4)",
                     last.text
-                )
-            } else {
-                format!(
+                );
+                self.error(file, range, message);
+            } else if !used.follows(declared.file, &declared.node) {
+                let message = format!(
                     "`{}` is declared after `{derived}`, which {verb} it; an interface class shall be declared before it is implemented or extended (§8.26.4)",
                     last.text
-                )
-            };
-            if !Use::at(file, path.syntax()).follows(declared.file, &declared.node) {
+                );
                 self.error(file, range, message);
             }
         }
@@ -6729,7 +6729,7 @@ impl Builder {
             SymbolKind::Typedef { .. } => {
                 let reference = self.typedef_reference(symbol)?;
                 let (base, arguments) = self.typedef_base(&reference, enclosing, 0)?;
-                Some(Base::Typedef(base, arguments))
+                Some(Base::Typedef(symbol, base, arguments))
             }
             _ => None,
         }
@@ -6829,7 +6829,7 @@ impl Builder {
             ),
             // The specialization a typedef names is the one its own
             // declaration writes; the clause adds none to it.
-            Base::Typedef(base, arguments) => (base, Some(arguments)),
+            Base::Typedef(_, base, arguments) => (base, Some(arguments)),
         };
         self.typed.truncate(typed);
         self.references.truncate(references);

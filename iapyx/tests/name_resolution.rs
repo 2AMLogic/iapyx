@@ -24536,6 +24536,13 @@ fn a_forward_typedef_of_an_escaped_identifier_is_the_identifier() {
     ] {
         clean(&resolve(program));
     }
+    // Only the first backslash introduces the escape. A second one is
+    // part of the name and distinguishes the type from plain S.
+    for forward in ["", r"typedef \\S ;"] {
+        clean(&resolve(&format!(
+            r"typedef int S; {forward} typedef int \\S ; module top; S a; \\S b; endmodule"
+        )));
+    }
     // The rules of a forward typedef name the identifier.
     error_at(
         "typedef \\S ;\nmodule top; endmodule\n",
@@ -24742,6 +24749,29 @@ fn a_definition_conforms_to_the_basic_data_type_a_forward_typedef_names() {
         "  typedef type(x) E;\n",
         "endmodule\n",
     )));
+}
+
+#[test]
+fn a_forward_typedef_checks_the_terminal_type_of_a_long_alias_chain() {
+    let mut program = String::from("typedef enum E;\ntypedef int A0;\n");
+    for i in 1..=40 {
+        program.push_str(&format!("typedef A{} A{i};\n", i - 1));
+    }
+    program.push_str("typedef A40 E;\nmodule top; endmodule\n");
+    error_at(
+        &program,
+        43,
+        "E;",
+        &[&forward_mismatch(
+            "E",
+            "defined as a type that is not an enum",
+            "declared forward as an enum",
+            "1:14",
+        )],
+    );
+
+    // A cycle has no terminal type. The walk must still finish.
+    let _ = resolved("typedef enum E; typedef E A; typedef A E; module top; endmodule");
 }
 
 #[test]
@@ -24970,6 +25000,26 @@ fn an_interface_class_is_declared_before_it_is_implemented_or_extended() {
         ],
         "{design}"
     );
+}
+
+#[test]
+fn an_interface_class_alias_must_be_complete_at_the_clause() {
+    let declarations = "interface class I; endclass\ntypedef interface class Alias;";
+    let definition = "typedef I Alias;";
+    for (header, verb) in [("class C", "implements"), ("interface class C", "extends")] {
+        for alias in ["Alias", "$unit::Alias"] {
+            let clause = format!("{header} {verb} {alias}; endclass");
+            error_at(
+                &format!("{declarations}\n{clause}\n{definition}\nmodule top; endmodule"),
+                3,
+                "Alias;",
+                &[&forward_interface("Alias", "C", verb)],
+            );
+            clean(&resolve(&format!(
+                "{declarations}\n{definition}\n{clause}\nmodule top; endmodule"
+            )));
+        }
+    }
 }
 
 // ---- abstract classes and interface classes constructed (§8.21, §8.26.5, §8.8)

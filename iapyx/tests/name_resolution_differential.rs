@@ -13525,6 +13525,11 @@ module top; T item; initial item = TD::new(); endmodule
 fn forward_typedefs_match_the_references() {
     let undefined =
         "is declared forward as a typedef, and no definition of the type is declared in the scope";
+    let mut chain = String::from("typedef enum E;\ntypedef int A0;\n");
+    for i in 1..=40 {
+        chain.push_str(&format!("typedef A{} A{i};\n", i - 1));
+    }
+    chain.push_str("typedef A40 E;\nmodule top; E e; initial $display(e); endmodule\n");
     let programs = [
         Typed {
             name: "an_enum_defined_after_its_forward_declarations",
@@ -13648,6 +13653,24 @@ module top; C c; initial $display(1); endmodule
             verilator: "",
             iverilog: "",
             ours: &[],
+        },
+        Typed {
+            name: "an_escaped_typedef_with_a_literal_backslash",
+            program: r"typedef int S;
+typedef \\S ;
+typedef int \\S ;
+module top; S a; \\S b; endmodule
+",
+            verilator: "",
+            iverilog: "",
+            ours: &[],
+        },
+        Typed {
+            name: "a_long_chain_of_aliases_to_a_scalar",
+            program: &chain,
+            verilator: "",
+            iverilog: "It was forward declared as `enum`",
+            ours: &["`E` is defined as a type that is not an enum"],
         },
         // A definition of no basic data type does not conform to a forward
         // declaration that names one, before it or after it.
@@ -13872,6 +13895,33 @@ module top; endmodule
 ",
             &[],
             &["`A` is used before its declaration: the design element is declared at 2:1"],
+        ),
+        (
+            "an_interface_class_alias_completed_after_the_clauses",
+            "interface class I; endclass
+typedef interface class Alias;
+class C implements Alias; endclass
+interface class D extends Alias; endclass
+typedef I Alias;
+module top; endmodule
+",
+            &["REFDTYPE 'I' not linked to type"],
+            &[
+                &format!("`Alias` is a forward typedef of an interface class, which `C` implements; {forward}"),
+                &format!("`Alias` is a forward typedef of an interface class, which `D` extends; {forward}"),
+            ],
+        ),
+        (
+            "an_interface_class_alias_completed_before_the_clauses",
+            "interface class I; endclass
+typedef interface class Alias;
+typedef I Alias;
+class C implements Alias; endclass
+interface class D extends Alias; endclass
+module top; endmodule
+",
+            &[],
+            &[],
         ),
         (
             "a_forward_declaration_after_the_interface_class",

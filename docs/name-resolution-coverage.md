@@ -1520,15 +1520,17 @@ interface class nor one of a class names.
 | `class B implements A; ... endclass` and `interface class C extends A; endclass` written before `interface class A;` in a package | An interface class shall be declared before it is implemented or extended, reported at the name in the clause (§8.26.4). | Accept |
 | `typedef interface class D;`, then `class B implements D;` or `interface class E extends D;`, then `interface class D;` | A class shall not implement a forward typedef for an interface class, nor shall an interface class extend one, reported at the name in the clause (§8.26.4). | Accept |
 | `typedef interface class D;` after `interface class D;`, then `class B implements D;` | The interface class is declared before the class that implements it, whatever follows its declaration (§8.26.4). | Accept |
+| `typedef interface class Alias;` followed by `implements Alias` and `extends Alias`, with `typedef I Alias;` after both clauses | Even when interface class `I` is already defined, both uses of the incomplete alias are reported at `Alias` (§8.26.4). | Internal error at the completing typedef, `REFDTYPE 'I' not linked to type` |
+| The same clauses with `typedef I Alias;` before both | Both clauses may use the completed alias (§8.26.4). | Accept |
 
 `interface_classes_agree_with_verilator` holds Verilator 5.054 and the
 resolver to the verdicts of the first sixteen rows, and
 `interface_class_disagreements_with_verilator_follow_the_standard` holds
 each to its own verdict on the next seven, and
 `interface_classes_declared_after_their_use_follow_the_standard` on the last
-three and on the forward declarations of a class. Verilator reports methods
-inherited through later bases at one or more levels and accepts the other
-constructs that §8.26 forbids. It refuses `pure` without `virtual`, a pure
+five and on the forward declarations of a class. Verilator reports methods
+inherited through later bases at one or more levels and encounters an internal
+error for the incomplete alias. It refuses `pure` without `virtual`, a pure
 virtual constructor, a net and a process as syntax errors, where the
 resolver, whose parser reads them, reports the rule of §8.26. An export
 declaration, the qualifiers `extern` and `protected` and the order `virtual
@@ -1557,8 +1559,9 @@ declaration names (§6.18, §8.27).
 | `typedef S; typedef struct { int a; } S[2];` and `s[0].a` for `S s;` | The definition gives the type its dimensions: an element of the array is the struct (§6.18). | Accept | `sorry: Unpacked structs not supported` |
 | `typedef S; typedef struct packed { int a; } [1:0] S;` and `s[0].a` | The same, for a packed dimension. | Accept | Accept |
 | `typedef S; typedef int \S ;` and `typedef class \C ; class C; ... endclass` | An escaped identifier is the identifier it escapes, in the forward declaration and in the definition (§5.6.1). | Accept | Accept |
+| `typedef int S; typedef \\S ; typedef int \\S ;`, with variables of both types | The second backslash belongs to the identifier. The forward declaration and definition refer to the same escaped name (§5.6.1). | Accept | Accept |
 | `typedef struct S; typedef int S;`, the same two in the other order, and `typedef class S; typedef int S;` | A built-in type is none of the basic data types, so the definition does not conform, reported at the later of the two (§6.18). | Accept | Refuse, `It was forward declared as \`struct\`` and `\`class\`` |
-| `typedef enum E; typedef T E;` for `typedef int T;` | A typedef of a named type defines what that type is, here no enum (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` |
+| `typedef enum E; typedef T E;` for `typedef int T;`, and with 40 successive aliases of `int` | Each alias denotes its terminal type. The resolver reports the mismatch at the definition of `E` (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` |
 | `typedef struct S; typedef T S;` for `typedef struct packed { int a; } T;`, and `typedef class S; typedef C S;` for a class `C` | The same: the named type is the basic data type the forward declaration names, so the definition conforms. | Accept | Accept |
 | `typedef struct S; typedef T S;` for `typedef enum { A, B } T;`, and for a class `T` | The same: the named type is another basic data type, reported at the definition. | Accept | Refuse, `It was forward declared as \`struct\`` |
 | `typedef enum S; typedef enum { A, B } S[2];` and `typedef struct S; typedef struct packed { int a; } [1:0] S;` | A definition with a dimension defines an array, which is not the basic data type of its element (§6.18). | Accept | Refuse, `It was forward declared as \`enum\`` and `\`struct\`` |
