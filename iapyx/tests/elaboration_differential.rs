@@ -189,6 +189,14 @@
 //! refuses. Verilator reads an unpacked array concatenation (§10.10),
 //! Icarus Verilog 13.0 stops with an internal error, and elaboration
 //! reports it as not elaborated yet.
+//! A thirty-seventh holds the module paths of a specify block (IEEE 1800
+//! clause 30): Icarus Verilog 13.0, which elaborates them under
+//! `-gspecify`, and elaboration read the same simple, edge-sensitive and
+//! state-dependent paths and refuse the same ends, widths, delay counts
+//! and delays that are no constants, and Verilator 5.054 reads every
+//! program, ignoring the block with `SPECIFYIGN`. Where Icarus Verilog
+//! reads what clause 30 forbids, or refuses what Annex A.7.4 derives,
+//! elaboration follows the standard, and each such reading is pinned.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -3219,9 +3227,10 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4). Icarus Verilog 13.0
 /// and Verilator 5.054 read a specparam a specify block declares, alone,
 /// with a range, reading a parameter each instance overrides and a specparam
-/// of the body, and elaboration declares it in each instance. With a path,
-/// a timing check or a `PATHPULSE$` specparam beside it the references read
-/// the block, and elaboration reports each item it does not read. Both
+/// of the body, and elaboration declares it in each instance. With a path
+/// beside it the references and elaboration read the block; with a timing
+/// check or a `PATHPULSE$` specparam beside it the references read the
+/// block, and elaboration reports each item it does not read. Both
 /// references refuse a specparam of a specify block that repeats the name
 /// of a specparam of the body or of a net, a specify block inside a generate
 /// block, and one in an interface, and elaboration refuses each. Three
@@ -3346,7 +3355,7 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                 "endmodule\n",
             ),
             Language::Verilog2005,
-            Ours::Unread(&["a path declaration"]),
+            Ours::Read,
             READS,
             READS,
         ),
@@ -3659,6 +3668,471 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                     } else {
                         "the program to be read"
                     }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The module paths elaboration holds for `top`, as the design writes
+/// them, or what the parser or elaboration reports.
+fn module_paths(source: &str, language: Language) -> Result<Vec<String>, String> {
+    let parsed = language.parse(source);
+    if !parsed.is_ok() {
+        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
+    }
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    if elaborated.has_errors() {
+        return Err(format!("elaboration reports: {}", elaborated.render()));
+    }
+    let design = &elaborated.design;
+    let Some(Found::Instance(top)) = design.find("top") else {
+        return Err("the design has no `top`".to_owned());
+    };
+    Ok(design
+        .paths_of(top)
+        .map(|path| design.path_text(path))
+        .collect())
+}
+
+/// A path declaration of a specify block is a module path of its module
+/// (IEEE 1364-2005 clause 14; IEEE 1800 clause 30). Icarus Verilog 13.0
+/// elaborates the paths under `-gspecify`, and Verilator 5.054 reads every
+/// program below and ignores its specify block, warning `SPECIFYIGN`, so
+/// Icarus Verilog is the reference that reads the construct.
+///
+/// Icarus Verilog and elaboration read alike: simple paths, parallel and
+/// full, with lists, a polarity operator, the five numbers of delays, and
+/// delays that read a parameter and a specparam; edge-sensitive paths
+/// with `posedge`, `negedge` or no edge and each polarity of the data
+/// source; `if` and `ifnone`; an inout port at either end; and a
+/// `min:typ:max`, where Icarus Verilog warns that it chooses the typical
+/// value. Both refuse a source that is no input or inout port, a
+/// destination that is no output or inout port, an end nothing declares,
+/// a parallel connection of ends of different widths, four and thirteen
+/// delays, a delay that reads a net or a variable, a condition that reads
+/// a name nothing declares, an edge without a data source and a data
+/// source outside the parentheses of its destination.
+///
+/// The standard decides the rest, and each reading is pinned as the
+/// record has it. Icarus Verilog reads, and elaboration refuses: an
+/// `ifnone` path beside an unconditional simple path for the same module
+/// path, and `ifnone` before an edge-sensitive path, for which Icarus
+/// Verilog prints `sorry` (§30.4.4.4); a parallel connection with a list
+/// of sources or of destinations (§30.4.5); a data source that reads a
+/// name nothing declares, which Icarus Verilog does not bind; and a
+/// source that is a variable (§30.4.1). Icarus Verilog applies a path
+/// with a bit or part select in a terminal to the whole vector, with a
+/// warning, so it reads a select outside the range of the port, a part
+/// select written against that range, a select of a scalar and an indexed
+/// part select of no width, each an error here (§11.5.1, §30.4.1), and
+/// elaboration holds the selects it reads. Icarus Verilog refuses, and
+/// elaboration reads: a list of delays without parentheses and a delay
+/// that is an expression without them, `-1` (A.7.4 `path_delay_value`),
+/// and `edge` as the edge of a path read as IEEE 1800 (A.7.4
+/// `edge_identifier`).
+#[test]
+fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
+    const SOURCE: &str = "the source of a module path is a net of an input or an inout port \
+                          (IEEE 1800 §30.4.1)";
+    const DESTINATION: &str = "the destination of a module path is a net or a variable of an \
+                               output or an inout port (IEEE 1800 §30.4.1)";
+    const ONE_EACH: &str = "a parallel connection `=>` joins one source and one destination \
+                            (IEEE 1800 §30.4.5)";
+    const WIDTHS: &str = "a parallel connection `=>` joins a source and a destination of the \
+                          same number of bits (IEEE 1800 §30.4.5): `v` gives 4 and `y` gives 1";
+    const COUNT: &str = "a module path takes 1, 2, 3, 6 or 12 delays (IEEE 1800 §30.5.1): this \
+                         one gives";
+    const SELECTS: &str = "not currently supported in path declarations. The declaration will \
+                           be applied to the whole vector.";
+    /// What Icarus Verilog does with a program: whether it refuses it, and
+    /// what it prints, a warning included when it reads it.
+    struct Icarus {
+        refuses: bool,
+        prints: &'static str,
+    }
+    /// What elaboration does with a program: holds the paths it lists for
+    /// `top`, or refuses it with an error at each `@`, whose `line:column`
+    /// the rule follows.
+    enum Ours {
+        Holds(&'static [&'static str]),
+        Refuses(&'static str),
+    }
+    const READS: Icarus = Icarus {
+        refuses: false,
+        prints: "",
+    };
+    const WARNS: fn(&'static str) -> Icarus = |prints| Icarus {
+        refuses: false,
+        prints,
+    };
+    const REFUSES: fn(&'static str) -> Icarus = |prints| Icarus {
+        refuses: true,
+        prints,
+    };
+    let cases: &[(&str, Language, Ours, Icarus)] = &[
+        // ---- what Icarus Verilog and elaboration read alike ----
+        (
+            concat!(
+                "module top(a, b, c, en, clk, d, y, z, q, io);\n",
+                "  parameter P = 3;\n",
+                "  input a, b, c, en, clk, d;\n",
+                "  output y, z;\n",
+                "  output reg q;\n",
+                "  inout io;\n",
+                "  specify\n",
+                "    specparam tr = 2, tf = 3;\n",
+                "    (a => y) = 1;\n",
+                "    (a, b *> z, q) = (tr, tf);\n",
+                "    (b +=> y) = (1, 2, 3);\n",
+                "    (c -*> q) = (tr + P);\n",
+                "    (c => z) = (1, 2, 3, 4, 5, 6);\n",
+                "    (en *> z) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);\n",
+                "    (io => y) = (-1);\n",
+                "    (c => io) = 1.5;\n",
+                "    if (en & ~b) (c => y) = 1;\n",
+                "    ifnone (c => y) = 4;\n",
+                "    (posedge clk => (q +: d)) = (tr, tf);\n",
+                "    (negedge clk *> (q, y -: d & en)) = 1;\n",
+                "    (clk => (z : d)) = 1;\n",
+                "  endspecify\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+            Ours::Holds(&[
+                "(a => y) = (1)",
+                "(a, b *> z, q) = (tr, tf)",
+                "(b +=> y) = (1, 2, 3)",
+                "(c -*> q) = (tr + P)",
+                "(c => z) = (1, 2, 3, 4, 5, 6)",
+                "(en *> z) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)",
+                "(io => y) = (-1)",
+                "(c => io) = (1.5)",
+                "if (en & ~b) (c => y) = (1)",
+                "ifnone (c => y) = (4)",
+                "(posedge clk => (q +: d)) = (tr, tf)",
+                "(negedge clk *> (q, y -: d & en)) = (1)",
+                "(clk => (z : d)) = (1)",
+            ]),
+            READS,
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => y) = (1:2:3, 4:5:6); endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Holds(&["(a => y) = (1:2:3, 4:5:6)"]),
+            WARNS("Choosing typ expression."),
+        ),
+        // ---- what both refuse ----
+        (
+            "module top(a, y);\n  input a; output y; wire w;\n  \
+             specify (@w => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(SOURCE),
+            REFUSES("Path source w must be an input or inout port."),
+        ),
+        (
+            "module top(a, y, z);\n  input a; output y, z;\n  \
+             specify (@y => z) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(SOURCE),
+            REFUSES("Path source y must be an input or inout port."),
+        ),
+        (
+            "module top(a, b, y);\n  input a, b; output y;\n  \
+             specify (a => @b) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(DESTINATION),
+            REFUSES("Path destination b must be an output or inout port."),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (@nope => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("nothing declares `nope`"),
+            REFUSES("No wire 'nope' in this module."),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => @nope) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("nothing declares `nope`"),
+            REFUSES("No wire 'nope' in this module."),
+        ),
+        (
+            "module top(v, y);\n  input [3:0] v; output y;\n  \
+             specify @(v => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(WIDTHS),
+            REFUSES(
+                "For a parallel connection the source/destination width must match found (4/1).",
+            ),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => y) = @(1, 2, 3, 4); endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(COUNT),
+            REFUSES("Incorrect delay configuration. Given 4 delay expressions."),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => y) = @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13); endspecify\n\
+             endmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(COUNT),
+            REFUSES("Incorrect delay configuration. Given 13 delay expressions."),
+        ),
+        (
+            "module top(a, y);\n  input a; output y; wire w;\n  \
+             specify (a => y) = @w; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("`w` is a variable: a constant expression may only read"),
+            REFUSES("Path delay value must be constant (w)."),
+        ),
+        (
+            "module top(a, y);\n  input a; output y; reg r;\n  \
+             specify (a => y) = @r; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("`r` is a variable: a constant expression may only read"),
+            REFUSES("Path delay value must be constant (r)."),
+        ),
+        (
+            "module top(a, b, y);\n  input a, b; output y;\n  \
+             specify if (@nope) (a => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("nothing declares `nope`"),
+            REFUSES("Unable to bind wire/reg/memory `nope' in `top'"),
+        ),
+        (
+            "module top(clk, d, q);\n  input clk, d; output reg q;\n  \
+             specify (@posedge clk => q) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("a module path that names the edge of its source is edge-sensitive"),
+            REFUSES("Invalid simple path"),
+        ),
+        (
+            "module top(clk, d, q);\n  input clk, d; output reg q;\n  \
+             specify (clk => q : @d) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(
+                "the destination and the data source of an edge-sensitive path are written in \
+                 parentheses of their own",
+            ),
+            REFUSES("Invalid simple path"),
+        ),
+        // ---- what Icarus Verilog reads and clause 30 forbids ----
+        (
+            "module top(a, b, y);\n  input a, b; output y;\n  \
+             specify if (b) (a => y) = 1; ifnone (a => y) = 2; @(a => y) = 3; endspecify\n\
+             endmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(
+                "an unconditional path from `a` to `y`, which an `ifnone` path declares too",
+            ),
+            READS,
+        ),
+        (
+            "module top(clk, d, q);\n  input clk, d; output reg q;\n  \
+             specify @ifnone (posedge clk => (q : d)) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("`ifnone` stands before a simple module path"),
+            WARNS("sorry: ifnone with an edge-sensitive path is not supported."),
+        ),
+        (
+            "module top(a, b, y);\n  input a, b; output y;\n  \
+             specify @(a, b => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(ONE_EACH),
+            READS,
+        ),
+        (
+            "module top(clk, d, q, qn);\n  input clk, d; output reg q, qn;\n  \
+             specify @(posedge clk => (q, qn : d)) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses(ONE_EACH),
+            READS,
+        ),
+        (
+            "module top(clk, d, q);\n  input clk, d; output reg q;\n  \
+             specify (posedge clk => (q : @nope)) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("nothing declares `nope`"),
+            READS,
+        ),
+        (
+            "module top(input var logic v, output y);\n  \
+             specify (@v => y) = 1; endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Refuses(SOURCE),
+            READS,
+        ),
+        // ---- the selects, which Icarus Verilog applies to the whole vector ----
+        (
+            "module top(v, w);\n  input [3:0] v; output [3:0] w;\n  \
+             specify (v[0] => w[1]) = 1; (v[3:2] => w[1:0]) = 1; (v[1 +: 2] *> w[3]) = 1; \
+             endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Holds(&[
+                "(v[0] => w[1]) = (1)",
+                "(v[3:2] => w[1:0]) = (1)",
+                "(v[1 +: 2] *> w[3]) = (1)",
+            ]),
+            WARNS(SELECTS),
+        ),
+        (
+            "module top(v, y);\n  input [3:0] v; output y;\n  \
+             specify (v@[7] *> y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("the terminal `v[7]` of a module path is out of range"),
+            WARNS(SELECTS),
+        ),
+        (
+            "module top(v, w);\n  input [0:3] v; output [1:0] w;\n  \
+             specify (v@[1:0] *> w) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("the terminal `v[1:0]` of a module path is reversed"),
+            WARNS(SELECTS),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a@[0] => y) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("the terminal of a module path selects a bit of `a`"),
+            WARNS(SELECTS),
+        ),
+        (
+            "module top(v, w);\n  input [3:0] v; output [3:0] w;\n  \
+             specify (v[0 +: @0] *> w) = 1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Refuses("the width of the indexed part select `v[0+:0]` must be positive"),
+            WARNS(SELECTS),
+        ),
+        // ---- what Icarus Verilog refuses and Annex A.7.4 derives ----
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => y) = 1, 2; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Holds(&["(a => y) = (1, 2)"]),
+            REFUSES("Syntax error in specify block"),
+        ),
+        (
+            "module top(a, y);\n  input a; output y;\n  \
+             specify (a => y) = -1; endspecify\nendmodule\n",
+            Language::Verilog2005,
+            Ours::Holds(&["(a => y) = (-1)"]),
+            REFUSES("Syntax error in specify block"),
+        ),
+        (
+            "module top(input clk, d, output logic q);\n  \
+             specify (edge clk => (q : d)) = (1, 2); endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Holds(&["(edge clk => (q : d)) = (1, 2)"]),
+            REFUSES("Invalid simple path"),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "module-paths");
+    let mut failures = Vec::new();
+    for (index, (marked, language, mine, icarus)) in cases.iter().enumerate() {
+        // The program without its `@`s, and for each the `line:column`
+        // where it stood.
+        let mut program = marked.to_string();
+        let mut at = Vec::new();
+        let mut from = 0;
+        while let Some(found) = program[from..].find('@') {
+            let found = from + found;
+            let before = &program[..found];
+            at.push(format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                found - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            ));
+            program.remove(found);
+            from = found;
+        }
+        let result = module_paths(&program, *language);
+        match (mine, result) {
+            (Ours::Holds(paths), Ok(held)) => {
+                if held != *paths {
+                    failures.push(format!(
+                        "module path case {index}: iapyx holds {held:?}, not {paths:?}"
+                    ));
+                }
+            }
+            (Ours::Holds(_), Err(error)) => failures.push(format!(
+                "module path case {index}: iapyx refuses the program: {error}"
+            )),
+            (Ours::Refuses(rule), Err(error)) => {
+                for at in &at {
+                    if !error.contains(&format!("top.sv:{at}: error: {rule}")) {
+                        failures.push(format!(
+                            "module path case {index}: iapyx reports otherwise than `{rule}` at \
+                             {at}: {error}"
+                        ));
+                    }
+                }
+                let errors = error.matches(": error: ").count();
+                if at.is_empty() || errors != at.len() {
+                    failures.push(format!(
+                        "module path case {index}: iapyx reports otherwise than one error at \
+                         each of {at:?}: {error}"
+                    ));
+                }
+            }
+            (Ours::Refuses(_), Ok(held)) => failures.push(format!(
+                "module path case {index}: iapyx accepted the program: {held:?}"
+            )),
+        }
+        let verilog = *language == Language::Verilog2005;
+        let source = work
+            .path()
+            .join(format!("case{index}.{}", if verilog { "v" } else { "sv" }));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            // Verilator reads every program and ignores its specify block.
+            let (refuses, prints, flags): (bool, &str, &[&str]) = if *simulator == "iverilog" {
+                (
+                    icarus.refuses,
+                    icarus.prints,
+                    if verilog {
+                        ["-g2005", "-gspecify", "-s", "top"].as_slice()
+                    } else {
+                        ["-g2012", "-gspecify", "-s", "top"].as_slice()
+                    },
+                )
+            } else {
+                (
+                    false,
+                    "SPECIFYIGN",
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                )
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            if accepted == refuses || !printed.contains(prints) {
+                failures.push(format!(
+                    "module path case {index}: {simulator} {version} reads the program otherwise \
+                     than docs/elaboration-coverage.md records, which expects it to {} and to \
+                     print `{prints}`; make the record again: {printed}",
+                    if refuses { "refuse it" } else { "read it" },
+                ));
+            }
+            // A reading without a warning is a silent one.
+            if *simulator == "iverilog" && !refuses && prints.is_empty() && !printed.is_empty() {
+                failures.push(format!(
+                    "module path case {index}: {simulator} {version} prints where the record \
+                     has it silent: {printed}"
                 ));
             }
         }

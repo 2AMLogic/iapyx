@@ -696,6 +696,7 @@ impl Elaborator<'_> {
             children: Vec::new(),
             scope: None,
             processes: Vec::new(),
+            paths: Vec::new(),
             connections: terminals,
             params: Vec::new(),
             time_scale: None,

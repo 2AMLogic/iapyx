@@ -1155,6 +1155,27 @@ impl SpecifyItem {
             _ => SpecifyKind::Error(self.0.clone()),
         }
     }
+
+    /// The `if ( expression )` or the `ifnone` before a state-dependent
+    /// path, which the item holds beside its path declaration (A.7.4).
+    pub fn path_condition(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SDP_CONDITION)
+    }
+
+    /// The condition of a state-dependent path, when it has one: the
+    /// expression of its `if ( expression )`.
+    pub fn condition(&self) -> Option<SyntaxNode> {
+        exprs(&self.path_condition()?).next()
+    }
+
+    /// Whether the item is the `ifnone` path.
+    pub fn is_ifnone(&self) -> bool {
+        self.path_condition().is_some_and(|condition| {
+            condition
+                .first_token()
+                .is_some_and(|token| token.kind() == KW_ifnone)
+        })
+    }
 }
 
 impl SourceFile {
@@ -1945,22 +1966,6 @@ impl PulseControl {
 }
 
 impl PathDecl {
-    /// The condition of a state-dependent path, when it has one.
-    pub fn condition(&self) -> Option<SyntaxNode> {
-        self.0
-            .child_node(SDP_CONDITION)
-            .filter(|node| node.child_node(EXPR).is_some())
-    }
-
-    /// Whether the path is the `ifnone` path.
-    pub fn is_ifnone(&self) -> bool {
-        self.0.child_node(SDP_CONDITION).is_some_and(|condition| {
-            condition
-                .first_token()
-                .is_some_and(|token| token.kind() == KW_ifnone)
-        })
-    }
-
     /// The path description: its ends, its edge and its data source.
     pub fn path(&self) -> Option<PathDesc> {
         PathDesc::cast(self.0.child_node(PATH_DESC)?)
@@ -1969,6 +1974,12 @@ impl PathDecl {
     /// The delay value.
     pub fn delay(&self) -> Option<SyntaxNode> {
         self.0.child_node(PATH_DELAY_VALUE)
+    }
+
+    /// The delay expressions of the delay value, in the order they are
+    /// written, each an expression or a `min:typ:max` (A.7.4).
+    pub fn delays(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.delay().into_iter().flat_map(|value| exprs(&value))
     }
 }
 
@@ -1996,6 +2007,31 @@ impl PathDesc {
         self.0
             .children_with_tokens()
             .any(|element| element.kind() == STAR_GT)
+    }
+
+    /// The polarity operator of the path, the `+` or the `-` before its
+    /// `=>` or `*>`, when it has one (A.7.2, A.7.4).
+    pub fn polarity(&self) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .take_while(|element| !matches!(element.kind(), EQ_GT | STAR_GT))
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| matches!(token.kind(), PLUS | DASH))
+    }
+
+    /// Whether the destinations are written in parentheses of their own,
+    /// `(clk => (q : d))`, as an edge-sensitive path writes them with its
+    /// data source (A.7.4).
+    pub fn has_parenthesized_destinations(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .skip_while(|element| !matches!(element.kind(), EQ_GT | STAR_GT))
+            .any(|element| element.kind() == LPAREN)
+    }
+
+    /// The node of the edge identifier before the first source.
+    pub fn edge_node(&self) -> Option<SyntaxNode> {
+        self.0.child_node(PATH_EDGE)
     }
 
     /// The data source of an edge-sensitive path, when it has one.
