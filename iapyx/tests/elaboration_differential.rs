@@ -182,7 +182,7 @@
 //! reports must equal the one `tools/oracle/pins.toml` pins.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use iapyx::design::{
@@ -1874,14 +1874,15 @@ fn run_verilator(source: &Path, work: &Path, index: usize) -> Result<String, Str
     run_verilator_as(None, source, work, index)
 }
 
-/// The build-and-run sequence of `run_verilator`, reading the source as
-/// `language`, `1364-2005`, in place of the language of its extension.
-fn run_verilator_as(
+/// The build half of `run_verilator_as`: builds `source` with Verilator,
+/// reading it as `language`, `1364-2005`, in place of the language of its
+/// extension, and returns the model it built.
+fn build_verilator_as(
     language: Option<&str>,
     source: &Path,
     work: &Path,
     index: usize,
-) -> Result<String, String> {
+) -> Result<PathBuf, String> {
     let obj = work.join(format!("obj{index}"));
     let _ = fs::remove_dir_all(&obj);
     let mut verilator = Command::new("verilator");
@@ -1907,7 +1908,19 @@ fn run_verilator_as(
             String::from_utf8_lossy(&compiled.stderr)
         ));
     }
-    let run = Command::new(obj.join("sim"))
+    Ok(obj.join("sim"))
+}
+
+/// The build-and-run sequence of `run_verilator`, reading the source as
+/// `language`, `1364-2005`, in place of the language of its extension.
+fn run_verilator_as(
+    language: Option<&str>,
+    source: &Path,
+    work: &Path,
+    index: usize,
+) -> Result<String, String> {
+    let model = build_verilator_as(language, source, work, index)?;
+    let run = Command::new(&model)
         .output()
         .map_err(|error| format!("verilator's model: {error}"))?;
     if !run.status.success() {
@@ -5229,31 +5242,9 @@ fn qualified_program(fixtures: &[(&str, &str)], plain: bool) -> String {
 /// ended cleanly and what it printed, the standard output then the
 /// standard error.
 fn verilator_model(source: &Path, work: &Path, index: usize) -> (bool, String) {
-    let obj = work.join(format!("obj{index}"));
-    let _ = fs::remove_dir_all(&obj);
-    let compiled = Command::new("verilator")
-        .args([
-            "--binary",
-            "--timing",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--top-module",
-            "top",
-            "-o",
-            "sim",
-            "--Mdir",
-        ])
-        .arg(&obj)
-        .arg(source)
-        .output()
-        .expect("run Verilator");
-    assert!(
-        compiled.status.success(),
-        "verilator rejected the program: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
-    let run = Command::new(obj.join("sim"))
+    let model =
+        build_verilator_as(None, source, work, index).unwrap_or_else(|error| panic!("{error}"));
+    let run = Command::new(&model)
         .output()
         .expect("run the model Verilator built");
     let mut printed = String::from_utf8_lossy(&run.stdout).into_owned();
@@ -7047,37 +7038,33 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         let source = work.path().join(format!("verilog{index}.v"));
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
+            let model = work.path().join(format!("verilog{index}.vvp"));
             if *simulator == "iverilog" {
-                let compiled = Command::new("iverilog")
-                    .args(["-g2005", "-s", "top", "-o"])
-                    .arg(work.path().join(format!("verilog{index}.vvp")))
-                    .arg(&source)
-                    .output()
-                    .expect("run Icarus Verilog");
-                let printed = String::from_utf8_lossy(&compiled.stderr);
+                let (accepted, printed) =
+                    reference_stderr("iverilog", &["-g2005", "-s", "top"], &source, &model);
                 assert!(
-                    !compiled.status.success() && printed.contains(refusal),
+                    !accepted && printed.contains(refusal),
                     "Icarus Verilog {version} reads a form of IEEE 1800 as Verilog-2005 \
                      otherwise: {printed}"
                 );
             } else {
-                let linted = Command::new("verilator")
-                    .args([
+                let (accepted, printed) = reference_stderr(
+                    "verilator",
+                    &[
                         "--lint-only",
                         "--default-language",
                         "1364-2005",
                         "-Wno-fatal",
                         "--top-module",
                         "top",
-                    ])
-                    .arg(&source)
-                    .output()
-                    .expect("run Verilator");
+                    ],
+                    &source,
+                    &model,
+                );
                 assert!(
-                    linted.status.success(),
+                    accepted,
                     "Verilator {version} refuses a form as 1364-2005 that \
-                     `elaboration-coverage.md` records it reads: {}",
-                    String::from_utf8_lossy(&linted.stderr)
+                     `elaboration-coverage.md` records it reads: {printed}"
                 );
             }
         }
@@ -7180,43 +7167,37 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     fs::write(&source, unnamed).expect("the source");
     for (simulator, _path, version) in &references {
         if *simulator == "iverilog" {
-            let compiled = Command::new("iverilog")
-                .args(["-g2005", "-s", "top", "-o"])
-                .arg(work.path().join("unnamed.vvp"))
-                .arg(&source)
-                .output()
-                .expect("run Icarus Verilog");
-            let printed = String::from_utf8_lossy(&compiled.stderr);
-            assert!(
-                compiled.status.success(),
-                "Icarus Verilog {version} refuses a localparam in a block without a name as \
-                 Verilog-2005, which `elaboration-coverage.md` records it reads: {printed}"
-            );
-            let model = work.path().join("unnamed.vvp");
-            let run = Command::new("vvp").arg(&model).output().expect("run vvp");
-            let printed = String::from_utf8_lossy(&run.stdout);
+            let printed = run_iverilog_as("-g2005", &source, work.path(), 42)
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "Icarus Verilog {version} refuses a localparam in a block without a name as \
+                             name as Verilog-2005, which `elaboration-coverage.md` records it \
+                             reads: {error}"
+                        )
+                    });
             assert!(
                 printed.contains("N=3"),
                 "Icarus Verilog {version} prints otherwise: {printed}"
             );
         } else {
-            let linted = Command::new("verilator")
-                .args([
+            let model = work.path().join("unnamed.vvp");
+            let (accepted, printed) = reference_stderr(
+                "verilator",
+                &[
                     "--lint-only",
                     "--default-language",
                     "1364-2005",
                     "-Wno-fatal",
                     "--top-module",
                     "top",
-                ])
-                .arg(&source)
-                .output()
-                .expect("run Verilator");
+                ],
+                &source,
+                &model,
+            );
             assert!(
-                linted.status.success(),
+                accepted,
                 "Verilator {version} refuses a localparam in a block without a name as \
-                 1364-2005, which `elaboration-coverage.md` records it reads: {}",
-                String::from_utf8_lossy(&linted.stderr)
+                     1364-2005, which `elaboration-coverage.md` records it reads: {printed}"
             );
         }
     }
@@ -9799,8 +9780,20 @@ fn disable_fork_and_wait_fork_run_as_the_references_run_them() {
         fs::write(&source, &program).expect("the source");
         for (simulator, _path, version) in &references {
             let model = work.path().join(format!("verilog{index}.vvp"));
-            let (accepted, printed) =
-                reference_stderr(simulator, &["-g2005", "-s", "top"], &source, &model);
+            let flags: &[&str] = match *simulator {
+                "iverilog" => ["-g2005", "-s", "top"].as_slice(),
+                _ => [
+                    "--lint-only",
+                    "--language",
+                    "1364-2005",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
             if *simulator == "iverilog" {
                 if accepted || !printed.contains("requires SystemVerilog.") {
                     failures.push(format!(
@@ -9811,24 +9804,10 @@ fn disable_fork_and_wait_fork_run_as_the_references_run_them() {
                 }
                 continue;
             }
-            let lint = Command::new("verilator")
-                .args([
-                    "--lint-only",
-                    "--language",
-                    "1364-2005",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ])
-                .arg(&source)
-                .output()
-                .expect("run the reference");
-            if !lint.status.success() {
+            if !accepted {
                 failures.push(format!(
                     "`{statement}` read as Verilog-2005: Verilator {version} refuses it, where \
-                     docs/elaboration-coverage.md records that it reads it: {}",
-                    String::from_utf8_lossy(&lint.stderr)
+                     docs/elaboration-coverage.md records that it reads it: {printed}"
                 ));
             }
         }
