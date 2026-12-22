@@ -11,6 +11,34 @@ The entry format and the release steps are in
 
 ### Added
 
+- An initializer of a variable a task or a function declares, `int c = 0`,
+  is read (IEEE 1800 clause 6, clause 13), where it was reported as not
+  elaborated yet. It is lowered once per declaration, in the scope of the
+  subroutine and as the body is, so it names an argument, a variable of
+  the body declared before it and the objects of the instance as a
+  statement of the body does, and `Subroutine::initializers` holds each
+  with its variable, in the order of the declarations. An initializer on the one
+  variable declaration of a function's return variable, or of an input,
+  output or inout declared in the body, initializes that object; on a
+  `ref` argument it is not supported, and a second declaration of a name
+  in a task or a function is reported as a duplicate. A `static` subroutine applies them once, before the
+  processes start, and an `automatic` one at each call. Read as
+  Verilog-2005, the `=` is a syntax
+  error, as Icarus Verilog refuses it where Verilator reads it. An
+  initializer can call a function declared later or recursively call its
+  owning function. A call in an initializer reads the default and the
+  return type of its function in the scope that declares it, so a function
+  a generate block declares names a parameter of the block. Automatic
+  initializer calls become reachable with
+  their subroutine, and their diagnostics are reported then. Static
+  initializer diagnostics are reported independently of calls, as are
+  those of the variables, parameters, arguments and return variable such
+  an initializer can name and of an initialized variable written `static`.
+  `docs/elaboration-coverage.md` records the references' disagreements,
+  including reads by a static initializer and initialization of an `input` or an `inout`.
+  A type error inside such an initializer is reported, and an unpacked
+  array concatenation as one is not elaborated yet.
+
 - A module type override that names its type through a type parameter of
   the instantiating module may write a parameter assignment on a nested
   class of the path, `child #(.U(T::Inner#(byte)::TD)) u();` in `module m
@@ -255,6 +283,27 @@ The entry format and the release steps are in
   no typedef named through a class or a package, no parameterized class
   and no interface class, so there it refuses the scalar as it refuses the
   array and gives no verdict.
+- A typedef of an array of a class before `::`, as `Via` in `C::Via::TD`
+  for `typedef Box#(B) Via[2];`, is reported at the typedef as an array
+  type that is no scope, where the name after it was read in the class of
+  an element and the path resolved. The class scope resolution operator
+  takes a class type (IEEE 1800-2017 §8.23), and an array of class handles
+  is not one, whether it is fixed-size, a queue, a dynamic array or an
+  associative array, and whether the typedef declares the dimension or is
+  a typedef of one that does. The path is reported wherever it is written:
+  as the type of a declaration, as the type given to a type parameter, in
+  an expression such as the read of a static member `C::Via::s`, and with
+  the typedef as its first name or after a package, a class or a type
+  parameter. A value declared with such a path has no member of the class
+  of an element. The scalar typedef, `typedef Box#(B) Via;`, resolves as
+  before. A typedef of an array of another type read after a package or a
+  class, `p::nib_t::x` for `typedef logic [3:0] nib_t;`, was reported at
+  the name after it and is reported at the typedef, in the same words as
+  the others, and one of an array of an enumeration, which was accepted
+  there, is reported too. Verilator 5.054 refuses each
+  form of the class typedef at the same line and column, except a second
+  typedef in a type override, which it refuses at the override; Icarus
+  Verilog 13.0 stops at syntax on every form and gives no verdict.
 - A hierarchical name written before a `bind` directive reads the instance
   the directive binds as one written after it does (IEEE 1800-2017 §23.6,
   §23.11). In `m a(); initial $display(a.u.v.c); bind m child
