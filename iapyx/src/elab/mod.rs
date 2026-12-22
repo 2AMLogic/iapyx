@@ -118,6 +118,8 @@ pub(crate) struct Ctx {
     in_process: bool,
     /// Read select operands and replication counts for an instance-array actual.
     array_actual: bool,
+    /// The enclosing subroutine while lowering a declaration initializer.
+    initializer: Option<SubroutineId>,
 }
 
 #[derive(Clone, Copy)]
@@ -220,6 +222,8 @@ pub(crate) struct Elaborator<'a> {
     /// Self-determined values of nonliteral operands in instance-array connections.
     /// The design keeps the original expression when a port takes it whole.
     array_constants: HashMap<ExprId, i128>,
+    /// Validated fixed-array slices of the initializer currently being lowered.
+    initializer_slices: Vec<(SyntaxNode, crate::typing::DataType)>,
     /// The named blocks a statement is in, innermost last.
     blocks: Vec<(Loc, StmtId)>,
     /// The loops and the fork-join blocks a statement is in, innermost
@@ -246,12 +250,16 @@ pub(crate) struct Elaborator<'a> {
     called: std::collections::HashSet<SubroutineId>,
     /// The diagnostics of the declarations of the subroutines, reported
     /// only if a call the design lowers reaches them: a default value of an
-    /// argument, an initializer of one of its variables, or a type it does
-    /// not read.
+    /// argument, an automatic initializer, or a type it does not read.
+    /// Static initializer diagnostics are reported during elaboration
+    /// independently of calls.
     deferred: HashMap<SubroutineId, Vec<Diagnostic>>,
-    /// The diagnostics of the subroutine being declared, held back until a
-    /// call reaches it.
+    /// The diagnostics of a subroutine declaration or automatic initializer,
+    /// held back until a call reaches it.
     deferring: Option<Vec<Diagnostic>>,
+    /// The calls of [`Self::report`], held, repeated or published, so a
+    /// caller can tell whether lowering an expression reported anything.
+    report_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
 }
@@ -291,6 +299,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         port_conflicts: std::collections::HashSet::new(),
         port_selects: HashMap::new(),
         array_constants: HashMap::new(),
+        initializer_slices: Vec::new(),
         blocks: Vec::new(),
         jumps: Vec::new(),
         loop_variables: std::collections::HashSet::new(),
@@ -302,6 +311,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         called: std::collections::HashSet::new(),
         deferred: HashMap::new(),
         deferring: None,
+        report_attempts: 0,
         subroutine_nodes: HashMap::new(),
     };
     elaborator.run();
@@ -445,7 +455,8 @@ impl Elaborator<'_> {
     /// Reports a diagnostic. A module elaborated for several instances
     /// reports each of its constructs once. Returns true on the first report.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
-        // The declaration of a subroutine reports only if a call reaches it.
+        self.report_attempts += 1;
+        // Deferred diagnostics report only if a call reaches the subroutine.
         if let Some(deferred) = &mut self.deferring {
             // Reported once when a call reaches the subroutine.
             deferred.push(diagnostic);
@@ -1177,6 +1188,7 @@ impl Elaborator<'_> {
                         plan_scope: id,
                         in_process: false,
                         array_actual: false,
+                        initializer: None,
                     },
                     None,
                 )
@@ -1261,6 +1273,7 @@ impl Elaborator<'_> {
                     plan_scope: id,
                     in_process: false,
                     array_actual: false,
+                    initializer: None,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1384,7 +1397,11 @@ impl Elaborator<'_> {
         // The tasks and functions are declared before the processes, which
         // call them wherever they stand; the bodies the calls reach are
         // lowered after.
-        let subroutines = self.declare_subroutines(ctx, &scope.items);
+        let mut pending = self
+            .declare_subroutines(ctx, &scope.items)
+            .into_iter()
+            .peekable();
+        let mut subroutines = Vec::new();
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
@@ -1399,6 +1416,11 @@ impl Elaborator<'_> {
                 }) {
                     self.lower_scope(hierarchy, child, Some(ctx));
                     self.unit = unit;
+                }
+                // An initializer of a subroutine names what a statement
+                // here would, so it is lowered in its place among the items.
+                if let Some(declared) = pending.next_if(|next| next.node == *item.syntax()) {
+                    subroutines.push(self.lower_subroutine_initializers(ctx, declared));
                 }
                 self.elaborate_item(ctx, item.clone());
             }

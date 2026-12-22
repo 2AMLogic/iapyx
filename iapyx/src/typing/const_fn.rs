@@ -34,7 +34,9 @@ use crate::typing::methods::{
     ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
-use crate::typing::scope::{identifier_key, Binding, FunctionScope, Resolver};
+use crate::typing::scope::{
+    identifier_key, Binding, ConstantName, FunctionReturnTypes, FunctionScope, MapScope, Resolver,
+};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -202,6 +204,123 @@ impl Resolver for Locals<'_> {
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
         Some(self.parent.declaring_scope().unwrap_or(self.parent))
+    }
+
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
+        )
+    }
+}
+
+/// The scope of a default value: the scope where the function was declared
+/// (IEEE 1800-2017 §13.5.3), and under it the arguments a call has bound so
+/// far. A default names an argument declared before it, as `input int b =
+/// a + 1` does, and lowering reads it among the arguments too. A name the
+/// declaring scope knows keeps that reading, which
+/// `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
+/// holds.
+struct BoundArguments<'a> {
+    parent: &'a dyn Resolver,
+    bound: &'a BTreeMap<String, Binding>,
+}
+
+impl BoundArguments<'_> {
+    /// The argument `name` is, when the declaring scope does not know the
+    /// name.
+    fn argument(&self, name: &str) -> Option<&Binding> {
+        let binding = self.bound.get(identifier_key(name))?;
+        self.parent
+            .lookup_type(&[name])
+            .is_none()
+            .then_some(binding)
+    }
+}
+
+impl Resolver for BoundArguments<'_> {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        if self.argument(name).is_some() {
+            None
+        } else {
+            self.parent.reference_error(name, at)
+        }
+    }
+
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let (name, rest) = path.split_first()?;
+        match self.argument(name) {
+            Some(_) if !rest.is_empty() => None,
+            Some(binding) => Some(binding.clone()),
+            None => self.parent.lookup(path),
+        }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        match path.first().and_then(|name| self.argument(name)) {
+            Some(_) => self.lookup(path),
+            None => self.parent.lookup_type(path),
+        }
+    }
+
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.argument(name) {
+            Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
+            Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
+            Some(Binding::Function(_)) => ConstantName::Other,
+            None => self.parent.constant_name(name),
+        }
+    }
+
+    fn is_hierarchical_receiver(&self, name: &str) -> bool {
+        self.argument(name).is_none() && self.parent.is_hierarchical_receiver(name)
+    }
+
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        self.parent.function(path)
+    }
+
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        self.parent.function_return_types()
+    }
+
+    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
+        self.parent.enter_constant_function(function)
+    }
+
+    fn is_constant_function(&self) -> bool {
+        self.parent.is_constant_function()
+    }
+
+    fn is_const_variable(&self, name: &str) -> bool {
+        self.argument(name).is_none() && self.parent.is_const_variable(name)
+    }
+
+    fn is_net(&self, name: &str) -> bool {
+        self.argument(name).is_none() && self.parent.is_net(name)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.parent.time_scale()
+    }
+
+    fn bindings_at_function(&self, function: &ast::FunctionDecl) -> Option<Rc<MapScope>> {
+        self.parent.bindings_at_function(function)
+    }
+
+    /// A function the default calls reads its free names where it was
+    /// declared, never among these arguments (IEEE 1800-2017 §13.4.1).
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.parent.declaring_scope().unwrap_or(self.parent))
+    }
+
+    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
+        Some(
+            self.parent
+                .declaring_scope_of(function)
+                .unwrap_or(self.parent),
+        )
     }
 }
 
@@ -819,11 +938,16 @@ impl<'a> Evaluator<'a> {
             let ctx = Context::of_target(&port_type);
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             // The default of a port is read where the function was declared,
-            // a pattern at its top in the type of the port (§10.9).
+            // above the arguments bound before it, a pattern at its top in
+            // the type of the port (§10.9).
+            let default_scope = BoundArguments {
+                parent: declaring_scope,
+                bound: &variables,
+            };
             let read_default = |evaluator: &mut Self, want: bool| -> Option<Evaluated> {
                 let default = port.default_value()?;
                 let probing_constant = evaluator.probing_constant;
-                let mut default_in = evaluator.in_scope(declaring_scope);
+                let mut default_in = evaluator.in_scope(&default_scope);
                 default_in.probing_constant = probing_constant;
                 Some(
                     default_in
@@ -861,7 +985,7 @@ impl<'a> Evaluator<'a> {
                         probe.argument_typed(argument, &port_type, true).value
                     })
                 } else {
-                    self.in_scope(declaring_scope).skipped_value(|probe| {
+                    self.in_scope(&default_scope).skipped_value(|probe| {
                         let default = port.default_value()?;
                         probe
                             .assignment_pattern(&default, Some(&port_type), true)
@@ -897,6 +1021,24 @@ impl<'a> Evaluator<'a> {
         ports: &[ast::TfPort],
         declaring_scope: &dyn Resolver,
     ) -> Option<Vec<Option<DataType>>> {
+        // Elaboration already read the arguments of a function it lowered,
+        // each with the declaration of the body that completes it.
+        let lowered = self
+            .lowered_formals
+            .iter()
+            .find(|(declaration, _)| declaration == function.syntax());
+        if let Some((_, lowered)) = lowered {
+            let types: Option<Vec<_>> = ports
+                .iter()
+                .map(|port| match port.name() {
+                    Some(name) => lowered.get(identifier_key(name)).cloned().map(Some),
+                    None => Some(None),
+                })
+                .collect();
+            if types.is_some() {
+                return types;
+            }
+        }
         // What the body declares, by name: a port with no type of its own
         // has the type of its declaration in the body, as `input n;
         // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
