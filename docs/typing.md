@@ -402,12 +402,43 @@ The names of an enum are constants of the enum's type in the scope where
 the enum is declared (IEEE 1800-2017 §6.19), as a typedef's are.
 `declares_enum` in [`declaration.rs`](../iapyx/src/typing/declaration.rs)
 finds an enum written as the type of a declaration, a typedef, a variable,
-a net, a parameter or a function's return type, and `bind_enum_names` binds
+a net, a port of a module's header, a parameter or a function's return type,
+and `bind_enum_names` binds
 its names there before the declaration's own initializer is read; each
 declaration is a type of its own, and the declared name has the type of its
 names. In a constant function a local, a `const` local and a local parameter
 bind them after the declaration and in the block that holds them. An enum
 among the members of a struct binds nothing.
+
+The ports a module's ANSI header declares are the scope's too (IEEE
+1364-2005 §12.3.3; IEEE 1800-2017 §23.2.2.2, §23.2.2.3). `MapScope::add_ports`
+in [`declaration.rs`](../iapyx/src/typing/declaration.rs) declares each by
+its name with the type it writes before its names and the dimensions after
+them. A port is a variable when its kind is explicitly `var`, its direction
+is `ref`, or it is an output with an explicit data type and no net kind.
+`input reg a` uses the default input net kind because `reg` names a data
+type. `input var logic a` declares a variable. `output logic q` and
+`output event ev` declare variables, and `output [7:0] q` declares a net.
+In `output logic [7:0] a, wire b, c`, the written `wire` starts a scalar
+net declaration and `c` inherits it. A visible typedef can supply the data
+type when direction is inherited, as in `output logic a, word_t b`.
+Input defaults must be constant expressions and assignment-compatible
+with the port type (IEEE 1800-2017 §23.2.2.4). Verilog-2005 output
+variable initializers require constant expressions (IEEE 1364-2005 A.2.1.2). SystemVerilog
+output variable initializers can read signals. An `inout` or `ref`
+port cannot have a default. A first net port with no direction defaults to
+`inout`. Header ranges and input defaults can call constant functions
+declared in the module body. Each callee reads the module constants visible
+at its declaration. A port that shares a name with a later function
+keeps its binding, and the function declaration receives the diagnostic.
+The type of a port then answers `$bits` and the array query functions where
+a constant expression is read; its value is not a constant's to read. A
+`.name` port binds nothing. An interface port is reported as unsupported,
+and it and its bare continuations are bound to the error type. The parameter
+ports of a header and the port declarations of a module with a non-ANSI
+header, which a net or a variable
+declaration of the body completes, are not read by a flat scope: name
+resolution's scope tree reads those.
 
 A name is declared once in a scope. `MapScope::add_item` reports a second
 declaration of a name at the second declaration and keeps the first

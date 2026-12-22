@@ -37,6 +37,14 @@ use super::{
     Target, TextRange, ROOT,
 };
 
+/// A written specialization can forward a parameter whose enclosing
+/// specialization has not been selected yet (§8.25.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Substitution {
+    Concrete,
+    Forwarding,
+}
+
 /// Why a name was not found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Miss {
@@ -6727,12 +6735,18 @@ impl Builder {
                 let arguments = if enclosing.is_empty() {
                     reference.arguments.clone()
                 } else {
-                    self.substituted_bindings(&reference.arguments, enclosing, depth)
+                    self.substitute_bindings(
+                        &reference.arguments,
+                        enclosing,
+                        depth,
+                        Substitution::Forwarding,
+                    )
                 };
                 Some((*class, arguments))
             }
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped =
+                    self.typedef_scope(reference, enclosing, depth, Substitution::Forwarding);
                 let own = self.typedef_reference(named)?;
                 self.typedef_base(&own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
             }
@@ -8043,7 +8057,12 @@ impl Builder {
             let declared = parameters_read(&[], self.symbols[symbol].scope);
             // A handle declared G#(U) must be read in the caller's specialization.
             // G#(Item) already supplies a concrete type, even in an unused generic class.
-            if !declared.is_empty() && self.path_uses_type_parameter(path, scope) {
+            let types = path
+                .handles
+                .iter()
+                .filter_map(|id| self.named_types.get(id))
+                .chain(path.arguments.iter().filter_map(|(_, arg)| arg.as_type()));
+            if !declared.is_empty() && self.uses_type_parameter(types, scope) {
                 parameters = declared;
                 qualified = Some(path.clone());
             }
@@ -8090,19 +8109,27 @@ impl Builder {
         true
     }
 
-    fn path_uses_type_parameter(&self, path: &HandlePath, scope: ScopeId) -> bool {
-        let mut types: Vec<_> = path
-            .handles
-            .iter()
-            .filter_map(|symbol| self.named_types.get(symbol))
-            .chain(path.arguments.iter().filter_map(|(_, arg)| arg.as_type()))
-            .collect();
+    /// Whether a handle or scope qualifier forwards a lexical type parameter,
+    /// including inside the arguments of a class named through a typedef.
+    fn uses_type_parameter<'a>(
+        &'a self,
+        types: impl Iterator<Item = &'a TypeRef>,
+        scope: ScopeId,
+    ) -> bool {
+        let mut types: Vec<_> = types.collect();
+        let mut aliases = BTreeSet::new();
         while let Some(reference) = types.pop() {
             if !self
                 .type_parameters_read(reference, &[], scope, 0)
                 .is_empty()
             {
                 return true;
+            }
+            if let Some(alias) = reference.symbol().filter(|&symbol| {
+                matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. })
+                    && aliases.insert(symbol)
+            }) {
+                types.extend(self.named_types.get(&alias));
             }
             types.extend(
                 reference
@@ -10912,6 +10939,7 @@ impl Builder {
             this.follow(
                 cursor,
                 parsed,
+                node,
                 file,
                 text,
                 usage,
@@ -10963,13 +10991,44 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
+        start: PathStart,
+        parsed: &Path,
+        node: &SyntaxNode,
+        file: FileId,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+        scope_arguments: ClassBindings,
+    ) -> Resolved {
+        self.follow_from(
+            1,
+            start,
+            parsed,
+            node,
+            file,
+            text,
+            usage,
+            read_in,
+            scope_arguments,
+            None,
+        )
+    }
+
+    /// Continue after the prefix at `first - 1`. For a deferred path, `head`
+    /// already denotes that prefix in the enclosing specialization (§8.25.1).
+    #[allow(clippy::too_many_arguments)]
+    fn follow_from(
+        &mut self,
+        first: usize,
         (head, upward_owner): PathStart,
         parsed: &Path,
+        node: &SyntaxNode,
         file: FileId,
         text: &str,
         usage: PathUse,
         read_in: ReadIn<'_>,
         mut scope_arguments: ClassBindings,
+        enclosing: Option<&ClassBindings>,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut array_receiver = None;
@@ -10981,6 +11040,7 @@ impl Builder {
         // lexical bindings are only known when its specialization is checked.
         let mut handles = Vec::new();
         let mut handle_arguments = Vec::new();
+        let mut forwarded_prefix = None;
         let mut explicit_scope_assignment = false;
         let mut last_instance = None;
         let mut through = None;
@@ -10989,7 +11049,7 @@ impl Builder {
         let specialized = (usage.retains_receiver() || upward_owner.is_some())
             && self.plan.is_some()
             && !self.modules_with_type_parameters.is_empty();
-        for index in 1..parsed.segments.len() {
+        for index in first..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
             };
@@ -11132,24 +11192,81 @@ impl Builder {
             }
             let stepped = match link {
                 Link::Scope => {
-                    self.check_scope_prefix(&current, previous, file, parsed, read_in.scope);
-                    let parameter =
-                        self.type_parameter_qualifier == Some(Use::at(file, &previous.node));
+                    // A type parameter the path reaches after `::`.
+                    let reached = self.scope_parameter(&current);
+                    let resumed_prefix = enclosing.is_some() && index == first;
+                    if !resumed_prefix
+                        && self.invalid_scope_prefix(
+                            &current,
+                            previous,
+                            file,
+                            parsed,
+                            read_in.scope,
+                        )
+                    {
+                        return Resolved::single(None, last_instance);
+                    }
+                    let specialized_prefix = reached.is_some() || resumed_prefix;
                     // A bare qualifier naming the receiver class denotes
                     // the current specialization, including its bases.
                     explicit_scope_assignment |= previous.assignment.is_some();
-                    let current_specialization = !parameter
+                    let current_specialization = !specialized_prefix
                         && !explicit_scope_assignment
                         && scope_arguments.is_empty()
                         && matches!(current, Cursor::Scope(scope, _) if self.scopes[scope].kind == ScopeKind::Class
                             && self.scopes[scope].element.is_some_and(|class| self.written_in_class(read_in.scope, file, &previous.node, class)));
-                    let qualifier = self.scope_qualifier(
-                        current.clone(),
-                        previous,
-                        file,
-                        read_in.scope,
-                        &mut scope_arguments,
-                    );
+                    // A type parameter reached after a specialization that
+                    // gives it a type that is no scope, `Box#(int)::T`, is
+                    // reported at the parameter as one read in each
+                    // specialization is.
+                    if let Some(symbol) = reached {
+                        let reference = TypeRef {
+                            shape: Default::default(),
+                            name: TypeName::Symbol(symbol),
+                            arguments: Vec::new(),
+                        };
+                        // Type substitution retains the dimensions on typedefs.
+                        // The scope of an array's element cannot qualify the path.
+                        let actual = self.substituted(&reference, &scope_arguments, 0);
+                        let array =
+                            !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
+                        if array || self.denoted(&actual, &[]).is_none() {
+                            if let Some(message) =
+                                self.not_a_scope(symbol, &actual, &parsed.to_string())
+                            {
+                                self.error(file, previous.node.text_range(), message);
+                                return Resolved::single(None, last_instance);
+                            }
+                        }
+                    }
+                    // Keep a qualified typedef as written for specialization discovery.
+                    // Expanding Outer#(U)::Alias here can replace U with its default.
+                    let alias = match current {
+                        Cursor::Symbol(id)
+                            if matches!(self.symbols[id].kind, SymbolKind::Typedef { .. }) =>
+                        {
+                            Some((id, scope_arguments.clone()))
+                        }
+                        _ => None,
+                    };
+                    let qualifier = if resumed_prefix {
+                        current.clone()
+                    } else {
+                        let qualifier = self.scope_qualifier(
+                            current.clone(),
+                            previous,
+                            file,
+                            read_in.scope,
+                            &mut scope_arguments,
+                        );
+                        // A later qualifier can forward another lexical argument,
+                        // e.g. U::Nested#(U)::T. Read it at the same use site.
+                        if let Some(enclosing) = enclosing {
+                            scope_arguments =
+                                self.substituted_bindings(&scope_arguments, enclosing, 0);
+                        }
+                        qualifier
+                    };
                     let class = match &qualifier {
                         Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::Class => {
                             self.scopes[*scope].element
@@ -11165,28 +11282,93 @@ impl Builder {
                         (!current_specialization).then_some(scope_arguments.as_slice()),
                     );
                     if let Some(class) = class {
-                        // A type parameter names a class in each
-                        // specialization, none in the one written.
-                        if self.wildcard_uses.is_none() && !current_specialization && !parameter {
+                        let continues_in_scope = parsed.links.get(index) == Some(&Link::Scope)
+                            && self.wildcard_uses.is_none()
+                            && enclosing.is_none();
+                        if self.wildcard_uses.is_none()
+                            && !current_specialization
+                            && !specialized_prefix
+                        {
                             if let Some(symbol) = self.class_symbol(self.elements[class].scope) {
+                                let (symbol, arguments) =
+                                    alias.unwrap_or_else(|| (symbol, scope_arguments.clone()));
+                                let reference = TypeRef {
+                                    shape: Default::default(),
+                                    name: TypeName::Symbol(symbol),
+                                    arguments,
+                                };
+                                // Remember the first dependent qualifier, before a typedef
+                                // or base class substitutes any intermediate arguments.
+                                if continues_in_scope
+                                    && forwarded_prefix.is_none()
+                                    && self.uses_type_parameter(
+                                        std::iter::once(&reference),
+                                        read_in.scope,
+                                    )
+                                {
+                                    forwarded_prefix =
+                                        Some((index - 1, symbol, reference.arguments.clone()));
+                                }
                                 self.class_type_uses.insert(
                                     source_loc(file, &previous.node),
-                                    (
-                                        read_in.scope,
-                                        TypeRef {
-                                            shape: Default::default(),
-                                            name: TypeName::Symbol(symbol),
-                                            arguments: scope_arguments.clone(),
-                                        },
-                                    ),
+                                    (read_in.scope, reference),
                                 );
                             }
                         }
-                        self.bind_base_parameters(class, &mut scope_arguments, 0);
+                        if continues_in_scope {
+                            if let Some(parameter) = stepped
+                                .as_ref()
+                                .and_then(|cursor| self.scope_parameter(cursor))
+                                .filter(|_| current_specialization || forwarded_prefix.is_some())
+                            {
+                                let (start, prefix, bindings) =
+                                    forwarded_prefix.unwrap_or((index, parameter, Vec::new()));
+                                self.dependent_scopes
+                                    .entry(source_loc(file, node))
+                                    .or_insert_with(|| DependentScope {
+                                        range: segment.node.text_range(),
+                                        start,
+                                        scope: read_in.scope,
+                                        file,
+                                        node: node.clone(),
+                                        parsed: parsed.clone(),
+                                        usage,
+                                        prefix,
+                                        bindings,
+                                        text: text.to_owned(),
+                                        arguments: None,
+                                        tail: None,
+                                    });
+                                return Resolved::single(None, last_instance);
+                            }
+                        }
+                        let selects_type = stepped.as_ref().is_some_and(|cursor| match cursor {
+                            Cursor::Symbol(id) => matches!(
+                                self.symbols[*id].kind,
+                                SymbolKind::TypeParam { .. } | SymbolKind::Typedef { .. }
+                            ),
+                            Cursor::Scope(scope, _) => self.scopes[*scope].kind == ScopeKind::Class,
+                            _ => false,
+                        });
+                        if selects_type {
+                            if !current_specialization {
+                                self.bind_scope_type_defaults(class, &mut scope_arguments);
+                                self.bind_class_bases(
+                                    class,
+                                    &mut scope_arguments,
+                                    0,
+                                    false,
+                                    Substitution::Forwarding,
+                                );
+                            }
+                        } else {
+                            self.bind_base_parameters(class, &mut scope_arguments, 0);
+                        }
                     }
                     stepped
                 }
                 Link::Member => {
+                    forwarded_prefix = None;
                     scope_arguments.clear();
                     explicit_scope_assignment = false;
                     if self.wildcard_uses.is_none()
@@ -13550,7 +13732,7 @@ impl Builder {
     ) -> Option<Cursor> {
         let first = &parsed.segments[0];
         match self.lookup(scope, &first.text, self.used(file, &first.node)) {
-            Ok(symbol) => match self.symbols[symbol].kind {
+            Ok(symbol) => match self.symbols[symbol].kind.clone() {
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Package =>
                 {
@@ -13567,6 +13749,19 @@ impl Builder {
                 SymbolKind::Typedef {
                     members: Some(members),
                 } => Some(Cursor::Scope(members, None)),
+                // A declaration can follow a class typedef before the pass
+                // has populated the typedef's cached member scope.
+                SymbolKind::Typedef { members: None }
+                    if self
+                        .named_types
+                        .get(&symbol)
+                        .cloned()
+                        .is_some_and(|reference| {
+                            self.typedef_base(&reference, &[], 0).is_some()
+                        }) =>
+                {
+                    Some(Cursor::Symbol(symbol))
+                }
                 // A covergroup type, a coverpoint or a cross is read after
                 // `::` (§19.5, §19.6, §8.23).
                 SymbolKind::Covergroup | SymbolKind::Coverpoint | SymbolKind::Cross => {
@@ -13580,12 +13775,14 @@ impl Builder {
                         .entry(source_loc(file, node))
                         .or_insert_with(|| DependentScope {
                             range: first.node.text_range(),
+                            start: 0,
                             scope,
                             file,
                             node: node.clone(),
                             parsed: parsed.clone(),
                             usage,
-                            parameter: symbol,
+                            prefix: symbol,
+                            bindings: Vec::new(),
                             text: text.to_owned(),
                             arguments: None,
                             tail: None,
@@ -13639,6 +13836,33 @@ impl Builder {
                 None
             }
         }
+    }
+
+    fn scope_parameter(&self, cursor: &Cursor) -> Option<SymbolId> {
+        match *cursor {
+            Cursor::Symbol(id) if matches!(self.symbols[id].kind, SymbolKind::TypeParam { .. }) => {
+                Some(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// The diagnostic of `::` written after the type parameter `parameter`
+    /// whose resolved type `actual` is no scope, `text`
+    /// being the path; `None` when the type given cannot be named.
+    fn not_a_scope(&self, parameter: SymbolId, actual: &TypeRef, text: &str) -> Option<String> {
+        let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
+            "an array type".to_owned()
+        } else {
+            if actual.symbol() == Some(parameter) {
+                return None;
+            }
+            format!("`{}`", self.spelled_type(actual)?)
+        };
+        Some(format!(
+            "`{}` is {given}, which is not a scope; `::` needs a package, a type or a class ({text})",
+            self.symbols[parameter].name
+        ))
     }
 
     /// The classes a name at `node`, written in `scope`, is written in:
@@ -13705,33 +13929,28 @@ impl Builder {
     /// in the name it is written, by a first name or after a package,
     /// `$unit` or the class that declares it. A specialization, `C#()`, is
     /// one, and a typedef of the class names its default specialization.
-    fn check_scope_prefix(
+    fn invalid_scope_prefix(
         &mut self,
         cursor: &Cursor,
         qualifier: &Segment,
         file: FileId,
         path: &Path,
         written_in: ScopeId,
-    ) {
+    ) -> bool {
         let Cursor::Scope(scope, _) = cursor else {
-            return;
+            return false;
         };
-        if self.type_parameter_qualifier == Some(Use::at(file, &qualifier.node)) {
-            // What a type parameter is given is a specialization, which
-            // `::` takes as it is (§8.25.1).
-            return;
-        }
         if self.scopes[*scope].kind != ScopeKind::Class || qualifier.keyword.is_some() {
-            return;
+            return false;
         }
         let Some(element) = self.scopes[*scope].element else {
-            return;
+            return false;
         };
         if self.class_parameters(element).is_empty()
             || qualifier.assignment.is_some()
             || self.written_in_class(written_in, file, &qualifier.node, element)
         {
-            return;
+            return false;
         }
         let name = &qualifier.text;
         self.error(
@@ -13741,6 +13960,7 @@ impl Builder {
                 "`{name}` is a parameterized class; outside the class, `::` needs a specialization, `{name}#()` or `{name}#(...)` ({path})"
             ),
         );
+        true
     }
 
     /// The class supplying the implicit object (§8.10, §8.23). The body of
@@ -14157,9 +14377,7 @@ impl Builder {
                 (scope, instance)
             }
             Cursor::Symbol(symbol) => match self.symbols[symbol].kind {
-                SymbolKind::Typedef {
-                    members: Some(scope),
-                } if self.scopes[scope].kind == ScopeKind::Class => {
+                SymbolKind::Typedef { members } => {
                     // A typedef can start the path or be a member of an earlier scope.
                     if let Some(reference) = self
                         .named_types
@@ -14172,13 +14390,38 @@ impl Builder {
                         let denoted = self
                             .typedef_base(&reference, arguments, 0)
                             .map(|(id, bindings)| (self.elements[id].scope, bindings))
-                            .or_else(|| self.denoted(&reference, arguments));
+                            .or_else(|| {
+                                members
+                                    .filter(|&scope| self.scopes[scope].kind == ScopeKind::Class)?;
+                                self.denoted(&reference, arguments)
+                            });
                         if let Some((class, bindings)) = denoted {
                             *arguments = bindings;
                             return Cursor::Scope(class, None);
                         }
                     }
-                    (scope, None)
+                    match members {
+                        Some(scope) if self.scopes[scope].kind == ScopeKind::Class => (scope, None),
+                        _ => return cursor,
+                    }
+                }
+                SymbolKind::TypeParam { .. } => {
+                    // A type parameter reached after the name of its class
+                    // is the type the specialization written gives it,
+                    // `Box#(V)::T` (§8.25.1), and a type that is no scope
+                    // is left to the step that reads the name after it.
+                    let reference = TypeRef {
+                        shape: Default::default(),
+                        name: TypeName::Symbol(symbol),
+                        arguments: Vec::new(),
+                    };
+                    match self.denoted(&reference, arguments) {
+                        Some((class, bindings)) => {
+                            *arguments = bindings;
+                            (class, None)
+                        }
+                        None => return cursor,
+                    }
                 }
                 _ => return cursor,
             },
@@ -14814,17 +15057,34 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> Option<ClassBindings> {
         if reference.arguments.is_empty() {
             return None;
         }
-        Some(self.substituted_bindings(&reference.arguments, enclosing, depth + 1))
+        Some(self.substitute_bindings(&reference.arguments, enclosing, depth + 1, substitution))
+    }
+
+    /// Omitted type arguments on a written class qualifier belong to that
+    /// specialization, even when lookup is inside another use of the class.
+    fn bind_scope_type_defaults(&self, class: ElementId, bindings: &mut ClassBindings) {
+        for parameter in self.class_parameters(class) {
+            if bindings.iter().any(|(id, _)| *id == parameter)
+                || !matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. })
+            {
+                continue;
+            }
+            if let Some(default) = self.named_types.get(&parameter) {
+                let actual = self.substitute_type(default, bindings, 0, Substitution::Forwarding);
+                bindings.push((parameter, ClassArgument::Type(actual)));
+            }
+        }
     }
 
     /// Add the parameters of each base to the specialization of `element`,
     /// reading its arguments in the derived class (§8.26).
     fn bind_base_parameters(&self, element: ElementId, bindings: &mut ClassBindings, depth: usize) {
-        self.bind_class_bases(element, bindings, depth, false);
+        self.bind_class_bases(element, bindings, depth, false, Substitution::Concrete);
     }
 
     fn bind_class_bases(
@@ -14833,6 +15093,7 @@ impl Builder {
         bindings: &mut ClassBindings,
         depth: usize,
         include_defaults: bool,
+        substitution: Substitution,
     ) {
         // Each class is read once: the base of the one before it, and each
         // interface class an interface class extends after the first
@@ -14847,7 +15108,8 @@ impl Builder {
                 if !seen.insert(base) {
                     continue;
                 }
-                let inherited = self.substituted_bindings(&arguments, bindings, depth + 1);
+                let inherited =
+                    self.substitute_bindings(&arguments, bindings, depth + 1, substitution);
                 // A nested class can extend a different specialization of the
                 // same base as its outer class, including the default one.
                 let scope = self.elements[base].scope;
@@ -14856,6 +15118,9 @@ impl Builder {
                     self.bind_parameters(base, &inherited, &[], bindings);
                 } else {
                     bindings.extend(inherited);
+                    if substitution == Substitution::Forwarding {
+                        self.bind_scope_type_defaults(base, bindings);
+                    }
                 }
                 pending.push(base);
             }
@@ -14886,7 +15151,13 @@ impl Builder {
         let named = reference.symbol()?;
         match &self.symbols[named].kind {
             SymbolKind::Element(element) if self.elements[*element].kind == ElementKind::Class => {
-                let mut bindings = self.named_type_bindings(named, reference, enclosing, depth);
+                let mut bindings = self.named_type_bindings(
+                    named,
+                    reference,
+                    enclosing,
+                    depth,
+                    Substitution::Concrete,
+                );
                 // What a derived class gives its base's type parameters
                 // is read against what it is itself specialized with, so
                 // an inherited member's type is read in the base's
@@ -14902,7 +15173,8 @@ impl Builder {
                 Some((self.elements[*element].scope, Vec::new()))
             }
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped =
+                    self.typedef_scope(reference, enclosing, depth, Substitution::Concrete);
                 self.named_types.get(&named).and_then(|own| {
                     self.denoted_at(own, scoped.as_deref().unwrap_or(enclosing), depth + 1)
                 })
@@ -14929,7 +15201,12 @@ impl Builder {
                 } else {
                     // A default is read in the specialization the qualifier
                     // writes (`C#(D)::U`, `U = T`), then the enclosing one.
-                    let scoped = self.qualified_bindings(reference, enclosing, depth);
+                    let scoped = self.qualified_bindings(
+                        reference,
+                        enclosing,
+                        depth,
+                        Substitution::Concrete,
+                    );
                     self.named_types
                         .get(&named)
                         .and_then(|default| self.denoted_at(default, &scoped, depth + 1))
@@ -14946,8 +15223,10 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassBindings {
-        let mut bindings = self.substituted_bindings(&reference.arguments, enclosing, depth + 1);
+        let mut bindings =
+            self.substitute_bindings(&reference.arguments, enclosing, depth + 1, substitution);
         bindings.extend_from_slice(enclosing);
         bindings
     }
@@ -14991,6 +15270,16 @@ impl Builder {
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
     ) -> TypeRef {
+        self.substitute_type(reference, enclosing, depth, Substitution::Concrete)
+    }
+
+    fn substitute_type(
+        &self,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+        depth: usize,
+        substitution: Substitution,
+    ) -> TypeRef {
         if depth > 32 {
             return reference.clone();
         }
@@ -15011,12 +15300,12 @@ impl Builder {
         };
         let mut substituted = match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => {
-                let scoped = self.typedef_scope(reference, enclosing, depth);
+                let scoped = self.typedef_scope(reference, enclosing, depth, substitution);
                 let Some(own) = self.named_types.get(&named) else {
                     return reference.clone();
                 };
                 let enclosing = scoped.as_deref().unwrap_or(enclosing);
-                let mut ty = self.substituted(own, enclosing, depth + 1);
+                let mut ty = self.substitute_type(own, enclosing, depth + 1, substitution);
                 ty.shape
                     .unpacked
                     .extend(self.declared_dimensions(named, enclosing, depth + 1));
@@ -15029,27 +15318,37 @@ impl Builder {
                     .find(|(parameter, _)| *parameter == named)
                     .and_then(|(_, arg)| arg.as_type())
                 {
-                    let given = self.substituted(given, enclosing, depth + 1);
-                    self.substituted(&given, &[], depth + 1)
+                    let given = self.substitute_type(given, enclosing, depth + 1, substitution);
+                    self.substitute_type(&given, &[], depth + 1, substitution)
                 } else if let Some((_, given)) =
                     enclosing.iter().find(|(parameter, _)| *parameter == named)
                 {
                     let Some(ty) = given.as_type() else {
                         return reference.clone();
                     };
-                    self.substituted(ty, &[], depth + 1)
+                    self.substitute_type(ty, &[], depth + 1, substitution)
+                } else if substitution == Substitution::Forwarding {
+                    // The unbound parameter belongs to the enclosing use.
+                    // Reading its declaration default here would erase that dependency.
+                    return reference.clone();
                 } else {
-                    let scoped = self.qualified_bindings(reference, enclosing, depth);
+                    let scoped = self.qualified_bindings(reference, enclosing, depth, substitution);
                     let Some(default) = self.named_types.get(&named) else {
                         return reference.clone();
                     };
-                    self.substituted(default, &scoped, depth + 1)
+                    self.substitute_type(default, &scoped, depth + 1, substitution)
                 }
             }
             _ => TypeRef {
                 shape: Default::default(),
                 name: TypeName::Symbol(named),
-                arguments: self.named_type_bindings(named, reference, enclosing, depth + 1),
+                arguments: self.named_type_bindings(
+                    named,
+                    reference,
+                    enclosing,
+                    depth + 1,
+                    substitution,
+                ),
             },
         };
         substituted
@@ -15071,8 +15370,10 @@ impl Builder {
         reference: &TypeRef,
         enclosing: &[(SymbolId, ClassArgument)],
         depth: usize,
+        substitution: Substitution,
     ) -> ClassBindings {
-        let mut bindings = self.substituted_bindings(&reference.arguments, enclosing, depth);
+        let mut bindings =
+            self.substitute_bindings(&reference.arguments, enclosing, depth, substitution);
         if let SymbolKind::Element(class) = self.symbols[named].kind {
             if self.elements[class].kind == ElementKind::Class {
                 self.capture_outer_class_bindings(class, &mut bindings, enclosing);
