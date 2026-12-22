@@ -26588,6 +26588,55 @@ fn a_dependent_type_override_requires_a_specialization_on_a_bare_class_qualifier
 }
 
 #[test]
+fn a_dependent_type_override_needs_a_specialization_only_before_the_scope_operator() {
+    // A bare parameterized class before `::` names no specialization outside
+    // the class (IEEE 1800 §8.25.1): the override gives the child no type, so
+    // `v` has no member of the class's default. As the last name of the path
+    // the class is the type the override names, with its defaults when it
+    // writes no assignment and with what its assignment gives when it does.
+    let program = |actual: &str, read: &str| {
+        format!(
+            "class B; int b; endclass\n\
+             class B2; int b2; endclass\n\
+             class C; class Inner #(type X = B); typedef X TD; X f; endclass endclass\n\
+             module child #(type U = byte); U v; endmodule\n\
+             module m #(type T = C); child #(.U({actual})) u(); endmodule\n\
+             module top; m a(); int value = {read}; endmodule\n"
+        )
+    };
+    let refused = program("T::Inner::TD", "a.u.v.b");
+    let column =
+        |line: usize, at: &str| refused.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    assert_eq!(
+        rendered(&resolve(&refused)),
+        [
+            format!(
+                "t.sv:5:{}: error: `Inner` is a parameterized class; outside the class, `::` needs a specialization, `Inner#()` or `Inner#(...)` (T::Inner::TD)",
+                column(5, "Inner::TD")
+            ),
+            format!(
+                "t.sv:6:{}: error: `v` is a variable and has no member `b` (a.u.v.b)",
+                column(6, "b;")
+            ),
+        ]
+    );
+    for (actual, read, class, field) in [
+        ("T::Inner", "a.u.v.f.b", "B", "b"),
+        ("T::Inner#(B2)", "a.u.v.f.b2", "B2", "b2"),
+        ("T::Inner#()::TD", "a.u.v.b", "B", "b"),
+        ("T::Inner#(B2)::TD", "a.u.v.b2", "B2", "b2"),
+    ] {
+        let design = resolve(&program(actual, read));
+        clean(&design);
+        assert_eq!(
+            target(&design, read),
+            Target::Member(symbol_of(&design, class, field)),
+            "{actual}"
+        );
+    }
+}
+
+#[test]
 fn a_dependent_type_override_refuses_an_array_alias_before_the_scope_operator() {
     use nested_type_actual::{array_parameter, array_typedef};
 
