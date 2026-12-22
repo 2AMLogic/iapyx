@@ -749,8 +749,8 @@ impl Builder {
             for (callee, instances) in &callees.found {
                 let formal = self.symbols[*callee]
                     .members
-                    .and_then(|formals| self.scopes[formals].symbols.get(&name))
-                    .map(|&formal| Target::Symbol(formal));
+                    .and_then(|formals| self.named_formal(formals, &name))
+                    .map(Target::Symbol);
                 sites.extend(instances.iter().map(|&instance| Site {
                     instance,
                     target: formal,

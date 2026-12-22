@@ -24779,3 +24779,49 @@ fn a_named_argument_held_at_a_type_parameter_is_one_reference() {
     assert_eq!(formals[0].sites.len(), 2);
     assert_ne!(formals[0].sites[0].target, formals[0].sites[1].target);
 }
+
+#[test]
+fn a_named_argument_held_at_a_type_parameter_never_binds_to_a_local() {
+    let source = concat!(
+        "class C; static function int f(int y); return 1; endfunction endclass\n",
+        "class D; static function int f(int q); int y; return q; endfunction endclass\n",
+        "module m #(type T=C); initial $display(T::f(.y(1))); endmodule\n",
+    );
+    for (first, second) in [("C", "D"), ("D", "C"), ("D", "D")] {
+        let design = resolve(&format!(
+            "{source}module top; m#({first}) u(); m#({second}) v(); endmodule"
+        ));
+        one_error(&design, &["argument `y` is not declared by `f`"]);
+        let method = design.symbols_of(body(&design, "C"))["f"];
+        let formals = design.symbol(method).members.unwrap();
+        let formal = Some(Target::Symbol(design.symbols_of(formals)["y"]));
+        let expected = |class| if class == "C" { formal } else { None };
+        let arguments: Vec<_> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "y")
+            .collect();
+        assert_eq!(arguments.len(), 1, "{arguments:?}");
+        let argument = arguments[0];
+        assert_eq!(argument.target, expected(first));
+        if first == second {
+            assert!(argument.sites.is_empty());
+        } else {
+            assert_eq!(
+                argument.sites,
+                [
+                    Site {
+                        instance: instance_at(&design, "top.u"),
+                        target: expected(first),
+                        descended: None,
+                    },
+                    Site {
+                        instance: instance_at(&design, "top.v"),
+                        target: expected(second),
+                        descended: None,
+                    },
+                ]
+            );
+        }
+    }
+}

@@ -9571,6 +9571,15 @@ impl Builder {
         );
     }
 
+    fn named_formal(&self, formals: ScopeId, name: &str) -> Option<SymbolId> {
+        // Both header and body formals retain their TF_PORT declaration.
+        self.scopes[formals]
+            .symbols
+            .get(name)
+            .copied()
+            .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT)
+    }
+
     /// A named argument `.a(x)` of a call binds `a` to the formal of the
     /// called task or function (IEEE 1800 §13.5.1); an unknown name is
     /// reported where it is written.
@@ -9610,13 +9619,7 @@ impl Builder {
             let mut bound = None;
             let mut missing: Vec<(SymbolId, &Vec<InstanceId>)> = Vec::new();
             for &(callee, formals, instances) in &callees {
-                // Both header and body formals retain their TF_PORT declaration.
-                let formal = self.scopes[formals]
-                    .symbols
-                    .get(&text)
-                    .copied()
-                    .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
-                match formal {
+                match self.named_formal(formals, &text) {
                     Some(formal) => bound = bound.or(Some(formal)),
                     None => missing.push((callee, instances)),
                 }
