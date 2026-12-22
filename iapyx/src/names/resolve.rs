@@ -3245,6 +3245,15 @@ impl Builder {
                     self.class_symbol(id).ok_or(Miss::NotFound)
                 }
                 _ => {
+                    // A field whose type depends on a type parameter must
+                    // be checked when that parameter's type is known (§7.2).
+                    if let Some(held) = self
+                        .dependent_scopes
+                        .get_mut(&(source_loc(file, &pending.node), scope))
+                    {
+                        held.field_type =
+                            self.scopes[self.symbols[first].scope].kind == ScopeKind::Struct;
+                    }
                     self.typed.push(pending.node.clone());
                     self.references.push(Reference {
                         node: pending.node,
@@ -10138,7 +10147,7 @@ impl Builder {
     /// declared. The named types of its fields are read with the
     /// declarations of every scope, or at once when those have been read.
     fn inline_type(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) -> TypeRef {
-        let at = (file, node.text_range());
+        let at = (source_loc(file, &node), scope);
         let members = match self.inline_aggregates.get(&at) {
             Some(&members) => members,
             None => {
@@ -13971,6 +13980,7 @@ impl Builder {
                 text: text.to_owned(),
                 arguments: None,
                 tail: None,
+                field_type: false,
                 sites,
             });
     }

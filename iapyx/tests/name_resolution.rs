@@ -25354,6 +25354,45 @@ fn a_type_read_through_a_type_parameter_is_read_in_each_definition_a_bind_reache
 }
 
 #[test]
+fn an_inline_aggregate_field_type_is_read_in_each_definition_a_bind_reaches() {
+    let m = "module m #(type T = C); endmodule";
+    let n = "module n #(type T = D); endmodule";
+    for (first, second) in [(m, n), (n, m)] {
+        for d in ["static int", "typedef int"] {
+            let program = format!(
+                "class C; typedef int TD; endclass\n\
+                 class D; {d} TD; endclass\n\
+                 module child #(type U = int); U v; endmodule\n\
+                 {first}\n{second}\n\
+                 module leaf; bind c child #(.U(struct packed {{T::TD f;}})) u(); endmodule\n\
+                 module h1; m c(); leaf l(); endmodule\n\
+                 module h2; n c(); leaf l(); endmodule\n\
+                 module top; h1 a(); h2 b(); endmodule\n"
+            );
+            let design = resolve(&program);
+            let typedef = |class| Target::Symbol(design.symbols_of(body(&design, class))["TD"]);
+            let target_in = |scope| reference_in(&design, "T::TD", scope).target;
+            if d == "static int" {
+                error_at(&program, 6, "TD f", &["`T::TD` is a variable, not a type"]);
+                assert_eq!(target_in("n"), None);
+            } else {
+                clean(&design);
+                assert_eq!(target_in("n"), Some(typedef("D")));
+            }
+            assert_eq!(target_in("m"), Some(typedef("C")));
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.node.text() == "T::TD")
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
 fn a_name_held_at_a_type_parameter_is_read_in_each_definition_a_bind_reaches() {
     // Any name the instantiation of such a directive reads through a type
     // parameter is read in each definition it is bound into (IEEE 1800

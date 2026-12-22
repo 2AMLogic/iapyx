@@ -350,8 +350,9 @@ pub(crate) struct Builder {
     pub(super) union_members: BTreeSet<ScopeId>,
     /// The member scope of each aggregate type written in place where a
     /// type parameter is given its type (IEEE 1800 §8.25), by where it is
-    /// written, so that a type read again declares its members once.
-    pub(super) inline_aggregates: HashMap<(FileId, TextRange), Option<ScopeId>>,
+    /// written and the scope reading it. Each bind target declares its
+    /// own members, once even if the type is read again (§23.11).
+    pub(super) inline_aggregates: HashMap<ReadAt, Option<ScopeId>>,
     /// The named types of the fields of those aggregates, to be read once
     /// the declarations of every scope have been read.
     pub(super) deferred_types: Vec<(ScopeId, PendingType)>,
