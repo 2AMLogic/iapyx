@@ -13,9 +13,9 @@
 mod common;
 
 use common::{
-    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    scope_of_sv_params, scope_of_sv_ports, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
-    ASSOCIATIVE_ITERATORS,
+    declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, header_reporting_of, hex,
+    module_reporting_sv, scope_of, scope_of_sv, scope_of_sv_params, scope_of_sv_ports, typed_diags,
+    typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -10203,14 +10203,7 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
 /// The declarations of a module body, and the diagnostics reading them
 /// reports: one error, at `construct`, whose message contains `message`.
 fn one_error_at(declarations: &str, construct: &str, message: &str) {
-    let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics, source) = scope_reporting(declarations);
     assert_eq!(
         diagnostics.errors().len(),
         1,
@@ -14219,13 +14212,7 @@ fn function_call_statements_require_systemverilog() {
 }
 
 fn assert_call_diagnostic(source: &str, at: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(source);
     let [error] = diagnostics.errors() else {
         panic!("{source}: {diagnostics:?}");
     };
@@ -17044,12 +17031,7 @@ fn header_reporting_in(
     let source = format!("module m{header};\n{declarations}\nendmodule\n");
     let parse = language.parse(&source);
     assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = header_reporting_of(&parse);
     (scope, diagnostics, source)
 }
 
@@ -19083,16 +19065,11 @@ fn enum_names_of_declarations_report_what_breaks_a_rule_where_it_is_written() {
     }
 }
 
-/// Builds the scope of a module body with what it reports.
+/// Builds the scope of a module body with what it reports, and the source
+/// the reported ranges index.
 fn scope_reporting(declarations: &str) -> (MapScope, Diagnostics, String) {
     let source = format!("module m;\n{declarations}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (scope, diagnostics) = module_reporting_sv(&source);
     (scope, diagnostics, source)
 }
 
@@ -19858,14 +19835,7 @@ fn bits_and_array_queries_take_a_type_keyword() {
 
 /// The errors that declaring `declarations` in a module reports.
 fn declaration_errors(declarations: &str) -> Vec<String> {
-    let source = format!("module m; {declarations} endmodule");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for node in common::module_items(&parse) {
-        scope.add_item(&node, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(&format!("module m; {declarations} endmodule"));
     diagnostics.messages().to_vec()
 }
 
@@ -20639,13 +20609,7 @@ fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
 }
 
 fn one_unsupported_at(source: &str, construct: &str, message: &str) {
-    let parse = Language::SystemVerilog.parse(source);
-    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
+    let (_, diagnostics) = module_reporting_sv(source);
     assert!(
         diagnostics.errors().is_empty(),
         "{source}: {:?}",
@@ -21335,7 +21299,7 @@ fn foreach_headers_are_checked_without_executing_the_loop_or_call() {
         ),
     ] {
         for (prefix, call) in [("", "bad()"), ("if (0)", "bad()"), ("", "1 ? 0 : bad()")] {
-            let (source, diagnostics) = reported(&format!(
+            let (_, diagnostics, source) = scope_reporting(&format!(
                 "function automatic int bad(); {declaration} {prefix} foreach ({header}) return 1; \
                  return 0; endfunction localparam int R = {call};"
             ));
@@ -22784,22 +22748,9 @@ fn the_value_in_parentheses_of_new_gives_the_elements_their_values() {
     }
 }
 
-/// The diagnostics a module body reports, with its source.
-fn reported(body: &str) -> (String, Diagnostics) {
-    let source = format!("module m;\n{body}\nendmodule\n");
-    let parse = Language::SystemVerilog.parse(&source);
-    assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
-    }
-    (source, diagnostics)
-}
-
 /// The one diagnostic of `body`: its message and the text it is about.
 fn one_diagnostic(body: &str) -> (String, String) {
-    let (source, diagnostics) = reported(body);
+    let (_, diagnostics, source) = scope_reporting(body);
     let every = diagnostics.all();
     let [one] = every.as_slice() else {
         panic!("{body}: {:?}", diagnostics.messages())
@@ -22933,7 +22884,7 @@ fn new_reports_what_breaks_a_rule_where_it_is_written() {
     );
     assert_eq!(found, unsupported);
     assert_eq!(at, "new[3]");
-    let (source, diagnostics) = reported(
+    let (_, diagnostics, source) = scope_reporting(
         "function automatic int g(input int d[]); return d.size(); endfunction \
          function automatic int f(); return g(new[2]); endfunction localparam int R = f();",
     );
@@ -23235,7 +23186,8 @@ fn a_dollar_names_no_element_of_another_array() {
         )
     );
     // The `$` reported is the one in the select, after the `[`.
-    let (source, diagnostics) = reported("localparam int D[] = '{3, 7}; localparam int R = D[$];");
+    let (_, diagnostics, source) =
+        scope_reporting("localparam int D[] = '{3, 7}; localparam int R = D[$];");
     let (start, end) = diagnostics.all()[0].range.as_usize();
     assert_eq!(&source[start - 1..end], "[$");
 }
@@ -23605,7 +23557,7 @@ fn a_slice_of_a_queue_reports_what_breaks_a_rule_where_it_is_written() {
     assert_eq!(at, "5");
     // The bounds are read in order, so the first that breaks a rule is the
     // one reported.
-    let (source, diagnostics) = reported(&function("b = q[1'bx:2'bx];"));
+    let (_, diagnostics, source) = scope_reporting(&function("b = q[1'bx:2'bx];"));
     let every = diagnostics.all();
     let [first] = every.as_slice() else {
         panic!("{:?}", diagnostics.messages())
