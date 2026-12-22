@@ -28777,6 +28777,33 @@ fn an_initializer_slice_keeps_its_bounds_for_an_array_query() {
     }
 }
 
+/// An indexed slice with a constant base keeps the selected indices in
+/// declaration order, whichever end of the slice the base names (§7.4.6).
+#[test]
+fn an_indexed_initializer_slice_keeps_its_constant_bounds() {
+    for (array, width, size, expected) in [
+        ("[8]", "$left(arr[2 +: 3])", 2, None),
+        ("[8]", "$right(arr[2 +: 3]) + 1", 5, None),
+        ("[8]", "$right(arr[2 +: 3]) + 1", 3, Some(Code::Assignment)),
+        ("[8]", "$left(arr[START + 2 -: 3])", 2, None),
+        ("[7:0]", "$left(arr[4 -: 3])", 4, None),
+        ("[7:0]", "$right(arr[START +: 3])", 2, None),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam START = 2; task automatic t();
+                int arr{array}; int res[{size}] = arr[0 +: {width}]; $display(res[0]);
+             endtask initial t(); endmodule"
+        ));
+        let codes: Vec<_> = found.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            codes.as_slice(),
+            expected.as_slice(),
+            "{array}, {width}: {}",
+            found.render()
+        );
+    }
+}
+
 /// The base of an indexed slice is an integer, as an index is (IEEE 1800
 /// §11.5.1): one that varies at run time is read, and an unpacked array is
 /// reported where it stands.

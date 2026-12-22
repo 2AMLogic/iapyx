@@ -632,9 +632,8 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         base: ExprId,
-        bounds: &[SyntaxNode],
-        operands: &[ExprId],
-        indexed: bool,
+        bounds: &[(SyntaxNode, ExprId)],
+        select: &Select,
     ) {
         let Some(DataType::Array(mut array)) = self.initializer_stored_type(base) else {
             return;
@@ -644,8 +643,10 @@ impl Elaborator<'_> {
         };
         let declared = *declared;
         let loc = self.loc(node);
+        let indexed = matches!(select, Select::Up { .. } | Select::Down { .. });
+        let mut fixed_base = None;
         let mut constants = Vec::new();
-        for (position, (bound, operand)) in bounds.iter().zip(operands).enumerate() {
+        for (position, (bound, operand)) in bounds.iter().enumerate() {
             if matches!(self.design().expr(*operand).kind, ExprKind::Unsupported) {
                 return;
             }
@@ -677,9 +678,6 @@ impl Elaborator<'_> {
                 }
                 Ok(_) => {}
             }
-            if indexed && position == 0 {
-                continue;
-            }
             // A fixed-size type query needs only its operand's declared
             // type. Value reads elsewhere in the bound must still be constant.
             let value = self
@@ -689,6 +687,10 @@ impl Elaborator<'_> {
                 })
                 .ok()
                 .flatten();
+            if indexed && position == 0 {
+                fixed_base = value;
+                continue;
+            }
             let Some(value) = value else {
                 self.error(
                     Code::Range,
@@ -721,11 +723,15 @@ impl Elaborator<'_> {
             );
             return;
         }
-        // A slice keeps the bounds it writes, which an array query of it
-        // reads (§20.7); an indexed one, whose base may vary at run time,
-        // is numbered from 0.
+        // A query of a constant slice reads its selected indices (§20.7).
+        // With a runtime base, only the number of elements is known here.
         let range = match constants.as_slice() {
-            [width] => Range::new(0, width - 1),
+            [width] => match fixed_base {
+                Some(base) => {
+                    declared.indexed_slice(base, width - 1, matches!(select, Select::Up { .. }))
+                }
+                None => Range::new(0, width - 1),
+            },
             [left, right] => {
                 if i128::try_from(left.abs_diff(*right)).is_err() {
                     self.error(Code::Range, loc, "the slice is too wide".to_owned());

@@ -12598,6 +12598,21 @@ fn subroutine_initializer_slice_expressions_match_verilator() {
             true,
         ),
         (
+            query("int arr[8]", "int res[2] = arr[0 +: $left(arr[2 +: 3])]"),
+            true,
+        ),
+        (
+            query(
+                "int arr[8]",
+                "int res[3] = arr[0 +: $right(arr[2 +: 3]) + 1]",
+            ),
+            false,
+        ),
+        (
+            query("int arr[7:0]", "int res[4] = arr[0 +: $left(arr[4 -: 3])]"),
+            true,
+        ),
+        (
             "function automatic bit f(input bit n);
             int w[4]; int a[2] = w[0 +: $bits(f(n)) + 1]; return n;
           endfunction initial $display(f(1));"

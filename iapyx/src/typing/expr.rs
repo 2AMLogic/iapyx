@@ -1907,18 +1907,7 @@ impl PackedLayout {
             Some(base) => (base, plus),
             None => (self.range.right, !ascending),
         };
-        // Keep the full width even when an out-of-range endpoint exceeds i128.
-        let low = if is_low {
-            bound.min(i128::MAX - span)
-        } else {
-            bound.saturating_sub(span)
-        };
-        let high = low + span;
-        if ascending {
-            Range::new(low, high)
-        } else {
-            Range::new(high, low)
-        }
+        self.range.indexed_slice(bound, span, is_low)
     }
 
     /// An index removes the first dimension. A slice of a packed array
