@@ -23,7 +23,7 @@ use super::{
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
     NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Severity,
-    Type, TypeId,
+    SubroutineKind, Type, TypeId,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::identifier_key;
@@ -1537,9 +1537,14 @@ impl Elaborator<'_> {
                     });
                 }
                 matches!(object.kind, ObjKind::Var | ObjKind::Net(_) | ObjKind::Event).then(|| {
-                    super::plan::Declaration::LoweredVariable(super::plan::data_type(
-                        design.r#type(object.ty),
-                    ))
+                    let ty = super::plan::data_type(design.r#type(object.ty));
+                    if ctx.initializer.is_some_and(|owner| matches!(
+                        design.subroutine(owner).kind, SubroutineKind::Function { returns: Some(result) } if result == id
+                    )) {
+                        super::plan::Declaration::FunctionResult(ty)
+                    } else {
+                        super::plan::Declaration::LoweredVariable(ty)
+                    }
                 })
             }
             // A task or a function is the plan's to declare, with its body.

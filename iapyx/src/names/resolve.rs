@@ -11556,6 +11556,19 @@ impl Builder {
                                 return Resolved::single(None, last_instance);
                             }
                         }
+                    } else if self.is_array_typedef(&current, &scope_arguments) {
+                        // A typedef of an array is no scope, whatever its
+                        // elements are: `::` takes a class type (§8.23), and
+                        // an array of class handles is not one.
+                        self.error(
+                            file,
+                            previous.node.text_range(),
+                            format!(
+                                "`{}` is an array type, which is not a scope; `::` needs a package, a type or a class ({parsed})",
+                                previous.text
+                            ),
+                        );
+                        return Resolved::single(None, last_instance);
                     }
                     // Keep a qualified typedef as written for specialization discovery.
                     // Expanding Outer#(U)::Alias here can replace U with its default.
@@ -14312,6 +14325,26 @@ impl Builder {
             },
             _ => None,
         }
+    }
+
+    /// Whether `cursor` is a typedef that names an array type where
+    /// `arguments` specialize the class that declares it: a typedef that
+    /// declares a dimension, or a typedef of one (IEEE 1800 §6.18). Type
+    /// substitution retains the dimensions each typedef on the way declares.
+    fn is_array_typedef(&self, cursor: &Cursor, arguments: &ClassBindings) -> bool {
+        let Cursor::Symbol(symbol) = *cursor else {
+            return false;
+        };
+        if !matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. }) {
+            return false;
+        }
+        let reference = TypeRef {
+            shape: Default::default(),
+            name: TypeName::Symbol(symbol),
+            arguments: Vec::new(),
+        };
+        let actual = self.substituted(&reference, arguments, 0);
+        !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty()
     }
 
     /// The diagnostic of `::` written after the type parameter `parameter`,
