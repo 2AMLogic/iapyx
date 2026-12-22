@@ -43,7 +43,7 @@ and the new row names the revision read and the specification it produced.
 | IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-20 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
-| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-20 | — | — |
+| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-22 | — | — |
 | [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-20 | — | — |
 | [cocotb](https://github.com/cocotb/cocotb) | A Python library for verifying RTL designs through a simulator's VPI | BSD-3-Clause | open to all | 2026-12-15 | — | — |
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
@@ -69,7 +69,10 @@ configuration grammar in the same document and, with slang's again, for the
 methods of a string that write it that
 [`typing-coverage.md`](typing-coverage.md) cites slang on, and on
 2026-12-20 with slang's for the statement that opens with `(` in
-[`syntax.md`](syntax.md). The
+[`syntax.md`](syntax.md). slang's licence file was read again on
+2026-12-22, for the methods of an associative array with the wildcard
+index type that [`typing-coverage.md`](typing-coverage.md) cites slang on.
+The
 three rows with a revision record when the licence notices were read for
 the scheduling specification and the elaborated design note. Icarus
 Verilog's notice offers version 2 of the GNU General Public License or,

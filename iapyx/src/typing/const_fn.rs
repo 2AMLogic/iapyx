@@ -2333,21 +2333,26 @@ impl Frame<'_> {
                     ),
                 );
             };
+            // An associative array with the wildcard index type shall not
+            // be used in a `foreach` (IEEE 1800-2017 §7.8.1): its keys have
+            // no one type for the loop variable. A rule of the language,
+            // whether or not the loop is one a constant evaluates.
+            if matches!(
+                unpacked_dimensions(&ty).get(index),
+                Some(ArrayDimension::Any)
+            ) {
+                return report(
+                    evaluator,
+                    variable.text_range(),
+                    "a `foreach` shall not iterate an associative array with the wildcard \
+                     index type `*`",
+                );
+            }
             // These limitations apply to constant evaluation of the loop.
             if !self.constant_function {
                 continue;
             }
             let unsupported = match dimension {
-                Iterated::Values(Values::Associative)
-                    if !matches!(
-                        unpacked_dimensions(&ty).get(index),
-                        Some(ArrayDimension::Associative(_))
-                    ) =>
-                {
-                    "`foreach` over an associative array with the index type `*` in \
-                     a constant function"
-                        .to_owned()
-                }
                 Iterated::Values(kind) if unindexed => format!(
                     "`foreach` over a {kind}, nested after an empty loop variable, in \
                      a constant function"
@@ -2394,7 +2399,7 @@ impl Frame<'_> {
                     // value when the loop over its dimension starts, in the
                     // order of its index type, and the loop variable has
                     // that type (IEEE 1800-2017 §12.7.5, §7.8). The header
-                    // has already been checked for the wildcard index type.
+                    // has already refused the wildcard index type (§7.8.1).
                     let index_type = match unpacked_dimensions(&ty).get(index) {
                         Some(ArrayDimension::Associative(index)) => (**index).clone(),
                         _ => return Err(()),
@@ -3406,24 +3411,14 @@ impl Frame<'_> {
             receiver,
             receiver_path,
         } = *found;
-        let dimension = receiver.ty.array().and_then(|array| array.dims.first());
-        let index = match dimension {
-            Some(ArrayDimension::Associative(index)) => (**index).clone(),
-            // The keys of a wildcard array have no one type to order them
-            // by, and no integral variable is the type of each (§7.8.1).
-            Some(ArrayDimension::Any) => {
-                evaluator.diags.unsupported(
-                    name.text_range(),
-                    format!(
-                        "the `{}` method of an associative array with the index type `*` in a \
-                         constant function",
-                        Method::Array(method).name()
-                    ),
-                );
-                return Err(());
-            }
-            _ => return Err(()),
+        // The wildcard index type is refused where the method is read
+        // (`Evaluator::method_call`, §7.8.1): an index type is declared.
+        let Some(ArrayDimension::Associative(index)) =
+            receiver.ty.array().and_then(|array| array.dims.first())
+        else {
+            return Err(());
         };
+        let index = (**index).clone();
         let path = evaluator.iterator_target(method, call)?;
         let at = path.syntax().text_range();
         let (variable, steps) = self.variable_of(evaluator, &path)?;
@@ -3480,9 +3475,18 @@ impl Frame<'_> {
                 name.text_range(),
             )?;
         }
+        // An argument of an integral type smaller than the index type takes
+        // the key truncated to fit it, and the method gives -1 in place of
+        // 1 (IEEE 1800-2017 §7.9.8). The two types decide, whether or not
+        // the key found fits the argument.
+        let status = match found {
+            Some(_) if narrower_than_index(&ty, &index) => -1,
+            Some(_) => 1,
+            None => 0,
+        };
         Ok(Evaluated::new(
             DataType::int(),
-            Some(Value::int(i128::from(found.is_some()), 32, Sign::Signed)),
+            Some(Value::int(status, 32, Sign::Signed)),
         ))
     }
 
@@ -4458,6 +4462,17 @@ enum Slot {
     Key(SyntaxNode, DataType),
 }
 
+/// Whether the argument of a key iterator, of type `argument`, is of an
+/// integral type smaller than the index type `index` of its array, so that
+/// the key it takes is truncated (IEEE 1800-2017 §7.9.8). A string, and an
+/// argument as wide as the index type or wider, hold every key.
+fn narrower_than_index(argument: &DataType, index: &DataType) -> bool {
+    match (argument.bit_width(), index.bit_width()) {
+        (Some(argument), Some(index)) => argument < index,
+        _ => false,
+    }
+}
+
 /// A loop variable of a `foreach`, an `int` that holds `index`.
 fn loop_variable(index: i128) -> Local {
     Local::Variable(
@@ -4472,7 +4487,7 @@ fn loop_variable(index: i128) -> Local {
 /// The type a loop variable of a `foreach` over a value of type `ty` has
 /// for the dimension `dimension` (IEEE 1800-2017 §12.7.5): the index type
 /// of an associative array, and `int` for every other dimension; the
-/// wildcard `*` is not iterated.
+/// wildcard `*` takes no loop variable (§7.8.1), and the header reports one.
 fn loop_variable_type(ty: &DataType, dimension: usize) -> DataType {
     match unpacked_dimensions(ty).get(dimension) {
         Some(ArrayDimension::Associative(index)) => (**index).clone(),
