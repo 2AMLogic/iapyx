@@ -7354,6 +7354,40 @@ fn foreach_arrays_keep_package_scopes_and_instance_selects() {
 }
 
 #[test]
+fn foreach_loop_variable_slots_keep_the_position_of_an_empty_one() {
+    fn slots(source: &str) -> Vec<Option<String>> {
+        let parsed = ok(source);
+        ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT))
+            .loop_variable_slots()
+            .into_iter()
+            .map(|name| name.map(|name| name.text().to_owned()))
+            .collect()
+    }
+    let named = |names: &[Option<&str>]| -> Vec<Option<String>> {
+        names
+            .iter()
+            .map(|name| name.map(|name| name.to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        slots("module m; int a[2][3]; initial foreach (a[i, j]) a[i][j] = 0; endmodule"),
+        named(&[Some("i"), Some("j")])
+    );
+    assert_eq!(
+        slots("module m; int a[2][3][4]; initial foreach (a[i, , j]) a[i][j][0] = 0; endmodule"),
+        named(&[Some("i"), None, Some("j")])
+    );
+    assert_eq!(
+        slots("module m; int a[2][3]; initial foreach (a[, j]) a[0][j] = 0; endmodule"),
+        named(&[None, Some("j")])
+    );
+    assert_eq!(
+        slots("module m; initial foreach (inst[0].a[i]) inst[0].a[i] = 0; endmodule"),
+        named(&[Some("i")])
+    );
+}
+
+#[test]
 fn a_program_nests_in_a_module_and_has_an_external_header() {
     let parsed =
         ok("module top; program p; initial $display(\"nested program ran\"); endprogram endmodule");

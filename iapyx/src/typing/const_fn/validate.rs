@@ -474,10 +474,7 @@ fn walk(
                 // and all before the scope they opened is left.
                 let foreach = ast::ForeachStmt::from_syntax(node.clone());
                 let mut names: Vec<String> = Vec::new();
-                for variable in super::loop_variable_slots(foreach.syntax())
-                    .into_iter()
-                    .flatten()
-                {
+                for variable in foreach.loop_variable_slots().into_iter().flatten() {
                     let name = variable.text().to_owned();
                     if names
                         .iter()
