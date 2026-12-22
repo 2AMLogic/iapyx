@@ -14,7 +14,8 @@ mod common;
 
 use common::{
     declared_in, eval, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, hex, scope_of, scope_of_sv,
-    scope_of_sv_ports, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS, ASSOCIATIVE_ITERATORS,
+    scope_of_sv_params, scope_of_sv_ports, typed_diags, typed_sv, typed_sv_diags, ARRAY_METHODS,
+    ASSOCIATIVE_ITERATORS,
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
@@ -16982,7 +16983,18 @@ fn ports_reporting_in(
     ports: &str,
     declarations: &str,
 ) -> (MapScope, Diagnostics, String) {
-    let source = format!("module m({ports});\n{declarations}\nendmodule\n");
+    header_reporting_in(language, &format!("({ports})"), declarations)
+}
+
+/// Builds the scope of a module whose header ends with `header`, the
+/// `#( ... )` and the `( ... )` of it, with what reading the header and the
+/// body `declarations` reports.
+fn header_reporting_in(
+    language: Language,
+    header: &str,
+    declarations: &str,
+) -> (MapScope, Diagnostics, String) {
+    let source = format!("module m{header};\n{declarations}\nendmodule\n");
     let parse = language.parse(&source);
     assert!(parse.is_ok(), "{source}: {}", parse.render("m.sv"));
     let mut scope = MapScope::new();
@@ -16992,6 +17004,11 @@ fn ports_reporting_in(
         scope.add_item(&item, &mut diagnostics);
     }
     (scope, diagnostics, source)
+}
+
+/// [`header_reporting_in`] for a header read as IEEE 1800.
+fn header_reporting(header: &str, declarations: &str) -> (MapScope, Diagnostics, String) {
+    header_reporting_in(Language::SystemVerilog, header, declarations)
 }
 
 /// The ports of a module's header are declared in its scope (IEEE 1364-2005
@@ -17594,6 +17611,678 @@ fn bare_ports_inherit_the_error_type_of_an_unsupported_interface() {
     }
     assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
     assert_eq!(eval_sv(&scope, "$bits(d)").to_i128(), Some(1));
+}
+
+/// The parameters of a module's `#( ... )` list are constants of its scope
+/// (IEEE 1364-2005 §12.2.1, §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2,
+/// §6.20.3), declared before its ports and the items of its body: each by
+/// its name, with the type it writes and its default value, as a
+/// `parameter` or a `localparam` of the body is. `parameter` is written once
+/// for the elements that follow it. A type parameter binds a type, and a
+/// name alone after a type parameter binds a type too. An untyped parameter
+/// has the type of its value. A default reads the parameters before it, the
+/// ranges of the ports and the declarations of the body read every one, and
+/// so does a constant function.
+#[test]
+fn parameter_ports_of_a_module_header_are_declared_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter W = 8, N = W + 1, localparam L = W * 2, parameter type T = logic [3:0], \
+         parameter int K = 3, parameter logic [7:0] V = 8'hA5, parameter real R = 1.5, \
+         parameter integer I = -7, parameter signed [3:0] S = -1, parameter bit [3:0] B = 3, \
+         parameter logic [7:0] A [2] = '{8'h01, 8'h23}",
+        "input logic [W-1:0] a, output T y, input logic [N-1:0] b",
+        "localparam int K2 = W + N + L + K + I; \
+         function automatic int f(); return W * 1000 + N * 100 + L; endfunction \
+         localparam int FK = f();",
+    );
+    let thirty_two = DataType::vector(32, Sign::Signed);
+    for (name, value) in [("W", 8), ("N", 9), ("L", 16)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                thirty_two.clone(),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::Type(DataType::vector(4, Sign::Unsigned))),
+        "a type parameter binds a type"
+    );
+    assert_eq!(
+        scope.get("K"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(3, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(0xA5, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R"),
+        Some(&Binding::constant(DataType::real(), Value::Real(1.5)))
+    );
+    assert_eq!(
+        scope.get("I"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(-7, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("S"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Signed),
+            Value::int(-1, 4, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("B"),
+        Some(&Binding::constant(
+            vector(ElementType::Bit, Sign::Unsigned, &[Range::new(3, 0)]),
+            Value::int(3, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("A"),
+        Some(&Binding::constant(
+            DataType::Array(ArrayType {
+                element: Box::new(DataType::vector(8, Sign::Unsigned)),
+                dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+            }),
+            Value::Array(vec![
+                Value::int(0x01, 8, Sign::Unsigned),
+                Value::int(0x23, 8, Sign::Unsigned)
+            ])
+        ))
+    );
+    // The ports read the parameters before them.
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("b"), DataType::vector(9, Sign::Unsigned));
+    // The items of the body and a constant function read them alike.
+    assert_eq!(eval_sv(&scope, "K2").to_i128(), Some(29));
+    assert_eq!(eval_sv(&scope, "FK").to_i128(), Some(8916));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "A[1] + A[0]").to_i128(), Some(0x24));
+    assert_eq!(eval_sv(&scope, "$bits(B)").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "S"), DataType::vector(4, Sign::Signed));
+    assert_eq!(eval_sv(&scope, "S < 0").to_i128(), Some(1));
+}
+
+/// The parameters of a Verilog-2005 header are declared alike (IEEE
+/// 1364-2005 §12.2.1, §3.11): `parameter` with an optional `integer`, a
+/// range and `signed`, and a name alone continuing the declaration.
+#[test]
+fn parameter_ports_of_a_verilog_header_are_declared_in_the_scope() {
+    let scope = common::scope_of_params(
+        "parameter W = 8, N = W + 1, parameter integer I = -3, parameter signed [7:0] S = -1, \
+         parameter [3:0] V = 4'hB",
+        "input [W-1:0] a, output [N-1:0] y",
+        "localparam K = W + N + I + S + V; \
+         function f; input integer x; f = W * 10 + N; endfunction \
+         localparam FK = f(0);",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("W"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("N"), DataType::vector(32, Sign::Signed));
+    assert_eq!(ty("I"), DataType::integer());
+    assert_eq!(ty("S"), DataType::vector(8, Sign::Signed));
+    assert_eq!(ty("V"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(eval(&scope, "W").to_i128(), Some(8));
+    assert_eq!(eval(&scope, "N").to_i128(), Some(9));
+    assert_eq!(eval(&scope, "I").to_i128(), Some(-3));
+    assert_eq!(eval(&scope, "S").to_i128(), Some(-1));
+    assert_eq!(eval(&scope, "V").to_i128(), Some(0xB));
+    assert_eq!(ty("a"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(ty("y"), DataType::vector(9, Sign::Unsigned));
+    assert_eq!(eval(&scope, "$bits(y)").to_i128(), Some(9));
+    // An unsigned operand makes the sum unsigned, so `S` and `I` add their
+    // bits (IEEE 1364-2005 §5.5.1).
+    assert_eq!(eval(&scope, "K").to_i128(), Some(280));
+    assert_eq!(eval(&scope, "FK").to_i128(), Some(1));
+}
+
+/// A name alone in the list continues the declaration before it and has
+/// its type (IEEE 1364-2005 §12.2.1; IEEE 1800-2017 §A.1.3.1):
+/// `parameter int W = 8'd7, N = W + 32'd1` makes `N` an `int`, and
+/// `parameter signed [7:0] S = -4'd3, T = 8'd9` an eight-bit signed `T`. A
+/// `data_type` alone declares for the names after it too. A keyword, a type
+/// or a signing starts a declaration anew, and an untyped one continues
+/// untyped.
+#[test]
+fn a_name_alone_in_a_parameter_port_list_continues_the_declaration_before_it() {
+    let scope = scope_of_sv_params(
+        "parameter int W = 8'd7, N = W + 32'd1, parameter signed [7:0] S = -4'd3, T = 8'd9, \
+         parameter [3:0] V = 1, U = 9, parameter logic [7:0] P = 8'h0F, Q = P + 32'd1, \
+         parameter real R = 1.5, R2 = 3, parameter unsigned X = -8'sd1, Y = 7, \
+         parameter type TY = logic [3:0], T2 = int, localparam L = 1, M = 2, \
+         parameter K = 5, (* keep *) parameter J = 6, I = 7",
+        "input logic [N-1:0] a",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("U"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("R2"),
+        Some(&Binding::constant(DataType::real(), Value::Real(3.0)))
+    );
+    assert_eq!(scope.get("T2"), Some(&Binding::Type(DataType::int())));
+    for (name, value) in [("M", 2), ("K", 5), ("J", 6), ("I", 7)] {
+        assert_eq!(
+            scope.get(name),
+            Some(&Binding::constant(
+                DataType::vector(32, Sign::Signed),
+                Value::int(value, 32, Sign::Signed)
+            )),
+            "{name}"
+        );
+    }
+    for (name, bits) in [
+        ("W", 32),
+        ("N", 32),
+        ("S", 8),
+        ("T", 8),
+        ("V", 4),
+        ("U", 4),
+        ("P", 8),
+        ("Q", 8),
+        ("X", 8),
+        ("Y", 32),
+        ("K", 32),
+        ("J", 32),
+        ("I", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(bits),
+            "{name}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(255));
+    assert_eq!(eval_sv(&scope, "Y < 0").to_i128(), Some(0));
+
+    // A `data_type` with no keyword declares for the names after it.
+    let scope = scope_of_sv_params(
+        "int W = 8'd7, N = W + 32'd1, logic [7:0] P = 8'h0F, Q = P + 32'd1",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(8, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("Q"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Unsigned),
+            Value::int(16, 8, Sign::Unsigned)
+        ))
+    );
+
+    // Read as Verilog-2005, a range and a signing continue alike.
+    let scope = common::scope_of_params(
+        "parameter signed [7:0] S = -4'd3, T = 8'd9, parameter [3:0] V = 1, W = 9, \
+         parameter integer I = -3, J = 4",
+        "",
+        "",
+    );
+    assert_eq!(
+        scope.get("T"),
+        Some(&Binding::constant(
+            DataType::vector(8, Sign::Signed),
+            Value::int(9, 8, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("W"),
+        Some(&Binding::constant(
+            DataType::vector(4, Sign::Unsigned),
+            Value::int(9, 4, Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("J"),
+        Some(&Binding::constant(
+            DataType::integer(),
+            Value::int(4, 32, Sign::Signed)
+        ))
+    );
+}
+
+/// A default value of a parameter port calls a constant function declared
+/// in the body of the module, as the range of a port does (IEEE 1800-2017
+/// §6.20.2, §13.4): each callee reads the constants visible at its own
+/// declaration, and the type of a port declared after the parameter
+/// through what the header has resolved. A callee that reads a constant
+/// declared after it is an error at that name, and a default whose callee
+/// reads the parameter it gives a value is an error too.
+#[test]
+fn defaults_of_parameter_ports_call_module_functions() {
+    let scope = scope_of_sv_params(
+        "parameter W = width(), N = nbytes(), M = N + W",
+        "input wire [W-1:0] a, input wire [7:0] d = seven()",
+        "localparam int V = 4;
+         function automatic int width(); return V * 2; endfunction
+         function automatic int nbytes(); return $bits(d); endfunction
+         function automatic logic [7:0] seven(); return W - 1; endfunction",
+    );
+    for (expression, expected) in [("$bits(a)", 8), ("N", 8), ("M", 16)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        scope.get("d"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+
+    for (header, declarations, at, name) in [
+        (
+            "#(parameter W = width())",
+            "function automatic int width(); return LATE; endfunction \
+             localparam int LATE = 8;",
+            "LATE",
+            "LATE",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(); return W + 1; endfunction",
+            "W + 1",
+            "W",
+        ),
+    ] {
+        let (_, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(errors[0].range.start.as_usize(), source.find(at).unwrap());
+        assert!(
+            errors[0].message.contains(&format!("`{name}`")),
+            "{}",
+            errors[0].message
+        );
+    }
+}
+
+/// A name that a parameter port and another parameter of the list, a port
+/// or an item of the body both declare is reported at the second
+/// declaration, and the first binding stands, as for any name a scope
+/// declares twice. Both references refuse each of these programs at the
+/// second declaration.
+#[test]
+fn a_name_a_parameter_port_and_a_port_or_the_body_declare_is_reported_at_the_second() {
+    for (header, declarations, second, stands) in [
+        ("#(parameter W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        (
+            "#(parameter W = 1, localparam L = 2, W = 3)",
+            "",
+            "W = 3",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1, parameter type W = logic)",
+            "",
+            "W = logic",
+            ("W", 1),
+        ),
+        (r"#(parameter \W = 1, W = 2)", "", "W = 2", ("W", 1)),
+        ("#(parameter W = 1)(input W)", "", "W)", ("W", 1)),
+        (
+            "#(parameter W = 1)(input logic [7:0] a)",
+            "parameter W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        (
+            "#(parameter W = 1)",
+            "localparam W = 2;",
+            "W = 2;",
+            ("W", 1),
+        ),
+        ("#(parameter W = 1)", "int W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "wire W;", "W;", ("W", 1)),
+        ("#(parameter W = 1)", "typedef logic W;", "W;", ("W", 1)),
+        (
+            "#(parameter f = 1)",
+            "function automatic int f(); return 5; endfunction",
+            "f()",
+            ("f", 1),
+        ),
+        (
+            "#(parameter enum { A, B = 5 } E = A)(input int A)",
+            "",
+            "A);",
+            ("A", 0),
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0]
+                .message
+                .contains("is declared twice in this scope"),
+            "{source}: {}",
+            errors[0].message
+        );
+        // The report starts at the name of the second declaration.
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(second).unwrap(),
+            "{source}"
+        );
+        assert_eq!(
+            eval_sv(&scope, stands.0).to_i128(),
+            Some(stands.1),
+            "{source}"
+        );
+    }
+}
+
+/// The names of an enum a parameter port writes as its type are constants
+/// of the enum's type in the module's scope (IEEE 1800-2017 §6.19), bound
+/// before the default reads them, for a parameter declared after it, for a
+/// name alone that continues the declaration, for an item of the body and
+/// for a constant function. A parameter port whose type is a typedef the
+/// scope knows has the typedef's type.
+#[test]
+fn enums_written_as_the_type_of_a_parameter_port_bind_their_names_in_the_scope() {
+    let scope = scope_of_sv_params(
+        "parameter enum { A, B = 5, C } E = B, F = C, \
+         parameter enum logic [3:0] { D[2] = 6, G } H = D1, parameter int N = B + C, \
+         parameter int O = int'(F)",
+        "input logic [7:0] p",
+        "localparam int X = B + C + int'(F), Y = int'(E), Z = A, DB = $bits(D1), HB = $bits(H); \
+         function automatic int f(); return B * 10 + C + int'(F) + G; endfunction \
+         localparam int FX = f();",
+    );
+    let abc = int_enum(&[("A", 0), ("B", 5), ("C", 6)]);
+    let name = |value: u128| Value::Int(Vec4::from_u128(32, value), Sign::Signed);
+    for (binding, value) in [("E", 5), ("F", 6), ("B", 5), ("C", 6), ("A", 0)] {
+        assert_eq!(
+            scope.get(binding),
+            Some(&Binding::constant(abc.clone(), name(value))),
+            "{binding}"
+        );
+    }
+    let four = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(4, Sign::Unsigned)),
+        names: [("D0", 6), ("D1", 7), ("G", 8)]
+            .into_iter()
+            .map(|(name, value)| EnumName {
+                name: name.to_owned(),
+                value: Vec4::from_u128(4, value),
+            })
+            .collect::<Vec<_>>()
+            .into(),
+    });
+    assert_eq!(
+        scope.get("H"),
+        Some(&Binding::constant(
+            four.clone(),
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("D1"),
+        Some(&Binding::constant(
+            four,
+            Value::Int(Vec4::from_u128(4, 7), Sign::Unsigned)
+        ))
+    );
+    assert_eq!(
+        scope.get("N"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(11, 32, Sign::Signed)
+        ))
+    );
+    assert_eq!(
+        scope.get("O"),
+        Some(&Binding::constant(
+            DataType::int(),
+            Value::int(6, 32, Sign::Signed)
+        ))
+    );
+    for (expression, expected) in [
+        ("X", 17),
+        ("Y", 5),
+        ("Z", 0),
+        ("DB", 4),
+        ("HB", 4),
+        ("FX", 70),
+        ("$bits(E)", 32),
+        ("$bits(F)", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+
+    // A typedef the scope knows gives its type.
+    let mut scope = scope_of_sv("typedef enum { X = 3, Y } e_t;");
+    let (header, _) = ("#(parameter e_t P = Y, Q = X)", ());
+    let source = format!("module m{header};\nendmodule\n");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut diagnostics = Diagnostics::new();
+    scope.add_ports(&common::module_decl(&parse), &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    let xy = int_enum(&[("X", 3), ("Y", 4)]);
+    assert_eq!(
+        scope.get("P"),
+        Some(&Binding::constant(xy.clone(), name(4)))
+    );
+    assert_eq!(scope.get("Q"), Some(&Binding::constant(xy, name(3))));
+}
+
+/// What breaks a rule of a parameter port is reported where it is written:
+/// a default that reads a parameter declared after it, a port or a
+/// variable, neither of which a constant expression may read where the
+/// default stands, a type that is not known, and a parameter of a header
+/// without a default, which has the type it writes and no value.
+#[test]
+fn parameter_ports_report_what_breaks_a_rule_where_it_is_written() {
+    for (header, declarations, at, message) in [
+        (
+            "#(parameter W = M, M = 4)",
+            "",
+            "M, M = 4",
+            "`M` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = v + 1)(input logic [7:0] v)",
+            "",
+            "v + 1",
+            "`v` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = a[0])",
+            "wire [7:0] a;",
+            "a[0]",
+            "`a` is not a name this scope knows",
+        ),
+        (
+            "#(parameter W = $bits(d))(input logic [7:0] d)",
+            "",
+            "d))(input",
+            "`d` is not a name this scope knows",
+        ),
+        (
+            "#(parameter type T = foo_t)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter foo_t P = 1)",
+            "",
+            "foo_t",
+            "`foo_t` is not a type this scope knows",
+        ),
+        (
+            "#(parameter W = f())",
+            "function automatic int f(input int x); return x; endfunction",
+            "f()",
+            "`f` takes 1 argument, not 0",
+        ),
+    ] {
+        let (scope, diagnostics, source) = header_reporting(header, declarations);
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{source}: {:?}", diagnostics.messages());
+        assert_eq!(
+            errors[0].range.start.as_usize(),
+            source.find(at).unwrap(),
+            "{source}"
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{source}: {}",
+            errors[0].message
+        );
+        assert!(scope.get("W").is_none(), "{source}");
+    }
+
+    // A parameter of a header without a default has the type it writes and
+    // no value: a default that reads it is not a constant expression, and
+    // the type still answers a query. A type parameter without a default
+    // is bound by its name as before. A value parameter with no type
+    // either has no type before an instance gives it a value: that is
+    // reported at its name, and its name is still the scope's.
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter int N, parameter logic [7:0] V, parameter U, parameter type T, T2, \
+         parameter signed S, parameter U2 = 8)",
+        "",
+    );
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 2, "{:?}", diagnostics.messages());
+    for (report, name) in unsupported.iter().zip(["U, parameter type", "S,"]) {
+        assert_eq!(report.range.start.as_usize(), source.find(name).unwrap());
+        assert!(
+            report
+                .message
+                .contains("a parameter port with neither a type nor a default value"),
+            "{}",
+            report.message
+        );
+    }
+    assert_eq!(scope.get("N"), Some(&Binding::variable(DataType::int())));
+    assert_eq!(
+        scope.get("V"),
+        Some(&Binding::variable(DataType::vector(8, Sign::Unsigned)))
+    );
+    for name in ["U", "S", "T", "T2"] {
+        assert!(scope.get(name).unwrap().value().is_none(), "{name}");
+    }
+    assert_eq!(eval_sv(&scope, "$bits(N)").to_i128(), Some(32));
+    assert_eq!(eval_sv(&scope, "$bits(V)").to_i128(), Some(8));
+    for name in ["N", "V"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, &format!("{name} + 1"), &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(&format!(
+                    "`{name}` is a variable: a constant expression may only read"
+                ))),
+            "{name}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // A name twice is still reported at the second, with a value or without.
+    let (_, diagnostics, source) = header_reporting("#(parameter U, parameter U = 8)", "");
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(errors[0].range.start.as_usize(), source.rfind("U").unwrap());
+}
+
+/// A module whose header has no port list, a header of names or an empty
+/// parameter list declares its parameters and no port: each list is read
+/// on its own.
+#[test]
+fn a_header_without_a_port_list_declares_its_parameters_alone() {
+    // No port list.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8, N = W + 1)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["N", "W"]);
+    assert_eq!(eval_sv(&scope, "N").to_i128(), Some(9));
+
+    // A header of names.
+    let (scope, diagnostics, source) = header_reporting("#(parameter W = 8)(a, b)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["W"]);
+
+    // An empty parameter list.
+    let (scope, diagnostics, source) = header_reporting("#()(input logic [7:0] a)", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(bound_names(&scope), ["a"]);
+    assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
+}
+
+/// The names a scope binds, in its order.
+fn bound_names(scope: &MapScope) -> Vec<&str> {
+    scope.bindings().map(|(name, _)| name.as_str()).collect()
 }
 
 /// The names of an enum a declaration writes as its type are constants of

@@ -937,18 +937,30 @@ const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } q
 
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture<'_>, cases: &[Case]) -> String {
-    module_with_ports("", fixture, cases)
+    module_with_header("", "", fixture, cases)
 }
 
 /// [`module`] for a module whose header lists `ports` (IEEE 1800-2017
 /// §23.2.2), whose types the cases read.
 fn module_with_ports(ports: &str, fixture: &Fixture<'_>, cases: &[Case]) -> String {
+    module_with_header("", ports, fixture, cases)
+}
+
+/// [`module`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1800-2017 §A.1.3.1) and `ports` (§23.2.2), whose values and types
+/// the cases read.
+fn module_with_header(params: &str, ports: &str, fixture: &Fixture<'_>, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\n");
-    if ports.is_empty() {
-        source.push_str("module top;\n");
-    } else {
-        source.push_str(&format!("module top({ports});\n"));
+    source.push_str("module top");
+    if !params.is_empty() {
+        source.push_str(&format!("#({params})"));
     }
+    if ports.is_empty() {
+        source.push(';');
+    } else {
+        source.push_str(&format!("({ports});"));
+    }
+    source.push('\n');
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
@@ -1058,7 +1070,8 @@ fn read_module(
     .expect("a module declaration");
     let mut expressions = BTreeMap::new();
     let mut reported = Vec::new();
-    // The ports of the header are the scope's before the items of the body.
+    // The parameters and the ports of the header are the scope's before
+    // the items of the body.
     scope.add_ports(&module, &mut diagnostics);
     reported.extend(diagnostics.messages());
     diagnostics = Diagnostics::new();
@@ -2393,6 +2406,136 @@ fn ports_of_a_header_match_both_references() {
         mismatches.len()
     );
 }
+
+/// The module of the cases of a header's parameters, with nothing of its own.
+const PARAMETER_TYPES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "",
+};
+
+/// The parameters of a module's `#( ... )` list (IEEE 1364-2005 §12.2.1,
+/// §3.11; IEEE 1800-2017 §A.1.3.1, §6.20.2, §6.20.3): an untyped parameter,
+/// typed parameters that read it, a `localparam`, a type parameter whose
+/// type a port takes, integer atom types, a signing, a packed range and a
+/// name alone after a ranged declaration, each where the instance leaves it
+/// its default value.
+const PARAMETERS: &str = "parameter W = 8, parameter int N = W + 1, localparam int L = W * 2, \
+    parameter type T = logic [3:0], parameter int K = 3, parameter integer I = -7, \
+    parameter signed [3:0] S = -1, parameter bit [3:0] B = 3, parameter logic [7:0] V = 8'hA5, \
+    parameter int unsigned U = -1, parameter [3:0] F = 4'hB, G = 9, \
+    parameter signed [7:0] H = -4'd3, J = 8'd9";
+
+/// The ports of that header, whose ranges read its parameters.
+const PARAMETER_PORTS: &str = "input logic [W-1:0] a, output T y, input logic [N-1:0] b";
+
+/// The parameters of a header that the ports then read by type and by
+/// range. Both references read them alike. An untyped parameter whose
+/// default is a sum or a product is left to the Verilator run: Icarus
+/// Verilog 13.0 keeps the carry of the operation past the width of Table
+/// 5-22, as the record of disagreements says.
+#[test]
+fn parameter_ports_of_a_header_match_both_references() {
+    let needs_both = "the run compares the parameters of a module's header with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&[
+        "W", "N", "L", "K", "I", "S", "$bits(B)", "$bits(V)", "V", "U", "$bits(U)", "F",
+        "$bits(F)", "G", "$bits(G)", "H", "J", "$bits(J)", "$bits(a)", "$bits(y)", "$bits(b)",
+        "T'(8'h5)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "parameters");
+    let source = module_with_header(PARAMETERS, PARAMETER_PORTS, &PARAMETER_TYPES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "parameters", &source)),
+        ("verilator", run_verilator(&dir, "parameters", &source)),
+    ] {
+        let (found, count) = compare(name, &PARAMETER_TYPES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of the parameters of a module's header, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Unpacked array and struct parameters of a header, a name continuing a
+/// typed declaration, an enum written as a parameter's type and an untyped
+/// parameter whose default sums (IEEE 1800-2017 §6.19, §6.20.2, §A.1.3.1).
+/// Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not
+/// supported yet` and `sorry: Unpacked structs not supported.`, so Verilator
+/// 5.054 is the one reference. Neither reads a method of an enum on one of
+/// its names in a constant expression, as `AB.num()`.
+#[test]
+fn aggregate_parameter_ports_of_a_header_match_verilator() {
+    let needs_verilator =
+        "the run compares aggregate parameters of a module's header with Verilator";
+    if !have_reference("verilator", needs_verilator) {
+        return;
+    }
+    let cases = cases_of(&[
+        "AV[1]",
+        "$bits(AV)",
+        "AS.a",
+        "AS2.b",
+        "$bits(AS)",
+        "AL[0]",
+        "AM[1]",
+        "$bits(AL)",
+        "AE",
+        "AF",
+        "AB + AC",
+        "N",
+        "$bits(N)",
+        "L",
+        "$bits(L)",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "aggregate_parameters");
+    let source = module_with_header(AGGREGATE_PARAMETERS, "", &PARAMETER_TYPES, &cases);
+    let output = run_verilator(&dir, "aggregate_parameters", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &PARAMETER_TYPES,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of aggregate parameters of a module's header with Verilator, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// The aggregate and enum parameters of a header (IEEE 1800-2017 §6.19,
+/// §6.20.2, §A.1.3.1).
+const AGGREGATE_PARAMETERS: &str = "parameter W = 8, N = W + 1, L = W * 2, \
+    parameter logic [7:0] AV[2] = '{8'h01, 8'h23}, \
+    parameter struct { int a; byte b; } AS = '{1, 2}, AS2 = '{3, 4}, \
+    parameter byte AL[2] = '{5, 6}, AM[2] = AL, \
+    parameter enum { AA = 3, AB = 5, AC } AE = AB, AF = AC";
 
 /// The assignment patterns for a packed value that both references read
 /// (IEEE 1800-2017 §10.9): a positional pattern for a packed struct, one

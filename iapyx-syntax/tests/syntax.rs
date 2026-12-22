@@ -405,6 +405,47 @@ fn a_module_header_its_ports_and_parameters_read_through_the_typed_view() {
     assert!(dump(&parsed.syntax()).contains("PORT_DECL@"));
 }
 
+/// The parameter declarations a header's `#( ... )` list holds, one per
+/// element (IEEE 1800-2017 §A.1.3.1), and an attribute instance before an
+/// element or a declaration: it is no assignment of it, though its
+/// specification is written `name = expression` as an assignment is, and it
+/// does not hide the keyword that opens the declaration.
+#[test]
+fn a_header_parameter_list_keeps_its_declarations_apart_from_attributes() {
+    let parsed = iapyx_syntax::parse_systemverilog(
+        "module m #((* keep *) parameter J = 6, I = 7, localparam L = 1, parameter type T = logic)();\n\
+         endmodule\n",
+    );
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let list = module.header().unwrap().params().unwrap();
+    let names: Vec<_> = list
+        .assignments()
+        .map(|assign| assign.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["J", "I", "L", "T"].map(str::to_owned));
+    let declarations: Vec<_> = list.declarations().collect();
+    let text = |index: usize| declarations[index].syntax().text();
+    assert_eq!(text(0), "(* keep *) parameter J = 6");
+    assert_eq!(declarations[0].keyword(), Some("parameter"));
+    assert_eq!(text(1), "I = 7");
+    assert_eq!(declarations[1].keyword(), None);
+    assert_eq!(declarations[2].keyword(), Some("localparam"));
+    assert!(declarations[3].is_type());
+
+    let body = ok("module m;\n  (* keep, full_case = 1 *) parameter J = 6, I = 7;\nendmodule\n");
+    let module = ast::ModuleDecl::cast(body.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let Item::Param(decl) = module.items().next().unwrap() else {
+        panic!("a parameter declaration");
+    };
+    assert_eq!(decl.keyword(), Some("parameter"));
+    let names: Vec<_> = decl
+        .assignments()
+        .map(|assign| assign.name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["J", "I"].map(str::to_owned));
+}
+
 #[test]
 fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
     // IEEE 1364-2005 §12.3.3, §A.1.3: one direction declares several

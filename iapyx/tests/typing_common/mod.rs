@@ -37,16 +37,37 @@ pub fn scope_of_sv_ports(ports: &str, decls: &str) -> MapScope {
     fixture_with_ports(ports, decls, Language::SystemVerilog).scope
 }
 
+/// [`scope_of`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1364-2005 §12.2.1) and `ports` (§12.3.3): the parameters and the
+/// ports are declared in the scope before the items of the body.
+pub fn scope_of_params(params: &str, ports: &str, decls: &str) -> MapScope {
+    fixture_with_header(params, ports, decls, Language::Verilog2005).scope
+}
+
+/// [`scope_of_sv`] for a module whose header lists `params` in its `#( ... )`
+/// (IEEE 1800-2017 §A.1.3.1) and `ports` (§23.2.2): the parameters and the
+/// ports are declared in the scope before the items of the body.
+pub fn scope_of_sv_params(params: &str, ports: &str, decls: &str) -> MapScope {
+    fixture_with_header(params, ports, decls, Language::SystemVerilog).scope
+}
+
 fn fixture(decls: &str, language: Language) -> Fixture {
-    fixture_with_ports("", decls, language)
+    fixture_with_header("", "", decls, language)
 }
 
 fn fixture_with_ports(ports: &str, decls: &str, language: Language) -> Fixture {
-    let source = if ports.is_empty() {
-        format!("module m;\n{decls}\nendmodule\n")
-    } else {
-        format!("module m({ports});\n{decls}\nendmodule\n")
-    };
+    fixture_with_header("", ports, decls, language)
+}
+
+fn fixture_with_header(params: &str, ports: &str, decls: &str, language: Language) -> Fixture {
+    let mut header = String::new();
+    if !params.is_empty() {
+        header.push_str(&format!("#({params})"));
+    }
+    if !ports.is_empty() {
+        header.push_str(&format!("({ports})"));
+    }
+    let source = format!("module m{header};\n{decls}\nendmodule\n");
     let parse = language.parse(&source);
     assert!(
         parse.is_ok(),

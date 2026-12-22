@@ -177,6 +177,22 @@ fn name_of(node: &SyntaxNode) -> Option<String> {
     node.child_text(SyntaxKind::NAME).map(str::to_owned)
 }
 
+/// The type a parameter declaration writes before its names (IEEE
+/// 1364-2005 §3.11): a signing alone, as `parameter signed P` writes, or
+/// the type it writes, and `None` for the one it does not write.
+fn parameter_type(
+    evaluator: &mut Evaluator<'_>,
+    node: &SyntaxNode,
+) -> (Option<Sign>, Option<DataType>) {
+    let signing = evaluator.signing_only(node);
+    let written = if signing.is_some() {
+        None
+    } else {
+        evaluator.type_in(node)
+    };
+    (signing, written)
+}
+
 impl Evaluator<'_> {
     /// The type that `node` writes before its names: the elements of the
     /// node, up to the first one that is not part of a type, read as a
@@ -1216,8 +1232,14 @@ impl Evaluator<'_> {
     ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
+        // A parameter of a header's list may have no default (IEEE 1800-2017
+        // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
+        // the type its declaration writes and no value.
         let Some(value) = assign.value() else {
-            return Some((name.clone(), Binding::variable(DataType::Named(vec![name]))));
+            return Some((
+                name,
+                Binding::variable(written.cloned().unwrap_or(DataType::Error)),
+            ));
         };
         if value.kind() == SyntaxKind::DATA_TYPE {
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
@@ -1405,6 +1427,16 @@ struct PortScope<'a> {
     lexical: RefCell<BTreeMap<String, Rc<MapScope>>>,
 }
 
+/// What one parameter declaration gives its names: the type it writes
+/// before them, a signing alone where it writes one alone, and whether it
+/// is a declaration of type parameters.
+#[derive(Clone)]
+struct ParameterDeclaration {
+    written: Option<DataType>,
+    signing: Option<Sign>,
+    is_type: bool,
+}
+
 impl HeaderFunctions<'_> {
     fn scope<'a>(&'a self, declared: &'a MapScope) -> PortScope<'a> {
         PortScope {
@@ -1489,28 +1521,7 @@ impl MapScope {
             return;
         }
         match item {
-            ast::Item::Param(decl) => {
-                let mut evaluator = Evaluator::new(self, diags);
-                let signing = evaluator.signing_only(decl.syntax());
-                let written = if signing.is_some() {
-                    None
-                } else {
-                    evaluator.type_in(decl.syntax())
-                };
-                // The names of an enum written as the type of the parameters
-                // are the scope's before a value reads them (§6.19).
-                if let Some(ty) = &written {
-                    self.bind_enum(decl.syntax(), ty, diags);
-                }
-                for assign in decl.assignments() {
-                    let mut evaluator = Evaluator::new(self, diags);
-                    if let Some((name, binding)) =
-                        evaluator.parameter(&assign, written.as_ref(), signing)
-                    {
-                        self.declare(&name, binding, name_range(assign.syntax()), diags);
-                    }
-                }
-            }
+            ast::Item::Param(decl) => self.add_parameters(decl, None, diags),
             ast::Item::Specparam(decl) => {
                 let written = Evaluator::new(self, diags).type_in(decl.syntax());
                 if written == Some(DataType::Error) {
@@ -1593,29 +1604,47 @@ impl MapScope {
         }
     }
 
-    /// Declares the ports a module's header lists (IEEE 1364-2005 §12.3.3;
-    /// IEEE 1800-2017 §23.2.2.2–4), in the order of the list: each
-    /// port of an ANSI declaration by its name, with the type it declares
-    /// and its dimensions, as a net or as a variable. A port is a variable
-    /// when its kind is explicitly `var`, its direction is `ref`, or it is
-    /// an output with an explicit data type and no net kind. In SystemVerilog
-    /// `reg` is a data type, so `input reg a` has the default input net kind.
-    /// A bare name inherits the preceding direction, type and kind. A port
-    /// that writes a kind or data type can inherit the direction alone.
+    /// Declares what a module's header lists, in the order of the header:
+    /// the parameters of its `#( ... )` list, then its ports (IEEE
+    /// 1364-2005 §12.2.1, §3.11, §12.3.3; IEEE 1800-2017 §A.1.3.1,
+    /// §6.20.2, §6.20.3, §23.2.2.2–4). Each parameter is declared as a
+    /// `parameter` or a `localparam` of the body is ([`Self::add_parameters`]):
+    /// by its name, with the type it writes and its default value, a type
+    /// parameter as a type. A default reads the parameters before it.
+    ///
+    /// Each port of an ANSI declaration is declared by its name, with the
+    /// type it declares and its dimensions, as a net or as a variable. A
+    /// port is a variable when its kind is explicitly `var`, its direction
+    /// is `ref`, or it is an output with an explicit data type and no net
+    /// kind. In SystemVerilog `reg` is a data type, so `input reg a` has the
+    /// default input net kind. A bare name inherits the preceding direction,
+    /// type and kind. A port that writes a kind or data type can inherit the
+    /// direction alone.
     /// Enum names are bound before an initializer reads them (§6.19).
     /// Input defaults must be constant and are checked against the port type.
     /// Output variable initializers must be constant in Verilog-2005
     /// (A.2.1.2). SystemVerilog allows them to read signals.
-    /// Inout and ref ports cannot have a default. Header expressions can
-    /// call functions declared in the module body.
+    /// Inout and ref ports cannot have a default. A default of a parameter
+    /// and the expressions of a port can call functions declared in the
+    /// module body.
     /// A header of names declares no port here and a `.name` port binds
     /// nothing. An interface port is reported as unsupported and binds its
-    /// names and bare continuations to the error type. Duplicate names are
-    /// reported at the later binding and the first binding stands.
+    /// names and bare continuations to the error type. A name the header
+    /// declares twice is reported at the later declaration and the first
+    /// binding stands.
     pub fn add_ports(&mut self, module: &ast::ModuleDecl, diags: &mut Diagnostics) {
-        let Some(ports) = module.header().and_then(|header| header.ports()) else {
+        let Some(module_header) = module.header() else {
             return;
         };
+        let params: Vec<ast::ParamDecl> = module_header
+            .params()
+            .into_iter()
+            .flat_map(|list| list.declarations())
+            .collect();
+        let ports = module_header.ports();
+        if params.is_empty() && ports.is_none() {
+            return;
+        }
         let mut functions = BTreeMap::new();
         for item in module.items() {
             if let ast::Item::Function(function) = item {
@@ -1632,7 +1661,10 @@ impl MapScope {
             resolved_ports: MapScope::new(),
         };
         if header.functions.is_empty() {
-            self.read_ports(&ports, &header, diags);
+            self.read_parameters(&params, &header, diags);
+            if let Some(ports) = &ports {
+                self.read_ports(ports, &header, diags);
+            }
             return;
         }
 
@@ -1643,13 +1675,137 @@ impl MapScope {
         let initial = self.clone();
         loop {
             let mut pass = Diagnostics::new();
-            self.read_ports(&ports, &header, &mut pass);
+            self.read_parameters(&params, &header, &mut pass);
+            if let Some(ports) = &ports {
+                self.read_ports(ports, &header, &mut pass);
+            }
             if !pass.has_errors() || !header.resolved_ports.include_resolved_ports(self) {
                 diags.extend(pass);
                 break;
             }
             self.clone_from(&initial);
         }
+    }
+
+    /// Declares, in the order of the list, the parameters a module's
+    /// `#( ... )` list declares (IEEE 1364-2005 §12.2.1; IEEE 1800-2017
+    /// §A.1.3.1), each as the body reads a parameter declaration. An
+    /// element that writes a keyword, a type or a signing starts a
+    /// declaration; a name alone continues the declaration before it, as
+    /// elaboration's reader of parameters reads it. The module's functions
+    /// are in scope for a default value.
+    fn read_parameters(
+        &mut self,
+        params: &[ast::ParamDecl],
+        header: &HeaderFunctions<'_>,
+        diags: &mut Diagnostics,
+    ) {
+        // The declaration a name alone continues.
+        let mut continued: Option<ParameterDeclaration> = None;
+        for decl in params {
+            let (signing, written) = self.in_header(Some(header), diags, |evaluator| {
+                parameter_type(evaluator, decl.syntax())
+            });
+            let is_type = decl.is_type();
+            let declaration =
+                if is_type || decl.keyword().is_some() || written.is_some() || signing.is_some() {
+                    ParameterDeclaration {
+                        written,
+                        signing,
+                        is_type,
+                    }
+                } else {
+                    continued.clone().unwrap_or(ParameterDeclaration {
+                        written: None,
+                        signing: None,
+                        is_type: false,
+                    })
+                };
+            continued = Some(declaration.clone());
+            self.bind_parameters(decl, &declaration, Some(header), diags);
+        }
+    }
+
+    /// Binds what a parameter declaration of a body declares (IEEE
+    /// 1364-2005 §3.11; IEEE 1800-2017 §6.20.2, §6.20.3), through
+    /// [`Self::bind_parameters`].
+    fn add_parameters(
+        &mut self,
+        decl: &ast::ParamDecl,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+    ) {
+        let (signing, written) = self.in_header(functions, diags, |evaluator| {
+            parameter_type(evaluator, decl.syntax())
+        });
+        let declaration = ParameterDeclaration {
+            written,
+            signing,
+            is_type: decl.is_type(),
+        };
+        self.bind_parameters(decl, &declaration, functions, diags);
+    }
+
+    /// Binds the assignments of a parameter declaration of the type
+    /// `declaration` writes: each parameter by its name, with its type and
+    /// its default value, and a type parameter as a type. The names of an
+    /// enum written as the type of the parameters are the scope's before a
+    /// value reads them (§6.19). A value reads what the scope has bound
+    /// already. `functions` names the module's functions while its header
+    /// is read, so that a default value can call one declared in the body;
+    /// `None` in the body itself.
+    fn bind_parameters(
+        &mut self,
+        decl: &ast::ParamDecl,
+        declaration: &ParameterDeclaration,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+    ) {
+        let ParameterDeclaration {
+            written,
+            signing,
+            is_type,
+        } = declaration;
+        // A value parameter of a header with neither a type nor a default
+        // has no type before an instance gives it a value (§6.20.2).
+        if !is_type && written.is_none() {
+            for assign in decl.assignments() {
+                if assign.value().is_none() {
+                    diags.unsupported(
+                        name_range(assign.syntax()),
+                        "a parameter port with neither a type nor a default value",
+                    );
+                }
+            }
+        }
+        if let Some(ty) = written {
+            self.bind_enum(decl.syntax(), ty, diags);
+        }
+        for assign in decl.assignments() {
+            let binding = self.in_header(functions, diags, |evaluator| {
+                evaluator.parameter(&assign, written.as_ref(), *signing)
+            });
+            if let Some((name, binding)) = binding {
+                self.declare(&name, binding, name_range(assign.syntax()), diags);
+            }
+        }
+    }
+
+    /// What `body` reads with an evaluator over this scope: as the header
+    /// reads it where `functions` names the module's functions, else as the
+    /// body does. The evaluator is gone when this returns, so the caller
+    /// may then bind what was read.
+    fn in_header<T>(
+        &self,
+        functions: Option<&HeaderFunctions<'_>>,
+        diags: &mut Diagnostics,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let Some(functions) = functions else {
+            return body(&mut Evaluator::new(self, diags));
+        };
+        let scope = functions.scope(self);
+        body(&mut Evaluator::new(&scope, diags))
     }
 
     fn include_resolved_ports(&mut self, other: &MapScope) -> bool {
