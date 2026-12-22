@@ -10,8 +10,23 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #717**: refactor: drop ten SyntaxKind node variants the parser never builds
+- **PR #712**: feat(elab): read a default value of an input argument of a subroutine
+- **Issue #716** (closed): Remove the ten syntax node kinds the parser never builds
+
 ### 2026-12-21
 
+- **PR #709**: fix(names): report a super.new() that is not first in a constructor
+- **Issue #704** (closed): A super.new() call that is not the first statement of a constructor is accepted
+- **PR #705**: feat(elab): list generate and named blocks in elaborate --tree
+- **PR #708**: refactor(elab): drop three uncalled methods of the constant Value
+- **PR #697**: feat(names): report an object of an abstract class as constructed
+- **PR #703**: fix(elab): include a return value in the statement's expressions
+- **Issue #701** (closed): Record the uncalled-subroutine divergence, and list generate-block subroutines in `--tree`
+- **Issue #707** (closed): Remove three uncalled methods of the elaborator's constant Value, including the superseded to_f64
+- **Issue #702** (closed): Include return values in elaborated statement expression traversal
 - **PR #700**: fix(names): read super.new as the implicit new of a base without one
 - **PR #695**: feat(elab): hold tasks and functions in the design with their calls
 - **PR #698**: fix(preproc): count no keyword inside an escaped identifier
