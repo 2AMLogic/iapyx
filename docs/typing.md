@@ -31,7 +31,7 @@ things from here:
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type, and the names of an enum written as the type of any of them. |
-| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and `num`, `exists` and `delete` of an associative array. |
+| Functions | `const_fn`, `system`, `methods` | A constant function run on constant arguments; the constant system functions; the built-in methods of a string and of an enum value, `size` of a dynamic array or of a queue, the methods that write one, and the methods of an associative array: `num` and `size`, `exists`, `delete` and the four that find a key. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
 | Diagnostics | `diagnostics` | The errors of the language and the constructs not read yet, each with the range of its text. |
 
@@ -278,10 +278,16 @@ read in the index type first, as the argument of `exists` is.
 the array holds when the loop starts, in that order. The same loop runs in
 a dimension after the first the loop variables name: `Frame::foreach_selected`
 gives the element the loop variables before it select when that loop
-starts, and the keys are read from it then, in that order. For the wildcard
-index type the keys have no one type to order them by, and the four
-methods and the loop, in the first dimension or in a later one, are
-reported as unsupported where they are written.
+starts, and the keys are read from it then, in that order. An argument of
+an integral type smaller than the index type takes the key truncated to
+fit it, and the call gives -1 in place of 1 (§7.9.8): `narrower_than_index`
+compares the two widths. An array with the wildcard index type shall not be
+used in a `foreach` or with a method that gives an index (§7.8.1), its keys
+having no one type: `Evaluator::method_call` reports the four methods at
+the method name, before their arguments are read, and
+`Frame::foreach_header` the loop at the loop variable of the dimension, in
+the first dimension or in a later one, each an error of the language.
+`size` of an associative array gives what `num` gives (§7.9.1).
 
 The methods that write a dynamic array or a queue are read in a constant
 function alone, where there is a variable to write (§7.10.2; the `delete`
@@ -549,17 +555,14 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a keyed pattern for a dynamic array or a queue, a data
 type as the key of a pattern for an associative array, a `default` that
-reaches into the elements of one), `first`,
-`last`, `next` and `prev` of an associative array with the wildcard index
-type, `new` as an operand of an expression or as an argument of a call, a
+reaches into the elements of one), `new` as an operand of an expression or
+as an argument of a call, a
 slice of a queue on the left-hand side of an assignment with out-of-range
 or reversed bounds or a mismatched source length, a slice written by a
 compound assignment or increment, a select after the slice on the
 left-hand side or a slice on which a writing method is called, a
-`foreach` over an associative array with the wildcard index type, in the
-first dimension the loop variables name or in a later one, or over a
-dynamic array, a queue or an associative array in a dimension that follows
-an empty loop variable,
+`foreach` over a dynamic array, a queue or an associative array in a
+dimension that follows an empty loop variable,
 a `case ... matches` statement in a constant function, a statement of a
 constant function that is a cast to `void` of anything but a call or a call
 of a system function, classes, interfaces, tagged unions, randomize, and

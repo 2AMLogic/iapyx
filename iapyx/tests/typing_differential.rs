@@ -33,8 +33,8 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 use typing_common::{
     ARRAY_METHODS, ASSOCIATIVE_DEFAULTS, ASSOCIATIVE_DEFAULT_RESULTS, ASSOCIATIVE_ITERATORS,
-    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS,
-    POP_OPERANDS,
+    ASSOCIATIVE_KEYS, ASSOCIATIVE_PATTERNS, ASSOCIATIVE_SIZES, ASSOCIATIVE_SIZE_RESULTS,
+    NESTED_KEYS, NESTED_ROWS, PATTERN_ARGUMENTS, POP_OPERANDS,
 };
 
 #[path = "../../tools/oracle/iverilog.rs"]
@@ -7163,6 +7163,149 @@ fn defaults_of_associative_array_patterns_match_verilator_at_runtime() {
         "{} mismatches against Verilator",
         mismatches.len()
     );
+}
+
+/// `size` of an associative array in a constant function (IEEE 1800-2017
+/// §7.9.1): the number of entries the array holds, as `num` gives, an `int`,
+/// with and without its parentheses, of a string, an `int`, a `byte` and a
+/// `longint` index type and of the wildcard `*`, over a local, an argument,
+/// a member of a struct, an element of an array and an entry that is a
+/// queue, of an array that holds none, after a write, a `delete` of a key
+/// and of every entry and a pattern with a `default`, in a condition and
+/// under `$bits`. Verilator 5.054 reads the same function bodies at run
+/// time; Icarus Verilog 13.0 reads no associative array, and neither
+/// reference reads a constant of the type, so `A.size()` of a local
+/// parameter is in `tests/typing_sv.rs` alone. All self-determined results
+/// in this fixture have the return type `int`.
+#[test]
+fn size_of_associative_arrays_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the size of associative arrays") {
+        return;
+    }
+    let fixture = Fixture {
+        language: Language::SystemVerilog,
+        declarations: "",
+        functions: ASSOCIATIVE_SIZES,
+    };
+    let calls: Vec<&str> = ASSOCIATIVE_SIZE_RESULTS
+        .iter()
+        .map(|(call, _)| *call)
+        .collect();
+    let cases = cases_of(&calls);
+    let source = module(&fixture, &cases);
+    let runtime = source
+        .replace("localparam R", "int R")
+        .replace("localparam ", "logic ");
+    let dir = Scratch::new("iapyx-typing-differential", "assoc-sizes");
+    let output = run_verilator(&dir, "assoc_sizes", &runtime);
+    let (mismatches, comparisons) = compare("verilator", &fixture, &cases, &source, &output, true);
+    assert_eq!(comparisons, cases.len());
+    eprintln!(
+        "{comparisons} calls that count the entries of an associative array with `size`, {} \
+         mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// An associative array with the wildcard index type shall not be used in
+/// a `foreach` or with a method that gives an index (IEEE 1800-2017
+/// §7.8.1): Verilator 5.054 refuses `first`, `last`, `next` and `prev` of
+/// one (`Array method 'first' not legal on wildcard associative arrays`)
+/// and a `foreach` over one (`Illegal 'foreach' loop on WILDCARDARRAYDTYPE
+/// data type`), and this crate reports each as an error of the language at
+/// the method name or at the loop variable, and nothing as unsupported.
+/// What the reference says is matched by the word `wildcard` alone, its
+/// wording being its own. Icarus Verilog 13.0 does not parse `int a[*]`, so
+/// what it refuses is the declaration and it is not asked.
+#[test]
+fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() {
+    if !have_reference(
+        "verilator",
+        "compare what the wildcard index type of an associative array refuses",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "assoc-wildcard");
+    let mut refused = 0;
+    for (name, body, at) in [
+        ("first", "int k; a[3] = 1; return a.first(k);", "first"),
+        ("last", "int k; a[3] = 1; return a.last(k);", "last"),
+        ("next", "int k = 0; a[3] = 1; return a.next(k);", "next"),
+        ("prev", "int k = 9; a[3] = 1; return a.prev(k);", "prev"),
+        (
+            "foreach",
+            "int n = 0; a[3] = 1; foreach (a[i]) n++; return n;",
+            "i",
+        ),
+    ] {
+        let function = format!("function automatic int f(); int a[*]; {body} endfunction");
+        // This crate: one error of the language, where the construct is
+        // written, and no construct reported as unsupported.
+        let source = format!("module m;\n{function}\nlocalparam int R = f();\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{name}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in typing_common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{name}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{name}: {diagnostics:?}");
+        };
+        assert!(
+            error.message.contains("wildcard index type `*`"),
+            "{name}: {}",
+            error.message
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&source[start..end], at, "{name}: {}", error.message);
+
+        // The reference: it refuses the same function called at run time.
+        let runtime = format!(
+            "module m;\n{function}\ninitial begin $display(\"%0d\", f()); $finish; end\nendmodule\n"
+        );
+        let file = dir.path().join(format!("wildcard_{name}.sv"));
+        std::fs::write(&file, runtime).unwrap();
+        let out = std::process::Command::new("verilator")
+            .args([
+                "--lint-only",
+                "-Wno-fatal",
+                "-Wno-lint",
+                "-Wno-style",
+                "--Mdir",
+            ])
+            .arg(dir.path().join(format!("wildcard_{name}_obj")))
+            .arg(&file)
+            .current_dir(dir.path())
+            .output()
+            .expect("run verilator");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{name}: Verilator reads the function:\n{said}"
+        );
+        assert!(
+            said.to_ascii_lowercase().contains("wildcard"),
+            "{name}: Verilator refuses the function for another reason:\n{said}"
+        );
+        refused += 1;
+    }
+    eprintln!(
+        "{refused} uses of the wildcard index type refused by Verilator and reported as errors here"
+    );
+    assert_eq!(refused, 5);
 }
 
 /// An assignment pattern as an actual argument of a call takes the type of

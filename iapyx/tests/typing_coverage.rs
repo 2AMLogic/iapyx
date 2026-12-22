@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 20] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -131,42 +131,6 @@ const PROBES: [Probe; 26] = [
         section: "§7.5, §7.8, §7.10",
         construct: "a select that appends",
         source: "function automatic int f(); int q[$][$]; q[q.size()].push_back(7); return 1; endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "first",
-        source: "function automatic int f(); int a[*]; int i; return a.first(i); endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "last",
-        source: "function automatic int f(); int a[*]; int i; return a.last(i); endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "next",
-        source: "function automatic int f(); int a[*]; int i; return a.next(i); endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "prev",
-        source: "function automatic int f(); int a[*]; int i; return a.prev(i); endfunction \
-                 localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "foreach",
-        source: "function automatic int f(); int a[*]; int n = 0; foreach (a[i]) n++; return n; \
-                 endfunction localparam P = f();",
-    },
-    Probe {
-        section: "§7.8",
-        construct: "size",
-        source: "function automatic int f(); int a[string]; return a.size(); endfunction \
                  localparam P = f();",
     },
     Probe {
