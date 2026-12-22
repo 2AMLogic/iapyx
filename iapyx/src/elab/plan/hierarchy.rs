@@ -1979,13 +1979,18 @@ impl Builder {
         }
     }
 
+    /// The overrides an instantiation writes: the values of its own list.
+    /// A list nested in one of them, the `#(8)` of `.T(C#(8))` or of
+    /// `.W(C#(8)::P)`, holds the values of the class it specializes (IEEE
+    /// 1800-2017 §8.25) and no override of the instance.
     fn parse_overrides(&mut self, scope: ScopeId, params: &SyntaxNode) -> Vec<Override> {
         let file = self.file(scope);
         let mut overrides = Vec::new();
-        for value in params
-            .descendants()
-            .filter(|node| node.kind() == PARAM_VALUE)
-        {
+        let values = params
+            .child_node(PARAM_VALUE_LIST)
+            .into_iter()
+            .flat_map(|list| list.child_nodes(PARAM_VALUE));
+        for value in values {
             let named = value.first_token().is_some_and(|token| token.kind() == DOT);
             let name = if named {
                 value.child_text(NAME).map(super::simple_name)
