@@ -1134,6 +1134,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef of the parameter is reached after `::` the same way: `Box#(C)::TD::P` in the class the specialization written gives, `Box::TD::P` written in `Box` in each specialization used, and the typedef a class derived from the one that declares the parameter inherits, or a class nested in it reads, in the specialization the `extends` clause supplies.
 - A type named through a type parameter and given to a type parameter of an instantiation, `.U(T::TD)` in `m #(type T)`, is read in each instantiation of the element that writes it: it is the type `TD` names in the class that instantiation gives `T` (§6.20.3), by name as by position, through a typedef, a nested class and a type parameter that is itself given through one, so a member of a value of that type is read in the instance of the instantiated element with the arguments its own instantiation gives;
 - a value so named is reported as not a type, once for each distinct report, and is no target of the override in the instantiations that refuse it.
+- A nested class the path names may write a parameter assignment, `.U(T::Inner#(X)::TD)`: the type is the one `TD` names in that specialization of the class (§8.25.1), each argument given to the parameter it names, or the one at its position, in the class that instantiation selects, and read where the override is written against what the instantiation gives the type parameters there, so two specializations give two instances their own types, an argument that forwards a type parameter of the instantiating element gives what each instance of it gives that parameter, and the empty `Inner#()` gives the defaults;
+- what the assignment gives wrongly is reported once, as where it is written on the name of the class.
 - A name the instantiation of a `bind` directive reads through a type parameter of its target is read in the instances the directive names alone (§23.11): what another instance of the target gives the parameter is not read and is no site of the name.
 - One directive whose name denotes instances of several definitions reads such a name in each of them, against the type parameter that definition declares and the class its own instances give it, whichever is declared first: the reference in the scope of each definition has what the name is there, and what two of them report alike is reported once.
 - A derived class reads an inherited type parameter in the specialization supplied by its `extends` clause, including when the property itself is inherited.
@@ -1229,7 +1231,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Types and parameters inherited through `implements` are unavailable to unqualified lookup (§8.26.3).
 - Cycles through `implements` clauses are not reported.
 - A cycle of two classes has no differential probe: Verilator 5.054 refuses it at each of its clauses, and the resolver reports it once.
-- A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path writes a parameter assignment, `T::Inner#(X)::TD` ([#747](https://github.com/2AMLogic/iapyx/issues/747)), or is a typedef of a parameterized class, `T::Via::TD` with `typedef Box#(B) Via;` ([#751](https://github.com/2AMLogic/iapyx/issues/751)).
+- A type named through a type parameter is still reported as not supported where it is given to a class parameter assignment or used as a type parameter default, which no instantiation gives, and where a name of the path is a typedef of a parameterized class, `T::Via::TD` with `typedef Box#(B) Via;` ([#751](https://github.com/2AMLogic/iapyx/issues/751)), or a typedef that writes a parameter assignment, `T::Alias#(X)::TD` with `typedef Inner Alias;`.
+- A parameter assignment after the last name of such a path, `.U(T::Inner#(X))`, is not read: the override gives the default specialization of the class ([#770](https://github.com/2AMLogic/iapyx/issues/770)).
+- A name an argument of a parameter assignment writes in a path held at a type parameter, `A` in `T::Inner#(A)::TD`, is read by the walk and again where the path is read, so it is two references and a problem with it is reported twice.
+- Verilator 5.054 refuses a path through a type parameter that writes a parameter assignment in an override, which the resolver reads;
+- see the probes of the form below.
 
 **Read by**
 
@@ -1287,6 +1293,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `class_member`
 - `inherited_class_member`
 - `check_type_value`
+- `held_assignments`
+- `assigned_parameter`
 
 **Tests**
 
@@ -1426,6 +1434,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_value_named_through_a_type_parameter_is_no_target_of_the_override`
 - `tests/name_resolution.rs::an_override_read_through_a_type_parameter_names_what_each_instantiation_selects`
 - `tests/name_resolution.rs::a_class_named_through_a_type_parameter_is_given_to_an_instance_in_each_instantiation`
+- `tests/name_resolution.rs::a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_an_instance`
+- `tests/name_resolution.rs::an_override_through_a_specialized_class_of_a_type_parameter_names_a_type`
+- `tests/name_resolution.rs::a_type_read_through_a_specialized_class_of_a_type_parameter_is_given_to_a_bound_instance`
+- `tests/name_resolution.rs::a_parameter_assignment_in_a_held_override_is_checked_against_its_class`
 - `tests/name_resolution.rs::a_type_named_through_a_type_parameter_given_through_one_is_read_in_each_instantiation`
 - `tests/name_resolution.rs::a_value_read_through_a_type_parameter_is_not_a_type_actual`
 - `tests/name_resolution.rs::a_type_read_through_a_type_parameter_is_reported_where_no_instantiation_gives_it`
@@ -3616,6 +3628,43 @@ after `::` through the typedef, as it does through the parameter. A type
 read through the typedef and given to another type parameter, `Use #(TD::N)`,
 is reported as not supported (#728), as one read through the parameter is,
 and Verilator 5.054 faults on it, `Internal Error`, so it has no probe.
+
+## Type parameter scope probes through a specialized class in an override against the pinned simulators
+
+A type parameter is given any data type (§6.20.3), and `::` after a
+specialization of a parameterized class reaches what the class declares,
+read in that specialization (§8.25.1). So an override that names its type
+through a type parameter of the instantiating element may write a parameter
+assignment on a name of the path, `child #(.U(T::Inner#(X)::TD))` in
+`m #(type T = Outer)`: `U` is the type `TD` names in `Inner#(X)` of the
+class each instantiation of `m` gives `T`. Before, the resolver reported
+the override as not supported. Each probe has the one top `top`, `class
+Outer; class Inner #(type X = s_t); typedef X TD; static int V; endclass
+endclass` for two packed structs `s_t`, with the fields `a` and `b`, and
+`t_t`, with `c` and `d`, and `module child #(type U = int); U v;
+endmodule`, and was run with Verilator 5.054 (`--lint-only --timing
+-Wno-fatal --top-module top`). Icarus Verilog 13.0 stops at the nested
+class with a syntax error, on the first probe and on its spelling through
+the class.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `child #(.U(T::Inner#(t_t)::TD)) u();` with `m a();` and `int y = a.u.v.c;`, and `child #(.U(T::Inner#(byte)::TD)) u();` for `class Inner #(type X = int);` | The type is the one `TD` names in the specialization written (§6.20.3, §8.25.1). | Refuse, `Parameter type pin value isn't a type: Param 'U' of 'u'`, then `Internal Error: ... AstNode is not of expected type, but instead has type 'DOT'` |
+| `.U(T::Inner#(s_t)::TD)` for `u1` and `.U(T::Inner#(t_t)::TD)` for `u2`, with `a.u1.v.a + a.u2.v.c` | Two specializations give two instances their own types. | Refuse, the same two errors |
+| `module m #(type T = Outer, type A = s_t);` with `.U(T::Inner#(A)::TD)`, `m a(); m #(.A(t_t)) b();` and `a.u.v.a + b.u.v.c` | An argument that forwards a type parameter of `m` is read in each instance of `m`. | Refuse, the same two errors |
+| `.U(T::Inner#()::TD)` with `a.u.v.a` | The empty assignment names the default specialization (§8.25). | Refuse, the same two errors |
+| `.U(T::Inner#(t_t)::V)` | A value so named is reported as not a type: `` `T::Inner::V` is a variable, not a type ``. | Refuse, the same two errors |
+| `.U(T::Inner#(t_t)::TD)` with `a.u.v.a` | A member the type lacks is reported at the member. | Refuse, the same two errors |
+| Each of the first four probes written through the class, `Outer::Inner#(t_t)::TD`, `Outer::Inner#(A)::TD` and `Outer::Inner#()::TD` | The same types, read where the override is written. | Accept |
+| `.U(Outer::Inner#(t_t)::TD)` with `a.u.v.a`, and `.U(Outer::Inner#(A)::TD)` with `b.u.v.a` | A member the type lacks is reported at the member. | Refuse, `Member 'a' not found in structure` |
+| `.U(Outer::Inner#(t_t)::V)` | A value is reported as not a type. | Refuse, `Parameter type pin value isn't a type`, then the same `Internal Error` |
+
+`types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs`
+holds Verilator 5.054 and the resolver each to its verdict on every row.
+Verilator 5.054 refuses every path through the type parameter that writes
+a parameter assignment, whatever the path names, so no reference reads
+the first four rows; written through the class it reads them, and gives
+each instance the type the resolver gives it through either spelling.
 
 ## How the table is kept true
 
