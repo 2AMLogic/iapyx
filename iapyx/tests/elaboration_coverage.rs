@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{code_tables, coverage_table, crate_dir, defines_function, read};
+use common::{code_tables, coverage_table, crate_dir, defines_function, read, says_nothing};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -599,18 +599,40 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
             "the status of {}",
             section.id()
         );
-        assert_eq!(
-            row[3].is_empty(),
-            row[2] == "done",
-            "{} is {}, so what is not elaborated of it is {}",
-            section.id(),
-            row[2],
-            if row[3].is_empty() { "nothing" } else { "said" }
-        );
+        check_what_is_left(section.id(), &row[2], &row[3]);
     }
     for section in Section::ALL {
         assert!(seen.contains(section), "{} has no row", section.id());
     }
+}
+
+/// Holds what a row says is not elaborated to its status: a row that is
+/// done says nothing, and every other row says something, which an item of
+/// formatting alone does not.
+fn check_what_is_left(id: &str, status: &str, not_elaborated: &str) {
+    let nothing = if status == "done" {
+        not_elaborated.is_empty()
+    } else {
+        says_nothing(not_elaborated)
+    };
+    assert_eq!(
+        nothing,
+        status == "done",
+        "{id} is {status}, so what is not elaborated of it is {}",
+        if nothing { "nothing" } else { "said" }
+    );
+}
+
+#[test]
+fn a_row_says_what_its_status_says_is_left() {
+    check_what_is_left("literals", "done", "");
+    check_what_is_left("ports", "partial", "A concatenation port is not read.");
+}
+
+#[test]
+#[should_panic(expected = "ports is partial, so what is not elaborated of it is nothing")]
+fn a_code_span_around_a_space_does_not_say_what_is_left() {
+    check_what_is_left("ports", "partial", "` `");
 }
 
 /// The lines of a row's `Tests`: a test a line, as `tests/file.rs::name`.

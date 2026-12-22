@@ -237,6 +237,14 @@ pub fn coverage_table(md: &str, columns: &[&str], parse: fn(&str) -> Vec<Table>)
     }
 }
 
+/// Whether a long cell says nothing: no character of it is left once the
+/// backticks of code and the white space are removed. A code span around a
+/// space is an item of a block, and it is neither a statement nor a name.
+pub fn says_nothing(cell: &str) -> bool {
+    cell.chars()
+        .all(|character| character == '`' || character.is_whitespace())
+}
+
 /// Whether `header` is `columns` with some of its cells left out, in order.
 fn is_part_of(header: &[String], columns: &[&str]) -> bool {
     let mut rest = columns;

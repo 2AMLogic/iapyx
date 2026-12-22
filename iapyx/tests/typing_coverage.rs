@@ -11,7 +11,8 @@
 mod common;
 
 use common::{
-    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, ScanDepth,
+    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, says_nothing,
+    ScanDepth,
 };
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
@@ -52,6 +53,39 @@ fn listed(cell: &str) -> Vec<String> {
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether what a row says is not done agrees with its status: a row that
+/// is done says nothing, and every other row says something, which an item
+/// of formatting alone does not.
+fn says_what_its_status_says(status: &str, not_done: &str) -> bool {
+    if status == "done" {
+        not_done.is_empty()
+    } else {
+        !says_nothing(not_done)
+    }
+}
+
+#[test]
+fn a_row_that_is_not_done_says_what_is_left_in_words() {
+    assert!(says_what_its_status_says("done", ""));
+    assert!(!says_what_its_status_says("done", "`tagged`"));
+    assert!(says_what_its_status_says("partial", "`tagged`"));
+    assert!(says_what_its_status_says(
+        "not started",
+        "Classes are not read."
+    ));
+    // A code span around a space is an item of a block and says nothing.
+    for nothing in ["", "` `", "``", "` `\n` `"] {
+        assert!(
+            !says_what_its_status_says("partial", nothing),
+            "{nothing:?}"
+        );
+        assert!(
+            !says_what_its_status_says("not started", nothing),
+            "{nothing:?}"
+        );
+    }
 }
 
 /// Whether a function of this name is defined in the typing module, with
@@ -217,7 +251,7 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
             continue;
         }
         *counts.get_mut(status).unwrap() += 1;
-        if (status == "done") != row[4].is_empty() {
+        if !says_what_its_status_says(status, &row[4]) {
             problems.push(format!(
                 "{section}: a row that is done has nothing not done, and no other status has an empty cell"
             ));

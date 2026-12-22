@@ -9,8 +9,8 @@
 mod common;
 
 use common::{
-    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, tables,
-    ScanDepth,
+    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, says_nothing,
+    tables, ScanDepth, Table,
 };
 
 const DOC: &str = "docs/name-resolution-coverage.md";
@@ -151,11 +151,11 @@ fn a_line_that_is_neither_a_label_nor_an_item_is_rejected() {
     coverage_table(&document, &COLUMNS, code_tables);
 }
 
-#[test]
-fn every_row_names_a_status_a_test_and_its_reader() {
-    let document = read(DOC);
-    let table = coverage_table(&document, &COLUMNS, code_tables);
-
+/// What is wrong with the rows of a table, a problem a line, and how many of
+/// its rows have each status, in the order of `STATUSES`. A code span around
+/// a space is an item of a block, and it is neither the test a row that is
+/// done names nor what a row that is not done says is left.
+fn problems_of(table: &Table) -> (Vec<String>, [usize; 3]) {
     let mut problems = Vec::new();
     let mut counts = [0usize; 3];
     for row in &table.rows {
@@ -182,10 +182,10 @@ fn every_row_names_a_status_a_test_and_its_reader() {
                     "section {section} is done and still says: {missing}"
                 ));
             }
-            if tests.is_empty() {
+            if names(tests).is_empty() {
                 problems.push(format!("section {section} is done and names no test"));
             }
-        } else if missing.is_empty() {
+        } else if says_nothing(missing) {
             problems.push(format!(
                 "section {section} is {status} and does not say what is left"
             ));
@@ -217,6 +217,43 @@ fn every_row_names_a_status_a_test_and_its_reader() {
             }
         }
     }
+    (problems, counts)
+}
+
+/// An item of a block that is a code span around a space: it is written, and
+/// it is neither a name nor a statement.
+const PLACEHOLDER: &str = "- ` `";
+
+/// The problems of the rows of a document whose long cells are in blocks.
+fn problems_in(document: &str) -> Vec<String> {
+    problems_of(&coverage_table(document, &COLUMNS, code_tables)).0
+}
+
+#[test]
+fn a_done_row_whose_only_test_is_a_placeholder_names_no_test() {
+    let problem = "section §1 is done and names no test".to_owned();
+    assert!(!problems_in(IN_BLOCKS).contains(&problem));
+    let document = IN_BLOCKS.replace("- `tests/name_resolution.rs::one`", PLACEHOLDER);
+    assert_ne!(document, IN_BLOCKS);
+    let problems = problems_in(&document);
+    assert!(problems.contains(&problem), "{problems:?}");
+}
+
+#[test]
+fn a_partial_row_whose_gap_is_a_placeholder_does_not_say_what_is_left() {
+    let problem = "section §2 is partial and does not say what is left".to_owned();
+    assert!(!problems_in(IN_BLOCKS).contains(&problem));
+    let document = IN_BLOCKS.replace("- `x` is not read;\n- `y` is neither.", PLACEHOLDER);
+    assert_ne!(document, IN_BLOCKS);
+    let problems = problems_in(&document);
+    assert!(problems.contains(&problem), "{problems:?}");
+}
+
+#[test]
+fn every_row_names_a_status_a_test_and_its_reader() {
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
+    let (problems, counts) = problems_of(&table);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     assert_eq!(counts, [15, 14, 1], "update the totals under the table");
 
