@@ -207,10 +207,36 @@ pub(super) enum TypeActual {
     /// A path held at a type parameter of the element the override is
     /// written in, `T::TD`, with the dimensions written around it. Keep
     /// the path available to the plan while deferred references are checked.
+    /// `assignments` holds what each name of the path that writes a
+    /// parameter assignment gives, `T::Inner#(X)::TD`, by the segment of
+    /// the name.
     Held {
         path: Box<resolve::DependentScope>,
         shape: ArrayShape,
+        assignments: HeldAssignments,
     },
+}
+
+/// The parameter assignments the names of a held path write, each by the
+/// segment of its name.
+pub(super) type HeldAssignments = BTreeMap<usize, Vec<HeldArgument>>;
+
+/// One argument of a parameter assignment written on a name of a path held
+/// at a type parameter, `#(X)` in `T::Inner#(X)::TD` (IEEE 1800 §8.25).
+/// Which class the name denotes, and so which parameter takes the argument,
+/// is known only in each instantiation that gives the type parameter its
+/// type; what the argument itself names is read once, where it is written.
+#[derive(Clone)]
+pub(super) struct HeldArgument {
+    /// The parameter the argument names, `.X(...)`; one given by position
+    /// names none.
+    pub name: Option<String>,
+    /// The argument, absent in the empty `.X()`, which leaves the parameter
+    /// its default.
+    pub argument: Option<SyntaxNode>,
+    /// The type the argument names where it is written, for a type
+    /// parameter; `None` when it names no type.
+    pub ty: Option<TypeRef>,
 }
 
 /// The external name and local declaration at one position in an element header.
@@ -568,7 +594,7 @@ fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
 
 impl Builder {
     /// Collect the declarations and index their scopes before name resolution.
-    fn collect(sources: Vec<SourceFile>) -> Self {
+    pub(super) fn collect(sources: Vec<SourceFile>) -> Self {
         let files: Vec<File> = sources
             .into_iter()
             .map(|source| File {
