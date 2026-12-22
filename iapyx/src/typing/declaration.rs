@@ -198,7 +198,8 @@ impl Evaluator<'_> {
     /// node, up to the first one that is not part of a type, read as a
     /// `data_type` (§A.2.2.1). `None` when the declaration writes no type,
     /// as `parameter P = 1` and `input a` do; the caller decides what that
-    /// means. The keyword that opens the declaration is skipped.
+    /// means. The keyword that opens the declaration is skipped, and so is
+    /// an attribute instance before it.
     pub(crate) fn type_in(&mut self, node: &SyntaxNode) -> Option<DataType> {
         if let Some(reference) = ast::VarDecl::cast(node.clone())
             .filter(|decl| !decl.is_var())
@@ -226,11 +227,7 @@ impl Evaluator<'_> {
     /// type implicit. A bare continuation inherits both from its predecessor.
     pub(super) fn port_base_type(&mut self, port: &ast::TfPort) -> Option<(DataType, bool)> {
         let node = port.syntax();
-        let (parts, _) = self.scan_type(
-            node.children_with_tokens()
-                .filter(|e| e.kind() != SyntaxKind::ATTRIBUTE),
-            SyntaxKind::APOSTROPHE,
-        );
+        let (parts, _) = self.scan_type(node.children_with_tokens(), SyntaxKind::APOSTROPHE);
         let kind_written = node.children_with_tokens().any(|element| {
             matches!(element.kind(), SyntaxKind::KW_var | SyntaxKind::NET_TYPE)
                 || element.kind().is_net_type()
@@ -258,7 +255,7 @@ impl Evaluator<'_> {
         let mut parts = TypeParts::default();
         let mut started = false;
         for element in elements {
-            if element.is_trivia() {
+            if element.is_trivia() || element.kind() == SyntaxKind::ATTRIBUTE {
                 continue;
             }
             if element.kind() == end {
@@ -1235,11 +1232,13 @@ impl Evaluator<'_> {
         // A parameter of a header's list may have no default (IEEE 1800-2017
         // §A.1.3.1, §6.20.1): an instance gives it its value, so here it has
         // the type its declaration writes and no value.
+        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
         let Some(value) = assign.value() else {
-            return Some((
-                name,
-                Binding::variable(written.cloned().unwrap_or(DataType::Error)),
-            ));
+            let ty = match written {
+                Some(ty) => self.with_unpackaged(ty.clone(), dimensions),
+                None => DataType::Error,
+            };
+            return Some((name, Binding::variable(ty)));
         };
         if value.kind() == SyntaxKind::DATA_TYPE {
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
@@ -1247,7 +1246,6 @@ impl Evaluator<'_> {
         }
         // The unpacked dimensions after the name make the parameter an
         // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
-        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
         let inferred = written.is_none() && dimensions.peek().is_none();
         let element = match written {
             Some(ty) => ty.clone(),
@@ -1343,7 +1341,10 @@ impl Evaluator<'_> {
     pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
         let mut signing = None;
         for element in node.children_with_tokens() {
-            if element.is_trivia() || is_declaration_keyword(element.kind()) {
+            if element.is_trivia()
+                || element.kind() == SyntaxKind::ATTRIBUTE
+                || is_declaration_keyword(element.kind())
+            {
                 continue;
             }
             match &element {
@@ -1418,7 +1419,7 @@ enum TypeStep {
 struct HeaderFunctions<'a> {
     module: &'a ast::ModuleDecl,
     functions: BTreeMap<String, ast::FunctionDecl>,
-    resolved_ports: MapScope,
+    resolved_header: MapScope,
 }
 
 struct PortScope<'a> {
@@ -1468,7 +1469,7 @@ impl Resolver for PortScope<'_> {
             return Some(Rc::clone(bindings));
         }
         let mut bindings = self.declared.clone();
-        bindings.include_resolved_ports(&self.header.resolved_ports);
+        bindings.include_resolved(&self.header.resolved_header);
         // Replay the ordinary declaration reader up to this function. The
         // module body pass owns diagnostics for these declarations.
         let mut diags = Diagnostics::new();
@@ -1658,7 +1659,7 @@ impl MapScope {
         let mut header = HeaderFunctions {
             module,
             functions,
-            resolved_ports: MapScope::new(),
+            resolved_header: MapScope::new(),
         };
         if header.functions.is_empty() {
             self.read_parameters(&params, &header, diags);
@@ -1668,8 +1669,9 @@ impl MapScope {
             return;
         }
 
-        // A function can query the type of a later port. Retry an unresolved
-        // header only while another port type or enum member becomes known.
+        // A function can query the type of a later port or type parameter.
+        // Retry an unresolved header only while another port type, type
+        // parameter or enum member becomes known.
         // Only callees see these forward bindings. The header itself and
         // duplicate diagnostics still use declaration order.
         let initial = self.clone();
@@ -1679,7 +1681,7 @@ impl MapScope {
             if let Some(ports) = &ports {
                 self.read_ports(ports, &header, &mut pass);
             }
-            if !pass.has_errors() || !header.resolved_ports.include_resolved_ports(self) {
+            if !pass.has_errors() || !header.resolved_header.include_resolved(self) {
                 diags.extend(pass);
                 break;
             }
@@ -1808,10 +1810,12 @@ impl MapScope {
         body(&mut Evaluator::new(&scope, diags))
     }
 
-    fn include_resolved_ports(&mut self, other: &MapScope) -> bool {
+    /// Adds the values and the types `other` resolved that this scope does
+    /// not bind yet, and whether there was one.
+    fn include_resolved(&mut self, other: &MapScope) -> bool {
         let mut added = false;
         for (name, binding) in other.bindings() {
-            let Binding::Value { ty, .. } = binding else {
+            let (Binding::Value { ty, .. } | Binding::Type(ty)) = binding else {
                 continue;
             };
             if *ty == DataType::Error || self.get(name).is_some() {

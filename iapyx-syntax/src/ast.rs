@@ -693,6 +693,24 @@ fn parameter_assignments(node: &SyntaxNode, found: &mut Vec<SyntaxNode>) {
     }
 }
 
+/// The tokens of a declaration before its first `=`. The tokens of an
+/// attribute instance before the declaration are no part of it, and the `=`
+/// of its specification is not the declaration's.
+fn tokens_before_value(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
+    let attributes: Vec<TextRange> = node
+        .child_nodes(ATTRIBUTE)
+        .map(|attribute| attribute.text_range())
+        .collect();
+    node.descendant_tokens()
+        .filter(move |token| {
+            let at = token.text_range();
+            !attributes
+                .iter()
+                .any(|attribute| attribute.start <= at.start && at.end <= attribute.end)
+        })
+        .take_while(|token| token.kind() != EQ)
+}
+
 /// A description of a source file: a module, a primitive, a configuration,
 /// an interface, a package, a program, a class or a checker.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1327,9 +1345,7 @@ impl ParamDecl {
 
     /// The parameter type: `integer`, `real`, `time` or `realtime`.
     pub fn param_type(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != EQ)
+        tokens_before_value(&self.0)
             .find(|token| matches!(token.kind(), KW_integer | KW_real | KW_time | KW_realtime))
             .map(|token| token.kind().name())
     }
@@ -1346,10 +1362,7 @@ impl ParamDecl {
 
     /// Whether the declaration is of a type parameter, `parameter type T`.
     pub fn is_type(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != EQ)
-            .any(|token| token.kind() == KW_type)
+        tokens_before_value(&self.0).any(|token| token.kind() == KW_type)
     }
 
     /// The assignments of the declaration, a header's `#( ... )` list

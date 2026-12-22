@@ -446,6 +446,22 @@ fn a_header_parameter_list_keeps_its_declarations_apart_from_attributes() {
     assert_eq!(names, ["J", "I"].map(str::to_owned));
 }
 
+/// The `=` of an attribute's specification does not end the declaration,
+/// so the words that follow the attribute are still read.
+#[test]
+fn an_attribute_with_a_value_does_not_hide_the_type_of_a_parameter() {
+    let parsed = iapyx_syntax::parse_systemverilog(
+        "module m #((* keep = 1 *) parameter type T = logic, (* keep = 1 *) parameter integer I = 1)();\nendmodule\n",
+    );
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let list = module.header().unwrap().params().unwrap();
+    let declarations: Vec<_> = list.declarations().collect();
+    assert!(declarations[0].is_type());
+    assert!(!declarations[1].is_type());
+    assert_eq!(declarations[1].param_type(), Some("integer"));
+}
+
 #[test]
 fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
     // IEEE 1364-2005 §12.3.3, §A.1.3: one direction declares several

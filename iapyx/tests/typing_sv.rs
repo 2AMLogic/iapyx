@@ -18280,6 +18280,76 @@ fn a_header_without_a_port_list_declares_its_parameters_alone() {
     assert_eq!(eval_sv(&scope, "$bits(a)").to_i128(), Some(8));
 }
 
+/// An attribute instance before a declaration of a header's list is no
+/// part of its type (IEEE 1800-2017 §A.9.1): the type, the signing and the
+/// word `type` are read past it, and a name alone continues the declared
+/// type.
+#[test]
+fn an_attribute_before_a_parameter_port_leaves_its_type_as_written() {
+    for attribute in ["(* keep *)", "(* keep = 1 *)"] {
+        let header = format!(
+            "#({attribute} parameter logic [3:0] P = 31, Q = P, \
+             {attribute} parameter signed S = 4'hF, \
+             {attribute} parameter type T = logic [7:0])"
+        );
+        let (scope, diagnostics, source) = header_reporting(&header, "");
+        assert!(
+            diagnostics.is_empty(),
+            "{source}: {:?}",
+            diagnostics.messages()
+        );
+        for name in ["P", "Q"] {
+            assert_eq!(
+                scope.get(name),
+                Some(&Binding::constant(
+                    DataType::vector(4, Sign::Unsigned),
+                    Value::int(15, 4, Sign::Unsigned)
+                )),
+                "{source}: {name}"
+            );
+        }
+        assert_eq!(eval_sv(&scope, "S").to_i128(), Some(-1), "{source}");
+        assert_eq!(
+            scope.get("T"),
+            Some(&Binding::Type(DataType::vector(8, Sign::Unsigned))),
+            "{source}"
+        );
+    }
+}
+
+/// The unpacked dimensions after the name of a parameter with no default
+/// are part of its type (IEEE 1800-2017 §A.2.1.1, §6.20.1): a later
+/// default that queries it reads the array.
+#[test]
+fn a_parameter_port_without_a_default_keeps_its_unpacked_dimensions() {
+    let (scope, diagnostics, source) =
+        header_reporting("#(parameter byte A[2], parameter W = $bits(A))", "");
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(16));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+}
+
+/// A constant function of the body reads a type parameter the header
+/// declares after the default that calls it, as it reads the type of a
+/// later port.
+#[test]
+fn a_default_calls_a_function_that_reads_a_later_type_parameter() {
+    let (scope, diagnostics, source) = header_reporting(
+        "#(parameter W = f(), parameter type T = logic [7:0])",
+        "function automatic int f(); return $bits(T); endfunction",
+    );
+    assert!(
+        diagnostics.is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(eval_sv(&scope, "W").to_i128(), Some(8));
+}
+
 /// The names a scope binds, in its order.
 fn bound_names(scope: &MapScope) -> Vec<&str> {
     scope.bindings().map(|(name, _)| name.as_str()).collect()
