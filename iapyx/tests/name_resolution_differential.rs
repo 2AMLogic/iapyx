@@ -12804,6 +12804,110 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
     check_with_verilator("type-named-through-a-type-parameter", &programs);
 }
 
+/// IEEE 1800 §6.20.3 and §8.25.1 give the child the specialization written
+/// on the final class name. Verilator 5.054 stops at an unlinked class
+/// through `T` and accepts the equivalent type written through `Outer`.
+/// A struct the argument writes in place declares its fields where it is
+/// written (§7.2): one declared twice is refused through either spelling.
+#[test]
+fn a_dependent_class_override_selects_the_written_specialization() {
+    let program = |children, instances, read| {
+        nested_type_actual::class_override("type X = s_t", children, instances, read)
+    };
+    let explicit = "child #(.U(T::Inner#(t_t))) u();";
+    let default = "child #(.U(T::Inner#())) u();";
+    let two = "child #(.U(T::Inner#(t_t))) u(); child #(.U(T::Inner#(s_t))) v();";
+    let internal = "REFDTYPE 'Inner' not linked to type";
+    let twice = "Duplicate declaration of MEMBERDTYPE 'z'";
+    let no_a = "`f` is a variable and has no member `a` (a.u.h.f.a)";
+    let no_c = "`f` is a variable and has no member `c` (a.u.h.f.c)";
+    let declared = "`z` is already declared in this scope as a variable";
+    check_typed(
+        "dependent-class-override",
+        &[
+            Typed {
+                name: "explicit",
+                program: &program(explicit, "m a();", "a.u.h.f.c"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "explicit_rejects_default_field",
+                program: &program(explicit, "m a();", "a.u.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[no_a],
+            },
+            Typed {
+                name: "two_children",
+                program: &program(two, "m a();", "a.u.h.f.c + a.v.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "forwarded",
+                program: &program(
+                    "child #(.U(T::Inner#(A))) u();",
+                    "m a(); m #(.A(d_t)) b();",
+                    "a.u.h.f.c + b.u.h.f.d",
+                ),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "empty",
+                program: &program(default, "m a();", "a.u.h.f.a"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "empty_rejects_explicit_field",
+                program: &program(default, "m a();", "a.u.h.f.c"),
+                verilator: internal,
+                iverilog: "syntax error",
+                ours: &[no_c],
+            },
+            Typed {
+                name: "through_the_class",
+                program: &program(
+                    "child #(.U(Outer::Inner#(t_t))) u();",
+                    "m a();",
+                    "a.u.h.f.c",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "inline_field_declared_twice",
+                program: &program(
+                    "child #(.U(T::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
+            },
+            Typed {
+                name: "inline_field_declared_twice_through_the_class",
+                program: &program(
+                    "child #(.U(Outer::Inner#(struct packed {int z; int z;}))) u();",
+                    "m a();",
+                    "a.u.h.f.z",
+                ),
+                verilator: twice,
+                iverilog: "syntax error",
+                ours: &[declared],
+            },
+        ],
+    );
+}
+
 /// A name of the path an override names its type through may write a
 /// parameter assignment, `child #(.U(T::Inner#(X)::TD))` in `m #(type T)`:
 /// a type parameter is given any data type (IEEE 1800 §6.20.3), and `::`

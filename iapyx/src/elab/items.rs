@@ -324,13 +324,20 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The written parameter overrides (IEEE 1364-2005 §12.2).
+    /// The written parameter overrides (IEEE 1364-2005 §12.2): the values
+    /// of the instantiation's own list. A list nested in one of them, the
+    /// `#(8)` of `.T(C#(8))` or of `.W(C#(8)::P)`, holds the values of the
+    /// class it specializes (IEEE 1800-2017 §8.25) and no override of the
+    /// instance.
     fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
         let mut overrides = Vec::new();
-        let Some(list) = inst.params() else {
+        let Some(list) = inst
+            .params()
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
+        else {
             return overrides;
         };
-        for value in list.descendants().filter(|node| node.kind() == PARAM_VALUE) {
+        for value in list.child_nodes(PARAM_VALUE) {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one

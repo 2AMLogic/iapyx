@@ -208,8 +208,8 @@ pub(super) enum TypeActual {
     /// written in, `T::TD`, with the dimensions written around it. Keep
     /// the path available to the plan while deferred references are checked.
     /// `assignments` holds what each name of the path that writes a
-    /// parameter assignment gives, `T::Inner#(X)::TD`, by the segment of
-    /// the name.
+    /// parameter assignment gives, by segment, including the final name
+    /// in `T::Inner#(X)`.
     Held {
         path: Box<resolve::DependentScope>,
         shape: ArrayShape,
