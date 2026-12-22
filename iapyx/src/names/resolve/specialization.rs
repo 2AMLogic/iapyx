@@ -2124,7 +2124,7 @@ impl Resolver for ArgumentScope<'_> {
                     .any(|assign| assign == declared.node)
             })?;
         let ty = evaluator.type_in(&holder);
-        let (_, value) = evaluator.parameter(&param, ty.as_ref(), None)?;
+        let (_, value) = evaluator.parameter(&param, ty.as_ref(), None, false)?;
         if !diagnostics.is_empty() {
             return None;
         }

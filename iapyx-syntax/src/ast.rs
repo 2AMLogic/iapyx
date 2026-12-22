@@ -680,6 +680,37 @@ fn name_of(node: &SyntaxNode) -> Option<&str> {
     node.child_text(NAME)
 }
 
+/// The `PARAM_ASSIGN` nodes under `node` that are parameter assignments:
+/// those inside an attribute instance are its specifications, written the
+/// same way, and are left out.
+fn parameter_assignments(node: &SyntaxNode, found: &mut Vec<SyntaxNode>) {
+    for child in node.children() {
+        match child.kind() {
+            PARAM_ASSIGN => found.push(child),
+            ATTRIBUTE => {}
+            _ => parameter_assignments(&child, found),
+        }
+    }
+}
+
+/// The tokens of a declaration before its first `=`. The tokens of an
+/// attribute instance before the declaration are no part of it, and the `=`
+/// of its specification is not the declaration's.
+fn tokens_before_value(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + use<> {
+    let attributes: Vec<TextRange> = node
+        .child_nodes(ATTRIBUTE)
+        .map(|attribute| attribute.text_range())
+        .collect();
+    node.descendant_tokens()
+        .filter(move |token| {
+            let at = token.text_range();
+            !attributes
+                .iter()
+                .any(|attribute| attribute.start <= at.start && at.end <= attribute.end)
+        })
+        .take_while(|token| token.kind() != EQ)
+}
+
 /// A description of a source file: a module, a primitive, a configuration,
 /// an interface, a package, a program, a class or a checker.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1302,19 +1333,19 @@ impl PortDecl {
 }
 
 impl ParamDecl {
-    /// The keyword that opens the declaration, when it has one.
+    /// The keyword that opens the declaration, when it has one. An
+    /// attribute before it, `(* keep *) parameter W = 1`, comes first.
     pub fn keyword(&self) -> Option<&str> {
         self.0
-            .first_token()
-            .filter(|token| matches!(token.kind(), KW_parameter | KW_localparam))
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| matches!(token.kind(), KW_parameter | KW_localparam))
             .map(|token| self.0.text_at(token.text_range()))
     }
 
     /// The parameter type: `integer`, `real`, `time` or `realtime`.
     pub fn param_type(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != EQ)
+        tokens_before_value(&self.0)
             .find(|token| matches!(token.kind(), KW_integer | KW_real | KW_time | KW_realtime))
             .map(|token| token.kind().name())
     }
@@ -1329,18 +1360,35 @@ impl ParamDecl {
         has_signed_keyword(&self.0)
     }
 
-    /// Whether the declaration is of a type parameter, `parameter type T`.
+    /// Whether the declaration (or the first declaration of a header list)
+    /// is of a type parameter, `parameter type T`.
     pub fn is_type(&self) -> bool {
+        if let Some(first) = self.declarations().next() {
+            return first.is_type();
+        }
+        // A type reference such as `type(expr) P` is a DATA_TYPE node,
+        // whereas the keyword declaring a type parameter is a direct token.
         self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != EQ)
-            .any(|token| token.kind() == KW_type)
+            .children_with_tokens()
+            .take_while(|element| element.kind() != PARAM_ASSIGN)
+            .any(|element| element.kind() == KW_type)
     }
 
     /// The assignments of the declaration, a header's `#( ... )` list
-    /// included.
+    /// included. An attribute instance before the declaration is no
+    /// assignment of it, though its specification is written as one is.
     pub fn assignments(&self) -> impl Iterator<Item = ParamAssign> + use<> {
-        self.0.descendants().filter_map(ParamAssign::cast)
+        let mut found = Vec::new();
+        parameter_assignments(&self.0, &mut found);
+        found.into_iter().map(ParamAssign::from_syntax)
+    }
+
+    /// The parameter declarations a header's `#( ... )` list holds, one per
+    /// element of it (IEEE 1800-2017 §A.1.3.1 `parameter_port_declaration`):
+    /// `parameter W = 8`, `N = 9` continuing that declaration, `localparam
+    /// L = 1` and `type T = logic`. A declaration of a body holds none.
+    pub fn declarations(&self) -> impl Iterator<Item = ParamDecl> + use<> {
+        self.0.child_nodes(PARAM_DECL).map(ParamDecl::from_syntax)
     }
 }
 

@@ -929,7 +929,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `#( parameter ... )` of a module header (§12.2.1).
+    /// `#( parameter ... )` of a module header (§12.2.1), and of an
+    /// interface, a program and a class. A comma stands between two
+    /// elements of the list (A.1.3 `module_parameter_port_list`, IEEE 1800
+    /// A.1.3 `parameter_port_list`), so one before the `)` is an error at
+    /// the `)`; `#()` is the empty list.
     fn param_list_paren(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.expect(HASH);
@@ -939,6 +943,10 @@ impl<'s> Parser<'s> {
             let before = self.raw();
             self.param_decl_or_assign(&mut type_param);
             if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+            if self.at(RPAREN) {
+                self.error("expected a parameter after `,`");
                 break;
             }
         }
