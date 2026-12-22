@@ -400,8 +400,9 @@
 //! §8.25.1), have no reference that reads them: Verilator 5.054 refuses
 //! each path through the type parameter, `Parameter type pin value isn't a
 //! type`, and then stops on an internal error, and Icarus Verilog 13.0
-//! reads no class. The resolver follows the standard and gives `U` the
-//! type `TD` names in that specialization of `Inner`. Written through the
+//! stops at the nested class with a syntax error. The resolver follows
+//! the standard and gives `U` the type `TD` names in that specialization
+//! of `Inner`. Written through the
 //! class, `Outer::Inner#(X)::TD`, Verilator reads the same programs, and
 //! its verdicts are the resolver's for both spellings;
 //! `types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs`
@@ -12372,8 +12373,9 @@ fn types_named_through_a_type_parameter_agree_with_verilator() {
 /// instance the type the resolver gives it through either spelling: a
 /// member the type has is read, and one it lacks is refused, `Member 'a'
 /// not found in structure`. A value named through the class ends in the
-/// same internal error. Icarus Verilog 13.0 reads no class. Before, the
-/// resolver reported the override through the parameter as unsupported.
+/// same internal error. Icarus Verilog 13.0 stops at the nested class with
+/// a syntax error. Before, the resolver reported the override through the
+/// parameter as unsupported.
 #[test]
 fn types_named_through_a_specialized_class_of_a_type_parameter_follow_the_standard_where_verilator_differs(
 ) {

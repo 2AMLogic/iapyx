@@ -22,7 +22,7 @@ The entry format and the release steps are in
   Verilator 5.054 refuses every such path, with `Parameter type pin value
   isn't a type` and an internal error, and reads the same override written
   through the class, where it agrees with the resolver; Icarus Verilog
-  13.0 reads no class.
+  13.0 stops at the nested class with a syntax error.
 
 - The `size` method of an associative array counts its entries, as `num`
   does, in a constant expression and in a constant function (IEEE

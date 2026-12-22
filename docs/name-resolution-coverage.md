@@ -1783,7 +1783,9 @@ Outer; class Inner #(type X = s_t); typedef X TD; static int V; endclass
 endclass` for two packed structs `s_t`, with the fields `a` and `b`, and
 `t_t`, with `c` and `d`, and `module child #(type U = int); U v;
 endmodule`, and was run with Verilator 5.054 (`--lint-only --timing
--Wno-fatal --top-module top`), Icarus Verilog 13.0 reading no class.
+-Wno-fatal --top-module top`). Icarus Verilog 13.0 stops at the nested
+class with a syntax error, on the first probe and on its spelling through
+the class.
 
 | Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
 |---|---|---|
