@@ -1588,6 +1588,71 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
     }
 }
 
+/// "When using .*, however, the default value shall be used if the name does
+/// not exist in the instantiating scope" (§23.3.2.4). Icarus Verilog 13.0
+/// reads it so and accepts the program; Verilator 5.054 refuses the missing
+/// name, as it does for a port with no default, which both references and
+/// the resolver report.
+#[test]
+fn a_wildcard_over_a_defaulted_input_matches_icarus_and_the_standard() {
+    let work = Scratch::new("iapyx-names", "wildcard-default");
+    for (index, (program, clean)) in [
+        (
+            concat!(
+                "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            true,
+        ),
+        (
+            concat!(
+                "module leaf(input logic a, input logic b); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        if clean {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        } else {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`.*` finds no `b` in scope"),
+                "case {index}: {ours:?}"
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if clean {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the defaulted input under `.*`: {error}")
+                    });
+                } else {
+                    let error = read.expect_err("Icarus Verilog refuses the unnamed port");
+                    assert!(
+                        error.contains("did not find a matching identifier"),
+                        "{version}: {error}"
+                    );
+                }
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the name the wildcard does not find");
+                assert!(
+                    error.contains("Can't find definition of variable: 'b'"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// `$unit::` does not reach a name the compilation unit defines later
 /// (§3.12.1). Both references accept the program, against the clause: Icarus
 /// Verilog reads `$unit::` over the whole compilation unit, and Verilator

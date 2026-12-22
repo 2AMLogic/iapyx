@@ -206,8 +206,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   expression using the instance's parameter values even when an actual
   supplies the value. An unconnected net port gets a continuous assignment,
   and an unconnected variable port gets an initializer.
-  If `.*` finds no matching name, binding reports the missing name and
-  the unconnected input retains its default assignment.
+  If `.*` finds no matching name, binding reports the missing name, unless
+  the port is an input with a default: that port takes its default and
+  nothing is reported (IEEE 1800 §23.3.2.4). An implicit `.name` connection
+  reports the missing name, the default written or not.
   In a module whose header lists port names, an output variable declared
   in the body can have an initializer. Verilog-2005 requires a constant
   expression (IEEE 1364-2005 A.2.1.2), which can read an earlier

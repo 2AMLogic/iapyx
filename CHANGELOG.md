@@ -280,6 +280,13 @@ The entry format and the release steps are in
 
 ### Fixed
 
+- A `.*` port connection over an input that declares a default, `input
+  logic b = 1'b0`, is refused no more where the instantiating scope has no
+  object of its name: the port takes its default, and elaboration and name
+  resolution report nothing (IEEE 1800-2017 §23.3.2.4), as Icarus Verilog
+  13.0 reads it, where Verilator 5.054 refuses the missing name. A port
+  with no default is still reported under `.*`, and so is an implicit
+  `.name` connection whose name is missing, the default written or not.
 - A decimal number that mixes a digit with `x` or `z`, such as `8'd1x`,
   `8'dx1` and `8'd1z`, and a based number whose value has no digit, such as
   `8'h_`, are errors wherever they are written (IEEE 1364-2005 §2.5.1 and

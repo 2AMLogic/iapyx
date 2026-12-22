@@ -286,6 +286,11 @@ pub struct Port {
     pub members: Vec<String>,
     /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
+    /// Whether the header declares the input with a default value,
+    /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4): an instance that
+    /// leaves the port unconnected takes it, and so does a `.*` that finds
+    /// no name of the port in the instantiating scope (§23.3.2.4).
+    pub default: bool,
     pub loc: Loc,
 }
 
