@@ -13166,6 +13166,98 @@ fn a_name_read_through_a_package_is_seen_by_a_bind() {
     one_error(&design, &["`M` is not exported by package `p` (p::M)"]);
 }
 
+/// Resolves a design whose module `top` holds `items`, which instantiate
+/// the bind target `m`, declared with `target_header`, as `a`. The design
+/// reports nothing and `a.u.v.c` names a member `c`: returns the design
+/// and the scope that declares that member.
+fn member_read_through_a_bound_instance(target_header: &str, items: &str) -> (Design, usize) {
+    let design = resolve(&format!(
+        concat!(
+            "package p; typedef struct packed {{int c; int d;}} t_t; endpackage\n",
+            "module child #(type U = int); U v; endmodule\n",
+            "module m{}; endmodule\n",
+            "module top; {} endmodule\n",
+        ),
+        target_header, items
+    ));
+    assert!(
+        design.diagnostics().is_empty(),
+        "unexpected diagnostics for `{items}`:\n{}",
+        design.render()
+    );
+    let Target::Member(member) = target(&design, "a.u.v.c") else {
+        panic!(
+            "`a.u.v.c` is not a member for `{items}`:\n{}",
+            design.render()
+        );
+    };
+    assert_eq!(design.symbol(member).name, "c", "{items}");
+    let members = design.symbol(member).scope;
+    (design, members)
+}
+
+#[test]
+fn a_bound_instance_is_read_before_and_after_its_bind() {
+    // The instance a directive binds is in its target whatever the place of
+    // the directive in the module that writes it (IEEE 1800 §23.11), and a
+    // hierarchical name is read in the instance tree, not in source order
+    // (§23.6): a name written before the directive reads the type the
+    // directive gives a type parameter as one written after it does, when
+    // the directive names a target instance and when it names a target scope.
+    let read = "initial $display(a.u.v.c);";
+    for directive in ["bind a", "bind m"] {
+        let bind = format!("{directive} child #(.U(p::t_t)) u();");
+        for items in [
+            format!("m a(); {read} {bind}"),
+            format!("m a(); {bind} {read}"),
+        ] {
+            let (design, members) = member_read_through_a_bound_instance("", &items);
+            let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+            assert_eq!(members, design.symbol(typedef).members.unwrap(), "{items}");
+        }
+    }
+    // So does a name read before a directive that another module writes.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(); initial $display(a.u.v.c); endmodule\n",
+        "module binder; bind m child #(.U(p::t_t)) u(); endmodule\n",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "a.u.v.c"), Target::Member(_)));
+    // A type the directive names through a type parameter of its target is
+    // the one the instantiation of the target gives that parameter.
+    for items in [
+        format!("m #(.T(p::t_t)) a(); {read} bind m child #(.U(T)) u();"),
+        format!("m #(.T(p::t_t)) a(); bind m child #(.U(T)) u(); {read}"),
+    ] {
+        let (design, members) = member_read_through_a_bound_instance(" #(type T = int)", &items);
+        let typedef = *design.symbols_of(body(&design, "p")).get("t_t").unwrap();
+        assert_eq!(members, design.symbol(typedef).members.unwrap(), "{items}");
+    }
+    // A type the directive writes in place declares the member.
+    let inline = "bind m child #(.U(struct packed {int c; int d;})) u();";
+    for items in [
+        format!("m a(); {read} {inline}"),
+        format!("m a(); {inline} {read}"),
+    ] {
+        let (design, members) = member_read_through_a_bound_instance("", &items);
+        assert_eq!(design.scopes()[members].kind, ScopeKind::Struct, "{items}");
+    }
+    // What the overrides of a directive report is reported once, and the
+    // name before the directive still reads the override that is declared.
+    let design = resolve(concat!(
+        "package p; typedef struct packed {int c; int d;} t_t; endpackage\n",
+        "module child #(type U = int); U v; endmodule\n",
+        "module m; endmodule\n",
+        "module top; m a(), b(); initial $display(a.u.v.c);\n",
+        "bind m: a, b child #(.U(p::t_t), .X(1)) u(); endmodule\n",
+    ));
+    one_error(&design, &["parameter `X` is not declared by `child`"]);
+    assert!(matches!(target(&design, "a.u.v.c"), Target::Member(_)));
+}
+
 #[test]
 fn a_bind_target_scope_is_a_module_or_an_interface() {
     for (target, expected) in [
