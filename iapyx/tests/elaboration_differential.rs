@@ -13071,6 +13071,202 @@ fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
     }
 }
 
+/// The type of a port reads the type of an argument declared before it
+/// (IEEE 1800 §13.3, §13.4, §20.6.2): `input logic [$bits(a)-1:0] b` after
+/// `input int a` is 32 bits wide in a constant call, in a call that runs,
+/// in a task and in a non-ANSI declaration, where `input a; integer a;`
+/// makes the argument an integer for the port between the two. Both
+/// references read the argument where the module declares the name too.
+#[test]
+fn a_port_type_that_reads_the_type_of_an_argument_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-type-argument");
+    let path = work.path().join("top.sv");
+    let functions = "function automatic int f(input int a, input logic [$bits(a)-1:0] b = 0);
+             return b;
+           endfunction
+           function automatic int w(input int a, input logic [$bits(a)-1:0] b = '1);
+             return $bits(b);
+           endfunction
+           function automatic int n;
+             input int a; input logic [$bits(a)-1:0] b;
+             return b;
+           endfunction
+           function automatic int c;
+             input a; input [$bits(a)-1:0] b; integer a;
+             return $bits(b);
+           endfunction";
+    let constant = format!(
+        "module top;
+           {functions}
+           localparam int F1 = f(4);
+           localparam int F2 = f(4, 1);
+           localparam int W = w(4);
+           localparam int N = n(4, 1);
+           localparam int C = c(4, 1);
+           initial $display(\"%m f=%0d,%0d\", F1, F2);
+           initial $display(\"%m w=%0d n=%0d c=%0d\", W, N, C);
+         endmodule"
+    );
+    let running = format!(
+        "module shadow;
+           localparam byte a = 0;
+           function automatic int w(input int a, input logic [$bits(a)-1:0] b = '1);
+             return $bits(b);
+           endfunction
+           localparam int W = w(4);
+           int x; initial begin x = w(4); $display(\"shadow=%0d,%0d\", W, x); end
+         endmodule
+         module top;
+           {functions}
+           shadow s();
+           task automatic t(input int a, input logic [$bits(a)-1:0] b = 0);
+             $display(\"b=%0d bits=%0d\", b, $bits(b));
+           endtask
+           task automatic r();
+             int x = f(4);
+             int y = f(4, 1);
+             $display(\"x=%0d y=%0d\", x, y);
+             x = w(4);
+             y = n(4, 1);
+             $display(\"w=%0d n=%0d c=%0d\", x, y, c(4, 1));
+           endtask
+           initial begin t(4); r(); end
+         endmodule"
+    );
+    assert_eq!(
+        ours(&constant, Language::SystemVerilog),
+        Ok(vec!["top f=0,1".to_owned(), "top w=32 n=1 c=32".to_owned()])
+    );
+    let parsed = Language::SystemVerilog.parse(&running);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (index, (source, expected)) in [
+        (&constant, &["top f=0,1", "top w=32 n=1 c=32"][..]),
+        (
+            &running,
+            &["b=0 bits=32", "shadow=32,32", "w=32 n=1 c=32", "x=0 y=1"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let output = match *simulator {
+                "iverilog" => run_iverilog(&path, work.path(), index),
+                _ => run_verilator(&path, work.path(), index),
+            };
+            assert_eq!(
+                output.map(|output| lines(&output)).as_deref(),
+                Ok(&expected
+                    .iter()
+                    .map(|line| (*line).to_owned())
+                    .collect::<Vec<_>>()[..]),
+                "{simulator} {version}"
+            );
+        }
+    }
+}
+
+/// A port type that reads the value of an argument before it is refused in
+/// a constant call, in a call that runs and in a task alike: a range bound
+/// is a constant expression (IEEE 1800 §6.9.1), and an argument is a
+/// variable (§11.2.1). The references part where the bound does not
+/// evaluate the argument, `1 ? 8 : a`, which Verilator reads as iapyx reads
+/// any range, and where the argument is completed by a declaration that
+/// names a parameter of the body, which iapyx does not read yet.
+#[test]
+fn a_port_type_that_reads_the_value_of_an_argument_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "port-type-argument-value");
+    let path = work.path().join("top.sv");
+    let value = "function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
+                 endfunction";
+    let task = "task automatic t(input int a, input logic [a-1:0] b = 0); $display(b); endtask";
+    let untaken = "function automatic int f(input int a, input logic [(1 ? 8 : a)-1:0] b = '1); \
+                   return $bits(b); endfunction";
+    let completed = "function automatic int f; input a; input [$bits(a)-1:0] b; \
+                     localparam N = 2; reg [N-1:0] a; return $bits(b); endfunction";
+    let variable = "`a` is a variable: a constant expression may only read";
+    let not_constant = Err("is not allowed in a constant expression");
+    let not_const = Err("Expecting expression to be constant, but variable isn't const: 'a'");
+    // What iapyx says of each program, `None` where it reads it, and what
+    // each of Icarus Verilog and Verilator prints, or why it refuses it.
+    for (index, (subroutine, user, refusal, icarus, verilator)) in [
+        (
+            value,
+            "localparam int Q = f(4); initial $display(\"q=%0d\", Q);",
+            Some(variable),
+            not_constant,
+            not_const,
+        ),
+        (
+            value,
+            "int x; initial begin x = f(4); $display(\"q=%0d\", x); end",
+            Some(variable),
+            not_constant,
+            not_const,
+        ),
+        (
+            task,
+            "initial t(4);",
+            Some(variable),
+            not_constant,
+            not_const,
+        ),
+        (
+            untaken,
+            "localparam int Q = f(4); initial $display(\"q=%0d\", Q);",
+            None,
+            not_constant,
+            Ok("q=8"),
+        ),
+        (
+            completed,
+            "int x; initial begin x = f(4, 1); $display(\"q=%0d\", x); end",
+            Some("a port type that names an argument whose later declaration reads a name"),
+            Err("has a vectored net declaration"),
+            Ok("q=2"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!("module top;\n  {subroutine}\n  {user}\nendmodule\n");
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let rendered = found.render();
+        match refusal {
+            Some(refusal) => assert!(
+                found.has_errors() && rendered.contains(refusal),
+                "{source}: {rendered}"
+            ),
+            None => assert!(found.diagnostics.is_empty(), "{source}: {rendered}"),
+        }
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, expected) = match *simulator {
+                "iverilog" => (run_iverilog(&path, work.path(), index), icarus),
+                _ => (run_verilator(&path, work.path(), index), verilator),
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(output), Ok(expected)) => lines(output) == [expected],
+                (Err(error), Err(reason)) => error.contains(reason),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `{subroutine}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
 /// A call in a local initializer that leaves an argument out reads the
 /// default among the arguments before it (IEEE 1800 §13.5.3): `b = a + 1`
 /// is 5 in `f(4)`, in the initializer and in the width of a slice.
