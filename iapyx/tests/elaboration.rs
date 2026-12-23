@@ -3952,6 +3952,50 @@ fn a_generate_case_stops_evaluating_items_at_the_first_match() {
     }
 }
 
+/// A null branch of a conditional generate construct that is taken makes the
+/// scope its construct is numbered for, `genblk<n>` (IEEE 1364-2005 §12.4.3;
+/// IEEE 1800 §27.6), with nothing in it, in either language. One that is not
+/// taken makes none.
+#[test]
+fn a_null_generate_branch_that_is_taken_is_an_empty_scope() {
+    let source = concat!(
+        "module top;\n",
+        "  generate\n",
+        "    if (1) ;\n",
+        "    if (0) ; else begin : g wire w; end\n",
+        "    case (1) 0: begin : p wire w; end default: ; endcase\n",
+        "    case (2) 1, 2: ; default: begin : q wire w; end endcase\n",
+        "    if (1) if (0) begin : r wire w; end else ;\n",
+        "    if (0) ;\n",
+        "    if (1) wire w;\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let design = &found.design;
+        assert!(design.is_complete());
+        let mut blocks: Vec<_> = design
+            .scopes()
+            .iter()
+            .filter(|scope| scope.parent.is_some())
+            .map(|scope| (scope.name.as_str(), scope.objects.len()))
+            .collect();
+        blocks.sort_unstable();
+        assert_eq!(
+            blocks,
+            [
+                ("g", 1),
+                ("genblk1", 0),
+                ("genblk3", 0),
+                ("genblk4", 0),
+                ("genblk5", 0),
+                ("genblk7", 1),
+            ]
+        );
+    }
+}
+
 #[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
@@ -17071,6 +17115,58 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
+/// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
+/// a unary operator prints in parentheses, for every unary operator and at
+/// any depth: `q = -(-1);` and `q = -(-(-a));`. Before, the tree printed
+/// the two operators with nothing between them, `q = - -1;`, which Icarus
+/// Verilog refuses (`elaboration_differential.rs`). An operand that is a
+/// primary prints as before. iapyx reads each statement as printed back to
+/// the same text.
+#[test]
+fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() {
+    let module = |body: &str| {
+        format!("module top;\n  reg [3:0] q, a, b;\n  real r;\n  initial begin\n{body}  end\nendmodule\n")
+    };
+    let text = |statements: &[&str]| {
+        statements.iter().fold(String::new(), |body, statement| {
+            format!("{body}    {statement}\n")
+        })
+    };
+    let cases: &[(&str, &str)] = &[
+        ("q = -(-1);", "q = -(-1);"),
+        ("r = -(+2.5);", "r = -(+2.5);"),
+        ("q = ~(~a);", "q = ~(~a);"),
+        ("q = &(~a);", "q = &(~a);"),
+        ("q = -(-(-a));", "q = -(-(-a));"),
+        ("q = +(-a);", "q = +(-a);"),
+        ("q = !(!a);", "q = !(!a);"),
+        ("q = |(~a);", "q = |(~a);"),
+        ("q = ^(-a);", "q = ^(-a);"),
+        ("q = ~&(-a);", "q = ~&(-a);"),
+        ("q = ~|(-a);", "q = ~|(-a);"),
+        ("q = ~^(-a);", "q = ~^(-a);"),
+        ("r = -(!q);", "r = -(!q);"),
+        ("q = ~(-1);", "q = ~(-1);"),
+        ("q = ~(&(-a));", "q = ~(&(-a));"),
+        ("q = a + -(-1);", "q = a + -(-1);"),
+        ("q = a - -1;", "q = a - -1;"),
+        ("q = a & &b;", "q = a & &b;"),
+        ("q = a ** -1;", "q = a ** -1;"),
+        ("q = -a ** b;", "q = -a ** b;"),
+        ("q = -a[0];", "q = -a[0];"),
+        ("q = -{a, b};", "q = -{a, b};"),
+    ];
+    let written: Vec<&str> = cases.iter().map(|&(written, _)| written).collect();
+    let printed: Vec<&str> = cases.iter().map(|&(_, printed)| printed).collect();
+    let found = plain(&module(&text(&written)));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(statements(&found, "top"), printed);
+    let again = plain(&module(&text(&printed)));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    assert_eq!(statements(&again, "top"), printed);
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -17136,7 +17232,7 @@ fn an_infinite_real_or_time_literal_prints_as_a_literal_that_overflows_to_it() {
             "e = 1e999;".to_owned(),
             "e = -1e999;".to_owned(),
             "e = a + 1e999;".to_owned(),
-            "e = - -1e999;".to_owned(),
+            "e = -(-1e999);".to_owned(),
             format!("e = {digits}us;"),
             format!("e = -{digits}ps;"),
             "#1e999;".to_owned(),
@@ -32229,8 +32325,8 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
         assert_eq!(
             problems(&found, Severity::Error),
             [format!(
-                "top.sv:6:{}: `{task}` is a task and cannot be called in the step of a `for` \
-                 header in a function (IEEE 1800 §13.4)",
+                "top.sv:6:{}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+                 §13.4)",
                 statement.find(call).unwrap() + 1
             )],
             "{}",
@@ -32266,6 +32362,174 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
     );
     assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
     assert_eq!(found.diagnostics[0].section, Some(Section::SvExpressions));
+}
+
+/// A function calls no task (IEEE 1800 §13.4), so a task called as a
+/// statement of a function is one error at the call, with the code `call`,
+/// in Verilog-2005 and in SystemVerilog, with and without its parentheses,
+/// wherever in the body it stands and whether or not the task waits. It
+/// stays one error for a module instantiated twice, for a call that does
+/// not fit the task, and for a function a constant expression calls as
+/// well. What a `fork ... join_none` block of a function holds may call a
+/// task (§13.4.4), and a system task and a `void` function are called in a
+/// function as anywhere.
+#[test]
+fn a_task_called_as_a_statement_is_refused_in_a_function() {
+    /// The statement stands at the start of line 6.
+    fn program(wait: &str, statement: &str, rest: &str) -> String {
+        format!(
+            "module top; integer q, r;\n\
+             task t; input x; integer x; begin {wait} q = x; end endtask\n\
+             task nop; begin {wait} q = 1; end endtask\n\
+             function integer f; input x; integer x;\n\
+             begin\n{statement}\nf = x; end endfunction\n\
+             {rest}\nendmodule\n"
+        )
+    }
+    fn refused(file: &str, column: usize, task: &str) -> String {
+        format!(
+            "{file}:6:{column}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+             §13.4)"
+        )
+    }
+    const PROCESS: &str = "initial r = f(1);";
+    for (statement, calls) in [
+        ("t(x);", &[(1, "t")][..]),
+        ("nop;", &[(1, "nop")]),
+        ("if (x) t(x);", &[(8, "t")]),
+        ("while (x) begin t(x); end", &[(17, "t")]),
+        (
+            "case (x) 1: t(x); default: nop; endcase",
+            &[(13, "t"), (28, "nop")],
+        ),
+        ("begin : b t(x); end", &[(11, "t")]),
+    ] {
+        for wait in ["", "#1"] {
+            for caller in [PROCESS, "wire [31:0] w = f(1);"] {
+                let source = program(wait, statement, caller);
+                for (file, found) in [
+                    ("top.v", plain(&source)),
+                    ("top.sv", systemverilog(&source)),
+                ] {
+                    let wanted: Vec<String> = calls
+                        .iter()
+                        .map(|(column, task)| refused(file, *column, task))
+                        .collect();
+                    assert_eq!(
+                        problems(&found, Severity::Error),
+                        wanted,
+                        "{source}: {}",
+                        found.render()
+                    );
+                    assert!(
+                        found
+                            .diagnostics
+                            .iter()
+                            .all(|diagnostic| diagnostic.code == Code::Call),
+                        "{source}: {}",
+                        found.render()
+                    );
+                }
+            }
+        }
+    }
+    // One error where another reader has one at the same call: the constant
+    // evaluator, for a function a constant expression calls too, before or
+    // after the process, and the check of the arguments. A module
+    // instantiated twice reports its call once.
+    let twice = program("", "t(x);", PROCESS).replacen("module top", "module leaf", 1)
+        + "module top; leaf a(); leaf b(); endmodule\n";
+    for (source, column) in [
+        (
+            program("", "t(x);", "parameter P = f(1); initial r = f(2);"),
+            1,
+        ),
+        (
+            program("", "t(x);", "initial r = f(2); wire [f(1):0] w;"),
+            1,
+        ),
+        (
+            program("", "if (x) t(x);", "parameter P = f(0); initial r = f(1);"),
+            8,
+        ),
+        (program("", "t(x, x);", PROCESS), 1),
+        (twice, 1),
+    ] {
+        for found in [plain(&source), systemverilog(&source)] {
+            let reported = problems(&found, Severity::Error);
+            assert!(
+                reported.len() == 1 && reported[0].contains(&format!(":6:{column}: ")),
+                "{source}: {}",
+                found.render()
+            );
+        }
+    }
+    // A `fork ... join` block is an error of its own in SystemVerilog. A
+    // `join_none` block lifts the rule for what it holds and not for what
+    // follows it, and a `void` function is a function.
+    let source = program("", "fork t(x); join", PROCESS);
+    assert_eq!(
+        problems(&plain(&source), Severity::Error),
+        [refused("top.v", 6, "t")]
+    );
+    let found = systemverilog(&source);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:6:1: a function shall not contain a `fork ... join` or a `fork ... join_any` \
+             block (IEEE 1800 §13.4)"
+                .to_owned(),
+            refused("top.sv", 6, "t"),
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(&program("", "fork t(x); join_none t(x);", PROCESS));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [refused("top.sv", 22, "t")],
+        "{}",
+        found.render()
+    );
+    let void = |statement: &str| {
+        program(
+            "",
+            "v(x);",
+            &format!("function void v(input int x);\n{statement}\nendfunction {PROCESS}"),
+        )
+    };
+    let found = systemverilog(&void("t(x);"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:9:1: `t` is a task and cannot be called in a function (IEEE 1800 §13.4)"],
+        "{}",
+        found.render()
+    );
+    for source in [
+        void("q = x;"),
+        void("$display(x);"),
+        program("", "fork t(x); join_none", PROCESS),
+        program("#1", "fork t(x); join_none", PROCESS),
+        program("#1", "fork nop; join_none", PROCESS),
+        program("", "fork begin fork t(x); join end join_none", PROCESS),
+        program("", "$display(x);", PROCESS),
+    ] {
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+        assert!(found.design.is_complete(), "{source}");
+    }
+    // A system task in a function, and a task in a task and in a process.
+    for source in [
+        program("", "$display(x);", PROCESS),
+        program(
+            "#1",
+            "",
+            "task u; begin t(1); nop; end endtask initial begin u; t(2); r = f(1); end",
+        ),
+    ] {
+        let found = plain(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+    }
 }
 
 /// What each call of a block of statements names, with the text of each

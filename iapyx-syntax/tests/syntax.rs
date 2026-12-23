@@ -1467,6 +1467,86 @@ fn position(source: &str, needle: &str) -> (u32, u32) {
     (line, column)
 }
 
+/// A branch of a generate `if` and an item of a generate `case` may be a
+/// lone `;` (IEEE 1364-2005 A.4.2 `generate_block_or_null`). Each is a
+/// generate item that holds the `;` and nothing else, so the branch is there
+/// and is empty.
+#[test]
+fn a_null_generate_block_is_a_branch_of_a_conditional_in_verilog_2005() {
+    for (construct, nulls) in [
+        ("if (1) ;", 1),
+        ("if (1) ; else ;", 2),
+        ("if (1) ; else begin : g wire w; end", 1),
+        ("if (0) begin : g wire w; end else ;", 1),
+        ("if (1) if (0) ; else begin : g wire w; end", 1),
+        ("case (1) 0: begin : g wire w; end default: ; endcase", 1),
+        ("case (1) 0: begin : g wire w; end default ; endcase", 1),
+        ("case (1) 1: ; default: begin : g wire w; end endcase", 1),
+        ("case (1) 0, 1: ; default: ; endcase", 2),
+    ] {
+        let source =
+            format!("module m;\ngenerate\n{construct}\nwire after;\nendgenerate\nendmodule");
+        let parsed = ok(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let region =
+            ast::GenerateRegion::cast(parsed.syntax().descendant(GENERATE_REGION).unwrap());
+        assert_eq!(region.unwrap().items().count(), 2, "{construct}");
+        let found = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT))
+            .flat_map(|node| node.child_nodes(GENERATE_ITEM).collect::<Vec<_>>())
+            .filter(|item| item.text() == ";")
+            .count();
+        assert_eq!(found, nulls, "{construct}");
+    }
+
+    // The `else` belongs to the inner `if`, whose first branch is the null
+    // one.
+    let parsed = ok("module m; generate if (1) if (0) ; else wire w; endgenerate endmodule");
+    let outer = ast::GenerateIf::cast(parsed.syntax().descendant(GENERATE_IF).unwrap()).unwrap();
+    assert!(outer.else_item().is_none());
+    let ast::GenerateKind::If(inner) = outer.then_item().unwrap().kind() else {
+        panic!("the branch is the inner `if`")
+    };
+    assert_eq!(inner.then_item().unwrap().syntax().text(), ";");
+    assert_eq!(inner.else_item().unwrap().syntax().text(), "wire w;");
+}
+
+/// Only the branches of a conditional take the null block (IEEE 1364-2005
+/// A.4.2): a loop takes a `generate_block`, and a `;` among the items of a
+/// module, a region or a block is none of its items. Both references read
+/// most of these, so no comparison with them pins the rule.
+#[test]
+fn a_lone_semicolon_is_no_other_generate_item_in_verilog_2005() {
+    // Each with `@` before the `;` that is reported.
+    for marked in [
+        "generate for (i = 0; i < 2; i = i + 1) @; endgenerate",
+        "generate if (1) ; @; endgenerate",
+        "generate if (1) ; else ; @; endgenerate",
+        "generate case (1) 1: ; @; endcase endgenerate",
+        "generate if (1) begin : g @; end endgenerate",
+        "generate if (1) (* keep *) @; endgenerate",
+        "generate @; endgenerate",
+        "generate wire a; @; endgenerate",
+        "wire a;@;",
+        "@;",
+    ] {
+        let marked = format!("module m;\ngenvar i;\n{marked}\nendmodule");
+        let (line, column) = position(&marked, "@");
+        let source = marked.replace('@', "");
+        let parsed = parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let rendered = parsed.render("test.v");
+        assert_eq!(parsed.diagnostics().len(), 1, "{source}\n{rendered}");
+        assert!(
+            rendered.starts_with(&format!("test.v:{line}:{column}: error: expected a "))
+                && rendered.contains(" item, found `;`"),
+            "{source}\n{rendered}"
+        );
+    }
+}
+
 #[test]
 fn errors_are_reported_for_each_bad_construct_with_line_and_column() {
     let source = "\
