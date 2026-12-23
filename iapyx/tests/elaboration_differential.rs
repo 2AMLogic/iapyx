@@ -15577,6 +15577,77 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Read as Verilog-2005, a default value of an argument and a variable
+/// declaration assignment in a task, a function or a named block are refused
+/// by Icarus Verilog 13.0 wherever the declaration stands: in the module, in
+/// a branch of a generate construct the design does not take and in a module
+/// only such a branch instantiates, called or not. Verilator reads each. The
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_them() {
+    const ASSIGNMENT: &str =
+        "Variable declaration assignments are only allowed at the module level";
+    let forms = [
+        (
+            "function f(input a, input b = 1); f = a; endfunction",
+            "a default value of an argument requires SystemVerilog",
+            "Task/function default argument requires SystemVerilog",
+        ),
+        (
+            "task t; input a; integer c = 0; ; endtask",
+            "a variable declaration assignment inside a task or a function requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "task t; input a; begin : k integer c = 0; c = 1; end endtask",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "initial begin : k integer c = 0; c = 1; end",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+    ];
+    let places = [
+        "module top;\nFORM\nendmodule\n",
+        "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        "module leaf;\nFORM\nendmodule\nmodule top;\n\
+         generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "verilog-2005-placement");
+    for (row, (form, message, refusal)) in forms.iter().enumerate() {
+        for (column, around) in places.iter().enumerate() {
+            let program = around.replace("FORM", form);
+            let error = ours(&program, Language::Verilog2005).unwrap_err();
+            assert_eq!(error.matches(message).count(), 1, "{program}\n{error}");
+            let source = work.path().join(format!("case{row}{column}.v"));
+            fs::write(&source, &program).expect("the source");
+            let model = work.path().join(format!("case{row}{column}.vvp"));
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, Language::Verilog2005);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if *simulator == "iverilog" {
+                    assert!(
+                        !accepted && printed.contains(refusal),
+                        "Icarus Verilog {version} reads this as Verilog-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                } else {
+                    assert!(
+                        accepted,
+                        "Verilator {version} reads this as 1364-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,
 /// §7.6, §13.5). Icarus 13.0 rejects even the compatible array forms.
 #[test]

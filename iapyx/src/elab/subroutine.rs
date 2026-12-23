@@ -269,8 +269,6 @@ impl Elaborator<'_> {
     }
 
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
-        self.refuse_verilog_2005_defaults(node);
-        self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
         // subroutine; a declaration nothing declares is reported at once.
         self.deferring = Some(Vec::new());
@@ -346,10 +344,12 @@ impl Elaborator<'_> {
     /// error at the default: the grammar of a port of a task or a function
     /// gives none (IEEE 1364-2005 A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5),
     /// as Icarus Verilog refuses it where Verilator reads it. The parser
-    /// reads it as an expression after the name of the port. It is the
-    /// program's error and not the call's, so it is reported at once,
-    /// whether or not a call reaches the subroutine.
-    fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
+    /// reads it as an expression after the name of the port. The error is
+    /// of the text and not of the design, so each task and function a file
+    /// writes is checked, once: in a generate branch the design does not
+    /// take and in a definition no instance reaches too, whether or not a
+    /// call reaches the subroutine.
+    pub(super) fn refuse_verilog_2005_defaults(&mut self, node: &SyntaxNode) {
         if node.language().is_systemverilog() {
             return;
         }
@@ -367,18 +367,26 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Read as Verilog-2005, a variable declaration assignment in a task
-    /// or a function is a syntax error at its `=`: a task and a function
-    /// declare their variables as a block does, and the grammar of a
-    /// block item gives no assignment (IEEE 1364-2005 A.2.4), as Icarus
-    /// Verilog refuses it where Verilator reads it. It is the program's
-    /// error and not the call's, so it is reported at once, whether or not
-    /// a call reaches the subroutine. The initializers of a block inside
-    /// the body are refused as the body is lowered.
-    fn refuse_verilog_2005_initializers(&mut self, node: &SyntaxNode) {
+    /// Read as Verilog-2005, a variable declaration assignment in a task,
+    /// a function or a block is a syntax error at its `=`: a task and a
+    /// function declare their variables as a block does, and the grammar of
+    /// a block item gives no assignment (IEEE 1364-2005 §9.8.1, A.2.4), as
+    /// Icarus Verilog refuses it where Verilator reads it. `node` is the
+    /// task, the function or the block, and only the declarations directly
+    /// in it are read: a block inside it is checked as a node of its own.
+    /// As for a default ([`Self::refuse_verilog_2005_defaults`]), each one
+    /// a file writes is checked, once; lowering reads no initializer there.
+    pub(super) fn refuse_verilog_2005_initializers(&mut self, node: &SyntaxNode) {
         if node.language().is_systemverilog() {
             return;
         }
+        let message = match node.kind() {
+            FUNCTION_DECL | TASK_DECL => {
+                "a variable declaration assignment inside a task or a function requires \
+                 SystemVerilog (IEEE 1364-2005 A.2.4)"
+            }
+            _ => "a variable declaration assignment inside a block requires SystemVerilog",
+        };
         for item in node
             .child_nodes(BLOCK_ITEM)
             .filter_map(|item| item.child_node(VAR_DECL))
@@ -389,13 +397,7 @@ impl Elaborator<'_> {
                 .filter_map(SyntaxElement::into_token)
                 .filter(|token| token.kind() == EQ)
             {
-                self.error(
-                    Code::Syntax,
-                    self.token_loc(&token),
-                    "a variable declaration assignment inside a task or a function requires \
-                     SystemVerilog (IEEE 1364-2005 A.2.4)"
-                        .to_owned(),
-                );
+                self.error(Code::Syntax, self.token_loc(&token), message.to_owned());
             }
         }
     }
