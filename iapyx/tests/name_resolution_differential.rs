@@ -32,6 +32,20 @@
 //! and the index of the loop around it, all three refuse; those are in
 //! `REJECTED`.
 //!
+//! "It is not possible to have two nested loop generate constructs that use
+//! the same genvar" (§27.4): a loop nested in the block of another over the
+//! same genvar, declaring none of its own, is refused by both references,
+//! with the blocks and the conditionals between the two loops or without a
+//! block around the nested one; the resolver reports the index of the nested
+//! loop, and those programs are in `REJECTED` too. A nested loop whose
+//! header declares a genvar of its own, two loops side by side over one
+//! genvar and two nested ones over two genvars, both references accept, and
+//! they are in `ACCEPTED`. Around a loop of no iteration the nesting is
+//! still one: the resolver reports it, Verilator 5.054 refuses the program
+//! and Icarus Verilog 13.0 accepts it, which
+//! `a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`
+//! records.
+//!
 //! The programs with an interface port are about what the expression
 //! connected to the port denotes (IEEE 1800 §25.3), about a generic
 //! interface port, which has the interface its connection names in each
@@ -561,6 +575,22 @@
 //! holds each to its own on the rest, among them a mailbox with no type
 //! argument and a user package that exports a class `mailbox`.
 //!
+//! The programs with a hierarchical name whose first name is an instance
+//! found where the name is written (IEEE 1800 §23.8, §27.5) read it in a
+//! block that is elaborated and in one that is not: through a condition, a
+//! loop of no iteration, a condition no instantiation makes true, an
+//! element instantiated only in such blocks, an instance array and an
+//! instance of an interface. The seven are among `ACCEPTED`, both
+//! references elaborating them. In a block that is not elaborated the name
+//! is in no instance and nothing of its path is checked, as it is for the
+//! upward reference of the same block. A member that does not exist,
+//! `foo.nosuch`, is where the references part: Icarus Verilog 13.0 accepts
+//! it there and Verilator 5.054 refuses it, reading the member against the
+//! module; in a block that is elaborated both refuse it.
+//! `a_member_through_an_instance_in_an_inactive_block_follows_icarus` holds
+//! each reference to its own verdict on each program, and the resolver
+//! reads as Icarus Verilog does.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -651,6 +681,62 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module leaf; wire q; endmodule\n",
             "module child; wire z = l.q; endmodule\n",
             "module top; if (0) begin : gone leaf l(); child c(); end endmodule\n",
+        ),
+    ),
+    // A hierarchical name whose first name is an instance found where the
+    // name is written is read in the instance of the block that is
+    // elaborated. In a block that is not elaborated, or in an element
+    // instantiated only in such blocks, it is in no instance and nothing
+    // of its path is checked (IEEE 1800 §23.8, §27.5).
+    (
+        "instance_in_the_module_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); if (0) begin : g int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (0) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_a_loop_of_no_iteration",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; for (genvar i = 0; i < 0; i++) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "read_in_a_branch_no_instantiation_selects",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int P = 0); if (P) begin : g leaf foo(); assign foo.y = 1; end endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+    ),
+    (
+        "module_instantiated_only_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module child; leaf foo(); int w = foo.y; endmodule\n",
+            "module top; if (0) begin : g child c(); end endmodule\n",
+        ),
+    ),
+    (
+        "instance_array_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo[2](); if (0) begin : g int w = foo[0].y; end endmodule\n",
+        ),
+    ),
+    (
+        "interface_instance_read_in_an_inactive_block",
+        concat!(
+            "interface bus; int y = 5; endinterface\n",
+            "module top; bus b(); if (0) begin : g int w = b.y; end endmodule\n",
         ),
     ),
     (
@@ -819,6 +905,50 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module child; wire z; endmodule\n",
             "module top; child u[1:0]();\n",
             "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; end endmodule\n",
+        ),
+    ),
+    // "It is not possible to have two nested loop generate constructs that
+    // use the same genvar" (§27.4): the index of the loop around is an
+    // implicit localparam inside its block. A nested loop whose header
+    // declares a genvar of its own uses another one, and two loops side by
+    // side over one genvar and two nested ones over two genvars are legal.
+    (
+        "nested_loops_each_declaring_their_genvar_in_their_header",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "a_nested_loop_declaring_a_genvar_of_its_own_over_one_declared_before_the_loop",
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "two_loops_side_by_side_over_one_genvar_declared_before_them",
+        concat!(
+            "module top; genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g reg q; end\n",
+            "  for (i = 2; i < 4; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "nested_loops_over_two_genvars_declared_before_them",
+        concat!(
+            "module top; genvar i, j;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (j = 0; j < 2; j = j + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
         ),
     ),
     // An index after an index of a loop generate block selects from what
@@ -1084,6 +1214,99 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module leaf; function int len(); return 3; endfunction endmodule\n",
             "module mid; class C; function int f(); return get_randstate.len(); endfunction endclass C c = new; endmodule\n",
             "module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n",
+        ),
+    ),
+    // An instance declared beside a class is read by its name from the class
+    // body, in each instance of the element that declares the class: a name
+    // found in an enclosing scope is a downward reference from the scope it
+    // is found in (§23.8 step a), and a class has no instance of its own.
+    (
+        "an_instance_beside_a_class_is_read_by_its_name_from_the_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_instance_beside_a_class_is_read_in_each_instance_of_the_element",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid; leaf foo(); class C; function int f(); return foo.y; endfunction endclass endmodule\n",
+            "module top; mid a(); mid b(); endmodule\n",
+        ),
+    ),
+    (
+        "a_generate_block_of_the_element_is_read_from_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (1) begin : g leaf foo(); end\n",
+            "  class C; function int f(); return g.foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_loop_generate_block_of_the_element_is_indexed_from_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; for (genvar i = 0; i < 2; i++) begin : g leaf foo(); end\n",
+            "  class C; function int f(); return g[1].foo.y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_instance_array_beside_a_class_is_indexed_from_the_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo[2](); class C; function int f(); return foo[1].y; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_task_of_an_instance_beside_a_class_is_called_from_the_class_body",
+        concat!(
+            "module leaf; task t(); endtask endmodule\n",
+            "module top; leaf foo(); class C; task run(); foo.t(); endtask endclass endmodule\n",
+        ),
+    ),
+    (
+        "an_interface_instance_beside_a_class_is_read_by_its_name_from_the_class_body",
+        concat!(
+            "interface ia; int x = 1; endinterface\n",
+            "module top; ia b(); class C; function int f(); return b.x; endfunction endclass endmodule\n",
+        ),
+    ),
+    (
+        "a_property_initializer_reads_an_instance_beside_its_class",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; int q = foo.y; endclass endmodule\n",
+        ),
+    ),
+    // An index of the name is a constant expression of the instance that
+    // reads it, and is compared with what the name denotes there (§23.6).
+    (
+        "an_instance_array_index_written_in_a_class_body_selects_an_element_in_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+            "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
+        ),
+    ),
+    (
+        "an_upward_instance_array_index_written_in_a_class_body_selects_an_element_in_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1); class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module p1; leaf foo[2](); mid #(1) m(); endmodule\n",
+            "module p2; leaf foo[5](); mid #(4) m(); endmodule\n",
+            "module top; p1 a(); p2 b(); endmodule\n",
+        ),
+    ),
+    (
+        "a_loop_generate_block_index_written_in_a_class_body_selects_an_iteration_in_each_instance",
+        concat!(
+            "module mid #(int N = 1, int S = 2); genvar i;\n",
+            "  for (i = 0; i < S; i++) begin : g int v = i; end\n",
+            "  class C; function int f(); return g[N].v; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 5) b(); endmodule\n",
         ),
     ),
 ];
@@ -1394,6 +1617,58 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "endmodule\n",
         ),
         &["`i` is not declared in loop generate block `h` (g[1].h[0].i)"],
+    ),
+    // Two nested loop generate constructs cannot use one genvar (§27.4): a
+    // loop nested in the block of another over the same genvar, declaring
+    // none of its own, is refused at its index. The generate blocks and the
+    // conditionals between the two loops do not end the nesting, nor does a
+    // single item of the loop around. Elaboration refuses that loop, so
+    // name resolution also says its active scopes cannot be determined.
+    (
+        "nested_loops_over_one_genvar",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
+    ),
+    (
+        "nested_loops_over_one_genvar_with_a_conditional_between_them",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1) begin : g\n",
+            "    if (1) begin : c\n",
+            "      for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "    end\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
+    ),
+    (
+        "nested_loops_over_one_genvar_without_a_block_around_the_inner_one",
+        concat!(
+            "module top;\n",
+            "  genvar i;\n",
+            "  for (i = 0; i < 2; i = i + 1)\n",
+            "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+            "endmodule\n",
+        ),
+        &[
+            "cannot determine the active generate scopes for name lookup",
+            "`i` is the index of an enclosing loop generate construct",
+        ],
     ),
     (
         "instance_array_in_a_loop_out_of_range_through_another_instance",
@@ -1716,6 +1991,31 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
         ),
         &["`z` is not declared: "],
     ),
+    // A member an instance beside a class does not declare is reported at
+    // the member, in the class body as outside one.
+    (
+        "a_member_an_instance_beside_a_class_does_not_declare",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); class C; function int f(); return foo.nosuch; endfunction endclass endmodule\n",
+        ),
+        &["`nosuch` is not declared in `foo`"],
+    ),
+    // An index written in a class body selects no element in one instance
+    // of the element, which is named alone (§23.6).
+    (
+        "an_instance_array_index_written_in_a_class_body_selects_no_element_in_one_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int N = 1, int S = 2); leaf foo[S](); ",
+            "class C; function int f(); return foo[N].y; endfunction endclass endmodule\n",
+            "module top; mid #(1, 2) a(); mid #(4, 3) b(); endmodule\n",
+        ),
+        &[
+            "index 4 of instance array `foo` is out of range",
+            "in the instance `top.b`",
+        ],
+    ),
 ];
 
 /// Compiles the program, which is where Icarus Verilog elaborates it and
@@ -1915,6 +2215,79 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// A hierarchical name whose first name is an instance is read in the
+/// instance of the block it is written in (IEEE 1800 §27.5). In a block
+/// that is not elaborated it is in no instance and nothing of its path is
+/// checked, as for the upward reference of the same block. Icarus Verilog
+/// 13.0 reads it so and accepts `foo.nosuch` there, through an instance
+/// the lexical scopes find and through one an upward search finds; Verilator
+/// 5.054 reads the member against the module and refuses it. In a block
+/// that is elaborated both refuse it.
+#[test]
+fn a_member_through_an_instance_in_an_inactive_block_follows_icarus() {
+    let in_the_block = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (0) begin : g leaf foo(); int w = foo.nosuch; end endmodule\n",
+    );
+    let elaborated = in_the_block.replace("if (0)", "if (1)");
+    let programs = [
+        (in_the_block, false),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g int w = foo.nosuch; end endmodule\n",
+            ),
+            false,
+        ),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module mid; int w = foo.nosuch; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g mid m(); end endmodule\n",
+            ),
+            false,
+        ),
+        (elaborated.as_str(), true),
+    ];
+    let work = Scratch::new("iapyx-names", "inactive-block-member");
+    for (index, (program, elaborated)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        if *elaborated {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`nosuch` is not declared in `foo`"),
+                "case {index}: {ours:?}"
+            );
+        } else {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if *elaborated {
+                    let error = read.expect_err(
+                        "Icarus Verilog refuses the member in a block that is elaborated",
+                    );
+                    assert!(error.contains("Unable to bind"), "{version}: {error}");
+                } else {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the name in a block that is not elaborated: {error}")
+                    });
+                }
+            } else {
+                let error =
+                    verilator(&source).expect_err("Verilator reads the member against the module");
+                assert!(
+                    error.contains("Can't find definition of 'nosuch' in dotted variable/method"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// "Within the generate block of a loop generate construct, there is an
 /// implicit localparam declaration" of the name of the loop index variable,
 /// and "It can be referenced with a hierarchical name" (§27.4). Icarus
@@ -2062,6 +2435,75 @@ fn a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_dis
                         "{version}: {fragment:?} is not in {error}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// "It is not possible to have two nested loop generate constructs that use
+/// the same genvar" (§27.4): the nesting is a property of the source, so
+/// name resolution reports a loop nested in a loop of no iteration as any
+/// other, for a genvar declared before the loop around it and for one the
+/// header of that loop declares. Elaboration refuses the loop around, so
+/// the resolver also says that its active scopes cannot be determined.
+/// Verilator 5.054 refuses each program at the loop around, after its
+/// `Unsupported` report, and Icarus Verilog 13.0 accepts each: the loop
+/// around runs no iteration, so it never reads the nested one.
+#[test]
+fn a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-names", "nested-loop-no-iteration");
+    for (index, (program, expected)) in [
+        (
+            concat!(
+                "module top;\n",
+                "  genvar i;\n",
+                "  for (i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.sv:3:8: error: cannot determine the active generate scopes for name lookup",
+                "top.sv:4:10: error: `i` is the index of an enclosing loop generate construct: two \
+                 nested loop generate constructs cannot use the same genvar",
+            ][..],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  for (genvar i = 0; i < 0; i = i + 1) begin : g\n",
+                "    for (i = 0; i < 2; i = i + 1) begin : h reg q; end\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            &[
+                "top.sv:2:8: error: cannot determine the active generate scopes for name lookup",
+                "top.sv:3:10: error: `i` is the index of an enclosing loop generate construct: two \
+                 nested loop generate constructs cannot use the same genvar",
+            ][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours, expected, "case {index}");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in &references {
+            if *name == "iverilog" {
+                iverilog(&source, work.path(), index).unwrap_or_else(|error| {
+                    panic!(
+                        "Icarus Verilog {version} refuses a nested loop in a loop of no iteration: {error}"
+                    )
+                });
+            } else {
+                let error = verilator(&source).expect_err("Verilator refuses the nested loop");
+                assert!(
+                    error.contains("For loop doesn't have genvar index, or is malformed"),
+                    "{version}: {error}"
+                );
             }
         }
     }
@@ -2360,6 +2802,116 @@ fn an_upward_name_goes_on_past_a_scope_that_lacks_the_rest_of_the_path_follows_t
                 verdict_as_expected(&verdict, expected),
                 "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
                  update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+    }
+}
+
+/// A path that reached a class object after its first name takes no further
+/// upward step, whatever scope the path fails in behind the object (§23.8
+/// b)). In each program `user`, under `mid` under `top`, reads
+/// `s.h.a.<member>.P`: `mid` instantiates `near s()`, whose `h` is a class
+/// handle whose virtual interface `a` has a `member` without `P`, and `top`
+/// instantiates `far s()`, whose `h`, `a` and `member` are instances that
+/// reach the `P` of `leaf`. Verilator 5.054 refuses the modport at `P`, as
+/// the resolver does. It reads the function as a call and refuses a member
+/// of its result, and it stops with an internal error on the generate
+/// block: neither is a verdict on the rule, which the standard decides.
+/// Icarus Verilog 13.0 reads no virtual interface property of a class, so
+/// it gives no verdict. Without `near s()` in `mid` the path is read from
+/// the `s` of `top`: the resolver and Verilator accept it.
+#[test]
+fn a_path_that_reached_a_class_object_takes_no_further_upward_step_follows_the_standard() {
+    fn program(interface: &str, inner: &str, member: &str, near: bool) -> String {
+        format!(
+            "interface bus; int n; modport mp(input n); {interface} endinterface\n\
+             class Box; virtual bus a; endclass\n\
+             module near; Box h = new; endmodule module leaf; int P = 3; endmodule\n\
+             module inner; leaf mp(); {inner} endmodule\n\
+             module outer; inner a(); endmodule module far; outer h(); endmodule\n\
+             module user; initial #1 $display(\"%0d\", s.h.a.{member}.P); endmodule\n\
+             module mid; {} user u(); endmodule module top; mid m(); far s(); endmodule\n",
+            if near { "near s();" } else { "" }
+        )
+    }
+    let cases = [
+        (
+            "a modport of the interface",
+            "",
+            "",
+            "mp",
+            "Member 'P' not found in interface 'bus'",
+            "`mp` is a modport and has no member `P` (s.h.a.mp.P)",
+        ),
+        (
+            "a function of the interface",
+            "function void fn(); endfunction ",
+            "leaf fn(); ",
+            "fn",
+            "Member selection of non-struct/union object 'METHODCALL 'fn''",
+            "`P` is not declared in `fn` (s.h.a.fn.P)",
+        ),
+        (
+            "a generate block of the interface",
+            "if (1) begin : gb int q; end ",
+            "leaf gb(); ",
+            "gb",
+            "Internal Error",
+            "`P` is not declared in generate block `gb` (s.h.a.gb.P)",
+        ),
+    ];
+    let work = Scratch::new("iapyx-names", "class-object-upward");
+    for (index, (name, interface, inner, member, verilator_says, reported)) in
+        cases.iter().enumerate()
+    {
+        let nearest = program(interface, inner, member, true);
+        assert!(
+            ours_as_expected(&ours(&nearest), &[reported]),
+            "{name}: {:?}",
+            ours(&nearest)
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &nearest).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[verilator_says]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: {simulator} {version} says {verdict:?}, not {expected:?}; \
+                 update docs/name-resolution-coverage.md if the reference changed"
+            );
+        }
+        // Without the instance that holds the class object, the nearest `s`
+        // is the one of `top`, which reads the whole path.
+        let far = program(interface, inner, member, false);
+        assert_eq!(
+            ours(&far).unwrap(),
+            Vec::<String>::new(),
+            "{name}: without `near s()`"
+        );
+        fs::write(&source, &far).unwrap();
+        for (simulator, _, version) in references() {
+            let verdict = if simulator == "iverilog" {
+                iverilog(&source, work.path(), index)
+            } else {
+                verilator(&source)
+            };
+            let expected: &[&str] = if simulator == "iverilog" {
+                &["syntax error"]
+            } else {
+                &[]
+            };
+            assert!(
+                verdict_as_expected(&verdict, expected),
+                "{name}: without `near s()`: {simulator} {version} says {verdict:?}"
             );
         }
     }
@@ -5234,6 +5786,107 @@ fn out_of_block_methods_agree_with_verilator() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An instance declared beside a class is read by its name from the class
+/// body (§23.8 step a), however the class is written: beside the instance in
+/// a generate block, which the name reaches by its own name and through the
+/// block; in a nested class; in a method declared outside its class; in a
+/// parameterized class; in a constraint; and through an interface port of
+/// the element, to an instance in the interface. Verilator 5.054 reads each;
+/// Icarus Verilog 13.0 reads none of these forms of class, a class in a
+/// generate block making it fail an assertion, so it is held to its refusal
+/// alone. The programs both references read are in `ACCEPTED`, and the
+/// target of each instance is asserted in `name_resolution.rs`.
+#[test]
+fn a_downward_name_from_a_class_body_agrees_with_verilator_where_icarus_cannot_read_the_class() {
+    let leaf = "module leaf; int y = 5; endmodule\n";
+    let read = "class C; function int f(); return foo.y; endfunction endclass";
+    let in_block = format!("{leaf}module top; if (1) begin : g leaf foo(); {read} end endmodule\n");
+    let through_block = format!(
+        concat!(
+            "{leaf}module top; if (1) begin : g leaf foo(); ",
+            "class C; function int f(); return g.foo.y; endfunction endclass end endmodule\n"
+        ),
+        leaf = leaf
+    );
+    let programs = [
+        Typed {
+            name: "class_and_instance_in_a_generate_block",
+            program: &in_block,
+            verilator: "",
+            iverilog: "failed assertion !pform_cur_generate",
+            ours: &[],
+        },
+        Typed {
+            name: "class_in_a_generate_block_names_the_block",
+            program: &through_block,
+            verilator: "",
+            iverilog: "failed assertion !pform_cur_generate",
+            ours: &[],
+        },
+        Typed {
+            name: "nested_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C; class D; ",
+                    "function int f(); return foo.y; endfunction endclass endclass endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "Invalid class item",
+            ours: &[],
+        },
+        Typed {
+            name: "method_declared_outside_its_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C; extern function int f(); endclass; ",
+                    "function int C::f(); return foo.y; endfunction endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "External methods are not yet supported",
+            ours: &[],
+        },
+        Typed {
+            name: "parameterized_class",
+            program: &format!(
+                concat!(
+                    "{leaf}module top; leaf foo(); class C#(int W = 1); ",
+                    "function int f(); return foo.y; endfunction endclass endmodule\n"
+                ),
+                leaf = leaf
+            ),
+            verilator: "",
+            iverilog: "Invalid module item",
+            ours: &[],
+        },
+        Typed {
+            name: "constraint",
+            program: &format!(
+                "{leaf}module top; leaf foo(); class C; constraint c {{ foo.y == 5; }} endclass endmodule\n"
+            ),
+            verilator: "",
+            iverilog: "sorry: Constraint declarations not supported",
+            ours: &[],
+        },
+        Typed {
+            name: "through_an_interface_port_of_the_element",
+            program: concat!(
+                "module leaf; int z = 3; endmodule\n",
+                "interface ia; leaf s(); endinterface\n",
+                "module mid(ia ib); class C; function int f(); return ib.s.z; endfunction endclass endmodule\n",
+                "module top; ia a(); mid m(a); endmodule\n",
+            ),
+            verilator: "",
+            iverilog: "Module instantiations are not allowed in interfaces",
+            ours: &[],
+        },
+    ];
+    check_typed("class-downward", &programs);
 }
 
 /// Verilator 5.054 reads no package name in a declaration outside the
