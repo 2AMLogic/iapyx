@@ -32033,8 +32033,8 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
         assert_eq!(
             problems(&found, Severity::Error),
             [format!(
-                "top.sv:6:{}: `{task}` is a task and cannot be called in the step of a `for` \
-                 header in a function (IEEE 1800 §13.4)",
+                "top.sv:6:{}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+                 §13.4)",
                 statement.find(call).unwrap() + 1
             )],
             "{}",
@@ -32070,6 +32070,174 @@ fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
     );
     assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
     assert_eq!(found.diagnostics[0].section, Some(Section::SvExpressions));
+}
+
+/// A function calls no task (IEEE 1800 §13.4), so a task called as a
+/// statement of a function is one error at the call, with the code `call`,
+/// in Verilog-2005 and in SystemVerilog, with and without its parentheses,
+/// wherever in the body it stands and whether or not the task waits. It
+/// stays one error for a module instantiated twice, for a call that does
+/// not fit the task, and for a function a constant expression calls as
+/// well. What a `fork ... join_none` block of a function holds may call a
+/// task (§13.4.4), and a system task and a `void` function are called in a
+/// function as anywhere.
+#[test]
+fn a_task_called_as_a_statement_is_refused_in_a_function() {
+    /// The statement stands at the start of line 6.
+    fn program(wait: &str, statement: &str, rest: &str) -> String {
+        format!(
+            "module top; integer q, r;\n\
+             task t; input x; integer x; begin {wait} q = x; end endtask\n\
+             task nop; begin {wait} q = 1; end endtask\n\
+             function integer f; input x; integer x;\n\
+             begin\n{statement}\nf = x; end endfunction\n\
+             {rest}\nendmodule\n"
+        )
+    }
+    fn refused(file: &str, column: usize, task: &str) -> String {
+        format!(
+            "{file}:6:{column}: `{task}` is a task and cannot be called in a function (IEEE 1800 \
+             §13.4)"
+        )
+    }
+    const PROCESS: &str = "initial r = f(1);";
+    for (statement, calls) in [
+        ("t(x);", &[(1, "t")][..]),
+        ("nop;", &[(1, "nop")]),
+        ("if (x) t(x);", &[(8, "t")]),
+        ("while (x) begin t(x); end", &[(17, "t")]),
+        (
+            "case (x) 1: t(x); default: nop; endcase",
+            &[(13, "t"), (28, "nop")],
+        ),
+        ("begin : b t(x); end", &[(11, "t")]),
+    ] {
+        for wait in ["", "#1"] {
+            for caller in [PROCESS, "wire [31:0] w = f(1);"] {
+                let source = program(wait, statement, caller);
+                for (file, found) in [
+                    ("top.v", plain(&source)),
+                    ("top.sv", systemverilog(&source)),
+                ] {
+                    let wanted: Vec<String> = calls
+                        .iter()
+                        .map(|(column, task)| refused(file, *column, task))
+                        .collect();
+                    assert_eq!(
+                        problems(&found, Severity::Error),
+                        wanted,
+                        "{source}: {}",
+                        found.render()
+                    );
+                    assert!(
+                        found
+                            .diagnostics
+                            .iter()
+                            .all(|diagnostic| diagnostic.code == Code::Call),
+                        "{source}: {}",
+                        found.render()
+                    );
+                }
+            }
+        }
+    }
+    // One error where another reader has one at the same call: the constant
+    // evaluator, for a function a constant expression calls too, before or
+    // after the process, and the check of the arguments. A module
+    // instantiated twice reports its call once.
+    let twice = program("", "t(x);", PROCESS).replacen("module top", "module leaf", 1)
+        + "module top; leaf a(); leaf b(); endmodule\n";
+    for (source, column) in [
+        (
+            program("", "t(x);", "parameter P = f(1); initial r = f(2);"),
+            1,
+        ),
+        (
+            program("", "t(x);", "initial r = f(2); wire [f(1):0] w;"),
+            1,
+        ),
+        (
+            program("", "if (x) t(x);", "parameter P = f(0); initial r = f(1);"),
+            8,
+        ),
+        (program("", "t(x, x);", PROCESS), 1),
+        (twice, 1),
+    ] {
+        for found in [plain(&source), systemverilog(&source)] {
+            let reported = problems(&found, Severity::Error);
+            assert!(
+                reported.len() == 1 && reported[0].contains(&format!(":6:{column}: ")),
+                "{source}: {}",
+                found.render()
+            );
+        }
+    }
+    // A `fork ... join` block is an error of its own in SystemVerilog. A
+    // `join_none` block lifts the rule for what it holds and not for what
+    // follows it, and a `void` function is a function.
+    let source = program("", "fork t(x); join", PROCESS);
+    assert_eq!(
+        problems(&plain(&source), Severity::Error),
+        [refused("top.v", 6, "t")]
+    );
+    let found = systemverilog(&source);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:6:1: a function shall not contain a `fork ... join` or a `fork ... join_any` \
+             block (IEEE 1800 §13.4)"
+                .to_owned(),
+            refused("top.sv", 6, "t"),
+        ],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(&program("", "fork t(x); join_none t(x);", PROCESS));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [refused("top.sv", 22, "t")],
+        "{}",
+        found.render()
+    );
+    let void = |statement: &str| {
+        program(
+            "",
+            "v(x);",
+            &format!("function void v(input int x);\n{statement}\nendfunction {PROCESS}"),
+        )
+    };
+    let found = systemverilog(&void("t(x);"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:9:1: `t` is a task and cannot be called in a function (IEEE 1800 §13.4)"],
+        "{}",
+        found.render()
+    );
+    for source in [
+        void("q = x;"),
+        void("$display(x);"),
+        program("", "fork t(x); join_none", PROCESS),
+        program("#1", "fork t(x); join_none", PROCESS),
+        program("#1", "fork nop; join_none", PROCESS),
+        program("", "fork begin fork t(x); join end join_none", PROCESS),
+        program("", "$display(x);", PROCESS),
+    ] {
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+        assert!(found.design.is_complete(), "{source}");
+    }
+    // A system task in a function, and a task in a task and in a process.
+    for source in [
+        program("", "$display(x);", PROCESS),
+        program(
+            "#1",
+            "",
+            "task u; begin t(1); nop; end endtask initial begin u; t(2); r = f(1); end",
+        ),
+    ] {
+        let found = plain(&source);
+        assert!(found.diagnostics.is_empty(), "{source}: {}", found.render());
+    }
 }
 
 /// What each call of a block of statements names, with the text of each

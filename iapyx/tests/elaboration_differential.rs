@@ -196,6 +196,12 @@
 //! is an error at the block here, as the standard gives and as Verilator
 //! refuses it; Icarus Verilog reads it, and so is it read here as
 //! Verilog-2005.
+//! Another holds a task called as a statement of a function (IEEE 1800
+//! §13.4), which both references refuse and which is an error at the call
+//! here, once: inside a `fork ... join_none` block of the function Verilator
+//! reads it, as the standard gives (§13.4.4), and Icarus Verilog refuses
+//! it, and inside a named block of the function Icarus Verilog reads it and
+//! Verilator refuses it, as the standard gives.
 //! Another holds `foreach` (IEEE 1800 §12.7.3): both references
 //! print the same for loops over unpacked and packed dimensions, an empty
 //! slot, a header with no loop variable, an integer atom, a net, loops one
@@ -8023,8 +8029,8 @@ fn a_task_in_the_for_step_of_a_function_is_refused_as_the_references_are_pinned(
         ("#1", "fork", "join_none", true),
     ] {
         let program = program(wait, open, close);
-        let error = "top.sv:6:30: error: `t` is a task and cannot be called in the step of a \
-                     `for` header in a function (IEEE 1800 §13.4)";
+        let error = "top.sv:6:30: error: `t` is a task and cannot be called in a function \
+                     (IEEE 1800 §13.4)";
         match ours(&program, Language::SystemVerilog) {
             Ok(_) => assert!(read, "iapyx accepts {program}"),
             Err(reported) => assert!(
@@ -17788,6 +17794,148 @@ fn a_fork_join_block_of_a_function_is_refused_as_verilator_reads_it() {
                      {printed:?}, wanted {wanted:?}; make the record in \
                      docs/elaboration-coverage.md again"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A function calls no task (IEEE 1800 §13.4), whether or not the task
+/// waits, and what a `fork ... join_none` block of it holds may call one
+/// (§13.4.4). Both references refuse the call as a statement of a function,
+/// in each language, and elaboration reports it once, at the call. They part
+/// on two forms, where the standard is with Verilator 5.054: Icarus Verilog
+/// 13.0 refuses the call inside a `fork ... join_none` block, and reads it
+/// inside a block that opens a scope, `begin : b t(x); end`. Where a
+/// parameter calls the function as well, Icarus Verilog stops with an
+/// internal error and Verilator refuses the parameter. A system task and a
+/// `void` function called as a statement of a function all three read.
+/// `docs/elaboration-coverage.md` records the forms.
+#[test]
+fn a_task_called_as_a_statement_of_a_function_is_refused_as_the_references_are_pinned() {
+    use Language::{SystemVerilog, Verilog2005};
+    const BOTH: &[Language] = &[Verilog2005, SystemVerilog];
+    const SV: &[Language] = &[SystemVerilog];
+    const PROCESS: &str = "initial r = f(1);";
+    // Declared by the one case that calls each: the references check the
+    // body of a function nothing calls as well.
+    const CALLS_VOID: &str = "function void v(input int x); t(x); endfunction initial r = f(1);";
+    const READ_VOID: &str = "function void v(input int x); q = x; endfunction initial r = f(1);";
+    const TASK: &str = "`t` is a task and cannot be called in a function (IEEE 1800 §13.4)";
+    const ICARUS: Option<&str> = Some("Functions cannot enable/call tasks.");
+    const VERILATOR: Option<&str> = Some("Functions cannot invoke tasks");
+    /// The statement of the function, the items that call it, the languages
+    /// the program is read as, what iapyx reports, and what Icarus Verilog
+    /// and Verilator do, each nothing for a program it reads.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [Language],
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let cases: [Case; 11] = [
+        ("t(x);", PROCESS, BOTH, Some(TASK), ICARUS, VERILATOR),
+        ("if (x) t(x);", PROCESS, BOTH, Some(TASK), ICARUS, VERILATOR),
+        ("v(x);", CALLS_VOID, SV, Some(TASK), ICARUS, VERILATOR),
+        // The disagreements: a block that opens a scope, and `join_none`.
+        (
+            "begin : b t(x); end",
+            PROCESS,
+            BOTH,
+            Some(TASK),
+            None,
+            VERILATOR,
+        ),
+        ("fork t(x); join_none", PROCESS, SV, None, ICARUS, None),
+        (
+            "fork begin fork t(x); join end join_none",
+            PROCESS,
+            SV,
+            None,
+            ICARUS,
+            None,
+        ),
+        // One error each here, from the constant evaluator and from the
+        // check of the arguments.
+        (
+            "t(x);",
+            "parameter P = f(1); initial r = f(2);",
+            BOTH,
+            Some("`t` is not a function this scope knows"),
+            Some("internal error: task t doesn't have a definition in top.f."),
+            Some("Expecting expression to be constant"),
+        ),
+        (
+            "if (x) t(x);",
+            "parameter P = f(0); initial r = f(1);",
+            BOTH,
+            Some("`t` is not a function this scope knows"),
+            Some("internal error: task t doesn't have a definition in top.f."),
+            VERILATOR,
+        ),
+        (
+            "t(x, x);",
+            PROCESS,
+            BOTH,
+            Some("the task `t` takes 1 argument, and the call gives 2"),
+            ICARUS,
+            Some("Too many arguments in call to task 't'"),
+        ),
+        ("$display(x);", PROCESS, BOTH, None, None, None),
+        ("v(x);", READ_VOID, SV, None, None, None),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "function-calls-task");
+    let mut failures = Vec::new();
+    for (index, (statement, caller, languages, error, icarus, verilator)) in
+        cases.iter().enumerate()
+    {
+        for language in *languages {
+            for wait in ["", "#1"] {
+                let source = format!(
+                    "module top;\n  integer q, r;\n  \
+                     task t; input x; integer x; begin {wait} q = x; end endtask\n  \
+                     function integer f; input x; integer x;\n    begin\n      {statement}\n      \
+                     f = x;\n    end\n  endfunction\n  {caller}\nendmodule\n"
+                );
+                let at = format!("case {index}, `{statement}` read as {language:?}, `{wait}`");
+                match (ours(&source, *language), error) {
+                    (Ok(_), None) => {}
+                    (Err(reported), Some(error))
+                        if reported.matches(": error: ").count() == 1
+                            && reported.contains(error) => {}
+                    (Ok(_), Some(error)) => {
+                        failures.push(format!("{at}: iapyx accepted it, wanted `{error}`"));
+                    }
+                    (Err(reported), _) => failures.push(format!(
+                        "{at}: iapyx reports {reported:?}, wanted {error:?} alone"
+                    )),
+                }
+                let path = work.path().join("top.sv");
+                let model = work.path().join("top.vvp");
+                fs::write(&path, &source).expect("the source");
+                for (simulator, _, version) in &references {
+                    let wanted = if *simulator == "iverilog" {
+                        *icarus
+                    } else {
+                        *verilator
+                    };
+                    let flags = reference_flags(simulator, *language);
+                    let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                    let as_recorded = match wanted {
+                        None => accepted,
+                        Some(wanted) => !accepted && printed.contains(wanted),
+                    };
+                    if !as_recorded {
+                        failures.push(format!(
+                            "{at}: {simulator} {version} accepted {accepted}, printed \
+                             {printed:?}, wanted {wanted:?}; make the record in \
+                             docs/elaboration-coverage.md again"
+                        ));
+                    }
+                }
             }
         }
     }
