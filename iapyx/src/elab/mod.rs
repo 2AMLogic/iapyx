@@ -15,6 +15,7 @@
 mod array;
 pub mod decl;
 pub mod expr;
+mod hierarchical;
 pub mod items;
 mod pulse;
 mod specify;
@@ -45,6 +46,7 @@ use crate::design::{
     SubroutineId, Type, TypeId,
 };
 use crate::typing::scope::identifier_key;
+use hierarchical::{HierarchicalNames, References};
 
 /// One parsed compilation unit and the information needed to locate its text.
 #[derive(Clone)]
@@ -123,6 +125,8 @@ pub(crate) struct Ctx {
     array_actual: bool,
     /// The enclosing subroutine while lowering a declaration initializer.
     initializer: Option<SubroutineId>,
+    /// What a hierarchical name of the expression being lowered stands for.
+    names: HierarchicalNames,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +271,12 @@ pub(crate) struct Elaborator<'a> {
     /// type of an argument needed is declared ahead of its place there, and
     /// a declaration before that place does not read it.
     body_in_order: Option<ScopeId>,
+    /// The scope of the plan each instance and generate block of the design
+    /// was lowered from.
+    plan_scopes: HashMap<ScopeId, plan::ScopeId>,
+    /// The hierarchical names of the expressions lowered so far, resolved
+    /// when every scope has declared what it holds.
+    references: References,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -320,6 +330,8 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         error_attempts: 0,
         subroutine_nodes: HashMap::new(),
         body_in_order: None,
+        plan_scopes: HashMap::new(),
+        references: References::default(),
     };
     elaborator.run();
     (
@@ -389,6 +401,7 @@ impl Elaborator<'_> {
         for &root in &hierarchy.roots {
             self.lower_scope(hierarchy, root, None);
         }
+        self.resolve_references();
     }
 
     fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
@@ -1228,6 +1241,7 @@ impl Elaborator<'_> {
                         in_process: false,
                         array_actual: false,
                         initializer: None,
+                        names: HierarchicalNames::Read,
                     },
                     None,
                 )
@@ -1316,6 +1330,7 @@ impl Elaborator<'_> {
                     in_process: false,
                     array_actual: false,
                     initializer: None,
+                    names: HierarchicalNames::Read,
                 };
                 self.builder.set_scope(instance, own_scope);
                 self.builder.set_time_scale(instance, definition.time_scale);
@@ -1326,6 +1341,7 @@ impl Elaborator<'_> {
             }
         };
         let unit = self.unit;
+        self.plan_scopes.insert(ctx.scope, id);
         self.non_value_names
             .insert(ctx.scope, hierarchy.hierarchy_names(id));
         for process in &scope.processes {
@@ -1925,7 +1941,8 @@ impl Elaborator<'_> {
                 }
                 ExprKind::Select { base, .. } => pending.push(*base),
                 ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
-                _ => {}
+                // Checked when its object is known.
+                _ => self.write_reference(id),
             }
         }
         writable
@@ -1935,13 +1952,16 @@ impl Elaborator<'_> {
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
         match &self.design().expr(expr).kind {
-            ExprKind::Ref(_) => true,
-            ExprKind::Select { base, .. } => {
-                matches!(self.design().expr(*base).kind, ExprKind::Ref(_))
-            }
+            ExprKind::Select { base, .. } => self.names_object(*base),
             ExprKind::Concat(parts) => parts.iter().all(|part| self.is_lvalue(*part)),
-            _ => false,
+            _ => self.names_object(expr),
         }
+    }
+
+    /// Whether an expression is the name of an object, a hierarchical one
+    /// included.
+    pub(crate) fn names_object(&self, expr: ExprId) -> bool {
+        matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) || self.is_reference(expr)
     }
 
     // ---- items ----------------------------------------------------------

@@ -1465,12 +1465,15 @@ pub(super) enum ConstantSite {
     /// A limit, an offset, a threshold or a flag of a system timing check
     /// (IEEE 1800 §31.2, A.7.5.2).
     CheckConstant(DelayCorner),
+    /// The index of an instance or of a generate block in a hierarchical
+    /// name (IEEE 1800 §23.6).
+    InstanceSelect,
 }
 
 impl ConstantSite {
     pub(super) fn code(self) -> Code {
         match self {
-            Self::Range => Code::Range,
+            Self::Range | Self::InstanceSelect => Code::Range,
             Self::BlockParameter => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
             Self::PathTerminal | Self::PathDelay(_) => Code::Path,

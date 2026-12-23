@@ -1,0 +1,1048 @@
+//! Hierarchical names in the expressions of a design (IEEE 1364-2005 §12.5
+//! to §12.7; IEEE 1800 §23.6 to §23.9).
+//!
+//! A hierarchical name can name what is lowered after it: an object of a
+//! later instance, the implicit net of another module, a variable of a
+//! block in a later process. Lowering holds the name as it is written, and
+//! [`Elaborator::resolve_references`] resolves every one when each scope of
+//! the hierarchy has declared what it holds. The checks that need the
+//! object, whether it can be written and what type it has, wait with it.
+
+use std::collections::{HashMap, HashSet};
+
+use iapyx_syntax::ast::{self, AstNode, Item};
+use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::SyntaxNode;
+
+use super::decl::ConstantSite;
+use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
+use crate::design::{
+    path_segments, Code, DefKind, Design, Diagnostic, Edge, Element, ExprId, ExprKind, InstanceId,
+    Loc, ObjKind, ObjectId, ScopeId, Section, SubroutineId, SubroutineKind,
+};
+use crate::typing::data_type::DataType;
+use crate::typing::scope::{hierarchical_name_error, identifier_key};
+
+/// What lowering makes of a hierarchical name where an expression stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HierarchicalNames {
+    /// It names an object, a scope or a subroutine of the design.
+    Read,
+    /// The expression shall be constant, and a constant expression reads
+    /// none (IEEE 1800 §11.2.1): an error under this code.
+    Refused(Code),
+    /// Elaboration does not read one there yet.
+    Unread(Section, &'static str),
+}
+
+impl Ctx {
+    /// The same place, where a hierarchical name is read as `names` says.
+    pub(super) fn with_names(self, names: HierarchicalNames) -> Ctx {
+        Ctx { names, ..self }
+    }
+
+    /// The operand of a part-select or of a replication that shall be a
+    /// constant expression.
+    pub(super) fn constant_operand(self) -> Ctx {
+        self.with_names(HierarchicalNames::Refused(Code::Range))
+    }
+
+    /// An expression of a specify block that is no constant: the condition
+    /// or the data source of a path, or the condition of a timing check.
+    pub(super) fn in_specify_block(self) -> Ctx {
+        self.with_names(HierarchicalNames::Unread(
+            Section::Specify,
+            "a hierarchical name in a specify block",
+        ))
+    }
+
+    /// A connection of an instance, split between the elements of an array
+    /// when `array` says it is of one.
+    pub(super) fn connection(self, array: bool) -> Ctx {
+        let names = if array {
+            HierarchicalNames::Unread(
+                Section::InstanceArrays,
+                "a hierarchical name in the connection of an instance array",
+            )
+        } else {
+            self.names
+        };
+        Ctx {
+            array_actual: array,
+            names,
+            ..self
+        }
+    }
+}
+
+/// One name of a path, with the index that selects an element of an array of
+/// instances or a block of a loop generate construct.
+#[derive(Clone, Debug)]
+struct Segment {
+    name: String,
+    index: Option<i64>,
+    loc: Loc,
+}
+
+/// A hierarchical name lowering met, and what waits for its object.
+#[derive(Clone, Debug)]
+struct Reference {
+    /// The expression that refers to the object once it is known.
+    expr: ExprId,
+    /// The scope the name is written in.
+    scope: ScopeId,
+    /// Whether the name starts at `$root`.
+    root: bool,
+    segments: Vec<Segment>,
+    /// The selects written after the name.
+    selects: Vec<Loc>,
+    /// Whether an assignment or a driver writes the object.
+    written: bool,
+    /// Whether the name is a whole argument of a system task or function,
+    /// which can take a scope, `$dumpvars(0, top.u)`.
+    argument: bool,
+    /// Whether the diagnostics of the declaration the name stands in are
+    /// held back until a call reaches the subroutine.
+    held: bool,
+}
+
+/// A type an assignment compares: one that was known where the assignment
+/// was lowered, or the type of an expression that waits for its reference.
+#[derive(Clone, Debug)]
+pub(super) enum Typed {
+    Known(DataType),
+    Awaited(ExprId),
+}
+
+#[derive(Clone, Debug)]
+enum Check {
+    /// The value is assignment-compatible with the target. `braces` says it
+    /// is written as a concatenation, which gives an unpacked array its
+    /// elements (IEEE 1800 §10.10).
+    Assignment {
+        target: Typed,
+        source: Option<Typed>,
+        braces: bool,
+        loc: Loc,
+        value: String,
+    },
+    /// An edge is detected on an integral expression.
+    Edge { edge: Edge, expr: ExprId, loc: Loc },
+    /// The operand of a bit-vector query is no string.
+    BitQuery { name: String, operand: ExprId },
+}
+
+/// The hierarchical names met so far, in the order they were lowered.
+#[derive(Default)]
+pub(super) struct References {
+    met: Vec<Reference>,
+    by_expr: HashMap<ExprId, usize>,
+    locs: HashSet<Loc>,
+    /// Each check with the scope it stands in and whether its diagnostics
+    /// are held back for a call, as a reference has them.
+    checks: Vec<(ScopeId, bool, Check)>,
+}
+
+/// What a segment of a path leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Instance(InstanceId),
+    /// A generate block, a named block, a task or a function.
+    Scope(ScopeId),
+}
+
+/// Why a path leads nowhere.
+enum Miss {
+    /// Something elaboration did not read may declare the name.
+    Unread,
+    /// The path goes on after an object: a select of a member of it.
+    Member { object: ObjectId, member: Segment },
+    /// A name nothing declares, or that no path reaches.
+    Fault(Diagnostic),
+}
+
+enum Target {
+    Object(ObjectId),
+    Node(Node),
+}
+
+/// The scopes of a design by the name a path gives each inside the scope
+/// around it.
+struct Tree {
+    /// The elements of an array share a name and differ by their index.
+    children: HashMap<(ScopeId, String), Vec<(Option<i128>, Node)>>,
+    roots: HashMap<String, InstanceId>,
+    /// The subroutine whose arguments and variables a scope declares.
+    subroutines: HashMap<ScopeId, SubroutineId>,
+}
+
+impl Tree {
+    fn of(design: &Design) -> Self {
+        let mut tree = Tree {
+            children: HashMap::new(),
+            roots: HashMap::new(),
+            subroutines: design
+                .subroutines()
+                .iter()
+                .enumerate()
+                .map(|(index, subroutine)| (subroutine.own, SubroutineId::from(index as u32)))
+                .collect(),
+        };
+        for (index, instance) in design.instances().iter().enumerate() {
+            if let Some(parent) = instance.parent_scope {
+                tree.add(
+                    parent,
+                    &instance.name,
+                    Node::Instance(InstanceId::from(index as u32)),
+                );
+            }
+        }
+        for (index, scope) in design.scopes().iter().enumerate() {
+            let (Some(parent), false) = (scope.parent, scope.name.is_empty()) else {
+                continue;
+            };
+            let id = ScopeId::from(index as u32);
+            tree.add(parent, &scope.name, Node::Scope(id));
+            // A block without a name is no segment of a path, so what it
+            // holds is reached from the scope around it too, unless another
+            // block has the same path there.
+            if design.scope(parent).name.is_empty() && !design.has_block_segment(id) {
+                if let Some(named) = design.named_parent(Some(parent)) {
+                    tree.add(named, &scope.name, Node::Scope(id));
+                }
+            }
+        }
+        for &root in design.roots() {
+            let key = identifier_key(&design.instance(root).name).to_owned();
+            tree.roots.entry(key).or_insert(root);
+        }
+        tree
+    }
+
+    fn add(&mut self, parent: ScopeId, name: &str, node: Node) {
+        // `u[2]` is the element 2 of `u`; a gate can have no name.
+        let Some(segment) = path_segments(name).and_then(|mut segments| segments.pop()) else {
+            return;
+        };
+        self.children
+            .entry((parent, identifier_key(segment.identifier).to_owned()))
+            .or_default()
+            .push((segment.index, node));
+    }
+}
+
+impl Elaborator<'_> {
+    /// Whether an expression is a hierarchical name whose object is not
+    /// known yet.
+    pub(super) fn is_reference(&self, expr: ExprId) -> bool {
+        self.references.by_expr.contains_key(&expr)
+    }
+
+    /// Whether the type of an expression is that of a hierarchical name or
+    /// of a select of one.
+    pub(super) fn awaits_type(&self, mut expr: ExprId) -> bool {
+        while let ExprKind::Select { base, .. } = self.design().expr(expr).kind {
+            expr = base;
+        }
+        self.is_reference(expr)
+    }
+
+    /// Whether a hierarchical name of a process stands at `loc`. The typing
+    /// layer reads an expression as a constant one and refuses the name
+    /// (IEEE 1800 §11.2.1), which a process can read.
+    pub(super) fn reads_reference_at(&self, loc: Option<Loc>) -> bool {
+        loc.is_some_and(|loc| self.references.locs.contains(&loc))
+    }
+
+    /// Notes that an assignment or a driver writes the object of a
+    /// reference.
+    pub(super) fn write_reference(&mut self, expr: ExprId) {
+        if let Some(&index) = self.references.by_expr.get(&expr) {
+            self.references.met[index].written = true;
+        }
+    }
+
+    /// Notes that a reference is a whole argument of a system task or
+    /// function.
+    pub(super) fn pass_reference(&mut self, expr: ExprId) {
+        if let Some(&index) = self.references.by_expr.get(&expr) {
+            self.references.met[index].argument = true;
+        }
+    }
+
+    pub(super) fn check_assignment_later(
+        &mut self,
+        ctx: Ctx,
+        target: Typed,
+        source: Option<Typed>,
+        braces: bool,
+        value: &SyntaxNode,
+    ) {
+        let loc = self.loc(value);
+        let value = value.text().to_owned();
+        self.check_later(
+            ctx,
+            Check::Assignment {
+                target,
+                source,
+                braces,
+                loc,
+                value,
+            },
+        );
+    }
+
+    pub(super) fn check_edge_later(
+        &mut self,
+        ctx: Ctx,
+        edge: Edge,
+        expr: ExprId,
+        operand: &SyntaxNode,
+    ) {
+        let loc = self.loc(operand);
+        self.check_later(ctx, Check::Edge { edge, expr, loc });
+    }
+
+    pub(super) fn check_bit_query_later(&mut self, ctx: Ctx, name: &str, operand: ExprId) {
+        self.check_later(
+            ctx,
+            Check::BitQuery {
+                name: name.to_owned(),
+                operand,
+            },
+        );
+    }
+
+    fn check_later(&mut self, ctx: Ctx, check: Check) {
+        let held = self.deferring.is_some();
+        self.references.checks.push((ctx.scope, held, check));
+    }
+
+    // ---- lowering -------------------------------------------------------
+
+    /// A name of several parts with its selects. A first name that is an
+    /// object of the scopes around it makes the rest a select of a member
+    /// of the object (IEEE 1800 §23.7); any other makes the name a
+    /// hierarchical one, which is resolved when the hierarchy is whole. The
+    /// index of each part is a constant expression, read in the instance
+    /// the name is written in.
+    pub(super) fn dotted_name(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
+        let qualified = node
+            .children_with_tokens()
+            .any(|part| part.kind() == COLON2)
+            || node
+                .first_token()
+                .is_some_and(|token| token.kind().is_keyword());
+        if qualified {
+            // `pkg::a`, `C::a` and `this.a`: packages and classes are not
+            // elaborated.
+            return self.unread_reference(loc);
+        }
+        let mut root = false;
+        let mut parts: Vec<(String, Loc, Vec<SyntaxNode>)> = Vec::new();
+        for child in node.children() {
+            match child.kind() {
+                PATH_NAME => {
+                    let Some(name) = child.first_token_text() else {
+                        continue;
+                    };
+                    if parts.is_empty() && name == "$root" {
+                        root = true;
+                    } else {
+                        parts.push((name.to_owned(), self.loc(&child), Vec::new()));
+                    }
+                }
+                SELECT => {
+                    if let Some((_, _, selects)) = parts.last_mut() {
+                        selects.push(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let ([(first, _, _), (member, at, _), ..], false) = (parts.as_slice(), root) {
+            if let (Some(LexicalDeclaration::Object(object)), _) =
+                self.visible_declaration(ctx, first, loc)
+            {
+                self.member_select(object, member, *at, loc);
+                return self.unread_expr(loc);
+            }
+        }
+        match ctx.names {
+            HierarchicalNames::Read => {}
+            HierarchicalNames::Refused(code) => {
+                if let Some(message) = hierarchical_name_error(node, |_| true) {
+                    self.error(code, loc, message);
+                }
+                return self.unread_expr(loc);
+            }
+            HierarchicalNames::Unread(section, what) => {
+                self.unsupported(section, loc, what);
+                return self.unread_expr(loc);
+            }
+        }
+        // The selects after the last name are of the object it names.
+        let selects = parts
+            .last_mut()
+            .map(|(_, _, selects)| std::mem::take(selects))
+            .unwrap_or_default();
+        let mut segments = Vec::with_capacity(parts.len());
+        for (name, at, written) in parts {
+            let index = match written.as_slice() {
+                [] => None,
+                [select] => match self.instance_select(ctx, select) {
+                    Some(index) => Some(index),
+                    None => return self.unread_expr(loc),
+                },
+                [_, second, ..] => {
+                    let at = self.loc(second);
+                    self.unsupported(
+                        Section::InstanceArrays,
+                        at,
+                        "a second index of an instance in a hierarchical name",
+                    );
+                    return self.unread_expr(loc);
+                }
+            };
+            segments.push(Segment {
+                name,
+                index,
+                loc: at,
+            });
+        }
+        let base = self.unread_expr(loc);
+        self.builder
+            .set_reference_name(base, reference_text(root, &segments));
+        self.references
+            .by_expr
+            .insert(base, self.references.met.len());
+        self.references.locs.insert(loc);
+        let reference = Reference {
+            expr: base,
+            scope: ctx.scope,
+            root,
+            segments,
+            selects: selects.iter().map(|select| self.loc(select)).collect(),
+            written: false,
+            argument: false,
+            held: self.deferring.is_some(),
+        };
+        self.references.met.push(reference);
+        self.selects(ctx, selects.into_iter(), base, loc)
+    }
+
+    /// The index of an instance select, `u[2]` in `u[2].x`: one constant
+    /// (IEEE 1364-2005 §12.5; IEEE 1800 §23.6).
+    fn instance_select(&mut self, ctx: Ctx, select: &SyntaxNode) -> Option<i64> {
+        let indexes: Vec<SyntaxNode> = ast::exprs(select).collect();
+        let [index] = indexes.as_slice() else {
+            self.error(
+                Code::Range,
+                self.loc(select),
+                "an index in a hierarchical name selects one instance, and this is a range \
+                 (IEEE 1800 §23.6)"
+                    .to_owned(),
+            );
+            return None;
+        };
+        self.bound_as(
+            ctx,
+            index,
+            ConstantSite::InstanceSelect,
+            "an index in a hierarchical name",
+        )
+    }
+
+    fn unread_reference(&mut self, loc: Loc) -> ExprId {
+        self.unsupported(Section::Names, loc, "a hierarchical reference");
+        self.unread_expr(loc)
+    }
+
+    /// A select of a member of an object, `s.f`, where a dotted name starts
+    /// with, or goes through, the name of a net, a variable or a constant
+    /// (IEEE 1800 §23.7). The members of a structure and the methods of a
+    /// string, an array and an event are not elaborated; a vector and a real
+    /// have none.
+    fn member_select(&mut self, object: ObjectId, member: &str, at: Loc, loc: Loc) {
+        let object = self.design().object(object);
+        let ty = self.design().r#type(object.ty);
+        if ty.is_error()
+            || !ty.unpacked.is_empty()
+            || matches!(ty.element, Element::String | Element::Event)
+        {
+            self.unsupported(Section::Names, loc, "a select of a member of an object");
+            return;
+        }
+        let kind = match object.kind {
+            ObjKind::Net(_) => "net",
+            ObjKind::Var => "variable",
+            ObjKind::Param { local: true, .. } => "localparam",
+            ObjKind::Param { local: false, .. } => "parameter",
+            ObjKind::Specparam { .. } => "specparam",
+            ObjKind::Event => "named event",
+        };
+        let message = format!(
+            "`{}` is a {kind} of type `{ty}` and has no member `{member}` (IEEE 1800 §23.7)",
+            object.name
+        );
+        self.error(Code::Undeclared, at, message);
+    }
+
+    // ---- resolution -----------------------------------------------------
+
+    /// Resolves every hierarchical name, then makes the checks that waited
+    /// for their objects.
+    pub(super) fn resolve_references(&mut self) {
+        let References { met, checks, .. } = std::mem::take(&mut self.references);
+        if met.is_empty() {
+            return;
+        }
+        let tree = Tree::of(self.design());
+        for reference in &met {
+            self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
+                elaborator.resolve_reference(&tree, reference);
+            });
+        }
+        for (scope, held, check) in checks {
+            self.in_scope_of(&tree, scope, held, |elaborator| elaborator.check(check));
+        }
+    }
+
+    /// Reports what `run` finds, unless it was held back for a call of the
+    /// subroutine around `scope` and none reaches it.
+    fn in_scope_of(
+        &mut self,
+        tree: &Tree,
+        scope: ScopeId,
+        held: bool,
+        run: impl FnOnce(&mut Self),
+    ) {
+        let uncalled = held
+            && self
+                .subroutine_around(tree, scope)
+                .is_some_and(|id| !self.called.contains(&id));
+        self.deferring = uncalled.then(Vec::new);
+        run(self);
+        self.deferring = None;
+    }
+
+    /// The innermost task or function a scope is in.
+    fn subroutine_around(&self, tree: &Tree, scope: ScopeId) -> Option<SubroutineId> {
+        self.scopes_around(scope)
+            .find_map(|scope| tree.subroutines.get(&scope).copied())
+    }
+
+    /// A scope and the scopes around it, up to the one of its instance.
+    fn scopes_around(&self, scope: ScopeId) -> impl Iterator<Item = ScopeId> + '_ {
+        std::iter::successors(Some(scope), |&scope| self.design().scope(scope).parent)
+    }
+
+    fn resolve_reference(&mut self, tree: &Tree, reference: &Reference) {
+        let loc = self.design().expr(reference.expr).loc;
+        let object = match self.find(tree, reference) {
+            Ok(Target::Object(object)) => object,
+            Ok(Target::Node(node)) => {
+                self.scope_as_value(tree, reference, node, loc);
+                return;
+            }
+            Err(Miss::Unread) => {
+                self.unsupported(Section::Names, loc, "a hierarchical reference");
+                return;
+            }
+            Err(Miss::Member { object, member }) => {
+                self.member_select(object, &member.name, member.loc, loc);
+                return;
+            }
+            Err(Miss::Fault(diagnostic)) => {
+                self.report(diagnostic);
+                return;
+            }
+        };
+        let last = reference.segments.last().map_or(loc, |last| last.loc);
+        if self.refuse_automatic(tree, object, last) {
+            return;
+        }
+        self.builder.set_reference(reference.expr, object);
+        // The first select past the unpacked dimensions is a packed one.
+        let ty = self.design().object(object).ty;
+        let unpacked = self.design().r#type(ty).unpacked.len();
+        if let Some(&select) = reference.selects.get(unpacked) {
+            self.refuse_select_of_vectored_net(reference.expr, select);
+        }
+        if reference.written {
+            self.check_writable_target(reference.expr);
+        }
+    }
+
+    /// A path that ends at a scope: a value nowhere, and an argument some
+    /// system tasks take.
+    fn scope_as_value(&mut self, tree: &Tree, reference: &Reference, node: Node, loc: Loc) {
+        let name = reference_text(reference.root, &reference.segments);
+        if let Node::Scope(scope) = node {
+            if let Some(&id) = tree.subroutines.get(&scope) {
+                if self.design().subroutine(id).kind != SubroutineKind::Task {
+                    self.unsupported(
+                        Section::TasksFunctions,
+                        loc,
+                        &format!("a call of a function through a scope or a hierarchy, `{name}`"),
+                    );
+                    return;
+                }
+            }
+        }
+        if reference.argument {
+            self.unsupported(Section::Names, loc, "a reference to a module scope");
+            return;
+        }
+        let the = match node {
+            Node::Instance(_) => "an instance".to_owned(),
+            Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
+        };
+        self.error(
+            Code::Undeclared,
+            loc,
+            format!("`{name}` names {the} and cannot be used as a value"),
+        );
+    }
+
+    /// An object of an automatic task or function has no hierarchical name,
+    /// a `static` variable of one included (IEEE 1364-2005 §10.2.1; IEEE
+    /// 1800 §6.21, §23.6). Says whether it reported one.
+    fn refuse_automatic(&mut self, tree: &Tree, object: ObjectId, loc: Loc) -> bool {
+        let object = self.design().object(object);
+        let Some(subroutine) = self
+            .subroutine_around(tree, object.scope)
+            .map(|id| self.design().subroutine(id))
+            .filter(|subroutine| subroutine.automatic)
+        else {
+            return false;
+        };
+        let what = match subroutine.kind {
+            SubroutineKind::Task => "task",
+            SubroutineKind::Function { .. } => "function",
+        };
+        let message = format!(
+            "`{}` is declared in the automatic {what} `{}`: no hierarchical name reaches it (IEEE \
+             1800 §6.21, §23.6)",
+            object.name, subroutine.name
+        );
+        let declared = object.loc;
+        self.report(
+            Diagnostic::error(Code::Undeclared, loc, message).with_note(declared, "declared here"),
+        );
+        true
+    }
+
+    /// Resolves a hierarchical name from the scope it is written in (IEEE
+    /// 1800 §23.8). A first name of a scope around it, up to the instance's
+    /// own, decides the path. Otherwise the first name is the module the
+    /// name is written in, or a scope or the module of an enclosing
+    /// instance, nearest first, where a path that does not lead to the end
+    /// does not end the search; and last a top-level module. Where no scope
+    /// is found, an object of an enclosing instance makes the name a select
+    /// of a member of it. A `$root` path starts at the top-level modules.
+    fn find(&self, tree: &Tree, reference: &Reference) -> Result<Target, Miss> {
+        let design = self.design();
+        let Some((first, rest)) = reference.segments.split_first() else {
+            return Err(Miss::Unread);
+        };
+        let mut fault = None;
+        // An object of an enclosing instance the first name is that of.
+        let mut object = None;
+        // A path from a candidate for the first name: whether it ends the
+        // search, or its fault is kept and the search goes on.
+        let mut attempt = |candidate: Result<Node, Miss>| match candidate
+            .and_then(|node| self.descend(tree, node, rest))
+        {
+            Err(Miss::Fault(found)) => {
+                fault.get_or_insert(found);
+                None
+            }
+            decided => Some(decided),
+        };
+        if !reference.root {
+            let mut instance = design.scope(reference.scope).instance;
+            for scope in self.scopes_around(reference.scope) {
+                if let Some(child) = self.child(tree, scope, first) {
+                    return child.and_then(|node| self.descend(tree, node, rest));
+                }
+                if self.declares_unread(tree, scope, &first.name) {
+                    return Err(Miss::Unread);
+                }
+            }
+            loop {
+                if self.is_module_name(instance, first) {
+                    if let Some(decided) = attempt(Ok(Node::Instance(instance))) {
+                        return decided;
+                    }
+                }
+                let found = design.instance(instance);
+                let (Some(parent), Some(around)) = (found.parent, found.parent_scope) else {
+                    break;
+                };
+                for scope in self.scopes_around(around) {
+                    object = object.or_else(|| design.lookup(scope, &first.name));
+                    match self.child(tree, scope, first) {
+                        Some(child) => {
+                            if let Some(decided) = attempt(child) {
+                                return decided;
+                            }
+                        }
+                        None if self.declares_unread(tree, scope, &first.name) => {
+                            return Err(Miss::Unread);
+                        }
+                        None => {}
+                    }
+                }
+                instance = parent;
+            }
+        }
+        if let Some(&root) = tree
+            .roots
+            .get(identifier_key(&first.name))
+            .filter(|_| first.index.is_none())
+        {
+            if let Some(decided) = attempt(Ok(Node::Instance(root))) {
+                return decided;
+            }
+        }
+        if let Some(fault) = fault {
+            return Err(Miss::Fault(fault));
+        }
+        if let (Some(object), Some(member)) = (object, rest.first()) {
+            let member = member.clone();
+            return Err(Miss::Member { object, member });
+        }
+        let name = &first.name;
+        let message = if reference.root {
+            format!("the design has no top-level module `{name}`")
+        } else if self.is_open(reference.scope, first) {
+            return Err(Miss::Unread);
+        } else {
+            format!("no scope `{name}` is found from here (IEEE 1800 §23.6, §23.8)")
+        };
+        Err(Miss::Fault(Diagnostic::error(
+            Code::Undeclared,
+            first.loc,
+            message,
+        )))
+    }
+
+    /// Whether a segment is the name of the module an instance is of.
+    fn is_module_name(&self, instance: InstanceId, segment: &Segment) -> bool {
+        let def = self.design().instance(instance).def;
+        segment.index.is_none()
+            && identifier_key(&self.design().def(def).name) == identifier_key(&segment.name)
+    }
+
+    /// The instance or the scope a segment names inside a scope, `None` when
+    /// the scope has none of the name. An element of an array takes an
+    /// index, and nothing else does (IEEE 1800 §23.6). A generate block
+    /// written without a name has one for external interfaces alone, which
+    /// is part of no hierarchical name (§23.6, §27.6).
+    fn child(&self, tree: &Tree, scope: ScopeId, segment: &Segment) -> Option<Result<Node, Miss>> {
+        let name = &segment.name;
+        let fault = |message| {
+            Some(Err(Miss::Fault(Diagnostic::error(
+                Code::Undeclared,
+                segment.loc,
+                message,
+            ))))
+        };
+        let elements = tree
+            .children
+            .get(&(scope, identifier_key(name).to_owned()))?;
+        let &(index, first) = elements.first()?;
+        if self.is_unnamed_generate(first) {
+            return fault(format!(
+                "`{name}` is the external name of a generate block without a name: no \
+                 hierarchical name reads it (IEEE 1800 §23.6, §27.6)"
+            ));
+        }
+        match (index, segment.index) {
+            (None, None) => Some(Ok(first)),
+            (Some(_), None) => fault(format!(
+                "`{name}` is an array: a hierarchical name selects one element of it with an \
+                 index (IEEE 1800 §23.6)"
+            )),
+            (None, Some(_)) => fault(format!("`{name}` is no array and takes no index")),
+            (Some(_), Some(index)) => elements
+                .iter()
+                .find(|(element, _)| *element == Some(i128::from(index)))
+                .map(|&(_, node)| Ok(node))
+                .or_else(|| fault(format!("`{name}` has no element {index}"))),
+        }
+    }
+
+    fn is_unnamed_generate(&self, node: Node) -> bool {
+        let Node::Scope(scope) = node else {
+            return false;
+        };
+        self.plan_scopes.get(&scope).is_some_and(|&scope| {
+            matches!(
+                self.hierarchy.scopes[scope].kind,
+                plan::ScopeKind::Generate { named: false, .. }
+            )
+        })
+    }
+
+    /// Follows the names after the first down from what the first names.
+    fn descend(&self, tree: &Tree, mut node: Node, rest: &[Segment]) -> Result<Target, Miss> {
+        for (position, segment) in rest.iter().enumerate() {
+            let last = position + 1 == rest.len();
+            let scope = match node {
+                Node::Instance(instance) => self.design().instance(instance).scope,
+                Node::Scope(scope) => Some(scope),
+            };
+            let object = scope.and_then(|scope| self.design().lookup(scope, &segment.name));
+            match (object, last) {
+                (Some(object), true) => return Ok(Target::Object(object)),
+                (Some(object), false) => {
+                    return Err(Miss::Member {
+                        object,
+                        member: rest[position + 1].clone(),
+                    })
+                }
+                (None, _) => {}
+            }
+            match scope.and_then(|scope| self.child(tree, scope, segment)) {
+                Some(child) => node = child?,
+                None if scope
+                    .is_some_and(|scope| self.declares_unread(tree, scope, &segment.name)) =>
+                {
+                    return Err(Miss::Unread);
+                }
+                None => {
+                    let message = match scope.and_then(|scope| self.non_value(scope, &segment.name))
+                    {
+                        Some(genvar @ NonValueName::Genvar) => {
+                            self.value_error(genvar, &segment.name)
+                        }
+                        _ => {
+                            let (what, name) = self.called_node(tree, node);
+                            format!("the {what} `{name}` declares no `{}`", segment.name)
+                        }
+                    };
+                    return Err(Miss::Fault(Diagnostic::error(
+                        Code::Undeclared,
+                        segment.loc,
+                        message,
+                    )));
+                }
+            }
+        }
+        Ok(Target::Node(node))
+    }
+
+    /// What a diagnostic calls a node: a module by its definition's name, so
+    /// each instance of it reports the same, and a block by its own.
+    fn called_node(&self, tree: &Tree, node: Node) -> (&'static str, String) {
+        let design = self.design();
+        match node {
+            Node::Instance(instance) => {
+                let def = design.def(design.instance(instance).def);
+                let what = match def.kind {
+                    DefKind::Module | DefKind::Macromodule => "module",
+                    DefKind::Interface => "interface",
+                    DefKind::Program => "program",
+                    DefKind::Gate(_) => "gate",
+                    DefKind::Udp => "user-defined primitive",
+                };
+                (what, def.name.clone())
+            }
+            Node::Scope(scope) => {
+                let what = match tree.subroutines.get(&scope) {
+                    Some(&id) if design.subroutine(id).kind == SubroutineKind::Task => "task",
+                    Some(_) => "function",
+                    None if self.plan_scopes.contains_key(&scope) => "generate block",
+                    None => "block",
+                };
+                let name = &design.scope(scope).name;
+                let name = match path_segments(name).as_deref() {
+                    Some([segment]) => segment.identifier.to_owned(),
+                    _ => name.clone(),
+                };
+                (what, name)
+            }
+        }
+    }
+
+    // ---- what elaboration did not read ----------------------------------
+
+    /// Whether a scope declares `name` in something elaboration did not
+    /// read, so that a path through it is a gap and no error: an instance
+    /// that was reported, a port of an interface, a clocking block, a block
+    /// of a statement that was not read or of a subroutine no call reaches.
+    fn declares_unread(&self, tree: &Tree, scope: ScopeId, name: &str) -> bool {
+        let key = identifier_key(name);
+        if matches!(
+            self.non_value(scope, name),
+            Some(NonValueName::Block(_) | NonValueName::Instance)
+        ) {
+            return true;
+        }
+        let names = |node: &SyntaxNode| {
+            node.descendants().any(|node| {
+                node.kind() == NAME && node.first_token_text().map(identifier_key) == Some(key)
+            })
+        };
+        let Some(&planned) = self.plan_scopes.get(&scope) else {
+            return tree
+                .subroutines
+                .get(&scope)
+                .and_then(|id| self.subroutine_nodes.get(id))
+                .is_some_and(|node| {
+                    plan::block_names(node)
+                        .iter()
+                        .any(|label| label.first_token_text().map(identifier_key) == Some(key))
+                });
+        };
+        let planned = &self.hierarchy.scopes[planned];
+        if !planned.incomplete_generates.is_empty() {
+            return true;
+        }
+        let unread = planned.items.iter().any(|item| match item {
+            ast::GenerateKind::Item(Item::Instantiation(inst)) => inst
+                .syntax()
+                .child_nodes(INSTANCE)
+                .any(|instance| instance.child_text(NAME).map(identifier_key) == Some(key)),
+            ast::GenerateKind::Item(item) => is_unread_item(item) && names(item.syntax()),
+            _ => false,
+        });
+        unread
+            || self.design().scope(scope).parent.is_none()
+                && self
+                    .module_of(self.design().scope(scope).instance)
+                    .and_then(|module| module.header())
+                    .is_some_and(|header| {
+                        header.syntax().descendants().any(|node| {
+                            ast::PortDecl::cast(node.clone()).is_some_and(|port| {
+                                super::interface_port(&port) || super::explicit_port(&port)
+                            }) && names(&node)
+                        })
+                    })
+    }
+
+    /// What a scope declares under a name that is no object.
+    fn non_value(&self, scope: ScopeId, name: &str) -> Option<NonValueName> {
+        self.non_value_names
+            .get(&scope)?
+            .get(identifier_key(name))
+            .copied()
+    }
+
+    fn module_of(&self, instance: InstanceId) -> Option<&ast::ModuleDecl> {
+        self.modules[self.design().instance(instance).def.index()].as_ref()
+    }
+
+    /// Whether a name nothing in the hierarchy declares may come from what
+    /// is around the module it is written in: an import (IEEE 1800 §23.7) or
+    /// an item of the compilation unit, neither of which is elaborated.
+    fn is_open(&self, scope: ScopeId, segment: &Segment) -> bool {
+        let instance = self.design().scope(scope).instance;
+        let imports = self.module_of(instance).is_some_and(|module| {
+            module
+                .syntax()
+                .descendants()
+                .any(|node| node.kind() == IMPORT_DECL)
+        });
+        let key = identifier_key(&segment.name);
+        imports
+            || self.hierarchy.files[segment.loc.unit as usize]
+                .parse
+                .syntax()
+                .child_nodes(MODULE_ITEM)
+                .any(|item| {
+                    item.descendants().any(|node| {
+                        node.kind() == IMPORT_DECL
+                            || node.kind() == NAME
+                                && node.first_token_text().map(identifier_key) == Some(key)
+                    })
+                })
+    }
+
+    // ---- the checks that waited -----------------------------------------
+
+    fn check(&mut self, check: Check) {
+        match check {
+            Check::Assignment {
+                target,
+                source,
+                braces,
+                loc,
+                value,
+            } => {
+                let known = |typed| match typed {
+                    Typed::Known(ty) => Some(ty),
+                    Typed::Awaited(expr) => self.stored_type(expr),
+                };
+                let Some(target) = known(target) else {
+                    return;
+                };
+                if matches!(target, DataType::Array(_)) && braces {
+                    self.unsupported(
+                        Section::SvAssignments,
+                        loc,
+                        "an unpacked array concatenation",
+                    );
+                    return;
+                }
+                if let Some(source) = source.and_then(known) {
+                    self.compare_assignment_types(&target, &source, loc, &value);
+                }
+            }
+            Check::Edge { edge, expr, loc } => {
+                if let Some(ty) = self.stored_type(expr) {
+                    self.check_edge_type(edge, loc, &ty);
+                }
+            }
+            Check::BitQuery { name, operand } => self.check_string_operand(&name, operand),
+        }
+    }
+}
+
+/// Whether an item is one elaboration reports as not read
+/// ([`Elaborator::unread_item`]).
+fn is_unread_item(item: &Item) -> bool {
+    !matches!(
+        item,
+        Item::Port(_)
+            | Item::Param(_)
+            | Item::Net(_)
+            | Item::Var(_)
+            | Item::Event(_)
+            | Item::Genvar(_)
+            | Item::Specparam(_)
+            | Item::Assign(_)
+            | Item::Instantiation(_)
+            | Item::Defparam(_)
+            | Item::Process(_)
+            | Item::Function(_)
+            | Item::Task(_)
+            | Item::Generate(_)
+            | Item::GenerateConstruct(_)
+            | Item::Specify(_)
+            | Item::Timeunit(_)
+            | Item::ExternHeader(_)
+            | Item::Error(_)
+    )
+}
+
+/// A path as an expression of the design writes it, each index by its value
+/// in the instance: `u[1].x` for `u[N].x`.
+fn reference_text(root: bool, segments: &[Segment]) -> String {
+    let mut text = String::new();
+    if root {
+        text.push_str("$root");
+    }
+    for segment in segments {
+        if !text.is_empty() {
+            text.push('.');
+        }
+        Design::write_identifier(&mut text, &segment.name);
+        if let Some(index) = segment.index {
+            text.push_str(&format!("[{index}]"));
+        }
+    }
+    text
+}

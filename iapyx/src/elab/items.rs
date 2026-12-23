@@ -8,6 +8,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
 use super::array::{self, whole};
+use super::hierarchical::HierarchicalNames;
 use super::{Ctx, DefId, Elaborator, PortExpression};
 use crate::connections::{match_connections, Matched, Reached, Refusal};
 use crate::design::{
@@ -241,14 +242,7 @@ impl Elaborator<'_> {
                 self.terminals(ctx, &instance)
             }
         } else {
-            self.connections(
-                Ctx {
-                    array_actual,
-                    ..ctx
-                },
-                &instance,
-                def,
-            )
+            self.connections(ctx.connection(array_actual), &instance, def)
         };
         (connections, self.overrides(ctx, instantiation))
     }
@@ -345,6 +339,7 @@ impl Elaborator<'_> {
         else {
             return overrides;
         };
+        let ctx = ctx.with_names(HierarchicalNames::Refused(Code::Parameter));
         for value in list.child_nodes(PARAM_VALUE) {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
@@ -640,6 +635,14 @@ impl Elaborator<'_> {
                     &format!("binding a select to ref port `{name}`"),
                 );
             }
+            ExprKind::Unsupported if self.is_reference(expr) => {
+                let text = self.design().expr_text(expr);
+                self.unsupported(
+                    Section::Ports,
+                    loc,
+                    &format!("binding the hierarchical name `{text}` to ref port `{name}`"),
+                );
+            }
             ExprKind::Unsupported => {}
             _ => self.error(
                 Code::Connection,
@@ -692,10 +695,7 @@ impl Elaborator<'_> {
                 format!("the gate `{}` {takes}, and has {count}", kind.name()),
             );
         }
-        let ctx = Ctx {
-            array_actual: element.is_some(),
-            ..ctx
-        };
+        let ctx = ctx.connection(element.is_some());
         let mut terminals = Vec::new();
         for (index, connection) in connections.iter().enumerate() {
             let loc = self.loc(connection.syntax());

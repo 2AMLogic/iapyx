@@ -33,7 +33,8 @@ syntax, so running one never looks at the text it came from.
 
 The names in a scope resolve to an object of the instance whatever the
 order of declaration, because a body is read in two passes: the first
-declares, the second lowers. `Design::find` resolves paths such as
+declares, the second lowers. A hierarchical name resolves to an object of
+any instance, when all are lowered. `Design::find` resolves paths such as
 `top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
 `scope_path` and `object_path` to render names.
 
@@ -695,6 +696,33 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Verilator 5.054 reads an upward one, and reads a call through a
   hierarchy, where Verilator 5.054 refuses it
   ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
+- **Hierarchical names.** A hierarchical name in an expression, `u.x`,
+  `g[1].q`, `b.v`, refers to the object its path leads to (IEEE 1364-2005
+  §12.5 to §12.7; IEEE 1800 §23.6 to §23.9), which another instance can
+  declare. The path can name what is lowered after it, a later instance or
+  an implicit net of one, so lowering holds each name, and resolves them
+  all when every scope has declared what it holds. The first name decides
+  what the name is (§23.7): an object of the scopes around it makes the
+  rest a member of the object, which is an error on a vector and is not
+  read on a structure; any other name starts a path. The first name is
+  searched in the scopes around it up to its module, where the nearest
+  scope of the name is the one the path goes through; then as the name of
+  that module; then in the scopes around each enclosing instance and as
+  the name of its module, outward, where a scope that does not hold the
+  rest of the path does not end the search (§23.8); and last among the
+  top-level modules, where `$root` starts. The index of an instance array
+  or of a loop generate construct is one constant expression of the scope
+  the name is written in. A generate block written without a name, and an
+  object of an automatic task or function, have no hierarchical name
+  (§23.6, §27.6, §6.21). A path that leads to an instance, a block or a
+  task is no value. A bound of a part-select, the width of an indexed one
+  and a replication count are constant expressions and take no hierarchical
+  name, but for the operand of a type query, `$bits(u.x)`. The checks that
+  need the object are made when it is known: whether it can be written,
+  whether its type takes the value and gives one an edge can be detected
+  on. A name that is not found is an error once for the module it is
+  missing from, whatever the instances. `Design::expr_text` writes the
+  path as it was written, with each index by its value.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every

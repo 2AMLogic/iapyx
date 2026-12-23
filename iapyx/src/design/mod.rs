@@ -590,6 +590,9 @@ pub struct Design {
     /// 1364-2005 §12.3.2), by instance and by the index of the port in the
     /// ports of its definition: an lvalue in the scope of the instance.
     port_selects: HashMap<(InstanceId, u32), ExprId>,
+    /// The hierarchical name each expression was written as, `u[1].x`, with
+    /// its indexes evaluated: the text of the reference.
+    reference_names: HashMap<ExprId, Box<str>>,
 }
 
 /// Puts a design together, table by table.
@@ -621,6 +624,7 @@ impl Builder {
                 names: HashMap::new(),
                 ref_bindings: HashMap::new(),
                 port_selects: HashMap::new(),
+                reference_names: HashMap::new(),
             },
         }
     }
@@ -665,6 +669,17 @@ impl Builder {
         let id = ExprId::from(self.design.exprs.len() as u32);
         self.design.exprs.push(expr);
         id
+    }
+
+    /// The hierarchical name an expression is written as.
+    pub fn set_reference_name(&mut self, id: ExprId, name: String) {
+        self.design.reference_names.insert(id, name.into());
+    }
+
+    /// Gives a hierarchical name the object it refers to, which can be
+    /// lowered after the expression that names it.
+    pub fn set_reference(&mut self, id: ExprId, object: ObjectId) {
+        self.design.exprs[id.index()].kind = ExprKind::Ref(object);
     }
 
     pub fn add_stmt(&mut self, stmt: Stmt) -> StmtId {
@@ -1185,7 +1200,7 @@ impl Design {
     }
 
     /// The nearest scope with a name, from `scope` outward.
-    fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
+    pub(crate) fn named_parent(&self, mut scope: Option<ScopeId>) -> Option<ScopeId> {
         while let Some(id) = scope {
             let found = self.scope(id);
             if !found.name.is_empty() {
@@ -1194,6 +1209,13 @@ impl Design {
             scope = found.parent;
         }
         None
+    }
+
+    /// Whether the path of a named scope goes through the `unnamedblk<n>`
+    /// segment of the block without a name around it, as another scope has
+    /// the plain path ([`Self::scope_path`]).
+    pub(crate) fn has_block_segment(&self, scope: ScopeId) -> bool {
+        self.block_segments.contains_key(&scope)
     }
 
     fn write_path_name(path: &mut String, name: &str) {
@@ -1388,7 +1410,7 @@ impl Design {
         out
     }
 
-    fn write_identifier(out: &mut String, name: &str) {
+    pub(crate) fn write_identifier(out: &mut String, name: &str) {
         out.push_str(name);
         // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
         if name.starts_with('\\') {
@@ -1442,6 +1464,9 @@ impl Design {
         }
         let expr = self.expr(id);
         match &expr.kind {
+            ExprKind::Ref(_) | ExprKind::Unsupported if self.reference_names.contains_key(&id) => {
+                out.push_str(&self.reference_names[&id]);
+            }
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Const(value) => self.write_const(out, value),
             ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
