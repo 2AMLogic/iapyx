@@ -19237,6 +19237,24 @@ fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_clas
 }
 
 #[test]
+fn a_header_type_parameter_given_an_interface_class_cannot_be_extended() {
+    for case in array_base::interface_base_cases() {
+        assert_eq!(
+            rendered(&resolve(&case.interface)),
+            [format!("t.sv:{}: error: `T` is given interface class `IC`, which a class or virtual class cannot extend (§8.26.2)", case.at)],
+            "{}: {}", case.name, case.interface
+        );
+        clean(&resolve(&case.ordinary));
+    }
+
+    for declaration in ["interface class", "class"] {
+        clean(&resolve(&format!(
+            "{declaration} IC; endclass\nclass D #(type T = IC) extends T; endclass\nmodule top; endmodule\n"
+        )));
+    }
+}
+
+#[test]
 fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
     let given =
         |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
