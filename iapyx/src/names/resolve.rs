@@ -17970,6 +17970,9 @@ impl Builder {
                 self.note_randomized(&cursor, segment, file, ty.scope, held);
                 return Some(cursor);
             }
+            // A member of an untyped formal argument has the type of the
+            // actual at each use, which is not read here (§11.12, §16.8).
+            Err(None) if self.untyped_formal(symbol) => return None,
             Err(_) if held => return None,
             Err(members) => members,
         };
@@ -18402,11 +18405,9 @@ impl Builder {
         false
     }
 
-    /// Whether the declaration of `symbol` writes the keyword of a built-in
-    /// type. A formal argument, a port or a parameter that writes its name
-    /// alone has the type of the one before it in its list (IEEE 1800
-    /// §6.20.1, §13.3, §23.2.2.3).
-    fn declares_built_in_type(&self, symbol: SymbolId) -> bool {
+    /// The declarators of the list `symbol` is one of, from the first of
+    /// the list to the one of `symbol` itself. `None` when no list holds it.
+    fn list_entries(&self, symbol: SymbolId) -> Option<Vec<SyntaxNode>> {
         let declared = &self.symbols[symbol];
         let start = declared.node.text_range().start;
         let named = matches!(declared.node.kind(), DECL_ITEM | PARAM_ASSIGN);
@@ -18414,12 +18415,9 @@ impl Builder {
         // The type is written beside a declarator, in the node that holds
         // it, and a node does not know the one it is in.
         let entry = loop {
-            let Some(child) = list
+            let child = list
                 .children()
-                .find(|child| child.text_range().contains(start))
-            else {
-                return false;
-            };
+                .find(|child| child.text_range().contains(start))?;
             let found = if named {
                 child.children().any(|item| item == declared.node)
             } else {
@@ -18430,11 +18428,62 @@ impl Builder {
             }
             list = child;
         };
-        let entries: Vec<SyntaxNode> = list
-            .child_nodes(entry.kind())
-            .take_while(|other| other.text_range().start <= entry.text_range().start)
-            .collect();
-        entries.iter().rev().find_map(writes_built_in_type) == Some(true)
+        Some(
+            list.child_nodes(entry.kind())
+                .take_while(|other| other.text_range().start <= entry.text_range().start)
+                .collect(),
+        )
+    }
+
+    /// Whether the declaration of `symbol` writes the keyword of a built-in
+    /// type. A formal argument, a port or a parameter that writes its name
+    /// alone has the type of the one before it in its list (IEEE 1800
+    /// §6.20.1, §13.3, §23.2.2.3).
+    fn declares_built_in_type(&self, symbol: SymbolId) -> bool {
+        self.list_entries(symbol).is_some_and(|entries| {
+            entries.iter().rev().find_map(writes_built_in_type) == Some(true)
+        })
+    }
+
+    /// Whether `symbol` is an untyped formal argument of a `let`, a
+    /// property, a sequence or a checker (IEEE 1800 §11.12, §16.8, §16.12,
+    /// §17.2): it is declared `untyped`, or writes no type before its name
+    /// as no formal before it in its list does. Its type is that of the
+    /// actual at each use, so none of its members is read in the declaration.
+    fn untyped_formal(&self, symbol: SymbolId) -> bool {
+        let declared = &self.symbols[symbol];
+        if declared.node.kind() != TF_PORT {
+            return false;
+        }
+        let scope = &self.scopes[declared.scope];
+        let assertion = match scope.kind {
+            ScopeKind::Checker => true,
+            ScopeKind::Block => scope.owner.is_some_and(|owner| {
+                matches!(
+                    self.symbols[owner].kind,
+                    SymbolKind::Let | SymbolKind::Property | SymbolKind::Sequence
+                )
+            }),
+            _ => false,
+        };
+        if !assertion {
+            return false;
+        }
+        let Some(entries) = self.list_entries(symbol) else {
+            return false;
+        };
+        for entry in entries.iter().rev() {
+            let Some(port) = ast::TfPort::cast(entry.clone()) else {
+                return false;
+            };
+            if port.is_untyped() {
+                return true;
+            }
+            if port.writes_type() {
+                return false;
+            }
+        }
+        true
     }
 
     /// The cursor of a member every value at a coverage `level` has, when

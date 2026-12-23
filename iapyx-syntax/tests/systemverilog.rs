@@ -3343,6 +3343,114 @@ fn nettype_bind_let_and_the_compilation_unit() {
     );
 }
 
+/// A formal of a `let` writes a data type or `untyped`, and no direction
+/// (IEEE 1800 §11.12, A.2.11 `let_port_item`). One that writes neither, or
+/// `untyped`, is untyped; a formal of a task or a function takes no
+/// `untyped` (A.2.3).
+#[test]
+fn let_ports_take_a_type_or_untyped_and_no_direction() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef logic [7:0] byte_t;\n",
+        "  let f(a, untyped b, byte_t c [2], untyped d [2] = 8'h00) = a;\n",
+        "endmodule\n",
+    ));
+    let ports: Vec<ast::TfPort> = node(&parsed, LET_DECL)
+        .descendants()
+        .filter(|node| node.kind() == TF_PORT)
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.syntax().text().to_string())
+            .collect::<Vec<_>>(),
+        ["a", "untyped b", "byte_t c [2]", "untyped d [2] = 8'h00"]
+    );
+    assert_eq!(
+        ports.iter().map(|port| port.name()).collect::<Vec<_>>(),
+        [Some("a"), Some("b"), Some("c"), Some("d")]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.inherits_type())
+            .collect::<Vec<_>>(),
+        [true, false, false, false]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.is_untyped())
+            .collect::<Vec<_>>(),
+        [false, true, false, true]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.writes_type())
+            .collect::<Vec<_>>(),
+        [false, false, true, false]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| port.direction())
+            .collect::<Vec<_>>(),
+        [None, None, None, None]
+    );
+    for header in [
+        "function f(untyped a); endfunction",
+        "task t(untyped a); endtask",
+        "function f(input a, untyped b); endfunction",
+    ] {
+        assert!(!parse_systemverilog(header).is_ok(), "{header}");
+    }
+    // A direction before the name of a formal of a `let` is reported once.
+    let parsed = round_trip("module m; let f(input a, b) = a; endmodule\n");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:1:17: error: a formal argument of a `let` has no direction\n"
+    );
+    let ports: Vec<ast::TfPort> = node(&parsed, LET_DECL)
+        .descendants()
+        .filter(|node| node.kind() == TF_PORT)
+        .filter_map(ast::TfPort::cast)
+        .collect();
+    assert_eq!(
+        ports.iter().map(|port| port.name()).collect::<Vec<_>>(),
+        [Some("a"), Some("b")]
+    );
+    // So are `var` and `const ref`, and what follows the `let` is still read.
+    let direction = "a formal argument of a `let` has no direction";
+    let var = "a formal argument of a `let` is not declared with `var`";
+    for (formals, column, message) in [
+        ("var a", 17, var),
+        ("var int a", 17, var),
+        ("(* keep *) var a", 28, var),
+        ("a, var b", 20, var),
+        ("const ref a", 17, direction),
+        ("const ref int a", 17, direction),
+        ("(* keep *) const ref a", 28, direction),
+        ("ref var a", 17, direction),
+        ("input var int a", 17, direction),
+    ] {
+        let parsed = round_trip(&format!(
+            "module m; let f({formals}) = a; logic w; assign w = 1'b0; endmodule\n"
+        ));
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:1:{column}: error: {message}\n"),
+            "{formals}"
+        );
+        assert_eq!(
+            items(&parsed).iter().map(Item::kind).collect::<Vec<_>>(),
+            [LET_DECL, VAR_DECL, CONT_ASSIGN],
+            "{formals}"
+        );
+    }
+}
+
 #[test]
 fn recovery_in_systemverilog_reports_once_with_line_and_column() {
     let parsed = parse_systemverilog(

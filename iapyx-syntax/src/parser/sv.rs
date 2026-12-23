@@ -847,12 +847,59 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         if self.at_paren_expr() {
-            self.tf_header_ports();
+            self.let_ports();
         }
         self.expect(EQ);
         self.expr();
         self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The port list of a `let` (§A.2.11 `let_port_item`): `[ data_type |
+    /// untyped ] name { unpacked_dimension } [= expression]`. A formal has
+    /// no direction and no `var`, and one that writes no type is untyped
+    /// (§11.12).
+    fn let_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.raw();
+            self.reset_suppress();
+            let port = self.start(TF_PORT);
+            self.attributes();
+            // What `sv_tf_port` reads before a type, `const ref` and `var`
+            // included, is refused here at its first word.
+            if self.kind().is_port_direction() || self.at(KW_const) && self.nth(1) == KW_ref {
+                self.error("a formal argument of a `let` has no direction");
+                if self.at(KW_const) {
+                    self.bump();
+                }
+                self.bump();
+                // `ref var` is one mistake: the `var` goes unreported.
+                self.eat(KW_var);
+            } else if self.at(KW_var) {
+                self.error("a formal argument of a `let` is not declared with `var`");
+                self.bump();
+            }
+            if self.at(KW_untyped) {
+                self.bump();
+            } else {
+                self.sv_data_type_or_implicit();
+            }
+            let item = self.start(DECL_ITEM);
+            self.name();
+            self.unpacked_dimensions();
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
+            self.complete(port);
+            if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
     }
 
     /// `bind bind_target_scope [ : bind_target_instance_list ]

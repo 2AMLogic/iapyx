@@ -1927,6 +1927,32 @@ impl TfPort {
         matches!(first_written(&self.0), Some(DECL_ITEM | NAME))
     }
 
+    /// Whether the port is declared `untyped` (IEEE 1800 §11.12, §16.8.1).
+    pub fn is_untyped(&self) -> bool {
+        has_direct_token(&self.0, KW_untyped)
+    }
+
+    /// Whether the port writes a type of its own before its name: a data
+    /// type, an implicit one such as `[7:0]` or `unsigned`, `event`,
+    /// `sequence` or `property`. A direction, `local`, `const` and `var`
+    /// write none, so a port that writes one and no type is untyped (IEEE
+    /// 1800 §11.12, §16.8, §17.2).
+    pub fn writes_type(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .take_while(|element| !matches!(element.kind(), DECL_ITEM | NAME))
+            .any(|element| match element {
+                SyntaxElement::Node(node) => matches!(node.kind(), DATA_TYPE | DIMENSION),
+                SyntaxElement::Token(token) => {
+                    token.kind().is_data_type_keyword()
+                        || matches!(
+                            token.kind(),
+                            KW_event | KW_sequence | KW_property | KW_signed | KW_unsigned
+                        )
+                }
+            })
+    }
+
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
     pub fn is_local(&self) -> bool {
         has_direct_token(&self.0, KW_local)

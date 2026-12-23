@@ -91,6 +91,14 @@
 //! `checker_disagreements_with_verilator_follow_the_standard`,
 //! the resolver follows the standard.
 //!
+//! The programs with a `let` (IEEE 1800 §11.12) have Verilator 5.054 for
+//! their one reference as well, Icarus Verilog 13.0 reading no `let`. It
+//! accepts a formal that writes no type and one declared `untyped`, and
+//! reads a member of either against the actual of each use; the resolver
+//! reads no member of an untyped formal in the declaration, which
+//! `let_formals_match_verilator` holds each to, and
+//! `docs/name-resolution-coverage.md` lists under what is not resolved.
+//!
 //! The programs with a covergroup (IEEE 1800 §19.3) have Verilator 5.054
 //! as their one reference as well, Icarus Verilog 13.0 reading no
 //! covergroup. It resolves a covergroup's formals, its event, its
@@ -18619,6 +18627,62 @@ fn a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standa
             "Verilator {version}: {said}"
         );
     }
+}
+
+/// A formal of a `let` that writes no type, and one declared `untyped`,
+/// has the type of the actual at each use (IEEE 1800 §11.12), so a member
+/// of it is not read in the declaration. Verilator 5.054 accepts both
+/// programs and Icarus Verilog 13.0 reads no `let`, `sorry: let
+/// declarations (f) are not currently supported`. Verilator reads a member
+/// of an untyped formal against the actual of each use, so it refuses
+/// `let f(a) = a.nope;` with a struct actual; the resolver reports nothing
+/// there, which `docs/name-resolution-coverage.md` lists under what is not
+/// resolved. It refuses a typed formal as unsupported, and the resolver
+/// reads the members of one as those of the type.
+#[test]
+fn let_formals_match_verilator() {
+    let unread = "sorry: let declarations (f) are not currently supported";
+    let header = "typedef struct packed { logic [7:0] x; } T;\nmodule top; T u; ";
+    let programs = [
+        Typed {
+            name: "a_member_of_a_formal_that_writes_no_type",
+            program: &format!("{header}let f(a) = a.x; initial $display(f(u)); endmodule\n"),
+            verilator: "",
+            iverilog: unread,
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_of_a_formal_declared_untyped",
+            program: &format!(
+                "{header}let f(untyped a) = a.x; initial $display(f(u)); endmodule\n"
+            ),
+            verilator: "",
+            iverilog: unread,
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_a_formal_that_writes_no_type_lacks",
+            program: &format!("{header}let f(a) = a.nope; initial $display(f(u)); endmodule\n"),
+            verilator: "Member 'nope' not found in structure",
+            iverilog: unread,
+            ours: &[],
+        },
+        Typed {
+            name: "a_typed_formal",
+            program: &format!("{header}let f(T a) = a.x; initial $display(f(u)); endmodule\n"),
+            verilator: "Unsupported: let typed ports",
+            iverilog: unread,
+            ours: &[],
+        },
+        Typed {
+            name: "a_member_a_typed_formal_lacks",
+            program: &format!("{header}let f(T a) = a.nope; initial $display(f(u)); endmodule\n"),
+            verilator: "Unsupported: let typed ports",
+            iverilog: unread,
+            ours: &["`a` is a variable and has no member `nope` (a.nope)"],
+        },
+    ];
+    check_typed("let-formals", &programs);
 }
 
 /// The `foreach` of a constraint declares its loop variables (IEEE 1800
