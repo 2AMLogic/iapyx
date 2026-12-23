@@ -275,7 +275,9 @@ the file still parses.
   A `udp_instance` takes an `output_terminal` and at least one
   `input_terminal` (A.5.4), so an instance under a drive strength with
   fewer than two terminals, `p (strong0, strong1) u1 (o);`, is reported
-  once at the `(` of its list, and the item after it is still read. The
+  once at the `(` of its list, and the item after it is still read.
+  Elaboration drops that report where the design declares the name a
+  module, an interface or a program, and reports the strength alone. The
   count is made under a drive strength alone, since a bare `#` may hold
   the parameter values of a module, `sub #1 u1 (a);`: `p #1 u1 (o);` and
   `assert #0 (a != 0);` are read, and an instance without a strength is

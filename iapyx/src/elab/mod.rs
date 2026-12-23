@@ -384,7 +384,15 @@ impl Elaborator<'_> {
         for (unit, file) in hierarchy.files.iter().enumerate() {
             self.unit = unit as u32;
             let root = file.parse.syntax();
+            let mut not_counted = Vec::new();
+            if !file.parse.diagnostics().is_empty() {
+                not_counted = hierarchy.module_port_lists_under_a_strength(unit);
+            }
             for found in file.parse.diagnostics() {
+                // The parser does not know what an instantiated name is.
+                if not_counted.contains(&found.range) {
+                    continue;
+                }
                 let mut diagnostic =
                     Diagnostic::error(Code::Syntax, self.range(found.range), found.message.clone());
                 diagnostic.severity = match found.severity {

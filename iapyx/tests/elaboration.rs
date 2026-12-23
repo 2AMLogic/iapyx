@@ -40061,3 +40061,50 @@ fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
         assert!(errors[0].ends_with(message), "{written}: {errors:?}");
     }
 }
+
+/// The parser counts the terminals of an instance under a drive strength as
+/// a primitive's (IEEE 1800-2017 A.5.4), not knowing what the name is. Where
+/// the design declares the name a module, the count does not apply: the
+/// strength is the one report, and another error of the same statement is
+/// still made, even where the instantiation is in a branch not taken.
+#[test]
+fn the_terminals_of_a_module_instance_are_not_counted_as_a_primitives() {
+    const SUB: &str = "module sub (input a); endmodule\n";
+    for instances in ["u1 ()", "u1 (a), u2 (a)"] {
+        let found = systemverilog(&format!(
+            "{SUB}module top;\n  wire a;\n  sub (strong0, strong1) {instances};\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{instances}: {}", found.render());
+        assert!(
+            errors[0].ends_with("its instance takes no drive strength"),
+            "{errors:?}"
+        );
+    }
+
+    let found = systemverilog(&format!(
+        "{SUB}module top;\n  wire a;\n  if (0) begin : off\n    \
+         sub (strong0, strong1) u1 (a)\n  end\nendmodule\n"
+    ));
+    let errors = errors_of(&found);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(errors[0].contains("expected `;`"), "{errors:?}");
+
+    // A name the design declares a primitive, or does not declare, keeps
+    // the count.
+    for declared in [
+        "primitive p (o, i); output o; input i; table 0 : 0; endtable endprimitive\n",
+        "",
+    ] {
+        let found = systemverilog(&format!(
+            "{declared}module top;\n  wire o;\n  p (strong0, strong1) u1 (o);\nendmodule\n"
+        ));
+        assert!(
+            errors_of(&found)
+                .iter()
+                .any(|error| error.ends_with("takes at least 2 terminals, and has 1")),
+            "{declared}: {}",
+            found.render()
+        );
+    }
+}

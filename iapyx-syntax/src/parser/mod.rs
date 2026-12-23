@@ -2354,10 +2354,11 @@ impl<'s> Parser<'s> {
     }
 
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
-    fn instances(&mut self, primitive: bool) {
+    fn instances(&mut self, mut primitive: bool) {
         loop {
             let before = self.raw();
-            self.instance(Self::expr, primitive);
+            // The first instance with too few terminals is the one report.
+            primitive &= !self.instance(Self::expr, primitive);
             if !self.eat(COMMA) {
                 break;
             }
@@ -2371,7 +2372,11 @@ impl<'s> Parser<'s> {
     /// takes an `output_terminal` and at least one `input_terminal` (A.5.4),
     /// so with `primitive` set fewer than two are reported, at the `(` of
     /// the list: a terminal is an expression, and an empty slot is none.
-    fn instance(&mut self, actual: fn(&mut Self), primitive: bool) {
+    /// Returns whether the count was reported. The report leaves `suppress`
+    /// alone: elaboration drops it where the name turns out to be a module,
+    /// and it must not have hidden a later error of the instantiation.
+    fn instance(&mut self, actual: fn(&mut Self), primitive: bool) -> bool {
+        let mut reported = false;
         let mark = self.start(INSTANCE);
         self.attributes();
         if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -2385,19 +2390,19 @@ impl<'s> Parser<'s> {
         if self.at_paren_expr() {
             let open = self.range();
             let terminals = self.port_connections(actual);
-            if primitive && terminals < 2 {
-                self.error_at(
-                    open,
-                    format!(
-                        "an instance of a user-defined primitive takes at least 2 terminals, \
-                         and has {terminals}"
-                    ),
+            if primitive && terminals < 2 && !self.suppress {
+                let message = format!(
+                    "an instance of a user-defined primitive takes at least 2 terminals, \
+                     and has {terminals}"
                 );
+                self.diagnostics.push(Diagnostic::error(open, message));
+                reported = true;
             }
         } else {
             self.error("expected `(` after the instance name");
         }
         self.complete(mark);
+        reported
     }
 
     /// `( [connections] )`: ordered expressions, which may be empty, or
