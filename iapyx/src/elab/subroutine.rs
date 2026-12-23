@@ -1806,7 +1806,7 @@ impl Elaborator<'_> {
         valid.then_some(ordered)
     }
 
-    /// A `return` statement (IEEE 1800 §13.4.1, §13.5.1): it ends the
+    /// A `return` statement (IEEE 1800 §12.8, §9.3.2): it ends the
     /// call of the task or the function it stands in. A function returns
     /// the value written, a task and a function declared `void` return
     /// none. It stands in the body of a subroutine and not in a fork-join
@@ -1825,14 +1825,14 @@ impl Elaborator<'_> {
                 Code::Jump,
                 loc,
                 "`return` cannot be used inside a fork-join block of the body of a task or a \
-                 function (IEEE 1800 §9.2.3)"
+                 function (IEEE 1800 §9.3.2)"
                     .to_owned(),
             ),
             Some(Rule::ReturnOutsideBody) => self.error(
                 Code::Jump,
                 loc,
                 "`return` can only be used in the body of a task or a function (IEEE 1800 \
-                 §13.4.1, §13.5.1)"
+                 §12.8)"
                     .to_owned(),
             ),
             _ => {}
@@ -1850,7 +1850,7 @@ impl Elaborator<'_> {
                         Code::Jump,
                         loc,
                         "a task returns no value: `return;` stands alone in a task (IEEE 1800 \
-                         §13.5.1)"
+                         §12.8)"
                             .to_owned(),
                     );
                 } else {

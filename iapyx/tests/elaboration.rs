@@ -29451,10 +29451,10 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
             "top.sv:18:5: the task `t` takes 2 arguments, and the call gives 3",
             "top.sv:19:5: the task `nop` takes no arguments, and the call gives 1",
             "top.sv:20:9: `r` names a variable and cannot be called",
-            "top.sv:21:5: `return` can only be used in the body of a task or a function (IEEE 1800 §13.4.1, §13.5.1)",
-            "top.sv:23:35: `return` cannot be used inside a fork-join block of the body of a task or a function (IEEE 1800 §9.2.3)",
+            "top.sv:21:5: `return` can only be used in the body of a task or a function (IEEE 1800 §12.8)",
+            "top.sv:23:35: `return` cannot be used inside a fork-join block of the body of a task or a function (IEEE 1800 §9.3.2)",
             "top.sv:24:34: a function returns a value: `return expression;` (IEEE 1800 §13.4.1)",
-            "top.sv:25:24: a task returns no value: `return;` stands alone in a task (IEEE 1800 §13.5.1)",
+            "top.sv:25:24: a task returns no value: `return;` stands alone in a task (IEEE 1800 §12.8)",
         ],
         "{}",
         found.render()
@@ -31670,7 +31670,7 @@ fn a_return_under_a_loop_inside_a_fork_join_block_is_an_error() {
         "endmodule\n",
     ));
     let refused = "`return` cannot be used inside a fork-join block of the body of a task or a \
-                   function (IEEE 1800 §9.2.3)";
+                   function (IEEE 1800 §9.3.2)";
     assert_eq!(
         problems(&found, Severity::Error),
         [
