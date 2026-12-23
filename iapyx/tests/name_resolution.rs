@@ -13330,6 +13330,272 @@ fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
     one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
 }
 
+// A constraint declared outside its class, `constraint D::k { ... }`,
+// completes a prototype of the class, `extern constraint k;` or `constraint
+// k;`, in the scope of the class and after it (IEEE 1800 §18.5.1). Its names
+// are those of the class.
+
+/// A class `D` with the property `d` and the prototype of `k`.
+const CONSTRAINED: &str = "class D; rand int d; extern constraint k; endclass\n";
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_read_in_the_class() {
+    // The scope of the compilation unit declares a `d` too: the block binds
+    // to the property, as a constraint written in the class does.
+    let design = resolve(&format!(
+        "int d;\n{CONSTRAINED}constraint D::k {{ d > 3; }}\n\
+         module top; D q = new; initial q.k.constraint_mode(0); endmodule\n"
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "D"));
+    let unit = design.symbols_of(design.unit());
+    assert_ne!(class["d"], unit["d"]);
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+    // The names of the block are read once, and the block declares nothing in
+    // the scope it is written in: its name is the constraint of the class.
+    let named = |text: &str| {
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == text)
+            .count()
+    };
+    assert_eq!((named("d"), named("D::k")), (1, 1));
+    assert_eq!(target(&design, "D::k"), Target::Symbol(class["k"]));
+    assert_eq!(target(&design, "q.k.constraint_mode"), Target::Builtin);
+    assert!(!unit.contains_key("k"));
+    // An inherited property, hidden names of the unit included.
+    let design = resolve(concat!(
+        "int e;\n",
+        "class B; rand int e; endclass\n",
+        "class D extends B; rand int d; extern constraint k; endclass\n",
+        "constraint D::k { d > e; this.d > super.e; }\n",
+    ));
+    clean(&design);
+    let base = design.symbols_of(body(&design, "B"));
+    assert_eq!(target(&design, "e"), Target::Symbol(base["e"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_reads_every_name_the_class_does() {
+    for (class, block) in [
+        ("class D; local rand int d; extern constraint k; endclass", "d > 3;"),
+        ("class D; rand int d; constraint k; endclass", "d > 3;"),
+        (
+            "class D; rand int d; extern static constraint k; endclass",
+            "d > 3;",
+        ),
+        (
+            "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass",
+            "d == A;",
+        ),
+        (
+            "class D; rand int d; function int f(); return 3; endfunction extern constraint k; endclass",
+            "d > f();",
+        ),
+        (
+            "class H; rand int e; endclass class D; rand int d; rand H h; extern constraint k; endclass",
+            "d > h.e;",
+        ),
+        (
+            "class D; rand int d, e; rand bit b; extern constraint k; endclass",
+            "solve b before d; b -> d > 3; if (b) e > 1; else e < 1; d inside {1, [4:e]}; soft d > 2;",
+        ),
+        // The bare name of a parameterized class, as in `function int D::m()`.
+        (
+            "class D #(int N = 4); rand int d; extern constraint k; endclass",
+            "d > N;",
+        ),
+        // A parameter declared between the class and the block.
+        (
+            "class D; rand int d; extern constraint k; endclass parameter P = 3;",
+            "d > P;",
+        ),
+        (
+            "class \\D ; rand int d; extern constraint \\k ; endclass",
+            "d > 3;",
+        ),
+    ] {
+        clean(&resolve(&format!("{class}\nconstraint D::k {{ {block} }}\n")));
+    }
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_in_the_scope_of_the_class() {
+    let block = "constraint D::k { d > 3; }";
+    for program in [
+        format!("package pk; {CONSTRAINED}{block} endpackage"),
+        format!("module top; {CONSTRAINED}{block} endmodule"),
+        format!("module top; if (1) begin : g {CONSTRAINED}{block} end endmodule"),
+        // A nested class, in the class that declares it.
+        format!("class C; {CONSTRAINED}{block} endclass"),
+        // The class named through its package and through `$unit`.
+        format!("package pk; {CONSTRAINED}constraint pk::D::k {{ d > 3; }} endpackage"),
+        format!("{CONSTRAINED}constraint $unit::D::k {{ d > 3; }}"),
+    ] {
+        clean(&resolve(&program));
+    }
+    // The class and its block in two files of the compilation unit.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", CONSTRAINED),
+        SourceFile::systemverilog("b.sv", "constraint D::k { d > nosuch; }\n"),
+    ]);
+    one_error(&design, &["b.sv:1:23: error: `nosuch` is not declared"]);
+    let class = design.symbols_of(body(&design, "D"));
+    assert_eq!(target(&design, "d"), Target::Symbol(class["d"]));
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_declares_no_name_in_its_scope() {
+    // Two classes that each complete a constraint `k`, one class that
+    // completes two constraints, and a variable `k` of the scope.
+    let design = resolve(concat!(
+        "class D; rand int d, x; extern constraint k; extern constraint j; endclass\n",
+        "constraint D::k { d > 3; }\n",
+        "class E; rand int d; extern constraint k; endclass\n",
+        "constraint E::k { d > 4; }\n",
+        "constraint D::j { x > 5; }\n",
+        "int k;\n",
+        "module top; initial k = 1; endmodule\n",
+    ));
+    clean(&design);
+    let [first, second] = ["D", "E"].map(|class| design.symbols_of(body(&design, class)));
+    for (index, class) in [first, second].into_iter().enumerate() {
+        assert_eq!(
+            nth_reference(&design, "d", index),
+            Some(Target::Symbol(class["d"]))
+        );
+    }
+    assert_eq!(
+        target(&design, "k"),
+        Target::Symbol(design.symbols_of(design.unit())["k"])
+    );
+}
+
+// The names of the block are read in source order with the others, so one
+// a wildcard import supplies is locally visible from there on (§26.3), and
+// a base class a wildcard import supplies is read before the block.
+#[test]
+fn a_constraint_declared_outside_its_class_makes_a_wildcard_name_visible() {
+    let package = "package pk; parameter P = 3; class B; rand int e; endclass endpackage\n";
+    let class = "import pk::*;\nclass D extends B; rand int d; extern constraint k; endclass\n";
+    let design = resolve(&format!(
+        "{package}{class}constraint D::k {{ d > P; e > d; }}\n"
+    ));
+    clean(&design);
+    let base = design
+        .elements()
+        .iter()
+        .find(|element| element.name == "B")
+        .unwrap();
+    assert_eq!(
+        target(&design, "e"),
+        Target::Symbol(design.symbols_of(base.scope)["e"])
+    );
+    one_error(
+        &resolve(&format!(
+            "{package}{class}constraint D::k {{ d > P; }}\nparameter P = 4;\n"
+        )),
+        &[
+            "t.sv:5:11: error: `P` is declared after a reference made it locally visible from package `pk`",
+            "the reference is at 4:23",
+        ],
+    );
+}
+
+#[test]
+fn a_constraint_declared_outside_its_class_is_checked_against_its_prototype() {
+    let block = "constraint D::k { d > 3; }";
+    // The block, on the last line of each program, is reported once, at its
+    // name, and the names in it are not read.
+    for (before, block, message) in [
+        (
+            "class D; rand int d; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; int k; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        // The class itself declares the prototype, not its base class.
+        (
+            "class B; rand int d; constraint k { d > 1; } endclass class D extends B; endclass",
+            block,
+            "`D` declares no constraint `k` for the declaration outside the class to give a block (D::k)",
+        ),
+        (
+            "class D; rand int d; constraint k { d > 1; } endclass",
+            block,
+            "the constraint `k` of `D` has its block in the class, and `D::k` declares it again (D::k)",
+        ),
+        (
+            "virtual class D; rand int d; pure constraint k; endclass",
+            block,
+            "the constraint `k` of `D` is pure, so `D::k` gives it no block: a class derived from `D` declares it (D::k)",
+        ),
+        (
+            "class D; rand int d; extern constraint k; endclass constraint D::k { d > 1; }",
+            block,
+            "`D::k` is declared outside the class again: the first declaration is at 1:52 (D::k)",
+        ),
+        (
+            "int D;",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "",
+            block,
+            "`D::k` names `D`, which the scope does not declare as a class: a declaration outside the class names the class that declares the constraint (D::k)",
+        ),
+        (
+            "class C; int E; endclass",
+            "constraint C::E::k { d > 3; }",
+            "`C::E::k` names `E`, which the class `C` does not declare as a class: a declaration outside the class names the class that declares the constraint (C::E::k)",
+        ),
+        // The block is in the scope of the class.
+        (
+            "module mod; class D; rand int d; extern constraint k; endclass endmodule",
+            block,
+            "`D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)",
+        ),
+        (
+            "package pk; class D; rand int d; extern constraint k; endclass endpackage",
+            "constraint pk::D::k { d > 3; }",
+            "`pk::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (pk::D::k)",
+        ),
+        (
+            "class C; class D; rand int d; extern constraint k; endclass endclass",
+            "constraint C::D::k { d > 3; }",
+            "`C::D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (C::D::k)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("{before}\n{block}\n")),
+            &[&format!("t.sv:2:12: error: {message}")],
+        );
+    }
+    one_error(
+        &resolve(&format!("{CONSTRAINED}module top; {block} endmodule\n")),
+        &["t.sv:2:24: error: `D::k` is declared in another scope than the class `D`: a declaration outside the class shall be in the scope of the class (D::k)"],
+    );
+    // The block follows the class.
+    one_error(
+        &resolve(&format!("{block}\n{CONSTRAINED}")),
+        &["t.sv:1:12: error: `D::k` is declared before the class `D`: a declaration outside the class shall follow the class declaration (D::k)"],
+    );
+    // A name that neither the class nor a scope around it declares is
+    // reported once, and the names beside it are read.
+    one_error_at(
+        &format!("{CONSTRAINED}constraint D::k {{ d > nosuch; }}\n"),
+        2,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+}
+
 #[test]
 fn hierarchical_descent_requires_one_single_index_per_dimension() {
     let design = resolve(concat!(

@@ -375,6 +375,26 @@ fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
         .is_some_and(|part| part.kind() == KW_static)
 }
 
+/// What a declaration outside its class completes there.
+#[derive(Clone, Copy)]
+pub(super) enum OutsideClass {
+    /// The body of a method, `function C::m` (IEEE 1800 §8.24), with the
+    /// kind of subprogram it is written as.
+    Method(ScopeKind),
+    /// The block of a constraint, `constraint C::k { ... }` (§18.5.1).
+    Constraint,
+}
+
+/// Whether a constraint declaration gives its block to a prototype of the
+/// class its name is qualified with, `constraint C::k { ... }` (IEEE 1800
+/// §18.5.1). A prototype has a simple name; the parser reports a qualified
+/// one, which stays the declaration of the constraint it names.
+pub(super) fn completes_constraint(declaration: &SyntaxNode) -> bool {
+    ast::ConstraintDecl::cast(declaration.clone()).is_some_and(|constraint| {
+        constraint.qualified_name().is_some() && !constraint.is_extern() && !constraint.is_pure()
+    })
+}
+
 /// Where a declaration names what it declares, or where it starts.
 fn named_range(declaration: &SyntaxNode) -> TextRange {
     declaration
@@ -546,14 +566,19 @@ pub(crate) struct Builder {
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
     /// Lexical uses collected before resolving names in pass order.
     pub(super) wildcard_uses: Option<Vec<(resolve::Use, resolve::OrderedUse)>>,
-    /// The declarations of methods outside their class, `function C::m`
-    /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
-    /// the kind of subprogram it is, to give its body to the prototype the
-    /// class declares.
-    pub(super) out_of_block: BTreeMap<ScopeId, Vec<(FileId, SyntaxNode, ScopeKind)>>,
+    /// The declarations of methods and constraints outside their class,
+    /// `function C::m` (IEEE 1800 §8.24) and `constraint C::k { ... }`
+    /// (§18.5.1), each with the scope it is written in, its file and what it
+    /// completes, to give its body to the prototype the class declares.
+    pub(super) out_of_block: BTreeMap<ScopeId, Vec<(FileId, SyntaxNode, OutsideClass)>>,
     /// The scope of each method whose body is written outside its class,
     /// and that body with its file.
     pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId, ScopeId)>,
+    /// The prototype of each constraint whose block is written outside its
+    /// class (§18.5.1), and the declaration that gives the block with its
+    /// file. A constraint has no scope of its own: the block is read in the
+    /// scope of the class.
+    pub(super) out_of_block_constraints: BTreeMap<SymbolId, (SyntaxNode, FileId)>,
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
@@ -711,6 +736,7 @@ impl Builder {
             wildcard_uses: None,
             out_of_block: BTreeMap::new(),
             out_of_block_bodies: BTreeMap::new(),
+            out_of_block_constraints: BTreeMap::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
@@ -1721,16 +1747,7 @@ impl Builder {
                 let node = sequence.syntax().clone();
                 self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Sequence);
             }
-            Item::Constraint(constraint) => {
-                let name = constraint.name().unwrap_or_default();
-                self.declare(
-                    scope,
-                    name,
-                    SymbolKind::Constraint,
-                    constraint.syntax().clone(),
-                    file,
-                );
-            }
+            Item::Constraint(constraint) => self.declare_constraint(scope, file, &constraint),
             Item::Covergroup(covergroup) => self.build_covergroup(scope, file, &covergroup),
             Item::Checker(_) => {
                 let checker = ast::CheckerDecl::from_syntax(item.syntax().clone());
@@ -2618,10 +2635,11 @@ impl Builder {
         // declared here: its scope is the class, which declares the
         // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
-            self.out_of_block
-                .entry(scope)
-                .or_default()
-                .push((file, node.clone(), kind));
+            self.out_of_block.entry(scope).or_default().push((
+                file,
+                node.clone(),
+                OutsideClass::Method(kind),
+            ));
             return None;
         }
         let name = path::identifier(&name_node)?;
@@ -2694,6 +2712,28 @@ impl Builder {
         Some(symbol)
     }
 
+    /// Declares a constraint or its prototype. One written outside its
+    /// class, `constraint C::k { ... }`, is not declared here: it gives its
+    /// block to the prototype the class declares (IEEE 1800 §18.5.1).
+    fn declare_constraint(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        constraint: &ast::ConstraintDecl,
+    ) {
+        let node = constraint.syntax().clone();
+        if completes_constraint(&node) {
+            self.out_of_block.entry(scope).or_default().push((
+                file,
+                node,
+                OutsideClass::Constraint,
+            ));
+            return;
+        }
+        let name = constraint.name().unwrap_or_default();
+        self.declare(scope, name, SymbolKind::Constraint, node, file);
+    }
+
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
         let file = self.scopes[scope].file;
         // Whether the class is an interface class is read once, from the
@@ -2752,14 +2792,7 @@ impl Builder {
                 }
                 ast::ClassItemKind::Property(property) => self.declare_var(scope, file, &property),
                 ast::ClassItemKind::Constraint(constraint) => {
-                    let name = constraint.name().unwrap_or_default();
-                    self.declare(
-                        scope,
-                        name,
-                        SymbolKind::Constraint,
-                        constraint.syntax().clone(),
-                        file,
-                    );
+                    self.declare_constraint(scope, file, &constraint);
                 }
                 ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param, false),
                 ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),

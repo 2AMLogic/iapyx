@@ -1128,6 +1128,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the arguments and the body are read in the class (§8.24, A.1.4, A.2.2.2).
 - Escaped and simple spellings of the same argument name match (§5.6.1).
 - A repeated default must be syntactically identical and its corresponding names must resolve to the same declarations.
+- A constraint declared outside its class, `constraint C::k { ... }`, gives its block to the prototype of `C`, `extern constraint k;` or `constraint k;` (§18.5.1): the names of the block are read in the class, then in the scopes that enclose it, as those of a constraint written in the class are, and the block declares no name in the scope it is written in.
+- The declaration follows the class, is in the scope of the class and names it as a method declared outside its class does: by its bare name, parameterized or not, in the class that declares a nested class, through its package and through `$unit`.
+- One that breaks these rules, one for a constraint the class does not declare, one for a constraint with its block in the class or a pure one (§18.5.2) and a second one for a prototype are each reported once, at the qualified name, and the names of the block are then not read.
 - A second definition or a mismatch is reported at the external declaration.
 - A parameterized class is specialized by a parameter assignment as a module is (§8.25): the assignment names the parameters of the class, by name or at the position among overridable header parameters (skipping local parameters), so a name the class does not declare, a local parameter, an assignment past the last parameter and a value given to a type parameter are reported.
 - The unadorned name of a class denotes its default specialization, which a class lacks when a parameter of its header has no default value and no assignment gives it one, including an empty named override.
@@ -1327,7 +1330,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `member_of_value`
 - `member_in`
 - `build_class`
+- `class_named_outside`
 - `resolve_out_of_block`
+- `resolve_external_constraint`
+- `walk_constraint_block`
 - `check_outer_instance_property`
 - `has_static_qualifier`
 - `check_method_lifetimes`
@@ -1378,6 +1384,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_method_declared_outside_a_nested_class_is_checked_against_its_prototype`
 - `tests/name_resolution.rs::a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class`
 - `tests/name_resolution.rs::a_method_declared_outside_its_class_is_checked_against_its_prototype`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_is_read_in_the_class`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_reads_every_name_the_class_does`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_is_in_the_scope_of_the_class`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_declares_no_name_in_its_scope`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_makes_a_wildcard_name_visible`
+- `tests/name_resolution.rs::a_constraint_declared_outside_its_class_is_checked_against_its_prototype`
 - `tests/name_resolution.rs::an_external_method_resolves_locals_and_reports_errors_in_its_definition_file`
 - `tests/name_resolution.rs::the_class_lists_blocks_declared_in_its_external_methods`
 - `tests/name_resolution.rs::external_methods_match_argument_directions_and_written_defaults`
@@ -2781,6 +2793,39 @@ covers with `D::U D::m()` alone.
 Icarus Verilog 13.0 reads none of these programs: a nested class is
 `Invalid class item` and a syntax error to it, and an external method is
 unsupported.
+
+Verilator 5.054 and the resolver agree on a constraint whose block is
+written outside its class (§18.5.1), and `external_constraints_agree_with_verilator`
+holds each to these verdicts. `D` is `class D; rand int d; extern constraint k; endclass`
+and the block `constraint D::k { d > 3; }` unless the probe says otherwise.
+Icarus Verilog 13.0 refuses the prototype at syntax.
+
+| Probe | Verilator 5.054 |
+|---|---|
+| The block after the class, and the same with `int d;` in the compilation unit, which the block does not read | Accept |
+| An inherited property, a `local` property, an enum literal and a method of the class, `h.e` through a property `h`, and `this.d > super.b` | Accept |
+| The implicit prototype, `constraint k;` | Accept |
+| `solve ... before`, `->`, `if`/`else`, `inside` and `soft` in the block | Accept |
+| `class D #(int N = 4)` with `constraint D::k { d > N; }` | Accept |
+| `parameter P = 3;` between the class and `constraint D::k { d > P; }` | Accept |
+| The class and the block in a package, and in a module | Accept |
+| Two classes that each complete a constraint `k`, and `int k;` in the scope of the block | Accept |
+| `q.k.constraint_mode(0)` | Accept |
+| `constraint D::k { d > nosuch; }` | Reject, `Can't find definition of variable: 'nosuch'` |
+| `D` declares no constraint `k` | Reject, `extern not found that declares 'k'` |
+| `D` is a variable, and the block before the class | Reject, `Package/class for 'External definition :: reference' not found: 'D'` |
+| A second block for the prototype, `constraint k { d > 1; }` in the class, and `pure constraint k;` | Reject, `Duplicate declaration of constraint: 'k'` |
+
+They disagree in four places, where the resolver follows IEEE 1800-2017 and
+`external_constraint_disagreements_with_verilator_follow_the_standard`
+records each:
+
+| Probe | Verilator 5.054 | Resolver and clause |
+|---|---|---|
+| The class in the compilation unit and the block in a module | Accept | Reject at the block: it is in the scope of the class (§18.5.1), as the body of a method is (§8.24). |
+| `constraint D::k { d > 3; }` in the class `C` that declares the nested class `D` | Reject, `syntax error, unexpected IDENTIFIER-::` | Accept: `C` is the scope that declares `D` (§8.23, §18.5.1). |
+| `constraint pk::D::k { d > 3; }` in the package `pk` | Reject, `Unsupported: extern constraint definition with class-in-class` | Accept: the class is named through its package (§26.2), as in `function int pk::D::m()`. |
+| `constraint $unit::D::k { d > 3; }` in the compilation unit | Reject, the same | Accept: the class is named through `$unit` (§3.12.1). |
 
 Verilator 5.054 and the resolver agree on a parameterized class (§8.25),
 and `parameterized_classes_agree_with_verilator` holds each to these
