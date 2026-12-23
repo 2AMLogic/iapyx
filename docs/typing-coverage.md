@@ -1611,7 +1611,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 **Rules**
 
-- Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`;
+- Constant functions support ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, and `return`.
+- In a default argument, an earlier formal hides a declaration of the same name in the enclosing scope (§13.5.3, §23.9, §6.5). A constant call can use the formal's type in `$bits(P)`. Reading the formal's value in the default produces a diagnostic at the name (§13.4.3, §11.2.1). A call in a function body that is typed but not run checks its defaults as a direct call does.
 - an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after;
 - an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type;
 - a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
@@ -1631,6 +1632,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 **Implemented by**
 
 - `call_function`
+- `bind_arguments`
 - `frame`
 - `selection_path`
 - `store`
@@ -1654,6 +1656,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 
 - `tests/typing_sv.rs::constant_functions_of_ieee_1800`
 - `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`
+- `tests/typing_sv.rs::a_default_reads_an_earlier_argument_before_a_name_of_the_declaring_scope`
+- `tests/typing_sv.rs::each_call_in_an_operand_that_is_not_run_reads_a_default_for_itself`
 - `tests/typing_sv.rs::function_defaults_follow_the_declared_type`
 - `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`
 - `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`

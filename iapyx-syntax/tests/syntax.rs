@@ -2251,6 +2251,93 @@ fn an_item_body_without_a_closer_ends_at_the_next_description() {
 }
 
 #[test]
+fn a_module_item_without_its_closer_preserves_following_descriptions() {
+    use Language::{SystemVerilog, Verilog2005};
+    for (language, item, closer) in [
+        (
+            SystemVerilog,
+            "function int f(input int n); f = n;",
+            "endfunction",
+        ),
+        (
+            Verilog2005,
+            "function integer f(input integer n); f = n;",
+            "endfunction",
+        ),
+        (SystemVerilog, "generate wire w;", "endgenerate"),
+        (SystemVerilog, "if (1) begin : g wire w;", "end"),
+        (SystemVerilog, "specify specparam t = 1;", "endspecify"),
+    ] {
+        for (kind, keyword, body) in [
+            (PACKAGE_DECL, "package", "; int y; endpackage"),
+            (
+                UDP_DECL,
+                "primitive",
+                "(q, a); output q; input a; table 0 : 0; 1 : 1; endtable endprimitive",
+            ),
+            (CONFIG_DECL, "config", "; design a; endconfig"),
+            (MODULE_DECL, "module", "; wire y; endmodule"),
+        ] {
+            if kind == PACKAGE_DECL && !language.is_systemverilog() {
+                continue;
+            }
+            let [one, ten] = [1, 10].map(|count| {
+                let following: Vec<_> = (1..=count)
+                    .map(|n| format!("{keyword} x{n}{body}"))
+                    .collect();
+                let parse = |end: &str| {
+                    let source = format!(
+                        "module a;\n{item}\n{end}\nendmodule\n{}\n",
+                        following.join("\n")
+                    );
+                    let parse = language.parse(&source);
+                    assert_eq!(parse.syntax().text(), source);
+                    let roots: Vec<_> = parse
+                        .syntax()
+                        .children()
+                        .skip(1)
+                        .filter(|node| node.kind() == kind)
+                        .map(|node| node.text().to_string())
+                        .collect();
+                    if kind == MODULE_DECL && end.is_empty() {
+                        // A module may nest another module. Recovery can
+                        // consume the first one while its body is open.
+                        assert!(roots.ends_with(&following[1..]), "{source}\n{roots:?}");
+                    } else {
+                        assert_eq!(roots, following, "{source}\n{}", parse.render("t.sv"));
+                    }
+                    parse
+                };
+                let whole = parse(closer);
+                assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+                let broken = parse("");
+                assert!(!broken.is_ok(), "{item} without `{closer}`");
+                broken.diagnostics().len()
+            });
+            assert_eq!(
+                one, ten,
+                "{language:?}: missing `{closer}` before {keyword}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_program_declaration_is_a_module_item_but_not_a_generate_item() {
+    let program = "program p; int y; endprogram";
+    let parse = iapyx_syntax::parse_systemverilog(&format!("module m; {program} endmodule"));
+    assert!(parse.is_ok(), "{}", parse.render("t.sv"));
+    let module = parse.syntax().child_node(MODULE_DECL).unwrap();
+    let item = module.child_node(MODULE_ITEM).unwrap();
+    assert_eq!(item.child_node(PROGRAM_DECL).unwrap().text(), program);
+
+    let source = format!("module m; generate {program} endgenerate endmodule");
+    let parse = iapyx_syntax::parse_systemverilog(&source);
+    assert!(!parse.is_ok(), "{source}");
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
 fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
     // The list ends at the first token of the description, which is its
     // keyword, an attribute instance or the `extern` of a program declared
@@ -2374,6 +2461,16 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
     let nested_nowhere = [MODULE, MACROMODULE, PRIMITIVE, CONFIG, PACKAGE];
     let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM, EXTERN_PROGRAM]].concat();
     for (open, close, outside) in [
+        (
+            "module m;",
+            "endmodule",
+            &[
+                PRIMITIVE,
+                CONFIG,
+                PACKAGE,
+                "(* keep *) package x; endpackage",
+            ][..],
+        ),
         ("class c;", "endclass", &every[..]),
         ("package p;", "endpackage", &every[..]),
         ("program p;", "endprogram", &every[..]),
@@ -2900,10 +2997,12 @@ fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
 
 #[test]
 fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
+    // Without a name, `package` and `primitive` do not start descriptions.
+    // The module's item loop still retries them after reading the attribute.
     for (language, attributed, token) in [
         (
             Language::SystemVerilog,
-            "module a;\n(* keep *) package p; endpackage\nendmodule",
+            "module a;\n(* keep *) package ; endpackage\nendmodule",
             "package",
         ),
         (
@@ -2918,7 +3017,7 @@ fn body_item_recovery_reports_the_token_once_with_or_without_attributes() {
         ),
         (
             Language::Verilog2005,
-            "module a;\n(* keep *) primitive p; endprimitive\nendmodule",
+            "module a;\n(* keep *) primitive ; endprimitive\nendmodule",
             "primitive",
         ),
     ] {
