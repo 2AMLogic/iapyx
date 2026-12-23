@@ -32073,6 +32073,131 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
     assert!(found.design.is_complete());
 }
 
+/// An actual of an output or an inout argument is written when the call
+/// returns (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5), so a name that cannot
+/// be written is refused there as an assignment to it is: one error, at the
+/// name, for a task and for a function, by position and by name, in a
+/// select and in a concatenation. A name an index reads is not written, and
+/// an input argument writes nothing.
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_as_an_assignment_to_it_is() {
+    const DECLARATIONS: &str = concat!(
+        "  reg [7:0] y; int arr [2]; genvar g;\n",
+        "  parameter P = 2; localparam Q = 3; localparam [7:0] W = 5;\n",
+        "  specparam D = 4;\n",
+        "  task o(output [7:0] v); v = 1; endtask\n",
+        "  task io(inout [7:0] v); v = v + 1; endtask\n",
+        "  task i(input [7:0] v); y = v; endtask\n",
+        "  task oi(output int v); v = 1; endtask\n",
+        "  function void f(output [7:0] v); v = 1; endfunction\n",
+        "  function int fi(output [7:0] v); v = 1; return 1; endfunction\n",
+    );
+    // The statement, the name refused in it and what the name is.
+    for (statement, name, kind) in [
+        ("o(P);", "P", "parameter"),
+        ("o(Q);", "Q", "localparam"),
+        ("io(P);", "P", "parameter"),
+        ("io(Q);", "Q", "localparam"),
+        ("f(Q);", "Q", "localparam"),
+        ("y = fi(Q);", "Q", "localparam"),
+        ("o(.v(Q));", "Q", "localparam"),
+        ("o(W[0]);", "W", "localparam"),
+        ("o(W[3:0]);", "W", "localparam"),
+        ("o({y[3:0], W[3:0]});", "W", "localparam"),
+        // Wrong in both ways, and one error.
+        ("o({W[3:0], 4'd1});", "W", "localparam"),
+        ("o(D);", "D", "specparam"),
+        ("io(D);", "D", "specparam"),
+        (
+            "foreach (arr[j]) oi(j);",
+            "j",
+            "loop variable of a `foreach`",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        let column = statement.rfind(name).unwrap() + 5;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:12:{column}: `{name}` is a {kind} and cannot be written"
+            )],
+            "{statement}\n{}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment, "{statement}");
+    }
+    // Inside its generate loop a genvar is a localparam (IEEE 1800 §27.4).
+    let found = systemverilog(&format!(
+        "module top;\n{DECLARATIONS}  for (g = 0; g < 2; g++) begin : b\n    initial o(g);\n  end\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:12:15: `g` is a localparam and cannot be written"],
+        "{}",
+        found.render()
+    );
+    // Nothing here writes a name that cannot be written.
+    for statement in [
+        "o(y[Q]);",
+        "io(y[Q +: 1]);",
+        "foreach (arr[j]) oi(arr[j]);",
+        "i(P);",
+        "i(Q);",
+        "i(W[3:0]);",
+        "i(D);",
+        "foreach (arr[j]) i(j);",
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{statement}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The same in Verilog-2005, where the body of the task declares its ports
+/// (IEEE 1364-2005 §10.2.1).
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [7:0] y;\n",
+        "  parameter P = 2;\n",
+        "  localparam Q = 3;\n",
+        "  task o; output [7:0] v; v = 1; endtask\n",
+        "  task io; inout [7:0] v; v = v + 1; endtask\n",
+        "  task i; input [7:0] v; y = v; endtask\n",
+        "  initial begin\n",
+        "    o(P);\n",
+        "    o(Q);\n",
+        "    io(P);\n",
+        "    io(Q);\n",
+        "    o(y[Q]);\n",
+        "    i(P);\n",
+        "    i(Q);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:9:7: `P` is a parameter and cannot be written",
+            "top.v:10:7: `Q` is a localparam and cannot be written",
+            "top.v:11:8: `P` is a parameter and cannot be written",
+            "top.v:12:8: `Q` is a localparam and cannot be written",
+        ],
+        "{}",
+        found.render()
+    );
+}
+
 /// A system task is a statement and returns no value (IEEE 1364-2005
 /// clause 17; IEEE 1800 clauses 20 and 21). Called where an expression is
 /// read, in Verilog-2005 and in SystemVerilog alike, it is one error at
