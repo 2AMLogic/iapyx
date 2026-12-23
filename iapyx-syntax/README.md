@@ -96,7 +96,7 @@ the unbased literals `'0` `'1` `'x` `'z`, the compound assignments, the
 
 ### IEEE 1364-2005
 
-Run on 2026-12-15 by `cargo test -p iapyx-syntax --test conformance`,
+Run on 2026-12-23 by `cargo test -p iapyx-syntax --test conformance`,
 which needs the pinned suite fetched (`tools/conformance/conformance
 fetch`) and Icarus Verilog on `PATH`. The suite carries no Verilog-2005
 tag, so the set is defined by the oracle: every test that Icarus Verilog
@@ -114,15 +114,17 @@ shrinking the set required to parse.
   excluded, as the runner excludes them for a missing library): 187
   accepted as Verilog-2005, 753 refused for syntax, 76 parsed and refused
   at elaboration.
-- 253 are required to parse, the 187 accepted and 66 of the 76 refused at
-  elaboration; 253 parsed, 0 failures. Four parse only after the oracle's
+- 256 are required to parse, the 187 accepted and 69 of the 76 refused at
+  elaboration; 256 parsed, 0 failures. Four parse only after the oracle's
   preprocessor: two open a string in a text macro that the file closes
   after the substitution, and two carry their only content under an
-  `ifdef` that is false. The other ten of the 76 are SystemVerilog that
+  `ifdef` that is false. Three of the 69 write `assert #0 (...)`, an
+  assertion the oracle reads as an instance of a primitive `assert` with a
+  bare delay, which the grammar of IEEE 1364-2005 derives and this parser
+  reads the same way. The other seven of the 76 are SystemVerilog that
   Icarus Verilog reads as Verilog-2005, a declaration `bit [7:0] a;` as an
-  instance of a module type `bit` and `assert #0 (...)` as one of
-  `assert`; the test lists them with the oracle's line that shows the
-  misreading, and this parser rejects each of them.
+  instance of a module type `bit`; the test lists them with the oracle's
+  line that shows the misreading, and this parser rejects each of them.
 - Every one of the 1016 files round-trips through the tree, including the
   829 the oracle rejects.
 - 126 of the 753 files refused for syntax parse without a diagnostic:

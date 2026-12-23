@@ -13283,6 +13283,111 @@ fn a_bare_delay_that_is_no_delay_value_is_refused_as_the_references_refuse_it() 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// An instance of a user-defined primitive takes a drive strength and a
+/// `delay2` before its instances (IEEE 1364-2005 A.5; IEEE 1800-2017 A.5
+/// `udp_instantiation`): a `delay_value` without parentheses, or one or two
+/// expressions in parentheses, each possibly a `min:typ:max`. Both
+/// references read a number and a real as the bare delay, one or two values
+/// in parentheses, and several instances under the one delay. They disagree
+/// on a name as the delay, which Icarus Verilog 13.0 refuses and Verilator
+/// 5.054 reads, and on an instance without a name, which Icarus Verilog
+/// reads and Verilator refuses: the parser reads both, as the grammar does.
+/// Both references refuse a drive strength and a `min:typ:max`, which the
+/// grammar gives the instantiation and the parser reads, and both refuse a
+/// delay that is an expression without parentheses, which the parser
+/// reports. `docs/syntax.md` records the disagreements.
+#[test]
+fn the_delay_and_the_strength_of_a_primitive_instance_are_read_as_the_references_read_them() {
+    use Language::{SystemVerilog, Verilog2005};
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "primitive-delay");
+    let module = |language: Language, item: &str| {
+        let package = if language.is_systemverilog() {
+            "package pk;\n  parameter P = 3;\nendpackage\n"
+        } else {
+            ""
+        };
+        format!(
+            "{package}primitive ud (o, x, y);\n  output o;\n  input x, y;\n  table\n    \
+             0 0 : 0;\n    1 1 : 1;\n  endtable\nendprimitive\nmodule top;\n  \
+             parameter d = 1;\n  wire o, o2, x, y;\n  \
+             {item}\n  wire tail;\nendmodule\n"
+        )
+    };
+    // The instantiation, whether the parser reads it, and whether Icarus
+    // Verilog and Verilator do. The verdicts are the same in both languages.
+    let forms = [
+        ("ud #1 u1 (o, x, y);", true, true, true),
+        ("ud #1.5 u1 (o, x, y);", true, true, true),
+        ("ud #d u1 (o, x, y);", true, false, true),
+        ("ud #1 u1 (o, x, y), u2 (o2, x, y);", true, true, true),
+        ("ud #1 (o, x, y);", true, true, false),
+        ("ud #(1) u1 (o, x, y);", true, true, true),
+        ("ud #(1, 2) u1 (o, x, y);", true, true, true),
+        ("ud #(1:2:3) u1 (o, x, y);", true, false, false),
+        ("ud #(1:2:3, 4:5:6) u1 (o, x, y);", true, false, false),
+        ("ud (strong0, strong1) u1 (o, x, y);", true, false, false),
+        ("ud (strong0, strong1) #1 u1 (o, x, y);", true, false, false),
+        (
+            "ud (strong0, strong1) #(1, 2) u1 (o, x, y);",
+            true,
+            false,
+            false,
+        ),
+        ("ud #1+1 u1 (o, x, y);", false, false, false),
+        ("ud #-1 u1 (o, x, y);", false, false, false),
+        ("ud #8'd5 u1 (o, x, y);", false, false, false),
+        ("ud #1:2:3 u1 (o, x, y);", false, false, false),
+    ];
+    let mut all: Vec<(Language, String, bool, bool, bool)> = Vec::new();
+    for language in [Verilog2005, SystemVerilog] {
+        for (item, here, icarus, verilator) in forms {
+            all.push((language, item.to_owned(), here, icarus, verilator));
+        }
+    }
+    // A `ps_identifier` is a `delay_value` of IEEE 1800, which both
+    // references refuse, as they refuse it before a statement.
+    all.push((
+        SystemVerilog,
+        "ud #pk::P u1 (o, x, y);".to_owned(),
+        true,
+        false,
+        false,
+    ));
+
+    let mut failures = Vec::new();
+    for (index, (language, item, here, icarus, verilator)) in all.iter().enumerate() {
+        let source = module(*language, item);
+        let parsed = language.parse(&source);
+        if parsed.is_ok() != *here {
+            failures.push(format!(
+                "`{item}`: the parser {} it: {}",
+                if *here { "refuses" } else { "reads" },
+                parsed.render("top.sv")
+            ));
+        }
+        let path = work.path().join(format!("form{index}.sv"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _path, version) in &references {
+            let flags = reference_flags(simulator, *language);
+            let model = work.path().join("form.vvp");
+            let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+            let reads = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                *verilator
+            };
+            if accepted != reads || !reads && !output.contains("syntax error") {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} was recorded to {} it: {output}",
+                    if reads { "read" } else { "refuse" }
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
 /// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
 /// a unary operator prints in parentheses: `q = -(-1);`. Before, the tree

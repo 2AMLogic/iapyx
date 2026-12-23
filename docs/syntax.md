@@ -229,18 +229,43 @@ the file still parses.
   time literal, the package scope of a `ps_identifier` (`#pk::P`,
   `#$unit::P`) and the `1step` of a clocking skew. It is complete by
   itself, so what follows it is the value of the assignment, the terminals
-  of the gate or the statement: `q <= #D -x;` assigns `-x`, `q <= #D (x);`
-  calls nothing, `q <= #8'd5;` assigns `'d5` after 8, and `and #D (o, x, y);`
-  is a gate without a name. A text macro stands for a delay as well, with
-  its arguments when a `(` follows it. Any other expression is a delay only
-  in parentheses (A.6.5): `#x + y q = 1;`, `#-1 q = 1;`, `#8'd5 q = 1;`,
-  `#a[0] q = 1;` and `wire #1:2:3 w;` are errors, at the first token the
-  delay cannot hold, and both references refuse each. They disagree on an
-  unsized based number and on a hierarchical name: Icarus Verilog 13.0
-  refuses `#'d5 q = 1;`, `#top.t q = 1;` and, as IEEE 1800, `#'1 q = 1;`,
-  and Verilator 5.054 reads them. This parser refuses them, as the grammar
-  does. Both references refuse `#pk::P q = 1;`, which the grammar has, and
-  this parser reads it.
+  of the gate, the instances of a user-defined primitive or the statement:
+  `q <= #D -x;` assigns `-x`, `q <= #D (x);` calls nothing, `q <= #8'd5;`
+  assigns `'d5` after 8, `and #D (o, x, y);` is a gate without a name, and
+  `ud #1 (o, x, y);` an instance of a primitive without one. A text macro
+  stands for a delay as well, with its arguments when a `(` follows it. Any
+  other expression is a delay only in parentheses (A.6.5): `#x + y q = 1;`,
+  `#-1 q = 1;`, `#8'd5 q = 1;`, `#a[0] q = 1;` and `wire #1:2:3 w;` are
+  errors, at the first token the delay cannot hold, and both references
+  refuse each. They disagree on an unsized based number and on a
+  hierarchical name: Icarus Verilog 13.0 refuses `#'d5 q = 1;`, `#top.t
+  q = 1;` and, as IEEE 1800, `#'1 q = 1;`, and Verilator 5.054 reads
+  them. This parser refuses them, as the grammar does. Both references
+  refuse `#pk::P q = 1;`, which the grammar has, and this parser reads it.
+- An instance of a user-defined primitive takes a drive strength and a
+  `delay2` before its instances (A.5 `udp_instantiation`):
+  `ud #1 u1 (o, x, y);`, `ud #1 u1 (o, x, y), u2 (o2, x, y);` and
+  `ud (strong0, strong1) #(1, 2) u1 (o, x, y);`. A `#( ... )` that is also
+  the text of a module's ordered parameter values, `#(1)` and `#(1, 2)`, is
+  read as those, a `PARAM_VALUE_ASSIGNMENT`, since the parser does not know
+  that the name is a primitive's; only a drive strength before it, which a
+  module instance cannot have, or a `min:typ:max` inside it, which a
+  parameter value cannot hold, makes it a `DELAY`.
+  `Instantiation::drive_strength` and `Instantiation::delay` give them. The
+  references disagree with each other and with the grammar here, in both
+  languages: Icarus Verilog 13.0 reads `ud #1 (o, x, y);`, an instance
+  without a name, and refuses `ud #d u1 (o, x, y);`, a name as the delay,
+  and Verilator 5.054 reads the second and refuses the first. This parser
+  reads both, as the grammar does.
+  Both references refuse a drive strength and a `min:typ:max`,
+  `ud (strong0, strong1) u1 (o, x, y);` and `ud #(1:2:3) u1 (o, x, y);`,
+  which the grammar has and this parser reads, and both refuse a delay that
+  is an expression without parentheses, `ud #1 + 1 u1 (o, x, y);`, which
+  this parser reports as it does everywhere. The grammar of Verible at
+  `877f60da` reads a primitive's instance as any instantiation, without a
+  `delay2` ([`sources.md`](sources.md)). A `bind` instantiation takes
+  parameter values only (§23.11), so it reads neither a drive strength nor
+  a delay.
 - An attribute instance before a declaration at the start of the body of
   a task, a function or a named block belongs to the declaration: IEEE
   1364-2005 gives the port of a body and of a function's header an
