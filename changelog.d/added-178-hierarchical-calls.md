@@ -5,7 +5,5 @@
   checked as a call by name is, and the body of the callee is lowered in
   the instance the path leads to. A `disable` through a hierarchy,
   `disable u.b;` and `disable u.tk;`, ends the named block or the task of
-  the instance its path leads to (IEEE 1800 §9.6.2). A `disable` of a block
-  of an element of an instance array, `disable u[1].b;`, is still a syntax
-  error of the parser, and one of a task no call reaches is still reported
-  as not elaborated yet.
+  the instance its path leads to (IEEE 1800 §9.6.2). A `disable` of a task no
+  call reaches is still reported as not elaborated yet.

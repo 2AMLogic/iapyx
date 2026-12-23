@@ -31,7 +31,7 @@ pub use plan::param::{Declared, ParamType};
 pub use plan::value::Value;
 pub use plan::{param, value};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl};
 use iapyx_syntax::{
@@ -264,7 +264,7 @@ pub(crate) struct Elaborator<'a> {
     /// The tasks and functions no call reached when their scope was
     /// lowered, kept for a call through a hierarchy that reaches them
     /// once every scope is lowered.
-    unreached: HashMap<SubroutineId, subroutine::Unreached>,
+    unreached: BTreeMap<SubroutineId, subroutine::Unreached>,
     /// The statement of each named block, by the scope it opens, for a
     /// `disable` through a hierarchy.
     block_statements: HashMap<ScopeId, StmtId>,
@@ -358,7 +358,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         errors_at: std::collections::HashSet::new(),
         refused_calls: std::collections::HashSet::new(),
         bodies: Vec::new(),
-        unreached: HashMap::new(),
+        unreached: BTreeMap::new(),
         block_statements: HashMap::new(),
         called: std::collections::HashSet::new(),
         deferred: HashMap::new(),
@@ -2055,7 +2055,7 @@ impl Elaborator<'_> {
     /// Whether an expression is the name of an object, a hierarchical one
     /// included.
     pub(crate) fn names_object(&self, expr: ExprId) -> bool {
-        matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) || self.is_reference(expr)
+        matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) || self.is_name_reference(expr)
     }
 
     // ---- items ----------------------------------------------------------

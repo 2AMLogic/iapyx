@@ -4184,8 +4184,13 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN)
     }
 
-    /// A hierarchical identifier without selects: `top.u1.block`, in
-    /// IEEE 1800 one that starts at `$root` (§A.9.3).
+    /// The `hierarchical_identifier` a `disable` statement names a block
+    /// or a task by (§A.6.5, A.9.3): `[ $root . ] { identifier
+    /// constant_bit_select . } identifier` in IEEE 1800, the same without
+    /// `$root` in Verilog-2005. A select stands after a name only where a
+    /// `.` follows it; `$unit ::` opens none of these. A select after the
+    /// last name is read into the tree and reported, so the name is not
+    /// taken for the block it would name without the select.
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
         if self.at_root_path() {
@@ -4194,11 +4199,6 @@ impl<'s> Parser<'s> {
             self.complete(root);
             self.expect(DOT);
         }
-        self.hier_name_segments();
-        self.complete(mark);
-    }
-
-    fn hier_name_segments(&mut self) {
         loop {
             let part = self.start(PATH_NAME);
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -4207,10 +4207,21 @@ impl<'s> Parser<'s> {
                 self.error("expected a name");
             }
             self.complete(part);
+            let select = self.at(LBRACKET).then(|| self.range());
+            while self.at(LBRACKET) {
+                self.select();
+            }
             if !self.eat(DOT) {
+                if let Some(select) = select {
+                    self.error_at(
+                        select,
+                        "the name of a block or a task a `disable` names takes no select after it",
+                    );
+                }
                 break;
             }
         }
+        self.complete(mark);
     }
 
     /// `$task(args) ;` (§A.6.1 `system_task_enable`).

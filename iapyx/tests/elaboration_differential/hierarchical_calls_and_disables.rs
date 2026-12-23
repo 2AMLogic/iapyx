@@ -462,11 +462,10 @@ fn calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_t
 }
 
 /// The `disable` statements through a hierarchy the references read apart,
-/// and what elaboration does with each, pinned. A block inside a task and
-/// an element of an instance array are disabled as Icarus Verilog 13.0
-/// reads them; Verilator 5.054 refuses each. A task no call reaches is
-/// disabled by both where elaboration reports the statement as not
-/// elaborated yet. The disagreements are recorded in
+/// and what elaboration does with each, pinned. A block inside a task is
+/// disabled as Icarus Verilog 13.0 reads it; Verilator 5.054 refuses it. A
+/// task no call reaches is disabled by both where elaboration reports the
+/// statement as not elaborated yet. The disagreements are recorded in
 /// `docs/elaboration-coverage.md`.
 #[test]
 fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
@@ -560,40 +559,61 @@ fn disables_through_a_hierarchy_the_references_read_apart_are_recorded() {
             }
         }
     }
-    // A block of an element of an instance array: the parser reads no
-    // select in the target of a `disable` (A.9.3 `constant_bit_select`), so
-    // the statement is a syntax error here. Icarus Verilog 13.0 reads it;
-    // Verilator 5.054 refuses it.
-    let program =
-        format!("{LEAF}module top; leaf a[1:0]();\n  initial disable a[1].b;\nendmodule\n");
-    let parsed = Language::SystemVerilog.parse(&program);
-    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    if !found.render().contains("expected `;`, found `[`") {
-        failures.push(format!(
-            "iapyx reads `disable a[1].b;` otherwise than recorded: {}",
-            found.render()
-        ));
-    }
-    let path = work.path().join("array.sv");
-    fs::write(&path, &program).expect("the source");
-    for (simulator, _, version) in &references {
-        let expected = if *simulator == "iverilog" {
-            Ok(())
-        } else {
-            Err("Node of type CELLREF referenced by disable")
-        };
-        let flags = reference_flags(simulator, Language::SystemVerilog);
-        let (accepted, printed) =
-            reference_stderr(simulator, &flags, &path, &work.path().join("array.vvp"));
-        let as_recorded = match expected {
-            Ok(()) => accepted,
-            Err(message) => !accepted && printed.contains(message),
-        };
-        if !as_recorded {
-            failures.push(format!(
-                "{simulator} {version} reads `disable a[1].b;` otherwise than recorded: {printed}"
-            ));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A call through a hierarchy in a body only such a call reaches, and one
+/// in the body that call reaches in turn: elaboration binds each, and the
+/// references run them, as IEEE 1800 and as Verilog-2005 (IEEE 1364-2005
+/// §12.5; IEEE 1800-2017 §23.6, §23.8).
+#[test]
+fn calls_through_a_hierarchy_nested_in_bodies_run_as_the_references_run_them() {
+    const PROGRAM: &str = concat!(
+        "module deep; integer z = 0;\n",
+        "  task dz; begin : dzi z = z + 7; end endtask\n",
+        "endmodule\n",
+        "module mid;\n",
+        "  task dm; begin top.p.dz; end endtask\n",
+        "endmodule\n",
+        "module leaf;\n",
+        "  task tk; begin : inner top.m.dm; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u(); mid m(); deep p();\n",
+        "  initial begin u.tk; #1 $display(\"z=%0d\", top.p.z); $finish(0); end\n",
+        "endmodule\n",
+    );
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "hierarchical-calls-nested");
+    let source = work.path().join("nested.v");
+    fs::write(&source, PROGRAM).expect("the source");
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = language.parse(PROGRAM);
+        assert!(parsed.is_ok(), "{}", parsed.render("nested.v"));
+        let found = elaborate(vec![SourceFile::new("nested.v", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        for path in ["top.u", "top.m", "top.p"] {
+            assert!(
+                held_bodies(&found, path).iter().all(|(_, held)| *held),
+                "{language:?}: {path}"
+            );
+        }
+        for (simulator, _, version) in &references {
+            let (icarus, verilator) = match language {
+                Language::Verilog2005 => ("-g2005", "1364-2005"),
+                Language::SystemVerilog => ("-g2012", "1800-2017"),
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&ran), ["z=7"], "{simulator} {version}");
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

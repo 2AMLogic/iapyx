@@ -620,7 +620,6 @@ table, under a heading that names the row: `What is not elaborated` and
 
 **What is not elaborated**
 
-- A `disable` of a block of an element of an instance array, `disable u[1].b;`: the parser reads no index in the target of a `disable` (A.9.3 `constant_bit_select`), so the statement is a syntax error (#1053); Icarus Verilog 13.0 reads it and Verilator 5.054 refuses it.
 - A `disable` of a task no call reaches through a hierarchy, `disable u.tk;` where nothing calls `tk`: the task has no body in the design to disable, and the statement is reported as not elaborated yet, as the same statement without a hierarchy is; both references read it, and it ends nothing at run time.
 - A hierarchical name in the connection of an instance array or of a gate array, as the actual of a `ref` port, as the array of a `foreach` and in a specify block, each reported under the section of the construct.
 - A member of a structure, a class or an interface, and a method of a string, an array or an event, `s.f`.
@@ -666,11 +665,17 @@ table, under a heading that names the row: `What is not elaborated` and
 - `tests/elaboration.rs::a_call_through_a_hierarchy_is_checked_as_a_call_by_name_is`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_ends_the_block_or_the_task_its_path_leads_to`
 - `tests/elaboration.rs::a_disable_through_a_hierarchy_names_a_block_or_a_task`
+- `tests/elaboration.rs::a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound`
+- `tests/elaboration.rs::the_diagnostics_of_bodies_calls_through_a_hierarchy_reach_keep_their_order`
+- `tests/elaboration.rs::the_output_actual_of_a_call_through_a_hierarchy_is_checked_as_any`
+- `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_through_a_hierarchy_nested_in_bodies_run_as_the_references_run_them`
 - `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_run_as_the_references_run_them`
 - `tests/elaboration_differential/hierarchical_calls_and_disables.rs::calls_and_disables_through_a_hierarchy_are_refused_as_the_references_refuse_them`
 - `tests/elaboration_differential/hierarchical_calls_and_disables.rs::disables_through_a_hierarchy_the_references_read_apart_are_recorded`
 - `tests/elaboration.rs::a_unit_scope_name_is_the_target_of_each_assignment_as_of_a_blocking_one`
 - `tests/elaboration_differential.rs::unit_scope_targets_are_read_as_verilator_reads_them`
+- `tests/elaboration.rs::a_disable_through_the_select_of_an_instance_array_ends_the_block_of_that_element`
+- `tests/elaboration_differential/a_disable_through_an_instance_select.rs::a_disable_through_an_instance_select_is_read_by_icarus_and_refused_by_verilator`
 
 ### Continuous assignments and net declaration assignments
 

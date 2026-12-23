@@ -898,6 +898,12 @@ impl Elaborator<'_> {
         let Some(target) = statement.target() else {
             return self.unread_stmt(loc);
         };
+        // A select after the last name, `disable b[0];`, is a syntax error
+        // the parser reports: the name does not name the block without it.
+        let last = target.syntax().children().last();
+        if last.is_some_and(|part| part.kind() == SELECT) {
+            return self.unread_stmt(loc);
+        }
         let segments: Vec<String> = target.segments().collect();
         if segments.len() != 1 {
             // The statement is held as unread until its path is resolved.

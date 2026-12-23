@@ -298,6 +298,15 @@ impl Elaborator<'_> {
         self.references.by_expr.contains_key(&expr)
     }
 
+    /// Whether an expression is a hierarchical name of an object or a
+    /// scope, and no call of one, whose object is not known yet.
+    pub(super) fn is_name_reference(&self, expr: ExprId) -> bool {
+        self.references
+            .by_expr
+            .get(&expr)
+            .is_some_and(|&index| matches!(self.references.met[index].kind, Referred::Name))
+    }
+
     /// Whether the type of an expression is that of a hierarchical name or
     /// of a select of one.
     pub(super) fn awaits_type(&self, mut expr: ExprId) -> bool {
@@ -605,9 +614,6 @@ impl Elaborator<'_> {
         let base = self.unread_expr(loc);
         self.builder
             .set_reference_name(base, reference_text(root, &segments));
-        self.references
-            .by_expr
-            .insert(base, self.references.met.len());
         self.references.locs.insert(loc);
         // A call is written from its name to its last actual; what the
         // typing layer says of the name alone is of the hierarchical name.
@@ -627,6 +633,10 @@ impl Elaborator<'_> {
             value,
             diagnostics,
         });
+        // Its place is that after the references of the actuals of a call.
+        self.references
+            .by_expr
+            .insert(base, self.references.met.len());
         self.references.met.push(Reference {
             expr: base,
             scope: ctx.scope,
@@ -713,27 +723,39 @@ impl Elaborator<'_> {
     /// no call reaches a body that is not lowered. The names of every body
     /// are resolved after, by [`Self::resolve_references`].
     pub(super) fn resolve_hierarchical_calls(&mut self) {
-        let (mut calls, names): (Vec<_>, Vec<_>) = std::mem::take(&mut self.references.met)
-            .into_iter()
-            .partition(|reference| matches!(reference.kind, Referred::Call(_)));
-        self.references.met = names;
-        if calls.is_empty() {
-            return;
-        }
-        let tree = Tree::of(self.design());
+        // The references stay where they are, since `by_expr` holds their
+        // places: the calls are copied out as they are met.
+        let mut looked = 0;
+        let mut calls = Vec::new();
+        let mut tree = None;
         loop {
+            // What lowering met since the last round.
+            let found = &self.references.met[looked..];
+            looked = self.references.met.len();
+            let before = calls.len();
+            calls.extend(
+                found
+                    .iter()
+                    .filter(|reference| matches!(reference.kind, Referred::Call(_)))
+                    .cloned(),
+            );
+            // A call met in a body lowered last round is resolved in this one.
+            let mut progressed = calls.len() > before;
+            if calls.is_empty() {
+                return;
+            }
+            let tree = tree.get_or_insert_with(|| Tree::of(self.design()));
             let mut waiting = Vec::new();
-            let mut progressed = false;
             for reference in calls {
                 // A call in the declaration of a subroutine is reached with
                 // it: its diagnostics were held back for the call.
                 let reached = !reference.held
                     || self
-                        .subroutine_around(&tree, reference.scope)
+                        .subroutine_around(tree, reference.scope)
                         .is_none_or(|id| self.called.contains(&id));
                 if reached {
-                    self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
-                        elaborator.resolve_reference(&tree, &reference);
+                    self.in_scope_of(tree, reference.scope, reference.held, |elaborator| {
+                        elaborator.resolve_reference(tree, &reference);
                     });
                     progressed = true;
                 } else {
@@ -741,12 +763,6 @@ impl Elaborator<'_> {
                 }
             }
             calls = waiting;
-            // What the bodies lowered for these calls met.
-            let (found, names): (Vec<_>, Vec<_>) = std::mem::take(&mut self.references.met)
-                .into_iter()
-                .partition(|reference| matches!(reference.kind, Referred::Call(_)));
-            self.references.met = names;
-            calls.extend(found);
             if self.lower_reached_later() {
                 progressed = true;
             }
@@ -765,7 +781,11 @@ impl Elaborator<'_> {
             return;
         }
         let tree = Tree::of(self.design());
-        for reference in &met {
+        // The calls were resolved by [`Self::resolve_hierarchical_calls`].
+        for reference in met
+            .iter()
+            .filter(|reference| !matches!(reference.kind, Referred::Call(_)))
+        {
             self.in_scope_of(&tree, reference.scope, reference.held, |elaborator| {
                 elaborator.resolve_reference(&tree, reference);
             });

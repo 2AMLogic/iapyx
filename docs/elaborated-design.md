@@ -845,8 +845,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   cannot; a task no call reaches has no body to disable, and the statement
   is reported as not elaborated yet, as the same statement without a
   hierarchy is, and a block of a task no call reaches is not in the
-  design. The parser reads no index in the target of a `disable`, so
-  `disable u[1].b;` is a syntax error (#1053). With the pinned references, both
+  design. An index of an instance array in the path selects the element,
+  so `disable u[1].b;` ends the block of that element alone. With the pinned references, both
   read the calls and the `disable` statements, run them alike in
   Verilog-2005 and in SystemVerilog, and refuse a call of what is no task
   or function and a `disable` of what is no block or task, as elaboration

@@ -14117,6 +14117,48 @@ endmodule"
     }
 }
 
+/// A select in the name a `disable` of a constant function writes names
+/// no block (IEEE 1800-2017 A.6.5, A.9.3): the parser reports the one
+/// after the last name, and the validator refuses the statement as it
+/// refuses a name of another kind, on a path that is not taken too.
+#[test]
+fn a_selected_name_is_no_block_a_constant_function_disables() {
+    for (target, column) in [("work[0]", 33), ("work.inner[0]", 39)] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    begin : work
+      repeat (1) begin : inner
+        if (x == 0) disable {target};
+        f += 1;
+      end
+      f += 1;
+    end
+    f += 10;
+  endfunction
+  localparam N = f(4);
+endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                format!(
+                    "top.sv:5:{column}: the name of a block or a task a `disable` names takes no \
+                     select after it"
+                ),
+                "top.sv:5:21: `disable` in a constant function must target an enclosing named block"
+                    .to_owned(),
+            ],
+            "{target}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
 #[test]
 fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
     // A default the call does not use is read where the call is constant
@@ -40956,6 +40998,84 @@ fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
     }
 }
 
+/// The block a `disable` names through the select of an element of an
+/// array of instances, `disable a[1].b;`, is a `hierarchical_identifier`
+/// (IEEE 1364-2005 A.6.5, A.9.3; IEEE 1800-2017 A.6.5, A.9.3), which the
+/// parser reads as Verilog-2005 as IEEE 1800, from `$root` in IEEE 1800
+/// alone. Elaboration reads no `disable` through a hierarchy and reports
+/// that one alone, as it does a path of two names. A select after the last
+/// name names no block: it is a syntax error at the select, and the name
+/// before it never binds to the block of that name.
+#[test]
+fn a_disable_through_the_select_of_an_instance_array_ends_the_block_of_that_element() {
+    let leaf =
+        "module leaf; integer c = 0; initial begin : b forever begin c = c + 1; #5; end end \
+                endmodule\n";
+    let verilog =
+        format!("{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\nendmodule\n");
+    let systemverilog_source = format!(
+        "{leaf}module top; leaf a[1:0]();\n  initial #12 disable a[1].b;\n  initial #13 disable \
+         $root.top.a[1].b;\nendmodule\n"
+    );
+    let block = "top.a[1] begin : b forever begin c = c + 1; #5; end end".to_owned();
+    for (found, names) in [
+        (plain(&verilog), vec!["a[1].b"]),
+        (
+            systemverilog(&systemverilog_source),
+            vec!["a[1].b", "$root.top.a[1].b"],
+        ),
+    ] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete(), "{}", found.render());
+        let expected: Vec<(String, String)> = names
+            .iter()
+            .map(|name| ((*name).to_owned(), block.clone()))
+            .collect();
+        let mut targets = disable_targets(&found, "top");
+        targets.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(targets, expected, "{}", found.render());
+    }
+
+    // A select after the last name of a path is a syntax error alone.
+    let found = systemverilog(&format!(
+        "{leaf}module top; leaf u();\n  initial disable u.b[0];\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:22: the name of a block or a task a `disable` names takes no select after it"],
+        "{}",
+        found.render()
+    );
+
+    // A select after the last name is a syntax error, and the name before
+    // it never names the block around the statement.
+    let found = systemverilog(
+        "module top;\n  integer c;\n  initial begin : b\n    disable b[0];\n    c = 1;\n  end\n\
+         endmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:14: the name of a block or a task a `disable` names takes no select after it"],
+        "{}",
+        found.render()
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("the block `b`")
+    };
+    assert_eq!(stmts.len(), 2);
+    assert!(
+        matches!(stmt(&found, stmts[0]).kind, StmtKind::Unsupported),
+        "`b[0]` names the block `b`"
+    );
+    assert!(
+        matches!(stmt(&found, stmts[1]).kind, StmtKind::Assign { .. }),
+        "the statement after is elaborated"
+    );
+}
+
 /// A path from `$root` that leads nowhere is an error at the name that is
 /// not found, as a hierarchical name is (IEEE 1800-2017 §23.6), from a
 /// target of an assignment as from an expression.
@@ -41760,5 +41880,84 @@ fn the_terminals_of_a_module_instance_are_not_counted_as_a_primitives() {
             "{declared}: {}",
             found.render()
         );
+    }
+}
+
+/// A body only a call through a hierarchy reaches can call through one in
+/// turn: each such call is bound, and the body it reaches is lowered
+/// (IEEE 1800-2017 §23.6, §23.8).
+#[test]
+fn a_call_through_a_hierarchy_in_a_body_such_a_call_reaches_is_bound() {
+    let source = concat!(
+        "module deep; integer z = 0;\n",
+        "  task dz; begin : dzi z = missing; end endtask\n",
+        "endmodule\n",
+        "module leaf;\n",
+        "  task tk; begin : inner top.p.dz; end endtask\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u(); deep p();\n",
+        "  initial u.tk;\n",
+        "endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{}", found.render());
+        assert!(errors[0].contains("missing"), "{}", found.render());
+    }
+}
+
+/// The diagnostics of the bodies calls through a hierarchy reach come in
+/// the same order on each run, that of the declarations.
+#[test]
+fn the_diagnostics_of_bodies_calls_through_a_hierarchy_reach_keep_their_order() {
+    let tasks: String = (0..8)
+        .map(|n| format!("  task t{n}; P = 1; endtask\n"))
+        .collect();
+    let calls: String = (0..8).rev().map(|n| format!("u.t{n}; ")).collect();
+    let found = systemverilog(&format!(
+        "module leaf; localparam P = 0;\n{tasks}endmodule\nmodule top; leaf u();\n  \
+         initial begin {calls}end\nendmodule\n"
+    ));
+    let lines: Vec<u32> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let loc = diagnostic.loc.expect("a location");
+            found.design.position(loc).expect("a position").line
+        })
+        .collect();
+    assert_eq!(lines, (2..10).collect::<Vec<_>>(), "{}", found.render());
+}
+
+/// The actual of an `output` argument of a call through a hierarchy can be
+/// a hierarchical name, which is checked once its object is known, and not
+/// a call through one (IEEE 1800-2017 §13.5.2).
+#[test]
+fn the_output_actual_of_a_call_through_a_hierarchy_is_checked_as_any() {
+    let design = |items: &str| {
+        format!(
+            "module leaf; localparam P = 0; integer x;\n  task tk(output integer o); o = 1; \
+             endtask\n  function integer f(input integer i); f = i; endfunction\nendmodule\n\
+             module top; leaf u(), v();\n  initial begin {items} end\nendmodule\n"
+        )
+    };
+    let found = systemverilog(&design("u.tk(v.x); u.tk(v.x); u.tk(u.x);"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (items, message) in [
+        (
+            "u.tk(v.x); u.tk(v.P);",
+            "`P` is a localparam and cannot be written",
+        ),
+        (
+            "u.tk(u.f(1));",
+            "the actual of an output argument `o` of the task `u.tk` shall be an lvalue",
+        ),
+    ] {
+        let found = systemverilog(&design(items));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{items}: {}", found.render());
+        assert!(errors[0].contains(message), "{items}: {}", found.render());
     }
 }
