@@ -8434,6 +8434,164 @@ fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
     }
 }
 
+/// A branch of a generate `if` or an item of a generate `case` may be a lone
+/// `;` in Verilog-2005 (IEEE 1364-2005 A.4.2 `generate_block_or_null`). Both
+/// references read each form in a generate region and number the scopes as
+/// elaboration does, a null branch that is taken being an empty one, which
+/// the value change dump of Icarus Verilog lists.
+#[test]
+fn a_null_generate_block_is_read_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-null");
+    let program = concat!(
+        "module top;\n",
+        "  generate\n",
+        "    if (1) ;\n",
+        "    if (1) initial $display(\"%m\");\n",
+        "    if (0) ; else begin : g initial $display(\"%m\"); end\n",
+        "    if (0) begin : p initial $display(\"%m\"); end else ;\n",
+        "    if (0) ; else ;\n",
+        "    if (0) ; else if (1) begin : h initial $display(\"%m\"); end\n",
+        "    case (1) 0: begin : q initial $display(\"%m\"); end default: ; endcase\n",
+        "    case (1) 1: ; default: begin : r initial $display(\"%m\"); end endcase\n",
+        "    case (1) 0, 1: ; default: ; endcase\n",
+        "    if (0) ;\n",
+        "    if (1) initial $display(\"%m\");\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    );
+    let printed = ["top.g", "top.genblk11", "top.genblk2", "top.h"];
+    let blocks = [
+        "g", "genblk1", "genblk11", "genblk2", "genblk4", "genblk5", "genblk7", "genblk8",
+        "genblk9", "h",
+    ];
+    assert_eq!(ours(program, Language::Verilog2005).unwrap(), printed);
+    let parsed = Language::Verilog2005.parse(program);
+    let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    let mut scopes: Vec<_> = elaborated
+        .design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.parent.is_some())
+        .map(|scope| scope.name.as_str())
+        .collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, blocks);
+
+    let source = work.path().join("top.v");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = match *simulator {
+            "iverilog" => run_iverilog_as("-g2005", &source, work.path(), 0),
+            _ => run_verilator_as(Some("1364-2005"), &source, work.path(), 0),
+        };
+        let output = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&output), printed, "{simulator} {version}");
+        if *simulator != "iverilog" {
+            continue;
+        }
+        let dump = work.path().join("top.vcd");
+        let dumped = program.replace(
+            "  generate\n",
+            &format!(
+                "  initial begin $dumpfile(\"{}\"); $dumpvars; end\n  generate\n",
+                dump.display()
+            ),
+        );
+        let source = work.path().join("dumped.v");
+        fs::write(&source, dumped).expect("the source");
+        run_iverilog_as("-g2005", &source, work.path(), 1)
+            .unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        let dump = fs::read_to_string(&dump).expect("the dump");
+        let mut scopes: Vec<_> = dump
+            .lines()
+            .filter_map(|line| line.strip_prefix("$scope begin ")?.strip_suffix(" $end"))
+            .collect();
+        scopes.sort_unstable();
+        assert_eq!(scopes, blocks, "{simulator} {version}");
+    }
+
+    // The `else` belongs to the inner `if`. A conditional that is the whole
+    // branch of another opens no scope of its own (IEEE 1800 §27.5), null
+    // block or not; Verilator gives the outer one a scope.
+    let nested = concat!(
+        "module top;\n",
+        "  generate if (1) if (0) ; else begin : h initial $display(\"%m\"); end endgenerate\n",
+        "endmodule\n",
+    );
+    assert_eq!(ours(nested, Language::Verilog2005).unwrap(), ["top.h"]);
+    let source = work.path().join("nested.v");
+    fs::write(&source, nested).expect("the source");
+    for (simulator, _path, version) in &references {
+        let (ran, expected) = match *simulator {
+            "iverilog" => (run_iverilog_as("-g2005", &source, work.path(), 2), "top.h"),
+            _ => (
+                run_verilator_as(Some("1364-2005"), &source, work.path(), 2),
+                "top.genblk1.h",
+            ),
+        };
+        let output = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+        assert_eq!(lines(&output), [expected], "{simulator} {version}");
+    }
+}
+
+/// Where a reference reads a lone `;` in a Verilog-2005 generate region
+/// otherwise than iapyx: the colon after `default` is optional before a null
+/// block as before any other, which Icarus Verilog 13.0 refuses, and a `;`
+/// that is no branch of a conditional is no item (IEEE 1364-2005 A.4.2), which
+/// both references read. What each does is pinned, so that a moved pin which
+/// changes a reading makes the record in docs/elaboration-coverage.md be
+/// written again.
+#[test]
+fn a_lone_semicolon_in_a_generate_region_has_recorded_reference_disagreements() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "generate-semicolon");
+    let mut failures = Vec::new();
+    // Each item of the region, then whether iapyx, Icarus Verilog and
+    // Verilator read it.
+    let programs = [
+        (
+            "case (1) 0: begin : g wire w; end default ; endcase",
+            true,
+            false,
+            true,
+        ),
+        ("for (i = 0; i < 2; i = i + 1) ;", false, true, true),
+        ("if (1) ; ;", false, true, true),
+        ("if (1) begin : g ; end", false, true, true),
+        ("wire a; ;", false, true, true),
+        ("if (1) (* keep *) ;", false, false, true),
+    ];
+    for (index, (item, iapyx, icarus, verilator)) in programs.into_iter().enumerate() {
+        let program =
+            format!("module top;\n  genvar i;\n  generate {item} endgenerate\nendmodule\n");
+        match ours(&program, Language::Verilog2005) {
+            Ok(_) if iapyx => {}
+            Err(error) if !iapyx && error.contains("expected a module item, found `;`") => {}
+            read => failures.push(format!("`{item}`: iapyx reads otherwise: {read:?}")),
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if accepted != expected || (!accepted && !printed.contains("syntax error")) {
+                failures.push(format!(
+                    "`{item}`: {simulator} {version} reads the program otherwise than \
+                     docs/elaboration-coverage.md records; make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A loop generate construct takes one assignment in its initialization
 /// and one in its step (IEEE 1364-2005 §12.4.1 and A.4.2
 /// `genvar_assignment`; IEEE 1800 §27.4 and A.4.2 `genvar_initialization`,
