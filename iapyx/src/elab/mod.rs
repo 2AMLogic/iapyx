@@ -18,6 +18,7 @@ pub mod expr;
 mod hierarchical;
 pub mod items;
 mod pulse;
+mod select;
 mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;

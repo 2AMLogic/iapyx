@@ -17,10 +17,11 @@ use crate::typing::scope::DelayCorner;
 use super::decl::ConstantSite;
 use super::plan::Value;
 use super::pulse::PulseControl;
+use super::select::SelectSite;
 use super::{Ctx, Elaborator};
 use crate::design::{
-    Code, DataSource, Diagnostic, Dim, Direction, Edge, Element, Expr, ExprId, ExprKind, Loc,
-    ModulePath, ObjKind, ObjectId, PathCondition, PathConnection, Polarity, Select,
+    Code, DataSource, Diagnostic, Direction, Edge, Expr, ExprId, ExprKind, Loc, ModulePath,
+    ObjKind, ObjectId, PathCondition, PathConnection, Polarity,
 };
 
 /// What a signal a specify block names is: an end of a module path, or a
@@ -97,6 +98,15 @@ impl End {
         match self {
             End::Source | End::Destination | End::Styled => ConstantSite::PathTerminal,
             End::Event | End::Delayed => ConstantSite::CheckTerminal,
+        }
+    }
+
+    /// Its select, as the check of a constant select words it.
+    fn select(self) -> SelectSite {
+        SelectSite {
+            site: self.site(),
+            terminal: self.terminal(),
+            owner: self.owner(),
         }
     }
 
@@ -617,19 +627,7 @@ impl Elaborator<'_> {
             self.refuse_vectored_select(name, select_loc);
             return None;
         }
-        // The select reads the range the declaration gives the object: its
-        // first packed range, or the bits of an atom type.
-        let range = ty
-            .packed
-            .first()
-            .copied()
-            .or_else(|| match ty.element.bits() {
-                Some(bits) if !matches!(ty.element, Element::Logic | Element::Bit) => {
-                    Some(Dim::new(i64::from(bits) - 1, 0))
-                }
-                _ => None,
-            });
-        let Some(range) = range else {
+        let Some(range) = ty.select_range() else {
             self.error(
                 end.code(),
                 select_loc,
@@ -642,17 +640,11 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let (kind, first, last) = self.signal_select(ctx, name, select, range, end)?;
+        let (kind, first, last) = self.constant_select(ctx, name, select, range, end.select())?;
         // The bits of one index of the range: more than one where the
         // object has a second packed dimension.
         let unit = u64::try_from(u128::from(width) / range.size()).ok()?;
-        let place = |index: i64| -> u64 {
-            if range.is_ascending() {
-                range.right.abs_diff(index)
-            } else {
-                index.abs_diff(range.right)
-            }
-        };
+        let place = |index: i64| range.right.abs_diff(index);
         let indices = first.abs_diff(last).checked_add(1)?;
         let bits = Bits {
             object,
@@ -696,135 +688,6 @@ impl Elaborator<'_> {
                 };
                 Some(format!("{}: `{name}` is {what}", end.shape()))
             })
-    }
-
-    /// The select of a terminal of a module path or of the signal of a
-    /// timing check (IEEE 1800 A.7.3 `constant_range_expression`): a bit select, a part select or an
-    /// indexed part select whose operands are known integers. A part
-    /// select runs as the range of the declaration does and an indexed one
-    /// has a positive width (§11.5.1). The select names bits the
-    /// declaration gives the object: one outside its range names no net
-    /// connected to a port, which an end of a path is (§30.4.1), so it is
-    /// an error here, where an expression would read `x` for it. With the
-    /// select, the first and the last index it names. `None` when it is
-    /// reported.
-    fn signal_select(
-        &mut self,
-        ctx: Ctx,
-        name: &str,
-        select: &SyntaxNode,
-        range: Dim,
-        end: End,
-    ) -> Option<(Select, i64, i64)> {
-        let (site, code) = (end.site(), end.code());
-        let (terminal, owner) = (end.terminal(), end.owner());
-        let index_of = format!("the index of a select in a {terminal} of {owner}");
-        let index_of = index_of.as_str();
-        let select_loc = self.loc(select);
-        let indexed = select
-            .children_with_tokens()
-            .find(|part| matches!(part.kind(), PLUS_COLON | DASH_COLON))
-            .map(|part| part.kind());
-        let bounds: Vec<SyntaxNode> = ast::exprs(select).collect();
-        let out_of_range = |text: String| {
-            format!(
-                "the {terminal} `{name}{text}` of {owner} is out of range: `{name}` is \
-                 declared `{}:{}`",
-                range.left, range.right
-            )
-        };
-        match (bounds.as_slice(), indexed) {
-            ([index], None) => {
-                let value = self.bound_as(ctx, index, site, index_of)?;
-                if !range.range().contains(&value) {
-                    self.error(code, select_loc, out_of_range(format!("[{value}]")));
-                    return None;
-                }
-                let index = self.port_bound_expr(value, index);
-                Some((Select::Bit(index), value, value))
-            }
-            ([first, last], None) => {
-                let (left, right) = (
-                    self.bound_as(ctx, first, site, index_of)?,
-                    self.bound_as(ctx, last, site, index_of)?,
-                );
-                if !range.range().contains(&left) || !range.range().contains(&right) {
-                    self.error(code, select_loc, out_of_range(format!("[{left}:{right}]")));
-                    return None;
-                }
-                // A part select of one bit, `[1:1]`, runs as either range does.
-                if left != right && range.is_ascending() != (left < right) {
-                    self.error(
-                        code,
-                        select_loc,
-                        format!(
-                            "the {terminal} `{name}[{left}:{right}]` of {owner} is \
-                             reversed: `{name}` is declared `{}:{}` (IEEE 1800 §11.5.1)",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                let select = Select::Part {
-                    left: self.port_bound_expr(left, first),
-                    right: self.port_bound_expr(right, last),
-                };
-                Some((select, left, right))
-            }
-            ([base, width], Some(operator)) => {
-                let (start, count) = (
-                    self.bound_as(ctx, base, site, index_of)?,
-                    self.bound_as(
-                        ctx,
-                        width,
-                        site,
-                        &format!("the width of a select in a {terminal} of {owner}"),
-                    )?,
-                );
-                let up = operator == PLUS_COLON;
-                let symbol = if up { "+:" } else { "-:" };
-                if count < 1 {
-                    self.error(
-                        code,
-                        self.loc(width),
-                        format!(
-                            "the width of the indexed part select `{name}[{start}{symbol}{count}]` \
-                             must be positive (IEEE 1800 §11.5.1)"
-                        ),
-                    );
-                    return None;
-                }
-                // `[b+:w]` names `b` to `b+w-1` and `[b-:w]` names `b-w+1`
-                // to `b`, whichever way the range runs (IEEE 1800 §11.5.1).
-                let other = if up {
-                    start.checked_add(count - 1)
-                } else {
-                    start.checked_sub(count - 1)
-                };
-                let Some(other) = other.filter(|other| {
-                    range.range().contains(&start) && range.range().contains(other)
-                }) else {
-                    self.error(
-                        code,
-                        select_loc,
-                        out_of_range(format!("[{start}{symbol}{count}]")),
-                    );
-                    return None;
-                };
-                let (base, width) = (
-                    self.port_bound_expr(start, base),
-                    self.port_bound_expr(count, width),
-                );
-                let select = if up {
-                    Select::Up { base, width }
-                } else {
-                    Select::Down { base, width }
-                };
-                Some((select, start, other))
-            }
-            // A select without an operand is the parser's to report.
-            _ => None,
-        }
     }
 
     /// A delay of a module path, possibly a `min:typ:max` (IEEE 1800

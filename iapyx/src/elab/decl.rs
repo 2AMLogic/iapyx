@@ -16,13 +16,14 @@ use iapyx_syntax::SyntaxNode;
 
 use super::plan::param::{Expressions, Read};
 use super::plan::{param, Value};
+use super::select::SelectSite;
 use super::{
     concatenation_called, direction_of, element_of, header_port, interface_port, net_type, Ctx,
     DefId, Elaborator, HeaderPort, LexicalDeclaration, PortExpression, PortReference,
 };
 use crate::design::{
     Code, Const, Design, Diagnostic, Dim, Direction, Element, Expr, ExprId, ExprKind, Loc,
-    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Select, Severity,
+    NetProps, NetType, ObjKind, Object, ObjectId, ParameterOrigin, Port, Section, Severity,
     SubroutineKind, Type, TypeId,
 };
 use crate::typing::data_type::DataType;
@@ -615,7 +616,11 @@ impl Elaborator<'_> {
         selects: &[SyntaxNode],
         loc: Loc,
     ) -> Option<ExprId> {
-        const WHAT: &str = "the index of a select in a port of the header";
+        const PORT: SelectSite = SelectSite {
+            site: ConstantSite::PortSelect,
+            terminal: "port",
+            owner: "the header",
+        };
         let ty = self.design().object(object).ty;
         let ty = self.design().r#type(ty).clone();
         let [select] = selects else {
@@ -657,19 +662,7 @@ impl Elaborator<'_> {
             );
             return None;
         }
-        // The select reads the range the declaration gives the object: its
-        // packed range, or the bits of an atom type.
-        let range = ty
-            .packed
-            .first()
-            .copied()
-            .or_else(|| match ty.element.bits() {
-                Some(bits) if !matches!(ty.element, Element::Logic | Element::Bit) => {
-                    Some(Dim::new(i64::from(bits) - 1, 0))
-                }
-                _ => None,
-            });
-        let Some(range) = range else {
+        let Some(range) = ty.select_range() else {
             self.error(
                 Code::Port,
                 select_loc,
@@ -679,65 +672,7 @@ impl Elaborator<'_> {
             );
             return None;
         };
-        let bounds: Vec<SyntaxNode> = ast::exprs(select).collect();
-        let kind = match bounds.as_slice() {
-            [index] => {
-                let value = self.bound_as(ctx, index, ConstantSite::PortSelect, WHAT)?;
-                if !range.range().contains(&value) {
-                    self.error(
-                        Code::Port,
-                        self.loc(index),
-                        format!(
-                            "index {value} of the port reference `{name}` is out of range: {} to {}",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                Select::Bit(self.port_bound_expr(value, index))
-            }
-            [first, last] => {
-                let (left, right) = (
-                    self.bound_as(ctx, first, ConstantSite::PortSelect, WHAT)?,
-                    self.bound_as(ctx, last, ConstantSite::PortSelect, WHAT)?,
-                );
-                if !range.range().contains(&left) || !range.range().contains(&right) {
-                    self.error(
-                        Code::Port,
-                        select_loc,
-                        format!(
-                            "the part select `{name}[{left}:{right}]` of the header is out of range: {} to {}",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                // A part select of one bit, `[1:1]`, runs as either range does.
-                if left != right && range.is_ascending() != (left < right) {
-                    self.error(
-                        Code::Port,
-                        select_loc,
-                        format!(
-                            "the part select `{name}[{left}:{right}]` of the header is reversed: `{name}` is declared `{}:{}`",
-                            range.left, range.right
-                        ),
-                    );
-                    return None;
-                }
-                Select::Part {
-                    left: self.port_bound_expr(left, first),
-                    right: self.port_bound_expr(right, last),
-                }
-            }
-            _ => {
-                self.unsupported(
-                    Section::Ports,
-                    select_loc,
-                    "a select in a port of the header",
-                );
-                return None;
-            }
-        };
+        let (kind, ..) = self.constant_select(ctx, name, select, range, PORT)?;
         let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
@@ -746,15 +681,6 @@ impl Elaborator<'_> {
             kind: ExprKind::Select { base, select: kind },
             loc,
         }))
-    }
-
-    /// Store the same signed index that passed the instance's range check.
-    pub(super) fn port_bound_expr(&mut self, value: i64, source: &SyntaxNode) -> ExprId {
-        let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
-        self.builder.add_expr(Expr {
-            kind: ExprKind::Const(Const::int(value as u64, width, true)),
-            loc: self.loc(source),
-        })
     }
 
     /// Declares what a net, variable or event declaration names, or keeps
