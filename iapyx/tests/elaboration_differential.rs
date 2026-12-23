@@ -14916,8 +14916,9 @@ type ForeachHeader<'a> = (
 /// past the dimensions of the array here and to Verilator, and Icarus
 /// Verilog refuses each header of more than one slot over a string as not
 /// supported. Both read a statement that writes
-/// its loop variable and a loop variable with the name of the array, where
-/// the standard makes a loop variable read-only and the second an error,
+/// its loop variable, by an assignment or as the actual of an output
+/// argument, and a loop variable with the name of the array, where
+/// the standard makes a loop variable read-only and the last an error,
 /// and each is an error here. A select of an array and an array through a
 /// hierarchy as the array are read by Verilator and refused by Icarus
 /// Verilog with a syntax error, and both read a loop over a string, whose
@@ -14949,7 +14950,7 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
     );
     let select = format!("top.sv:4:20: a `foreach` over a select of an array {statements}");
     let string = format!("top.sv:4:24: a `foreach` over the characters of a string {statements}");
-    let headers: [ForeachHeader<'_>; 15] = [
+    let headers: [ForeachHeader<'_>; 16] = [
         (
             "a loop variable past the dimensions of an array",
             "module top;\n  logic L [2];\n  int n;\n  initial foreach (L[i, j]) n = n + 1;\nendmodule\n",
@@ -15026,6 +15027,13 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
             "a loop variable that is written",
             "module top;\n  int A [2];\n  int n;\n  initial foreach (A[i]) begin n = n + 1; i = i; end\nendmodule\n",
             &["top.sv:4:43: `i` is a loop variable of a `foreach` and cannot be written"],
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a loop variable that an output argument writes",
+            "module top;\n  int A [2];\n  task o(output int v); v = 1; endtask\n  initial foreach (A[i]) o(i);\nendmodule\n",
+            &["top.sv:4:28: `i` is a loop variable of a `foreach` and cannot be written"],
             Ok(()),
             Ok(()),
         ),
@@ -18839,6 +18847,102 @@ fn calls_that_do_not_fit_their_subroutine_are_refused_as_the_references_refuse_t
                     "case {index}, {simulator} {version}: printed {printed:?}, wanted `{wanted}`; \
                      make the record in docs/elaboration-coverage.md again"
                 ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An actual of an output or an inout argument is an expression a procedural
+/// assignment can write (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5), which a
+/// parameter and a localparam are not (IEEE 1800 §6.20). Both references
+/// refuse each as the actual of a task, by itself, in a select and in a
+/// concatenation, in both languages, and each is the error of an assignment
+/// here. A specparam is refused by Icarus Verilog 13.0 and read by Verilator
+/// 5.054, as `elaboration-coverage.md` records. A localparam that an index
+/// of the actual reads is not written, and the three read the call.
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "written-actuals");
+    // The call, the name refused in it with its column and what it is, or
+    // `None` where the call is read, and whether Verilator refuses it.
+    let cases = [
+        ("o(P);", Some((7, "P", "parameter")), true),
+        ("o(Q);", Some((7, "Q", "localparam")), true),
+        ("io(P);", Some((8, "P", "parameter")), true),
+        ("io(Q);", Some((8, "Q", "localparam")), true),
+        ("o(Q[0]);", Some((7, "Q", "localparam")), true),
+        ("io({y[3:0], Q[3:0]});", Some((17, "Q", "localparam")), true),
+        ("o(D);", Some((7, "D", "specparam")), false),
+        ("o(y[Q]);", None, false),
+    ];
+    let mut failures = Vec::new();
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (index, (call, refused, by_verilator)) in cases.into_iter().enumerate() {
+            let program = format!(
+                concat!(
+                    "module top;\n",
+                    "  reg [7:0] y;\n",
+                    "  parameter [7:0] P = 2;\n",
+                    "  localparam [7:0] Q = 3;\n",
+                    "  specparam D = 4;\n",
+                    "  task o; output [7:0] v; v = 1; endtask\n",
+                    "  task io; inout [7:0] v; v = v + 1; endtask\n",
+                    "  initial begin\n",
+                    "    {}\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                call
+            );
+            let parsed = language.parse(&program);
+            assert!(parsed.is_ok(), "{call}: {}", parsed.render("top"));
+            let found = elaborate(vec![SourceFile::new("top", parsed)], None);
+            let errors: Vec<String> = found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .map(|diagnostic| {
+                    let position = diagnostic.loc.and_then(|loc| found.design.position(loc));
+                    format!("{}: {}", position.unwrap(), diagnostic.message)
+                })
+                .collect();
+            let wanted: Vec<String> = refused
+                .iter()
+                .map(|(column, name, kind)| {
+                    format!("top:9:{column}: `{name}` is a {kind} and cannot be written")
+                })
+                .collect();
+            if errors != wanted {
+                failures.push(format!(
+                    "{language:?}, `{call}`: iapyx reports {errors:?}, wanted {wanted:?}"
+                ));
+            }
+            let extension = match language {
+                Language::Verilog2005 => "v",
+                Language::SystemVerilog => "sv",
+            };
+            let source = work.path().join(format!("case{index}.{extension}"));
+            let model = work.path().join(format!("case{index}.vvp"));
+            fs::write(&source, &program).expect("the source");
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                let message = refused.and_then(|(_, name, _)| match *simulator {
+                    "iverilog" => Some(format!("Could not find variable ``{name}")),
+                    _ => by_verilator.then(|| format!("Storing to parameter variable '{name}'")),
+                });
+                let as_recorded = match message {
+                    Some(message) => !accepted && printed.contains(&message),
+                    None => accepted,
+                };
+                if !as_recorded {
+                    failures.push(format!(
+                        "{simulator} {version} reads `{call}` as {language:?} otherwise than \
+                         docs/elaboration-coverage.md records; make the record again: {printed}"
+                    ));
+                }
             }
         }
     }

@@ -635,7 +635,17 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads it. An actual of an output or an inout argument shall
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
-  or a `ref` argument of a function and Verilator 5.054 reads it. A task
+  or a `ref` argument of a function and Verilator 5.054 reads it. The
+  call writes the actual of an output or an inout, so a parameter, a
+  localparam, a specparam, a genvar in its generate loop and the loop
+  variable of a `foreach` are refused there with the one error an
+  assignment to them gives, by themselves, in a select and in a
+  concatenation (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5). A name that an
+  index of the actual reads is not written. The regressions are
+  `tests/elaboration.rs::an_actual_that_cannot_be_written_is_refused_as_an_assignment_to_it_is`
+  and
+  `tests/elaboration_differential.rs::an_actual_that_cannot_be_written_is_refused_as_the_references_refuse_it`.
+  A task
   and a function declared `void` cannot be called in an expression, and
   neither can a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses
   20 and 21) nor a system timing check (clause 31): each is reported once
