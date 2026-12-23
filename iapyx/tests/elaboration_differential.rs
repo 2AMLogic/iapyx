@@ -7949,6 +7949,67 @@ fn subroutine_calls_in_for_steps_keep_their_position() {
     }
 }
 
+/// A function calls no task (IEEE 1800-2017 §13.4), in the step of a `for`
+/// header as anywhere in its body, whether or not the task waits; a
+/// `fork ... join_none` block of the function may hold the loop (§13.4.4).
+/// Elaboration reports the first at the call and reads the second, as
+/// Verilator 5.054 does; Icarus Verilog 13.0 refuses any call in the step
+/// with a syntax error.
+#[test]
+fn a_task_in_the_for_step_of_a_function_is_refused_as_the_references_are_pinned() {
+    let program = |wait: &str, open: &str, close: &str| {
+        format!(
+            "module top;\n  integer q;\n  \
+             task automatic t(input int x); {wait} q = x; endtask\n  \
+             function automatic int f(input int x);\n    {open}\n      \
+             for (int i = 0; i < 2; t(i)) i++;\n    {close}\n    return x;\n  \
+             endfunction\n  initial $display(\"%0d\", f(1));\nendmodule\n"
+        )
+    };
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "for-step-function");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    for (wait, open, close, read) in [
+        ("", "", "", false),
+        ("#1", "", "", false),
+        ("", "fork", "join_none", true),
+        ("#1", "fork", "join_none", true),
+    ] {
+        let program = program(wait, open, close);
+        let error = "top.sv:6:30: error: `t` is a task and cannot be called in the step of a \
+                     `for` header in a function (IEEE 1800 §13.4)";
+        match ours(&program, Language::SystemVerilog) {
+            Ok(_) => assert!(read, "iapyx accepts {program}"),
+            Err(reported) => assert!(
+                !read && reported.matches(": error: ").count() == 1 && reported.contains(error),
+                "{program}: {reported}"
+            ),
+        }
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (reads, prints) = if *simulator == "iverilog" {
+                (false, "top.sv:6: syntax error")
+            } else {
+                (
+                    read,
+                    if read {
+                        ""
+                    } else {
+                        "top.sv:6:30: Functions cannot invoke tasks"
+                    },
+                )
+            };
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            assert!(
+                accepted == reads && printed.contains(prints),
+                "{simulator} {version} reads {program}: {printed}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_generate_case_with_a_later_real_item_uses_real_comparisons() {
     let references = references();

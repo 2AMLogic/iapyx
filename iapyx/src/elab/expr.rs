@@ -524,12 +524,22 @@ impl Elaborator<'_> {
             } else {
                 "system timing check"
             };
-            self.error(
-                Code::Call,
+            self.refuse_call(
                 loc,
                 format!("`${name}` is a {what} and cannot be called in an expression"),
             );
         }
+    }
+
+    /// Whether an expression holds a call of a system task, or of a system
+    /// timing check, which the lowering of the call reported.
+    pub(super) fn calls_a_system_task(&self, expr: ExprId) -> bool {
+        self.design().walk_expr(expr).any(|expr| {
+            matches!(
+                &expr.kind,
+                ExprKind::Call { callee: Callee::System(name), .. } if returns_no_value(name)
+            )
+        })
     }
 
     fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {

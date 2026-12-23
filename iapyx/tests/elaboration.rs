@@ -31608,6 +31608,213 @@ fn a_system_task_called_in_an_expression_is_reported_at_the_call() {
     );
 }
 
+/// A call of a system task in an expression is one error where another
+/// reader of the same expression has one of its own: the constant
+/// evaluator, which reads a parameter value and the body of a function a
+/// parameter calls, and the checks of an actual as a whole, of its share
+/// for an instance array, of an array select's index and of whether an
+/// output can write it. Whichever reads the call first reports it, in
+/// Verilog-2005 and in SystemVerilog, with and without its parentheses.
+/// What is wrong elsewhere in the same statement is still reported.
+#[test]
+fn a_call_of_a_system_task_is_one_error_whoever_reads_it() {
+    let errors = |found: &Elaborated| -> Vec<String> {
+        problems(found, Severity::Error)
+            .iter()
+            .map(|error| error.split_once(':').unwrap().1.to_owned())
+            .collect()
+    };
+    let program = |item: &str| {
+        format!(
+            "module in(input a); parameter P = 1; endmodule\n\
+             module in4(input [3:0] a); endmodule\n\
+             module out(output a); endmodule\n\
+             module both(inout a); endmodule\n\
+             module top(input d, input [7:0] v, output [1:0] w); integer i, r;\n\
+             task give; output integer x; x = 1; endtask\n\
+             task swap; inout integer x; x = 1; endtask\n\
+             function integer id; input integer x; id = x; endfunction\n\
+             {item}\nendmodule\n"
+        )
+    };
+    let function = |body: &str, rest: &str| {
+        format!("function integer h; input integer x; {body} endfunction {rest}")
+    };
+    let mut items: Vec<String> = [
+        // An actual of an instance array, and an index of a select in one.
+        "in u[1:0](@);",
+        "in u[1:0]((@));",
+        "in u[1:0](.a(@));",
+        "in u[1:0]({@, d});",
+        "in u[1:0]({2{@}});",
+        "in u[1:0]({@{d}});",
+        "in u[1:0](d & @);",
+        "in u[1:0](id(@));",
+        "in u[1:0](v[@]);",
+        "in u[1:0](v[@ + 1]);",
+        "in u[1:0](v[@ +: 2]);",
+        "in u[1:0](v[v[@]]);",
+        "in4 u[1:0](@);",
+        "out u[1:0](w[@]);",
+        "buf b[1:0](w, @);",
+        "buf b[1:0](w, v[@]);",
+        // The whole of a connection, where a name nothing declares is an
+        // implicit net and a system name is not.
+        "in u(@);",
+        "buf b(w[0], @);",
+        // What an output writes.
+        "out u(@);",
+        "out u[1:0](@);",
+        "out u({w[1], @});",
+        "both u(@);",
+        "buf b(@, d);",
+        "buf b[1:0](@, d);",
+        "initial give(@);",
+        "initial swap(@);",
+        "initial give({i, @});",
+        // A parameter value.
+        "in #(@) u(d);",
+        "in #(.P(@)) u[1:0](d);",
+    ]
+    .map(str::to_owned)
+    .into();
+    // One function body a constant expression and a process both read, in
+    // either order.
+    for body in [
+        "h = @;",
+        "h = @ + 1;",
+        "if (x == 1) h = @; else h = 2;",
+        "h = {2{@}};",
+    ] {
+        items.push(function(body, "parameter Q = h(1); initial r = h(2);"));
+        items.push(function(body, "initial r = h(2); wire [h(1):0] n;"));
+        items.push(function(
+            body,
+            "initial r = h(2); specify specparam s = h(1); endspecify",
+        ));
+    }
+    for item in &items {
+        for call in ["$display(1)", "$finish"] {
+            let program = program(&item.replace('@', call));
+            let column = item.find('@').unwrap() + 1;
+            for found in [plain(&program), systemverilog(&program)] {
+                let reported = errors(&found);
+                assert!(
+                    reported.len() == 1 && reported[0].starts_with(&format!("9:{column}: ")),
+                    "{item} with {call}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+    // A `ref` argument, and a default value a call and a parameter take.
+    for item in [
+        "task automatic by(ref int x); endtask initial by(@);",
+        "function automatic int h(int x = @); return x; endfunction parameter Q = h(); initial r = h();",
+        "function automatic int h(int x); int y = @; return y; endfunction parameter Q = h(1); initial r = h(2);",
+    ] {
+        let found = systemverilog(&program(&item.replace('@', "$display(1)")));
+        let reported = errors(&found);
+        let column = item.find('@').unwrap() + 1;
+        assert!(
+            reported.len() == 1 && reported[0].starts_with(&format!("9:{column}: ")),
+            "{item}: {}",
+            found.render()
+        );
+    }
+    // A system function in a connection is a call as well, and no net.
+    let found = plain(&program("in u($time); in t($vendor);"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(!names(&found, "top").iter().any(|name| name.contains('$')));
+    // Two calls are two errors, and so are a call and another mistake.
+    let found = plain(&program(
+        "in u[1:0]({$display(1), $finish}); out o[1:0](5); in n[1:0](v[1.5]);",
+    ));
+    assert_eq!(
+        errors(&found),
+        [
+            "9:12: `$display` is a system task and cannot be called in an expression",
+            "9:25: `$finish` is a system task and cannot be called in an expression",
+            "9:47: `5` cannot take the value of the port `a`",
+            "9:63: an instance-array select requires an integral index or bound",
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A function calls no task (IEEE 1800 §13.4), so a task in the step of a
+/// `for` header is one error at the call in the body of a function, alone,
+/// in a list or in a nested loop, whether or not the task waits. A process
+/// and a task may call one there, and so may what a `fork ... join_none`
+/// block of a function holds (§13.4.4). A `void` function and a system
+/// task are called there in a function as anywhere.
+#[test]
+fn a_task_in_the_step_of_a_for_header_is_refused_in_a_function() {
+    let program = |body: &str| {
+        format!(
+            "module top; integer q;\n\
+             task automatic t(input int x); q = x; endtask\n\
+             task automatic late(input int x); #1 q = x; endtask\n\
+             function automatic void v(input int x); q = x; endfunction\n\
+             {body}\nendmodule\n"
+        )
+    };
+    let function = |statement: &str| {
+        program(&format!(
+            "function automatic int f(input int x);\n{statement}\nreturn x; endfunction initial q = f(1);"
+        ))
+    };
+    for (statement, call, task) in [
+        ("for (int i = 0; i < 2; t(i)) i++;", "t(i)", "t"),
+        ("for (int i = 0; i < 2; late(i)) i++;", "late(i)", "late"),
+        ("for (int i = 0; i < 2; i++, t(i)) ;", "t(i)", "t"),
+        ("if (x) while (x) begin for (int i = 0; i < 2; t(i)) i++; end", "t(i)", "t"),
+        ("fork begin fork join_none for (int i = 0; i < 2; t(i)) i++; end join_none for (int i = 0; i < 2; late(i)) i++;", "late(i)", "late"),
+    ] {
+        let found = systemverilog(&function(statement));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:6:{}: `{task}` is a task and cannot be called in the step of a `for` \
+                 header in a function (IEEE 1800 §13.4)",
+                statement.find(call).unwrap() + 1
+            )],
+            "{}",
+            found.render()
+        );
+    }
+    // The constant evaluator reads the same call, and reports it first.
+    let found = systemverilog(&program(
+        "function automatic int f(input int x); for (int i = 0; i < 2; t(i)) i++; return x; \
+         endfunction\nparameter P = f(1); initial q = f(2);",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error).len(),
+        1,
+        "{}",
+        found.render()
+    );
+    for read in [
+        function("for (int i = 0; i < 2; v(i)) i++;"),
+        function("for (int i = 0; i < 2; $display(i)) i++;"),
+        function("fork for (int i = 0; i < 2; late(i)) i++; join_none"),
+        function("fork begin fork for (int i = 0; i < 2; t(i)) i++; join end join_none"),
+        program("task automatic u; for (int i = 0; i < 2; late(i)) i++; endtask initial u;"),
+        program("initial for (int i = 0; i < 2; late(i)) i++;"),
+    ] {
+        let found = systemverilog(&read);
+        assert!(found.diagnostics.is_empty(), "{read}: {}", found.render());
+    }
+    // A method of an expression is no call elaboration reads, and keeps the
+    // section it has in any other expression.
+    let found = systemverilog(
+        "module top; string s; int i; initial for (i = 0; i < 2; (s).len()) i++; endmodule\n",
+    );
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(found.diagnostics[0].section, Some(Section::SvExpressions));
+}
+
 /// What each call of a block of statements names, with the text of each
 /// actual, in the order the declaration lists its arguments.
 fn calls_in(found: &Elaborated, body: StmtId) -> Vec<(String, Vec<String>)> {

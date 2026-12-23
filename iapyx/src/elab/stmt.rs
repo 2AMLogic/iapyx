@@ -16,7 +16,8 @@ use crate::body_rules::{Rule, Timing};
 use crate::design::{
     BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Dim, Edge, Element, EventControl,
     Expr, ExprId, ExprKind, Join, Loc, LoopVariable, ObjKind, Object, ProcdAssignKind, Qualifier,
-    Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, TimingControl, Type,
+    Scope, ScopeId, Section, Sensitivity, Severity, Stmt, StmtId, StmtKind, SubroutineKind,
+    TimingControl, Type,
 };
 use crate::typing::data_type::DataType;
 
@@ -480,12 +481,13 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let name = label.as_ref().and_then(SyntaxNode::first_token_text);
         let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
+        let mut ctx = ctx;
         // A fork-join block that waits for its branches is refused in the
         // body of a function, read before the block is lowered.
-        if matches!(body, WrittenKind::Par(_)) {
+        if let WrittenKind::Par(block) = body {
             self.refuse_joined_fork(node);
+            ctx.in_function &= block.join_kind() != Some("join_none");
         }
-        let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
         if let Some((label, name)) = label.as_ref().zip(name) {
             let name_loc = self.loc(label);
@@ -726,11 +728,12 @@ impl Elaborator<'_> {
     /// loop (IEEE 1800 §12.7.1). Initializers and steps are lowered in
     /// order. An assignment of the initialization uses `=` alone: an
     /// increment, a decrement or an operator assignment there is an error
-    /// at its operator and is not lowered. A step can call a function. Two
-    /// or more statements in a clause form an unnamed block (IEEE 1800
-    /// Annex A.6.8). Read as Verilog-2005, which gives each clause one
-    /// assignment, a second is an error at the comma before it. The loop's
-    /// variables are not names after the loop.
+    /// at its operator and is not lowered. A step can call a function or,
+    /// outside the body of a function, a task. Two or more statements in a
+    /// clause form an unnamed block (IEEE 1800 Annex A.6.8). Read as
+    /// Verilog-2005, which gives each clause one assignment, a second is an
+    /// error at the comma before it. The loop's variables are not names
+    /// after the loop.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
         let mut ctx = ctx;
@@ -801,7 +804,12 @@ impl Elaborator<'_> {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
                         } else if clause == 2 && matches!(child.kind(), CALL | MEMBER_EXPR) {
-                            let call = self.call_statement(ctx, &child);
+                            let call = if child.kind() == CALL {
+                                self.call_statement(ctx, &child)
+                            } else {
+                                self.lower_expr(ctx, &child)
+                            };
+                            self.refuse_task_in_function_step(ctx, call);
                             steps.push(self.builder.add_stmt(Stmt {
                                 kind: StmtKind::Call { call },
                                 loc: self.loc(&child),
@@ -829,6 +837,31 @@ impl Elaborator<'_> {
             cond,
             step: self.header_clause(steps, None),
             body,
+        }
+    }
+
+    /// A task of the design called in the step of a `for` header in the
+    /// body of a function: a function calls no task, whether or not the task
+    /// waits (IEEE 1800 §13.4), and it is an error at the call. A step in a
+    /// `fork ... join_none` block of the function may call one (§13.4.4).
+    fn refuse_task_in_function_step(&mut self, ctx: Ctx, call: ExprId) {
+        let expr = self.design().expr(call);
+        let ExprKind::Call {
+            callee: Callee::Function(id),
+            ..
+        } = expr.kind
+        else {
+            return;
+        };
+        let loc = expr.loc;
+        let subroutine = self.design().subroutine(id);
+        if ctx.in_function && subroutine.kind == SubroutineKind::Task {
+            let message = format!(
+                "`{}` is a task and cannot be called in the step of a `for` header in a function \
+                 (IEEE 1800 §13.4)",
+                subroutine.name
+            );
+            self.refuse_call(loc, message);
         }
     }
 

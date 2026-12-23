@@ -641,12 +641,23 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   task of the design, a function declared `void` and a system task are
   read, and so are they in the step of a `for` header, alone or in a list,
   in SystemVerilog (IEEE 1800 §12.7.1 and A.6.8), which Verilator 5.054
-  runs and Icarus Verilog 13.0 refuses with a syntax error. A system
-  function in an expression is read; a system name the standard does not
-  have may be a function of the user's and is held. Where a constant
-  expression reads the call, the constant evaluator reports it. The
-  regression is
-  `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`.
+  runs and Icarus Verilog 13.0 refuses with a syntax error. A function
+  calls no task (§13.4), so in the body of a function a task of the design
+  in that step is an error at the call, but for a step in a
+  `fork ... join_none` block (§13.4.4); Verilator 5.054 refuses the one and
+  reads the other. A system function in an expression is read; a system
+  name the standard does not have may be a function of the user's and is
+  held. A system name in a port connection is a call and declares no
+  implicit net. Where a constant expression reads the call, the constant
+  evaluator reports it, and the call stays one error when a process reads
+  it too, as in the body of a function both call. Nor is an actual that
+  holds the call reported as a whole, for its share of an instance array,
+  for the index of a select or as what an output cannot write. The
+  regressions are
+  `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`,
+  `tests/elaboration.rs::a_call_of_a_system_task_is_one_error_whoever_reads_it`
+  and
+  `tests/elaboration.rs::a_task_in_the_step_of_a_for_header_is_refused_in_a_function`.
   Icarus Verilog 13.0 refuses the call in a continuous assignment and
   reads it in a procedural statement without a diagnostic, and Verilator
   5.054 refuses it with a syntax error, as
