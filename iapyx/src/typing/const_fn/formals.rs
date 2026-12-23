@@ -169,6 +169,7 @@ impl<'a> FormalTypes<'a> {
             let scope = BoundArguments {
                 parent: declaring,
                 bound: &earlier,
+                values: None,
                 constant_call: true,
             };
             let mut signature = evaluator.in_scope(&scope);
