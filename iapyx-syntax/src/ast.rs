@@ -1144,6 +1144,27 @@ pub fn opened_scope(node: &SyntaxNode) -> Option<(SyntaxNode, Option<SyntaxNode>
     }
 }
 
+/// The blocks the scope of `container` declares by their names, in source
+/// order, each with the name of its block: the node of each one is the node
+/// its names are held in ([`opened_scope`]). A statement that opens no
+/// scope, a control statement or a block without a name that declares
+/// nothing, passes the blocks written inside it to the scope around it, and
+/// an expression declares none. A name is declared for the whole of the
+/// scope it stands in (IEEE 1800-2017 §3.13 f), §23.9).
+pub fn block_names(container: &SyntaxNode) -> Vec<(SyntaxNode, SyntaxNode)> {
+    let mut names = Vec::new();
+    let mut pending: Vec<_> = container.children().collect();
+    while let Some(node) = pending.pop() {
+        if let Some((block, label)) = opened_scope(&node) {
+            names.extend(label.map(|label| (block, label)));
+        } else if !matches!(node.kind(), EXPR | LVALUE | ATTRIBUTE) {
+            pending.extend(node.children());
+        }
+    }
+    names.reverse();
+    names
+}
+
 /// A generate construct: a conditional, a case, a loop or a block.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum GenerateKind {
