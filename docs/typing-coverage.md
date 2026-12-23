@@ -1707,9 +1707,11 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand.
 - It preserves declared bounds, signing and aggregate identity.
 - Hierarchical names and elements of dynamic objects are illegal in the expression.
-- Two type references are compared by `==` and `!=`, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise.
+- Two type references are compared by `==` and `!=`, and by `===` and `!==` alike, in a constant expression, in a constant function and in the initializer of a variable, to one `bit`: for `==` and `===`, `1` when the two types match under §6.22.1, as a type key of an assignment pattern matches, and `0` otherwise.
+- A `case` whose selector and items are all type references selects the first arm that holds a type matching the selector's, else the `default`, else nothing, as a generate construct (§27.5) and as a statement of a constant function; there `casez` and `casex` select as `case` does.
 - Each operand gives the type of its expression and no value is read.
-- A type reference beside another operator, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression.
+- A type reference beside another operator, `==?` and `!=?` among them, or beside an operand that is not a type reference, is an error at the type reference or at that operand, and so is one anywhere else in an expression.
+- A type reference beside a value in a `case` is an error whichever item would match: at the item that is not one where the selector is a type reference, and at the type reference where the selector is a value.
 
 **Implemented by**
 
@@ -1718,6 +1720,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `selection`
 - `type_comparison`
 - `type_reference_in`
+- `compared_type`
+- `case_of_types`
 - `binary`
 - `matches_type`
 
@@ -1731,6 +1735,12 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_sv.rs::a_type_reference_is_compared_with_another_by_equality_alone`
 - `tests/typing_differential.rs::type_reference_declarations_match_verilator`
 - `tests/typing_differential.rs::type_reference_comparisons_match_verilator`
+- `tests/elaboration.rs::a_case_equality_of_type_references_is_read_where_an_equality_is`
+- `tests/elaboration.rs::a_case_over_type_references_selects_the_first_arm_whose_type_matches`
+- `tests/elaboration.rs::a_case_over_type_references_reads_the_types_of_its_instance_up_to_the_match`
+- `tests/elaboration.rs::a_type_reference_beside_a_value_in_a_case_is_an_error_whichever_item_matches`
+- `tests/elaboration_differential.rs::a_case_over_type_references_selects_the_arm_verilator_selects`
+- `tests/elaboration_differential.rs::a_type_reference_beside_a_value_in_a_case_is_refused_beside_verilator`
 
 ### 1800-2017 §8, §25
 
@@ -2280,10 +2290,14 @@ records this crate's reading.
 
 ### The comparison of two type references
 
-IEEE 1800-2017 §6.23 compares two type references with `==` and `!=`.
-`type(a) == type(b)` is `1` when the two types match under §6.22.1, as the
-type key of an assignment pattern matches a slot, and `0` otherwise; `!=`
-gives the other bit. The result is one `bit`. A predefined-width integer
+IEEE 1800-2017 §6.23 compares two type references by equality and
+inequality, `==` and `!=`, and by case equality and case inequality, `===`
+and `!==`. Footnote 40 of A.8.4 allows a type reference beside no other
+operator. `type(a) == type(b)` is `1` when the two types match under
+§6.22.1, as the type key of an assignment pattern matches a slot, and `0`
+otherwise; `!=` gives the other bit. A type has no unknown bit, so `===`
+gives what `==` gives and `!==` what `!=` gives. The result is one `bit`.
+A predefined-width integer
 matches the bit vector of its width, signing and state, so `type(i) ==
 type(bit signed [31:0])` is `1` for an `int` and `type(i) ==
 type(logic signed [31:0])` is `0`; the declared bounds count, so `bit signed
@@ -2298,18 +2312,54 @@ a variable, a select, a call that is not made and a data type. Grouping
 parentheses around a reference change nothing.
 
 Verilator 5.054 reads the comparison in a parameter initializer, in a
-constant function and at run time, and the 55 cases of
+constant function and at run time, and the 66 cases of
 `type_reference_comparisons_match_verilator` follow it alone, since Icarus
 Verilog 13.0 does not parse a type reference. Verilator 5.054 makes
 `shortreal` one type with `real`, so `type(r) == type(shortreal)` is `1`
 there for a `real` `r` and `0` here, as for a type key. It gives a string
 literal a two-state type: `type("a") == type(bit [7:0])` is `1` there and
 `0` here, where a string literal is typed as the unsigned constant row §2.6
-reads it as, `logic [7:0]`. That case is in no differential test. It accepts
-`type(a) === type(b)`, where this crate reports an error, since §6.23
-compares with `==` and `!=`; and it does not parse `(type(a)) == (type(b))`,
-which this crate reads. For `type(a) == 3` it reports a syntax error; this
-crate reports the operand that is not a type reference.
+reads it as, `logic [7:0]`. That case is in no differential test. It does
+not parse `(type(a)) == (type(b))`, which this crate reads. For
+`type(a) == 3` it reports a syntax error; this crate reports the operand
+that is not a type reference.
+
+### A `case` over type references
+
+The example of IEEE 1800-2017 §6.23 is a generate `case (type(bus_t))` with
+the items `type(bit[12:0])` and `type(real)`. The selector and every item
+are type references, and the first item whose type matches the selector's
+(§6.22.1) is taken, else the `default`, else no block. Syntax 27-1 gives the
+construct constant expressions, and A.8.4 lists a type reference under
+`constant_primary`.
+
+The `case` statement of a constant function selects in the same way. The
+grammar does not derive it: §12.5 gives the statement an `expression`, and
+A.8.4 lists no type reference under `primary`. Nor does it derive
+`if (type(a) == type(b))` there. Verilator 5.054 reads both, and so does
+this crate. It reads `casez` and `casex` over type references as `case`,
+again as Verilator does: §12.5.1 has them pass over do-not-care bits, and a
+type has none. A `casez` or a `casex` generate construct stays a syntax
+error (§27.5), here and in both references.
+
+`a_case_over_type_references_selects_the_arm_verilator_selects` compares the
+arms with Verilator alone, since Icarus Verilog 13.0 does not parse a type
+reference. The two part in these programs, measured on 2026-12-23:
+
+- `case (1) 1: return 1; type(int): return 2; endcase` in a constant
+  function: Verilator takes the first item and reads no later one. This crate
+  reports the type reference, which §6.23 compares with another alone. Both
+  refuse the same `case` as a generate construct, and both refuse a value
+  among the items of a `case` over a type reference, whichever item matches.
+- An item after the match that names nothing, as in a generate
+  `case (type(int)) type(int): ...; type(missing): ...`: Verilator refuses
+  it. This crate reads no item of a generate `case` after the match, a type
+  or a value. In a constant function it reports the name.
+- `case ((type(a))) (type(b)): ...`: Verilator does not parse the
+  parentheses, as in a comparison.
+
+A `case`, an `if` or an initializer over type references that is not read as
+a constant, as in an `initial` block, is reported as not elaborated yet.
 
 ### Array queries with a type argument
 
@@ -4631,8 +4681,8 @@ A.6.10 does not admit, and a system function called as a statement,
   mismatches: 82 with Verilator 5.054 and 41 with Icarus Verilog 13.0, which
   refuses a size cast of a real and prints `x` where a two-state parameter
   takes `0`.
-- On 2026-12-18, the 55 cases of `type_reference_comparisons_match_verilator`,
-  a comparison of two type references, made 55 comparisons with zero
+- On 2026-12-23, the 66 cases of `type_reference_comparisons_match_verilator`,
+  a comparison of two type references, made 66 comparisons with zero
   mismatches, with Verilator 5.054 alone: Icarus Verilog 13.0 does not parse
   a type reference.
 - On 2026-12-18, the 47 calls of

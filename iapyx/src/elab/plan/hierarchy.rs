@@ -1564,19 +1564,24 @@ impl Builder {
                 let expressions: Vec<_> = std::iter::once(&selector_node)
                     .chain(items.iter().map(|(pattern, _)| pattern))
                     .collect();
-                let comparison = CaseComparison::of(&const_fn::case_types(&mut cx, &expressions))
-                    .map_err(|index| cx.uncompared(expressions[index]))?;
-                let selector = cx.compared(&selector_node, comparison)?;
                 // The items after the first that matches are not read.
                 let mut chosen = None;
-                for (pattern, item) in &items {
-                    let value = cx.compared(pattern, comparison)?;
-                    if comparison
-                        .matches(&selector, &value, DontCares::None)
-                        .ok_or_else(|| cx.uncompared(pattern))?
-                    {
-                        chosen = Some(item.clone());
-                        break;
+                if let Some(selected) = const_fn::case_of_types(&mut cx, &expressions) {
+                    chosen = selected?.map(|index| items[index].1.clone());
+                } else {
+                    let comparison =
+                        CaseComparison::of(&const_fn::case_types(&mut cx, &expressions))
+                            .map_err(|index| cx.uncompared(expressions[index]))?;
+                    let selector = cx.compared(&selector_node, comparison)?;
+                    for (pattern, item) in &items {
+                        let value = cx.compared(pattern, comparison)?;
+                        if comparison
+                            .matches(&selector, &value, DontCares::None)
+                            .ok_or_else(|| cx.uncompared(pattern))?
+                        {
+                            chosen = Some(item.clone());
+                            break;
+                        }
                     }
                 }
                 if let Some(item) = chosen.unwrap_or(default) {

@@ -27,6 +27,13 @@ use crate::typing::scope::{identifier_key, Binding, FunctionReturnTypes, MapScop
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
+/// The operators that compare two type references (IEEE 1800-2017 §6.23), as
+/// a report names them.
+const TYPE_COMPARISONS: &str = "`==`, `!=`, `===` or `!==`";
+
+/// The report of a type reference that stands where a value is read.
+pub(super) const TYPE_AS_VALUE: &str = "`type ( expression )` is a type, not a value: it is compared with another `type ( expression )` by `==`, `!=`, `===` or `!==`, or in a `case`";
+
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
 struct TypeParts {
@@ -551,12 +558,13 @@ impl Evaluator<'_> {
     }
 
     /// The comparison of two type references, `type(a) == type(b)` and
-    /// `type(a) != type(b)` (IEEE 1800-2017 §6.23), at the binary operator
-    /// `kind` over the operands `lhs` and `rhs` of `node`: one `bit`, `1`
-    /// when the two types match as a type key of an assignment pattern
-    /// matches a slot (§6.22.1) and `0` otherwise, the other way round for
-    /// `!=`. Each operand gives the type of its expression; no value is
-    /// read. `None` when neither operand is a type reference, through its
+    /// `type(a) != type(b)`, or `===` and `!==`, which compare them alike
+    /// (IEEE 1800-2017 §6.23), at the binary operator `kind` over the
+    /// operands `lhs` and `rhs` of `node`: one `bit`, `1` when the two types
+    /// match as a type key of an assignment pattern matches a slot
+    /// (§6.22.1) and `0` otherwise, the other way round for `!=` and `!==`.
+    /// Each operand gives the type of its expression; no value is read.
+    /// `None` when neither operand is a type reference, through its
     /// grouping parentheses. A type reference beside another operator is an
     /// error at the type references, and one beside an operand that is not
     /// a type reference an error at that operand.
@@ -579,8 +587,14 @@ impl Evaluator<'_> {
         if first.is_none() && second.is_none() {
             return None;
         }
-        // A type reference is an operand of `==` and `!=` alone.
-        if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+        // A type reference is an operand of the equality and the case
+        // equality operators alone (footnote 40 of A.8.4).
+        let equal = match kind {
+            SyntaxKind::EQ2 | SyntaxKind::EQ3 => Some(true),
+            SyntaxKind::NE | SyntaxKind::NE3 => Some(false),
+            _ => None,
+        };
+        let Some(equal) = equal else {
             let range = first
                 .iter()
                 .chain(second.iter())
@@ -590,11 +604,11 @@ impl Evaluator<'_> {
             return Some(self.error(
                 range,
                 format!(
-                    "a type reference is compared with another by `==` or `!=`, not with `{}`",
+                    "a type reference is compared with another by {TYPE_COMPARISONS}, not with `{}`",
                     operator_name(kind)
                 ),
             ));
-        }
+        };
         // There the other operand is a type reference too.
         let (first, second) = match (first, second) {
             (Some(first), Some(second)) => (first, second),
@@ -607,26 +621,101 @@ impl Evaluator<'_> {
                 return Some(self.error(
                     range,
                     format!(
-                        "`{}` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+                        "`{}` is not a type reference: `type ( expression )` is compared with another by {TYPE_COMPARISONS}",
                         node.text_at(range)
                     ),
                 ));
             }
         };
-        let mut resolve = |(reference, depth): (SyntaxNode, u32)| {
-            let previous = self.spendings.depth.replace(depth);
-            let ty = self.type_reference(&reference);
-            self.spendings.depth.set(previous);
-            ty
-        };
-        let first = resolve(first);
-        let second = resolve(second);
+        let first = self.compared_type(&first);
+        let second = self.compared_type(&second);
         if first == DataType::Error || second == DataType::Error {
             return Some(Self::poison());
         }
         let same = first.matches_type(&second);
-        let bit = want.then(|| Bit::from_bool(if kind == SyntaxKind::EQ2 { same } else { !same }));
-        Some(flag(bit, true))
+        Some(flag(want.then(|| Bit::from_bool(same == equal)), true))
+    }
+
+    /// The type a type reference [`type_reference_in`] found names, read at
+    /// the depth its grouping parentheses put it at.
+    fn compared_type(&mut self, (reference, depth): &(SyntaxNode, u32)) -> DataType {
+        let previous = self.spendings.depth.replace(*depth);
+        let ty = self.type_reference(reference);
+        self.spendings.depth.set(previous);
+        ty
+    }
+
+    /// The item a `case` over type references selects (IEEE 1800-2017
+    /// §6.23), where `expressions` are the selector and then every item: the
+    /// index of the first item whose type matches the selector's (§6.22.1),
+    /// or none. A type has no bit, so `casez` and `casex` select as `case`
+    /// does. The types after the match are read when `every_item` is set,
+    /// as a constant function reads its items.
+    ///
+    /// `None` when no expression is a type reference: the `case` compares
+    /// values. One beside an expression that is not a type reference is an
+    /// error whichever item would match, at the first item that is unlike
+    /// the selector. `Err` after a report.
+    pub(crate) fn case_of_types(
+        &mut self,
+        expressions: &[&SyntaxNode],
+        every_item: bool,
+    ) -> Option<Result<Option<usize>, ()>> {
+        let depth = self.spendings.depth.get()..self.options.max_depth;
+        let found: Vec<_> = expressions
+            .iter()
+            .map(|node| type_reference_in(&SyntaxElement::Node((*node).clone()), depth.clone()))
+            .collect();
+        if !found.iter().any(|found| matches!(found, Ok(Some(_)))) {
+            return None;
+        }
+        let over_types = matches!(found.first(), Some(Ok(Some(_))));
+        let mut references = Vec::new();
+        for (node, found) in expressions.iter().zip(found) {
+            match found {
+                Ok(Some(reference)) if over_types => references.push(reference),
+                Ok(Some((reference, _))) => {
+                    self.error(reference.text_range(), TYPE_AS_VALUE);
+                    return Some(Err(()));
+                }
+                Ok(None) if over_types => {
+                    self.error(
+                        node.text_range(),
+                        format!(
+                            "`{}` is not a type reference: every item of a `case` over a `type ( expression )` is one",
+                            node.text()
+                        ),
+                    );
+                    return Some(Err(()));
+                }
+                Ok(None) => {}
+                Err(range) => {
+                    self.depth_error(range);
+                    return Some(Err(()));
+                }
+            }
+        }
+        let (selector, items) = references
+            .split_first()
+            .expect("the selector is a type reference");
+        let selector = self.compared_type(selector);
+        if selector == DataType::Error {
+            return Some(Err(()));
+        }
+        let mut selected = None;
+        for (index, item) in items.iter().enumerate() {
+            if selected.is_some() && !every_item {
+                break;
+            }
+            let item = self.compared_type(item);
+            if item == DataType::Error {
+                return Some(Err(()));
+            }
+            if selected.is_none() && selector.matches_type(&item) {
+                selected = Some(index);
+            }
+        }
+        Some(Ok(selected))
     }
 
     fn type_token(&mut self, token: &iapyx_syntax::SyntaxToken, parts: &mut TypeParts) -> TypeStep {
@@ -2175,8 +2264,8 @@ pub(super) fn bind_typedef(
 }
 
 /// The type reference `type ( expression )` that stands as the operand
-/// `element` of a binary operator, through its grouping parentheses, when
-/// it is one (IEEE 1800-2017 §6.23).
+/// `element` of a binary operator, or as an expression of a `case`, through
+/// its grouping parentheses, when it is one (IEEE 1800-2017 §6.23).
 fn type_reference_in(
     element: &SyntaxElement,
     depths: std::ops::Range<u32>,
