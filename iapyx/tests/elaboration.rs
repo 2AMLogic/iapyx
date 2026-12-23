@@ -4074,6 +4074,147 @@ fn a_generate_case_selects_by_a_real_selector() {
     }
 }
 
+/// A `case` selects one arm as a generate construct and in a constant
+/// function (IEEE 1800-2017 §12.5, §27.5). The selector and every item are
+/// read at the width of the widest of them, all as unsigned when one is
+/// unsigned; with a real among them they compare as reals; and beside a
+/// string an integral value compares by its characters. A bit that is `x`
+/// or `z` equals no bit of a string. Each program is the expressions of one
+/// `case` and the number of the item it selects, 0 for the default.
+#[test]
+fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
+    for (selector, items, selected) in [
+        // The carry of the sum is kept in the eight bits of the item.
+        ("A + B", &["8'h10"][..], 1),
+        ("8'h10", &["A + B"], 1),
+        ("A + B", &["5'h10", "4'h0"], 1),
+        ("~A", &["8'hF0", "8'h00"], 1),
+        ("-B", &["8'hFF", "8'h0F"], 1),
+        ("A << 1", &["8'h1E", "4'hE"], 1),
+        ("'1", &["8'hFF"], 1),
+        ("8'hFF", &["'1"], 1),
+        // One unsigned expression makes each of them unsigned.
+        ("SN", &["8'shFF", "8'h00"], 0),
+        ("SN", &["8'shFF", "8'sh00"], 1),
+        ("SN", &["-1", "4'hF"], 2),
+        ("SN >>> 1", &["8'shFF", "8'h0F"], 0),
+        ("SN >>> 1", &["8'shFF"], 1),
+        ("X", &["8'h05", "16'h00x5"], 2),
+        // A real makes each comparison one of reals.
+        ("R", &["5.0"], 1),
+        ("R", &["4", "5"], 2),
+        ("H", &["5 / 2", "2.5"], 2),
+        ("5", &["R"], 1),
+        ("S8", &["8'hFD", "-3.0"], 2),
+        ("A + B", &["16.0", "0.0"], 2),
+        ("R", &["X"], 1),
+        ("0.0 / 0.0", &["0.0 / 0.0"], 0),
+        ("65.0", &["\"A\""], 1),
+        // A string compares by its characters, and two integral values
+        // beside one as the unsigned values they are.
+        ("S", &["16'h4142"], 1),
+        ("24'h410042", &["16'h4142", "S"], 2),
+        ("SB", &["16'hxx42", "8'h42"], 2),
+        ("16'hxx42", &["SB"], 0),
+        ("16'hzz42", &["S", "16'hzz42"], 2),
+        ("16'h0042", &["8'h42", "S"], 1),
+        ("SN", &["8'shFF", "S"], 0),
+    ] {
+        let generated: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: begin : arm{index} wire w; end\n"))
+            .collect();
+        let returned: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: return {index};\n"))
+            .collect();
+        let program = format!(
+            "module top;
+               localparam [3:0] A = 4'hF, B = 4'h1;
+               localparam signed [3:0] SN = -1;
+               localparam signed [7:0] S8 = -3;
+               localparam [7:0] X = 8'hx5;
+               localparam real R = 5.0, H = 2.5;
+               localparam string S = \"AB\", SB = \"B\";
+               case ({selector})
+                 {generated}
+                 default: begin : arm0 wire w; end
+               endcase
+               function automatic int f();
+                 case ({selector})
+                   {returned}
+                   default: return 0;
+                 endcase
+               endfunction
+               localparam int F = f();
+             endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.find(&format!("top.arm{selected}.w")).is_some(),
+            "the generate construct selects another arm: {program}"
+        );
+        assert_eq!(
+            top_parameter(&found, "F"),
+            Some(Const::int(selected, 32, true)),
+            "the constant function selects another arm: {program}"
+        );
+    }
+}
+
+/// No comparison reads a string beside a real, or an unpacked array, so a
+/// generate `case` that holds such an expression is reported at it whichever
+/// arm would be selected: the types of all the expressions determine the
+/// comparison (IEEE 1800-2017 §12.5, §27.5).
+#[test]
+fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an_arm() {
+    for (selector, items, at) in [
+        ("S", &["\"AB\"", "1.5"][..], "1.5"),
+        ("S", &["1.5", "\"AB\""], "1.5"),
+        ("R", &["5.0", "S"], "R"),
+        ("1", &["1", "L"], "L"),
+        ("L", &["1"], "L"),
+    ] {
+        let arms: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: begin : arm{index} wire w; end\n"))
+            .collect();
+        let program = format!(
+            "module top;
+               localparam string S = \"AB\";
+               localparam real R = 5.0;
+               localparam int L[2] = '{{1, 2}};
+               case ({selector})
+                 {arms}
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&program);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{program}: {}", found.render());
+        };
+        assert!(
+            diagnostic
+                .message
+                .contains("comparing different types in a generate case"),
+            "{program}: {}",
+            found.render()
+        );
+        let loc = diagnostic.loc.expect("a place");
+        assert_eq!(
+            &program[loc.start as usize..loc.end as usize],
+            at,
+            "{program}"
+        );
+        assert!(found.design.find("top.arm1").is_none(), "{program}");
+    }
+}
+
 /// A type parameter, an unpacked array parameter and a `string` parameter
 /// are read into the design: the type parameter names the type of the
 /// declarations that use it, the array holds its elements in order, and the
@@ -36924,4 +37065,103 @@ fn a_binary_chain_keeps_its_grouping_and_reports_its_operands_in_order() {
         "{}",
         found.render()
     );
+}
+
+/// A chain of `length` functions. Each completes its arguments with a width
+/// that a parameter of its body computes by calling the next function.
+fn completed_argument_chain(length: usize) -> String {
+    (1..=length)
+        .map(|index| {
+            let width = if index == length {
+                "8".to_owned()
+            } else {
+                format!("f{}(1, 1, 1) * 0 + 8", index + 1)
+            };
+            format!(
+                "  function automatic int f{index};\n    \
+                 input [7:0] a; input [7:0] b; input [7:0] c;\n    \
+                 localparam N = {width};\n    \
+                 reg [N-1:0] a; reg [N-1:0] b; reg [N-1:0] c;\n    \
+                 f{index} = 1;\n  endfunction\n"
+            )
+        })
+        .collect()
+}
+
+/// The declaration that completes an argument is a constant expression of
+/// the function's scope (IEEE 1364-2005 §10.3.1, IEEE 1800-2017 §13.4.3),
+/// so every call of the function has the same argument types. Reading them
+/// again for each call multiplied the work by five for each function of the
+/// chain, and twelve did not finish: in a call that runs, in one a constant
+/// expression leaves unevaluated, and in one a type query names.
+#[test]
+fn a_chain_of_calls_that_complete_their_arguments_elaborates() {
+    let chain = completed_argument_chain(12);
+    for (call, value) in [
+        ("f1(1, 1, 1)", 1),
+        ("0 && f1(1, 1, 1)", 0),
+        ("1 ? 8 : f1(1, 1, 1)", 8),
+        ("$bits(f1(1, 1, 1))", 32),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n{chain}  localparam int Q = {call};\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{call}: {}", found.render());
+        assert_eq!(parameter_value(&found, "top.Q"), int_const(value), "{call}");
+    }
+}
+
+/// A parameter of the module gives an argument its width, so two instances
+/// of one module read one declaration of a function with two widths (IEEE
+/// 1800-2017 §23.10). Icarus Verilog 13.0 and Verilator 5.054 print the same
+/// values for the argument written with a range, and Verilator for the one
+/// without, which Icarus Verilog refuses to complete with a vector.
+#[test]
+fn a_completed_argument_takes_the_width_its_instance_gives() {
+    for input in ["input [W-1:0] a;", "input a;"] {
+        let found = systemverilog(&format!(
+            "module child #(parameter int W = 1);\n  function automatic int f;\n    {input}\n    \
+             localparam N = W;\n    reg [N-1:0] a;\n    f = $bits(a) * 1000 + a;\n  \
+             endfunction\n  localparam int Q = f(255) + f(1);\nendmodule\n\
+             module top;\n  child #(4) four();\n  child #(8) eight();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{input}: {}", found.render());
+        for (path, value) in [("top.four.Q", 8016), ("top.eight.Q", 16256)] {
+            assert_eq!(parameter_value(&found, path), int_const(value), "{input}");
+        }
+    }
+}
+
+/// An argument whose completion cannot be read is reported at the cause,
+/// once, however many calls need it: a name nothing declares, and a
+/// function that calls itself to find the width of its own argument. That
+/// function reaches the call limit within 2 MiB, the stack Rust gives a
+/// thread; the main thread has more, which `--test-threads=1` would use.
+#[test]
+fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
+    for (width, message) in [
+        (
+            "missing",
+            "top.sv:4:20: `missing` is not a name this scope knows",
+        ),
+        (
+            "f(1) * 0 + 8",
+            "top.sv:4:20: constant functions call one another deeper than 64 levels",
+        ),
+    ] {
+        let check = move || {
+            let found = systemverilog(&format!(
+                "module top;\n  function automatic int f;\n    input [7:0] a;\n    \
+                 localparam N = {width};\n    reg [N-1:0] a;\n    f = 1;\n  endfunction\n  \
+                 localparam int Q = f(1);\n  localparam int R = f(1) + f(2);\nendmodule\n"
+            ));
+            assert_eq!(errors_of(&found), [message], "{width}: {}", found.render());
+        };
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }

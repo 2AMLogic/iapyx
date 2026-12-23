@@ -1093,9 +1093,11 @@ pub(in crate::elab::plan) fn value_of(ty: &DataType, value: Typed) -> Result<Val
     }
 }
 
-/// Look at item types before comparing a generate case. Only the value pass
-/// reports an unread item, and only if the first-match search reaches it.
-pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateCase) -> bool {
+/// The self-determined types of the expressions of a generate case, which
+/// determine how it compares them. An expression that cannot be typed gives
+/// [`DataType::Error`] and no report: the read of its value reports it, if
+/// the first-match search reaches it.
+pub(super) fn case_types(cx: &mut Context<'_>, expressions: &[&SyntaxNode]) -> Vec<DataType> {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -1111,14 +1113,10 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
         &Evaluation::default(),
         &mut Diagnostics::new(),
         |evaluator| {
-            generate
-                .arms()
-                .filter_map(ast::CaseItem::cast)
-                .flat_map(|arm| arm.patterns())
-                .any(|item| match ast::expr_kind(item.clone()) {
-                    Some(ast::ExprKind::Number(number)) => number.is_real(),
-                    _ => evaluator.type_of(&item).is_real(),
-                })
+            expressions
+                .iter()
+                .map(|node| evaluator.type_of(node))
+                .collect()
         },
     )
 }
@@ -1385,13 +1383,14 @@ impl<'a, 'b> Scopes<'a, 'b> {
     }
 }
 
-/// A constant expression in the scopes being built ([`read`]), where the
-/// expression stands in the scope `cx`. Its diagnostics and the functions
-/// it checked are the caller's to record.
+/// A constant expression in the scopes being built ([`read_typed`]), where
+/// the expression stands in the scope `cx`. Its diagnostics and the
+/// functions it checked are the caller's to record.
 pub(super) fn expression(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
     target: Option<&DataType>,
+    context: EvaluationContext,
 ) -> ExpressionResult {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
@@ -1403,7 +1402,9 @@ pub(super) fn expression(
         allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
-    read(scopes, cx.scope, node, target)
+    dispatch(scopes, cx.scope, node, |_| {
+        read_typed(scopes, cx.scope, node, target, context)
+    })
 }
 
 /// [`in_width`] in the scopes being built.

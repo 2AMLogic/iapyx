@@ -41,6 +41,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
 | §3.13, §23.7.1, §8.23 | done |
+| §26.7, §9.7, §15.3, §15.4 | partial |
 | §23.8 | done |
 | §23.8 | done |
 | §23.6 | done |
@@ -309,6 +310,52 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_declaration_of_the_unit_can_share_the_name_of_a_package`
 - `tests/name_resolution.rs::a_name_the_scope_rules_resolve_is_not_a_package_before_the_scope_operator`
 - `tests/name_resolution.rs::a_package_is_named_before_the_scope_operator_and_in_an_import`
+
+### §26.7, §9.7, §15.3, §15.4
+
+**Rules**
+
+- The built-in package `std` declares the classes `semaphore`, `mailbox` and `process`, whose names every compilation unit reads with no declaration of its own.
+- A semaphore has the methods of §15.3 and a mailbox those of §15.4;
+- a process has those of §9.7, three of which Annex G leaves out: `srandom`, `get_randstate` and `set_randstate`, and `process::state` with its values.
+- A name the class lacks is reported at the name, and so is a name after `std::` that the package does not declare.
+- A mailbox with no type argument takes a message of any type (§15.4.9).
+- A class of `std` is found where the grammar has a type or a name before `::`, after every scope, every import and, before `::`, every package;
+- a declaration of the user with its name is what is read, and `std::` still names the built-in class.
+- `std` is not among the packages an ambiguous name is exported by.
+- A variable left undeclared, or used before its declaration, is reported though `std` has a class of its name.
+- A declaration or an import of the name in the compilation unit that follows a use is illegal once the use has read the name of `std` there (§26.3), and the use is reported.
+- A call of `new` for a process and a class that extends `process` are errors (§9.7).
+- A `bind` directive does not see what is imported into `$unit` (§23.11), so it reads a class of `std` after `std::` alone.
+- A file read as Verilog-2005 has no package `std`.
+- See the pinned simulator results below.
+
+**What is not resolved**
+
+- `std::randomize` (§18.12) is reported as not supported yet.
+
+**Read by**
+
+- `declare_std`
+- `std_class`
+- `std_type`
+- `lookup_type`
+- `is_written_as_type`
+- `lookup_prefix`
+
+**Tests**
+
+- `tests/name_resolution.rs::the_classes_of_std_are_found_without_a_declaration`
+- `tests/name_resolution.rs::the_members_of_the_classes_of_std_are_read_and_no_other_name_is`
+- `tests/name_resolution.rs::a_user_declaration_comes_before_the_class_of_std`
+- `tests/name_resolution.rs::std_is_not_among_the_packages_of_an_ambiguous_name`
+- `tests/name_resolution.rs::a_class_of_the_unit_declared_after_its_use_is_not_read_as_that_of_std`
+- `tests/name_resolution.rs::an_undeclared_variable_is_not_taken_for_a_class_of_std`
+- `tests/name_resolution.rs::a_verilog_2005_file_has_no_package_std`
+- `tests/name_resolution.rs::a_process_is_neither_constructed_nor_extended`
+- `tests/name_resolution.rs::a_bind_directive_sees_a_class_of_std_after_its_package_alone`
+- `tests/name_resolution.rs::a_method_of_a_class_of_std_is_not_declared_by_the_design`
+- `tests/name_resolution.rs::a_design_lists_the_names_of_its_files_and_not_those_of_std`
 
 ### §23.8
 
@@ -1886,7 +1933,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-30 rows: 15 done, 14 partial, 1 not started.
+31 rows: 15 done, 15 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -1976,6 +2023,54 @@ Verilator 5.054 disagrees on these, and the resolver follows the standard:
 The name resolution differential suite holds each reference to these
 verdicts, in `package_names_agree_with_verilator` and
 `package_names_hidden_before_the_scope_operator_follow_the_standard`.
+
+## Built-in package probes against the pinned simulators
+
+Each probe has a module named `top`. Verilator 5.054 ran with
+`--lint-only --timing -Wno-fatal --top-module top`. Icarus Verilog 13.0
+has none of the classes of `std` and answers `syntax error` to a
+declaration of one and to `import std::*;`, so it is no reference here. The
+clauses are those of IEEE 1800-2017.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule | Verilator 5.054 |
+|---|---|---|
+| `process p; mailbox #(int) m; semaphore s;`, the same types after `std::` and after `$unit::`, `process::self()`, `import std::*;` and `import std::process;` | `std` is imported by wildcard into every compilation unit, and `std::` names it (§26.7). | Accept |
+| Every method of the three classes, and `process::state` with its five values | The prototypes of §15.3, §15.4 and §9.7. | Accept |
+| `class S extends semaphore;` and `class M extends std::mailbox #(int);` | The two classes can be base classes (§15.2). | Accept |
+| A class of `std` as a type argument, as the type of a cast, as an index type and as the operand of `$bits` | Each is a type (A.2.2.1). | Accept |
+| `package p; import std::*; export std::*; process a; endpackage`, then `import p::*; process b;` | `std` is imported and exported as any package is (§26.6). | Accept |
+| `class mailbox;` in the compilation unit, or `class process;` in a package that `top` imports by wildcard, with the class of `std` after `std::` | The names of `std` are available "unless they are redefined by user code" (§26.7). | Accept |
+| `mailbox #(int) m; int mailbox;` | The variable is declared after the type is read (§26.3). | Accept |
+| `s.peek(1)` of a semaphore, `m.size()` of a mailbox, `p.stop()` and `process::stop()` of a process | The class has no such method. | Reject, at the name |
+| `std::nosuch(a)` and `std::nosuch a;` | The package declares no such name. | Reject, at the name |
+| `x = process;` with no variable `process` | A class is no value. | Reject, `Data type used where a non-data type is expected: 'process'` |
+| `mailbox m;`, then `class mailbox;` later in the compilation unit | A class of the compilation unit is declared before its use (§3.12.1). | Reject, `Reference to 'mailbox' before declaration` |
+| `function int mailbox::nosuch(int k);` | The method of a class is declared in the scope of the class (§8.24). | Reject, `extern not found that declares 'nosuch'` |
+
+Verilator 5.054 disagrees on these, and the resolver follows the standard:
+
+| Probe | Resolver rule | Verilator 5.054 |
+|---|---|---|
+| `mailbox m;`, and `import std::mailbox;` | "The default mailbox is typeless" (§15.4.9), so the type argument can be left out. | Reject, `Class parameter type without default value is never given value` |
+| `import p::*;` in the compilation unit, where `p` exports a class `mailbox`, then `mailbox m;` | Accept: the class of `p` is read. §26.7 imports `std` by wildcard into the compilation unit, and §26.3 makes a name that two wildcard imports of a scope supply illegal, but §26.7 also has the names of `std` available "unless they are redefined by user code", and §15.2 says that the classes "can be redefined by user code in any other scope". The standard does not say which holds; the resolver takes the second. | Reject: it reads the class of `std` |
+| `import p::semaphore;` in the compilation unit, then `semaphore s;` | An import by name is searched before any wildcard import (§26.3): the class of `p` is read. | Reject: it reads the class of `std` |
+| `import p::*; import q::*;` in the compilation unit, where both export `mailbox`, then `mailbox m;` | The name is ambiguous between `p` and `q` (§26.3). | Reject: it reads the class of `std` |
+| `mailbox m;`, then `class mailbox;` later in the module | A class of a module can be declared after its use, as one with another name can. | Reject, `Reference to 'mailbox' before declaration` |
+| `package process; int k; endpackage`, then `process::k` | The package is a declaration of the user, which comes before the class of `std` (§26.7). | Reject, `Can't find definition of scope/variable/func: 'k'` |
+| `package std;` | Accept, and `std::` reads that package. "Users cannot insert additional declarations into the built-in package" (§26.7), which a package of its own does not do. | Reject, `Redeclaring the 'std' package is not allowed` |
+| `interface mailbox;`, then `module sub(mailbox m);` | The interface is what the port names (§25.3). | Reject: it reads the class of `std` |
+| `mailbox #(int) m; import p::mailbox;` in the compilation unit | "If a wildcard imported symbol is made locally visible in a scope, any later locally visible declaration of the same name in that scope shall be illegal" (§26.3). The use is reported. | Accept |
+| `process = 1; int process;` | A variable is declared before it is used (§6.5). | Accept |
+| `int process; process p;`, and `process::self()` after it | The scope declares `process` as a variable, which the search finds first (§26.3, §23.7.1). | Accept |
+| `process p = new;` | "Users cannot create objects of type process" (§9.7). | Accept |
+| `class C extends process;` | "The process class cannot be extended" (§9.7). | Accept |
+| `bind m sub #(.T(process)) s();` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). `std::process` is read. | Accept |
+
+The name resolution differential suite holds each to these verdicts, in
+`std_classes_agree_with_verilator` and
+`std_class_disagreements_with_verilator_follow_the_standard`.
 
 ## Modport and aggregate probes
 
