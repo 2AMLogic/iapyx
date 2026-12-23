@@ -900,8 +900,9 @@ pub(in crate::elab) fn data_type(ty: &Type) -> DataType {
     }
 }
 
-/// The type a parameter took in the instance, as typing reads it.
-fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
+/// The assignment context supplied by a parameter declaration, before its
+/// initializer has a value (IEEE 1800-2017 §6.20.2, §10.9).
+pub(in crate::elab::plan) fn declared_parameter_type(ty: &ResolvedType) -> Option<DataType> {
     Some(match ty {
         ResolvedType::Integral {
             sign,
@@ -916,33 +917,38 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
                 .map(|&(left, right)| Range::new(left, right))
                 .collect(),
         }),
-        ResolvedType::Signing(sign) => match value {
-            Value::Int(bits, _) => DataType::vector(bits.width(), *sign),
-            _ => return None,
-        },
         ResolvedType::Real(element) => data_type(&Type::of(*element)),
         ResolvedType::String => DataType::String,
         ResolvedType::Array {
             left,
             right,
             element,
-        } => {
-            let Value::Array { elements, .. } = value else {
-                return None;
-            };
-            DataType::Array(ArrayType {
-                element: Box::new(parameter_type(elements.first()?, element)?),
-                dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
-            })
-        }
-        ResolvedType::Inferred { two_state } => match value {
-            Value::Int(bits, sign) => DataType::vector_of(bits.width(), *sign, *two_state),
-            Value::Real(_) => DataType::real(),
-            Value::Str(_) => DataType::String,
-            Value::Array { .. } | Value::Type(_) | Value::Error => return None,
-        },
-        ResolvedType::Type | ResolvedType::Error => return None,
+        } => DataType::Array(ArrayType {
+            element: Box::new(declared_parameter_type(element)?),
+            dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
+        }),
+        ResolvedType::Signing(_)
+        | ResolvedType::Inferred { .. }
+        | ResolvedType::Type
+        | ResolvedType::Error => return None,
     })
+}
+
+/// The type a parameter took in the instance, as typing reads it.
+fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
+    match ty {
+        ResolvedType::Signing(sign) => match value {
+            Value::Int(bits, _) => Some(DataType::vector(bits.width(), *sign)),
+            _ => None,
+        },
+        ResolvedType::Inferred { two_state } => match value {
+            Value::Int(bits, sign) => Some(DataType::vector_of(bits.width(), *sign, *two_state)),
+            Value::Real(_) => Some(DataType::real()),
+            Value::Str(_) => Some(DataType::String),
+            Value::Array { .. } | Value::Type(_) | Value::Error => None,
+        },
+        _ => declared_parameter_type(ty),
+    }
 }
 
 /// A value of elaboration as typing holds it.
@@ -1532,9 +1538,9 @@ fn dispatch(
 }
 
 /// A call, on its own, of a conversion of a `shortreal` (IEEE 1364-2005
-/// §17.4; IEEE 1800-2017 §20), by its name as written. Elaboration reads
-/// neither: no reference does, as the row of the `shortreal` conversions of
-/// `docs/elaboration-coverage.md` records.
+/// §17.4; IEEE 1800-2017 §20), by its name as written. A standalone call
+/// is reported as unsupported. Calls inside an assignment pattern are read
+/// with the whole pattern by the typing evaluator.
 fn shortreal_conversion(node: &SyntaxNode) -> Option<String> {
     if node.kind() != CALL {
         return None;
@@ -1630,8 +1636,7 @@ fn read_typed(
             // A read in the type of the target is a constant expression of
             // elaboration too: it records the functions its type queries name.
             let value = match target {
-                Some(_) => evaluator
-                    .with_elaboration_constant(|evaluator| evaluator.evaluate(node, target)),
+                Some(target) => evaluator.evaluate_parameter(node, target),
                 None => {
                     evaluator
                         .with_elaboration_constant(|evaluator| {
