@@ -10741,8 +10741,9 @@ fn a_triple_of_a_timing_check_is_written_as_its_place_takes_it() {
 /// The condition of an event and the conditions `$setuphold` and `$recrem`
 /// take are tested, so each has a value: a system task (IEEE 1800 clauses 20
 /// and 21) returns none, wherever in the condition it is called, and a named
-/// event has none. A system function has one, and a system name the standard
-/// does not have may be a function of the user's.
+/// event has none to compute with. A system function has one, and a system
+/// name the standard does not have may be a function of the user's, one that
+/// starts as the PLA tasks of §20.16 do among them.
 #[test]
 fn a_condition_of_a_timing_check_has_a_value() {
     let (errors, held) = check_errors(&[
@@ -10754,9 +10755,12 @@ fn a_condition_of_a_timing_check_has_a_value() {
         "$setup(d, posedge clk &&& (en && !$display(d)), 1);",
         "$setup(d, posedge clk &&& (en ? 1 : $setup(d, clk, 1)), 1);",
         "$setup(d &&& $async$and$array(v, v, n), posedge clk, 1);",
-        "$setup(d &&& e, posedge clk, 1);",
+        "$setup(d &&& (e + 1), posedge clk, 1);",
         "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1);",
         "$setup(d &&& $mine(e), posedge clk, 1);",
+        "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1);",
+        "$setup(d &&& $sync$nor$plane(v, v, n), posedge clk, 1);",
+        "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1);",
     ]);
     let event =
         |event: &str| format!("the condition of the {event} event of `$setup` tests a value");
@@ -10785,9 +10789,10 @@ fn a_condition_of_a_timing_check_has_a_value() {
             format!("12:37: {}, {}", event("reference"), task("$setup")),
             format!("13:14: {}, {}", event("data"), task("$async$and$array")),
             format!(
-                "14:14: {}, and `e` is a named event, which has none",
+                "14:15: {}, and `e` is a named event, which has none",
                 event("data")
             ),
+            format!("18:14: {}, {}", event("data"), task("$sync$nor$plane")),
         ]
     );
     assert_eq!(
@@ -10795,8 +10800,133 @@ fn a_condition_of_a_timing_check_has_a_value() {
         [
             "$setup(d &&& $time(), posedge clk &&& $test$plusargs(\"t\"), 1)",
             "$setup(d &&& $mine(e), posedge clk, 1)",
+            "$setup(d &&& $sync$custom(d), posedge clk &&& $async$custom(d), 1)",
+            "$setup(d &&& $sync$nor$plane$mine(d), posedge clk &&& $sync$nor(d), 1)",
         ]
     );
+}
+
+/// An event in a condition is used as the operator or the function around it
+/// takes it. SystemVerilog compares two events and tests one for true or
+/// false (IEEE 1800-2017 §15.5.5.3), and a function may take one or read its
+/// type alone; anything else computes with a value, which an event does not
+/// have. The rule holds in each of the places of a condition.
+#[test]
+fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
+    let program = |checks: &[String]| {
+        format!(
+            "module top(input d, clk, input [3:0] v);\n  event a, b, l [1:0]; reg r;\n\
+             \x20 function automatic int takes(event x); return 1; endfunction\n\
+             \x20 function automatic int number(int x); return 1; endfunction\n\
+             \x20 function automatic event gives(int x); return a; endfunction\n\
+             \x20 specify\n{}\n  endspecify\nendmodule\n",
+            checks.join("\n")
+        )
+    };
+    let read = |checks: &[String]| {
+        let found = systemverilog(&program(checks));
+        let held = timing_checks(&found, "top");
+        (problems(&found, Severity::Error), held)
+    };
+    let places = [
+        "$setup(d, posedge clk &&& @, 1)",
+        "$setup(d &&& @, posedge clk, 1)",
+        "$setuphold(posedge clk, d, 1, 1, , @)",
+        "$setuphold(posedge clk, d, 1, 1, , , @)",
+        "$recrem(posedge clk, d, 1, 1, , @)",
+        "$recrem(posedge clk, d, 1, 1, , , @)",
+    ];
+    for place in places {
+        let written = |condition: &str| place.replace('@', condition);
+        // Beside a condition after `&&&` a comparison is in parentheses, and
+        // an argument takes it without them.
+        let (errors, held) = read(&[format!("{};", written("a == b"))]);
+        assert!(errors.is_empty(), "{place}: {errors:?}");
+        assert_eq!(held, [written("a == b")]);
+        let (errors, held) = read(&[
+            format!("{};", written("$clog2(a)")),
+            "$hold(posedge clk, d, 1);".to_owned(),
+        ]);
+        let [error] = &errors[..] else {
+            panic!("{place}: {errors:?}")
+        };
+        let column = 1 + place.find('@').unwrap() + "$clog2(".len();
+        assert!(
+            error.starts_with(&format!("top.sv:7:{column}: "))
+                && error.ends_with("tests a value, and `a` is a named event, which has none"),
+            "{place}: {error}"
+        );
+        assert_eq!(held, ["$hold(posedge clk, d, 1)"]);
+    }
+    let check = |condition: &str| format!("$setup(d &&& {condition}, posedge clk, 1)");
+    let taken = [
+        "a",
+        "!a && r",
+        "a ? 1 : r",
+        "a !== b",
+        "a != b",
+        "a === b",
+        "(r ? a : b) == a",
+        "l[0] == l[1]",
+        "l == l",
+        "gives(1) == a",
+        "takes(a)",
+        "$dimensions(a)",
+        "$size(l, 1)",
+        "$clog2(a == b)",
+    ];
+    let (errors, held) = read(&taken.map(|condition| format!("{};", check(condition))));
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, taken.map(check));
+    for (condition, what) in [
+        ("@a == 1", "`a` is a named event"),
+        ("r == @a", "`a` is a named event"),
+        ("@l == a", "`l` is an array of events"),
+        ("@l", "`l` is an array of events"),
+        ("@a + 1", "`a` is a named event"),
+        ("~@a", "`a` is a named event"),
+        ("@a < b", "`a` is a named event"),
+        ("@a ==? b", "`a` is a named event"),
+        ("{@a, r}", "`a` is a named event"),
+        ("(r ? @a : 1)", "`a` is a named event"),
+        ("v[@a]", "`a` is a named event"),
+        ("@a[0]", "`a` is a named event"),
+        ("number(@a)", "`a` is a named event"),
+        ("number(.x(@a))", "`a` is a named event"),
+        ("$countones(@a)", "`a` is a named event"),
+        ("$past(@a)", "`a` is a named event"),
+        ("$size(l, @a)", "`a` is a named event"),
+        ("$clog2(@gives(1))", "this is an event"),
+    ] {
+        let marked = check(condition);
+        let (errors, held) = read(&[format!("{};", marked.replace('@', ""))]);
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            errors,
+            [format!(
+                "top.sv:7:{column}: the condition of the data event of `$setup` tests a value, \
+                 and {what}, which has none"
+            )]
+        );
+        assert!(held.is_empty(), "{condition}: {held:?}");
+    }
+    // An event of IEEE 1364-2005 has no value and is not compared.
+    for condition in ["@a", "@a == b", "!@a"] {
+        let marked = check(condition);
+        let found = plain(&format!(
+            "module top(input d, clk);\n  event a, b;\n  specify\n{};\n  endspecify\nendmodule\n",
+            marked.replace('@', "")
+        ));
+        let column = 1 + marked.find('@').unwrap();
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.v:4:{column}: the condition of the data event of `$setup` tests a value, \
+                 and `a` is a named event, which has none"
+            )]
+        );
+        assert!(timing_checks(&found, "top").is_empty());
+    }
 }
 
 /// A limit and a threshold with an `x` or a `z` are held as they are written:

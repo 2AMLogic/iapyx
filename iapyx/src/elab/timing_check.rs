@@ -17,11 +17,22 @@ use super::decl::ConstantSite;
 use super::specify::{End, SpecifyConstant, Written};
 use super::{expr, Ctx, Elaborator};
 use crate::design::{
-    Callee, Code, Edge, EdgeTransition, ExprId, ExprKind, Loc, ObjKind, ObjectId, Section,
-    TimingCheck, TimingCheckArgument as Argument, TimingCheckEdge, TimingCheckEvent,
-    TimingCheckKind,
+    BinaryOp, Callee, Code, Edge, EdgeTransition, Element, Expr, ExprId, ExprKind, Loc, ObjKind,
+    ObjectId, Section, Select, SubroutineKind, TimingCheck, TimingCheckArgument as Argument,
+    TimingCheckEdge, TimingCheckEvent, TimingCheckKind, UnaryOp,
 };
-use crate::typing::system::is_system_task;
+use crate::typing::system::{is_system_task, takes_value};
+
+/// Where a condition has no value, and what stands there.
+type NoValue = (Loc, String);
+
+/// What an expression gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gives {
+    Value,
+    /// An event, or an array of events with this many dimensions.
+    Events(usize),
+}
 
 /// The arguments of a check as they are read, each by what it is.
 #[derive(Default)]
@@ -449,8 +460,8 @@ impl Elaborator<'_> {
 
     /// A condition of a check, the one after the `&&&` of an event or an
     /// argument of its own: an expression of the instance, whose value the
-    /// check tests. `None` when a part of it is reported, one that has no
-    /// value among them.
+    /// check tests. `None` when a part of it is reported, one that is used as
+    /// a value and has none among them.
     fn check_condition(
         &mut self,
         ctx: Ctx,
@@ -462,7 +473,8 @@ impl Elaborator<'_> {
         if !self.is_read(lowered) {
             return None;
         }
-        let Some((loc, found)) = self.without_value(lowered) else {
+        let systemverilog = value.language().is_systemverilog();
+        let Some((loc, found)) = self.without_value(lowered, systemverilog) else {
             return Some(lowered);
         };
         let of = match argument {
@@ -481,44 +493,191 @@ impl Elaborator<'_> {
         None
     }
 
-    /// The first part of an expression that has no value, and what it is: a
-    /// call of a system task (IEEE 1800 clauses 20 and 21), or a named event
-    /// that is no argument of a call. A task of the design is reported where
-    /// the call is lowered. A system name the standard does not have may be a
-    /// function of the user's, and is held as any other call of one is.
-    fn without_value(&self, expr: ExprId) -> Option<(Loc, String)> {
-        let design = self.design();
-        let mut pending = vec![(expr, false)];
-        while let Some((expr, is_argument)) = pending.pop() {
-            let expr = design.expr(expr);
-            let mut is_call = false;
-            match &expr.kind {
-                ExprKind::Call { callee, .. } => {
-                    is_call = true;
-                    if let Callee::System(name) = callee {
-                        let task = format!("${name}");
-                        if is_system_task(name) || TimingCheckKind::from_name(&task).is_some() {
-                            let found = format!("`{task}` is a system task, which returns none");
-                            return Some((expr.loc, found));
-                        }
-                    }
-                }
-                ExprKind::Ref(object) if !is_argument => {
-                    let object = design.object(*object);
-                    if matches!(object.kind, ObjKind::Event) {
-                        let found = format!("`{}` is a named event, which has none", object.name);
-                        return Some((expr.loc, found));
-                    }
-                }
-                _ => {}
-            }
-            pending.extend(
-                expr.operands()
-                    .into_iter()
-                    .map(|operand| (operand, is_call)),
-            );
+    /// Why an expression cannot be tested, and where: the first part of it
+    /// that is used as a value and has none. That is a call of a system task
+    /// (IEEE 1800 clauses 20 and 21), or a named event where the operator or
+    /// the function around it takes a value. A task of the design is reported
+    /// where the call is lowered.
+    fn without_value(&self, expr: ExprId, systemverilog: bool) -> Option<NoValue> {
+        self.tested(expr, systemverilog).err()
+    }
+
+    /// An operand that is tested for true or false: a value, or in
+    /// SystemVerilog an event, which is true unless it is `null` (IEEE
+    /// 1800-2017 §15.5.5.3). An event of IEEE 1364-2005 has no value.
+    fn tested(&self, expr: ExprId, systemverilog: bool) -> Result<(), NoValue> {
+        match self.gives(expr, systemverilog)? {
+            Gives::Events(0) if systemverilog => Ok(()),
+            Gives::Events(_) => Err(self.no_value(expr)),
+            Gives::Value => Ok(()),
         }
-        None
+    }
+
+    /// An operand whose value is computed with, which an event does not have.
+    fn computed(&self, expr: ExprId, systemverilog: bool) -> Result<(), NoValue> {
+        match self.gives(expr, systemverilog)? {
+            Gives::Events(_) => Err(self.no_value(expr)),
+            Gives::Value => Ok(()),
+        }
+    }
+
+    /// What two operands or two branches that go together give: both values,
+    /// or events of the same dimensions. Beside anything else an event is
+    /// taken for a value.
+    fn alike(&self, one: ExprId, other: ExprId, systemverilog: bool) -> Result<Gives, NoValue> {
+        let (first, second) = (
+            self.gives(one, systemverilog)?,
+            self.gives(other, systemverilog)?,
+        );
+        match (first, second) {
+            _ if first == second => Ok(first),
+            (Gives::Value, Gives::Events(_)) => Err(self.no_value(other)),
+            _ => Err(self.no_value(one)),
+        }
+    }
+
+    /// What an expression gives the operator or the function around it, with
+    /// each of its own operands used as that operand can be.
+    fn gives(&self, expr: ExprId, systemverilog: bool) -> Result<Gives, NoValue> {
+        let design = self.design();
+        let of_type = |ty| {
+            let ty = design.r#type(ty);
+            match ty.element {
+                Element::Event => Gives::Events(ty.unpacked.len()),
+                _ => Gives::Value,
+            }
+        };
+        let found = design.expr(expr);
+        match &found.kind {
+            ExprKind::Const(_) | ExprKind::Unsupported => {}
+            ExprKind::Ref(object) => return Ok(of_type(design.object(*object).ty)),
+            ExprKind::Unary { op, operand } => match op {
+                UnaryOp::LogicalNot => self.tested(*operand, systemverilog)?,
+                _ => self.computed(*operand, systemverilog)?,
+            },
+            ExprKind::Binary { op, lhs, rhs } => match op {
+                BinaryOp::LogicalAnd
+                | BinaryOp::LogicalOr
+                | BinaryOp::Implies
+                | BinaryOp::Equiv => {
+                    self.tested(*lhs, systemverilog)?;
+                    self.tested(*rhs, systemverilog)?;
+                }
+                // SystemVerilog compares two events, which gives a value
+                // (IEEE 1800-2017 §15.5.5.3).
+                BinaryOp::Eq | BinaryOp::Ne | BinaryOp::CaseEq | BinaryOp::CaseNe
+                    if systemverilog =>
+                {
+                    self.alike(*lhs, *rhs, systemverilog)?;
+                }
+                _ => {
+                    self.computed(*lhs, systemverilog)?;
+                    self.computed(*rhs, systemverilog)?;
+                }
+            },
+            ExprKind::Conditional {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.tested(*cond, systemverilog)?;
+                return self.alike(*then, *otherwise, systemverilog);
+            }
+            ExprKind::MinTypMax { min, typ, max } => {
+                self.alike(*min, *typ, systemverilog)?;
+                return self.alike(*typ, *max, systemverilog);
+            }
+            ExprKind::Concat(_) | ExprKind::Replicate { .. } => {
+                for operand in found.operands() {
+                    self.computed(operand, systemverilog)?;
+                }
+            }
+            ExprKind::Select { base, select } => {
+                let given = self.gives(*base, systemverilog)?;
+                // The base comes first, and the rest are indices and widths.
+                for index in found.operands().into_iter().skip(1) {
+                    self.computed(index, systemverilog)?;
+                }
+                return match (given, select) {
+                    (Gives::Value, _) => Ok(given),
+                    (Gives::Events(0), _) => Err(self.no_value(*base)),
+                    (Gives::Events(dimensions), Select::Bit(_)) => {
+                        Ok(Gives::Events(dimensions - 1))
+                    }
+                    (Gives::Events(_), _) => Ok(given),
+                };
+            }
+            ExprKind::Call { callee, args } => {
+                return self.call_gives(found, callee, args, systemverilog)
+            }
+        }
+        Ok(Gives::Value)
+    }
+
+    /// What a call gives, with an event as an argument only where the
+    /// function takes one: a formal argument that is an event, or an argument
+    /// a system function reads no value of. A system name the standard does
+    /// not have may be a function of the user's, and what it takes is not
+    /// known here.
+    fn call_gives(
+        &self,
+        call: &Expr,
+        callee: &Callee,
+        args: &[ExprId],
+        systemverilog: bool,
+    ) -> Result<Gives, NoValue> {
+        let design = self.design();
+        let is_event = |ty| design.r#type(ty).element == Element::Event;
+        match callee {
+            Callee::System(name) => {
+                let task = format!("${name}");
+                if is_system_task(name) || TimingCheckKind::from_name(&task).is_some() {
+                    let found = format!("`{task}` is a system task, which returns none");
+                    return Err((call.loc, found));
+                }
+                for (index, arg) in args.iter().enumerate() {
+                    if takes_value(name, index) {
+                        self.computed(*arg, systemverilog)?;
+                    } else {
+                        self.gives(*arg, systemverilog)?;
+                    }
+                }
+                Ok(Gives::Value)
+            }
+            Callee::Function(id) => {
+                let function = design.subroutine(*id);
+                for (arg, formal) in args.iter().zip(&function.arguments) {
+                    if is_event(design.object(formal.object).ty) {
+                        self.gives(*arg, systemverilog)?;
+                    } else {
+                        self.computed(*arg, systemverilog)?;
+                    }
+                }
+                Ok(match function.kind {
+                    SubroutineKind::Function {
+                        returns: Some(result),
+                    } if is_event(design.object(result).ty) => Gives::Events(0),
+                    _ => Gives::Value,
+                })
+            }
+        }
+    }
+
+    /// The report of an event that stands where a value is taken.
+    fn no_value(&self, expr: ExprId) -> NoValue {
+        let design = self.design();
+        let found = design.expr(expr);
+        let what = match &found.kind {
+            ExprKind::Ref(object) => {
+                let object = design.object(*object);
+                match design.r#type(object.ty).unpacked.len() {
+                    0 => format!("`{}` is a named event, which has none", object.name),
+                    _ => format!("`{}` is an array of events, which has none", object.name),
+                }
+            }
+            _ => "this is an event, which has none".to_owned(),
+        };
+        (found.loc, what)
     }
 
     /// Whether the parser reported an error inside a node. One at its first

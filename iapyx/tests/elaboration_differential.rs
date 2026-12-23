@@ -4406,6 +4406,8 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// `constant_expression` each (A.7.5.2); Icarus Verilog refuses them as a
 /// remain-active flag too, which the syntax gives them. A system task as a
 /// condition Verilator refuses in `$setuphold` and elaboration everywhere.
+/// Neither reads what a condition does with an event, which elaboration takes
+/// as IEEE 1800-2017 §15.5.5.3 has it.
 ///
 /// Neither reference checks the rest, and elaboration refuses it as clause 31
 /// has it: a name nothing declares, an event that is no port (A.7.3), a
@@ -4442,8 +4444,10 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
         Holds,
         Writes(&'static str),
         Refuses(&'static str),
+        /// Holds it read as IEEE 1800, and refuses it read as 1364-2005.
+        HoldsInSystemVerilog(&'static str),
     }
-    use Ours::{Holds, Refuses, Writes};
+    use Ours::{Holds, HoldsInSystemVerilog, Refuses, Writes};
     let cases: &[(&str, Ours, Reading, Reading)] = &[
         // ---- what the three read alike ----
         ("$setup(d, posedge clk, t, n)", Holds, UNSUPPORTED, IGNORED),
@@ -4603,6 +4607,74 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
             "$setup(d &&& @$display(d), posedge clk, 1)",
             Refuses("the condition of the data event of `$setup` tests a value"),
             UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d &&& @$sync$or$plane(v, v, n), posedge clk, 1)",
+            Refuses("the condition of the data event of `$setup` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d &&& $sync$custom(d), posedge clk, 1)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        // ---- an event in a condition, which has a value where it is compared ----
+        (
+            "$setuphold(posedge clk, d, 1, 1, , @a == b)",
+            HoldsInSystemVerilog("the timestamp condition of `$setuphold` tests a value"),
+            UNSUPPORTED,
+            READ,
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , @a == b)",
+            HoldsInSystemVerilog("the timecheck condition of `$recrem` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d &&& @a, posedge clk, 1)",
+            HoldsInSystemVerilog("the condition of the data event of `$setup` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , $clog2(@a))",
+            Refuses("the timestamp condition of `$setuphold` tests a value"),
+            UNSUPPORTED,
+            READ,
+        ),
+        (
+            "$setup(d, posedge clk &&& $clog2(@a), 1)",
+            Refuses("the condition of the reference event of `$setup` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        // ---- three values for a name, which A.7.5.2 gives none ----
+        (
+            "$setup(d, posedge clk, 1, n@:2:3)",
+            Refuses("the notifier of `$setup` is the name of a variable"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, n@:2:3)",
+            Refuses("the notifier of `$setuphold` is the name of a variable"),
+            SYNTAX,
+            SYNTAX,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            Refuses("a delayed signal of `$setuphold` is the name of a signal"),
+            SYNTAX,
+            SYNTAX,
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            Refuses("a delayed signal of `$recrem` is the name of a signal"),
+            SYNTAX,
             IGNORED,
         ),
         // ---- what the syntax of A.7.5.1 refuses ----
@@ -4791,7 +4863,7 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
     // The check stands alone on line 6, from column 5.
     const HEAD: &str = concat!(
         "module top(input d, clk, en, input [3:0] v, inout io, output reg q);\n",
-        "  reg n; reg [1:0] n2; wire w; wire [1:0] w2;\n",
+        "  reg n; reg [1:0] n2; wire w; wire [1:0] w2; event a, b;\n",
         "  parameter P = 2;\n",
         "  specify\n",
         "    specparam t = 3;\n",
@@ -4804,10 +4876,13 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
         let program = format!("{HEAD}    {written};\n  endspecify\nendmodule\n");
         for language in [Language::Verilog2005, Language::SystemVerilog] {
             let result = timing_checks(&program, language);
+            let verilog = language == Language::Verilog2005;
             let right = match (mine, &result) {
                 (Holds, Ok(held)) => *held == [written.as_str()],
+                (HoldsInSystemVerilog(_), Ok(held)) if !verilog => *held == [written.as_str()],
                 (Writes(other), Ok(held)) => *held == [*other],
-                (Refuses(rule), Err(error)) => {
+                (HoldsInSystemVerilog(_), Err(_)) if !verilog => false,
+                (Refuses(rule) | HoldsInSystemVerilog(rule), Err(error)) => {
                     let column = 5 + marked.find('@').expect("the place of the error");
                     error.matches(": error: ").count() == 1
                         && error.contains(&format!("top.sv:6:{column}: error: {rule}"))

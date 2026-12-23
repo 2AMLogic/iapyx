@@ -756,8 +756,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   port of the module, or of a constant select of one, a scalar or a vector
   (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
   instance, lowered as any other. That condition and those `$setuphold` and
-  `$recrem` take are tested, so none calls a system task or reads a named
-  event, which have no value. The reference event of `$width` and of
+  `$recrem` take are tested, so none calls a system task, which returns no
+  value, or computes with a named event, which has none. SystemVerilog
+  compares two events and tests one for true or false (IEEE 1800-2017
+  §15.5.5.3), so `a == b` and `a` are conditions there and `$clog2(a)` is
+  not. The reference event of `$width` and of
   `$period` names an edge (§31.4.4, §31.4.5), and that of `$nochange` is a
   `posedge` or a `negedge` (§31.4.6). A limit, an offset, a threshold and a
   flag are constant expressions that may read specparams (§31.2), each
@@ -766,7 +769,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   the limits of `$setuphold` and `$recrem` (§31.9), and one with an `x` or a
   `z` is not taken for a negative number. The notifier is a
   variable, named alone (§31.6), and a delayed signal a net or a variable
-  or one bit of it (A.7.5.2). Anything else is an error at the argument,
+  or one bit of it (A.7.5.2). The select of an event or of a delayed signal
+  is read at the typical corner alone and held as the constant it gives:
+  `v[(0:1:2)]` is held as `v[1]`, and the design keeps no other corner of
+  it, where a limit keeps its three. Anything else is an error at the argument,
   under the code `timing_check`, and a check that is reported is held by no
   instance, one the parser reports among them.
 - **Time scale.** A module's delays are read in the scale of the

@@ -3833,6 +3833,104 @@ fn a_threshold_and_an_event_based_flag_take_a_triple_in_parentheses_alone() {
     }
 }
 
+/// The notifier of a timing check is a `variable_identifier` and a delayed
+/// signal a `terminal_identifier` (A.7.5.2), so neither takes a
+/// `min:typ:max`: a bare one is one error at its first `:` in either
+/// language, and the check after it is read.
+#[test]
+fn a_notifier_and_a_delayed_signal_of_a_timing_check_take_no_triple() {
+    let notifier = |check: &str| {
+        format!("the notifier of `{check}` is the name of a variable and takes no `min:typ:max`")
+    };
+    let delayed = |check: &str| {
+        format!("a delayed signal of `{check}` is the name of a signal and takes no `min:typ:max`")
+    };
+    for (check, message) in [
+        ("$setup(d, posedge clk, 1, n@:2:3)", notifier("$setup")),
+        ("$hold(posedge clk, d, 1, n@:2:3)", notifier("$hold")),
+        (
+            "$setuphold(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$setuphold"),
+        ),
+        (
+            "$recovery(posedge clk, d, 1, n@:2:3)",
+            notifier("$recovery"),
+        ),
+        ("$removal(posedge clk, d, 1, n@:2:3)", notifier("$removal")),
+        ("$recrem(posedge clk, d, 1, 1, n@:2:3)", notifier("$recrem")),
+        ("$skew(posedge clk, d, 1, n@:2:3)", notifier("$skew")),
+        (
+            "$timeskew(posedge clk, d, 1, n@:2:3, 1, 0)",
+            notifier("$timeskew"),
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, n@:2:3)",
+            notifier("$fullskew"),
+        ),
+        ("$period(posedge clk, 1, n@:2:3)", notifier("$period")),
+        ("$width(posedge clk, 1, 0, n@:2:3)", notifier("$width")),
+        (
+            "$nochange(posedge clk, d, 0, 0, n@:2:3)",
+            notifier("$nochange"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$setuphold"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w@:2:3, w)",
+            delayed("$recrem"),
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , , w, w@:2:3)",
+            delayed("$recrem"),
+        ),
+        (
+            "$setup(d, posedge clk, 1, n, 1@:2:3)",
+            "argument 5 of `$setup` takes no `min:typ:max`".to_owned(),
+        ),
+    ] {
+        let source = format!(
+            "module m(input d, clk);\n  specify\n    {};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n",
+            check.replace('@', "")
+        );
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            let [error] = parsed.diagnostics() else {
+                panic!("{check}: {:?}", parsed.diagnostics())
+            };
+            let at = source.find('$').unwrap() + check.find('@').unwrap();
+            assert_eq!(error.range.start.as_usize(), at, "{check}");
+            assert_eq!(error.message, message);
+            let checks: Vec<_> = parsed
+                .syntax()
+                .descendants()
+                .filter_map(ast::TimingCheck::cast)
+                .collect();
+            assert_eq!(checks.len(), 2, "{check}");
+            assert_eq!(checks[1].name(), Some("$hold"));
+            assert!(checks[1].is_terminated(), "{check}");
+        }
+    }
+    // A limit, an offset, a condition and a remain-active flag take one.
+    for check in [
+        "$setup(d, posedge clk, 1:2:3, n)",
+        "$nochange(posedge clk, d, 0:1:2, 0:1:2, n)",
+        "$recrem(posedge clk, d, 1:2:3, 1:2:3, n, 0:1:1, 0:1:1, w, w)",
+        "$fullskew(posedge clk, d, 1:2:3, 1:2:3, n, 1, 0:1:1)",
+    ] {
+        ok(&format!(
+            "module m(input d, clk);\n  specify {check}; endspecify\nendmodule\n"
+        ));
+    }
+}
+
 /// A timing check has the delimiters of its own: a parenthesis of an
 /// expression at either end of its arguments does not stand for one of the
 /// list, and the `;` is the one after it.
