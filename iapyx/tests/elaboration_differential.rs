@@ -321,6 +321,13 @@
 //! instance before each of them, which Icarus Verilog 13.0 refuses with a
 //! syntax error and Verilator 5.054 reads, in a region and directly in a
 //! body: elaboration reads it, as the standard does.
+//! Another holds a scope as the argument of a system task, which the syntax
+//! of `$printtimescale`, `$dumpvars`, `$dumpports` and `$sdf_annotate` gives
+//! a module: Icarus Verilog 13.0 names the scope `$printtimescale` is
+//! given, and elaboration holds the scope of the same path. A scope where a
+//! system task reads an expression is refused, as Verilator 5.054 refuses
+//! it and Icarus Verilog 13.0 at run time; the rest of what each does with
+//! the argument is pinned beside it.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2001,6 +2008,9 @@ const REJECTED: &[&str] = &[
     // A decimal number that mixes a digit with `x`, in a net declaration
     // assignment, which the lowering pass reads (IEEE 1364-2005 §2.5.1).
     "module top; wire [7:0] w = 8'd1x; endmodule\n",
+    // The name of a module as a value (IEEE 1800 §23.6): a scope is no
+    // object, and the instance is named only where a system task takes one.
+    "module top; reg y; assign y = top; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -23619,4 +23629,313 @@ fn a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilat
             assert!(as_recorded, "{simulator} {version} {changed}: {printed}");
         }
     }
+}
+
+/// What each argument of the `$printtimescale` calls of `design` names, by
+/// its path: an instance, the scope of a block or of a task, or an object.
+fn scope_paths(found: &Elaborated) -> Vec<String> {
+    let design = &found.design;
+    design
+        .exprs()
+        .iter()
+        .filter_map(|expression| {
+            let ExprKind::Call {
+                callee: Callee::System(name),
+                args,
+            } = &expression.kind
+            else {
+                return None;
+            };
+            assert_eq!(name, "printtimescale");
+            let [argument] = &args[..] else {
+                panic!("`$printtimescale` takes one argument");
+            };
+            Some(match &design.expr(*argument).kind {
+                ExprKind::Scope(Found::Instance(instance)) => design.instance_path(*instance),
+                ExprKind::Scope(Found::Scope(scope)) => design.scope_path(*scope),
+                ExprKind::Scope(_) => panic!("an object is held as a scope"),
+                ExprKind::Ref(object) => design.object_path(*object),
+                kind => panic!("{kind:?} names nothing"),
+            })
+        })
+        .collect()
+}
+
+/// A design whose `$printtimescale` calls name an instance by its name and
+/// through a hierarchy, a named block, a task, a generate block and an
+/// object, as the system tasks that take a module read them (IEEE
+/// 1364-2005 §17.3.1; IEEE 1800 §20.4.1, §23.6).
+const PRINTED_TIMESCALES: &str = concat!(
+    "module leaf; reg [3:0] q; initial q = 1; endmodule\n",
+    "module mid; reg m; initial m = 1; leaf u0(); endmodule\n",
+    "module top; reg t; initial t = 1; mid a(); mid b();\n",
+    "  generate if (1) begin : h leaf u(); end endgenerate\n",
+    "  task tk; begin end endtask\n",
+    "  initial begin : blk\n",
+    "    reg bv;\n",
+    "    $printtimescale(top);\n",
+    "    $printtimescale(a);\n",
+    "    $printtimescale(top.a);\n",
+    "    $printtimescale(b.u0);\n",
+    "    $printtimescale(blk);\n",
+    "    $printtimescale(top.blk);\n",
+    "    $printtimescale(tk);\n",
+    "    $printtimescale(h);\n",
+    "    $printtimescale(h.u);\n",
+    "    $printtimescale(top.h.u);\n",
+    "    $printtimescale(t);\n",
+    "    $printtimescale(top.a.m);\n",
+    "    $printtimescale(top.b.u0.q);\n",
+    "  end\n",
+    "endmodule\n",
+);
+
+/// The scope an argument of a system task names is the one Icarus Verilog
+/// names for it: `$printtimescale` prints the path of the module instance,
+/// the block, the task or the object its argument names, and elaboration
+/// holds the scope of the same path (IEEE 1364-2005 §17.3.1, §12.5; IEEE
+/// 1800 §20.4.1, §23.6). Verilator 5.054 reads the call without looking at
+/// its argument, so the program is one it accepts.
+#[test]
+fn scopes_as_arguments_of_system_tasks_name_what_icarus_verilog_names() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "scope-arguments");
+    for (index, language) in [Language::Verilog2005, Language::SystemVerilog]
+        .into_iter()
+        .enumerate()
+    {
+        let parsed = language.parse(PRINTED_TIMESCALES);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let held = scope_paths(&found);
+        assert_eq!(held.len(), 13, "{held:?}");
+        let source = work.path().join(format!("top{index}.v"));
+        fs::write(&source, PRINTED_TIMESCALES).expect("the source");
+        for (simulator, _, version) in &references {
+            let (icarus, verilator) = match language {
+                Language::Verilog2005 => ("-g2005", "1364-2005"),
+                Language::SystemVerilog => ("-g2012", "1800-2017"),
+            };
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            if *simulator != "iverilog" {
+                continue;
+            }
+            let printed: Vec<String> = ran
+                .lines()
+                .filter_map(|line| {
+                    line.split_once("Time scale of (")
+                        .and_then(|(_, rest)| rest.split_once(") is"))
+                        .map(|(path, _)| path.to_owned())
+                })
+                .collect();
+            assert_eq!(printed, held, "{simulator} {version}");
+        }
+    }
+}
+
+/// A scope is read where the syntax of a system task gives it a module, and
+/// is no value where a system task reads an expression (IEEE 1364-2005
+/// §17.1.1.2, §17.3.1; IEEE 1800 §20.4.1, §21.7.1.2, §21.7.3.1, §32.9,
+/// §23.6, A.2.2.2): what elaboration reports for each program, and what each
+/// reference does with it, pinned. The rows are the disagreements
+/// `docs/elaboration-coverage.md` records.
+#[test]
+fn a_scope_is_read_where_a_system_task_takes_one_and_refused_where_one_reads_an_expression() {
+    const VALUE: &str = "names an instance and cannot be used as a value";
+    const BIND: &str = "Unable to bind";
+    const VARIABLE: &str = "expected a variable";
+    let modules = concat!(
+        "module leaf; reg [3:0] q; endmodule\n",
+        "module mid; reg m; leaf u0(); leaf u1 [1:0](); endmodule\n",
+    );
+    // A program: what it shows, the item of its one statement, the report
+    // elaboration makes for it, the text the report points at, and what
+    // each reference does with it.
+    type Row<'a> = (
+        &'a str,
+        &'a str,
+        Option<(&'a str, String)>,
+        Result<(), &'static str>,
+        Result<(), &'static str>,
+    );
+    let rows: Vec<Row<'_>> = vec![
+        (
+            "an instance given to `$display`",
+            "$display(a);",
+            Some(("a", format!("`a` {VALUE}"))),
+            Ok(()),
+            Err(VARIABLE),
+        ),
+        (
+            "an instance given to `$monitor`",
+            "$monitor(a);",
+            Some(("a", format!("`a` {VALUE}"))),
+            Ok(()),
+            Err(VARIABLE),
+        ),
+        (
+            "an instance `$deposit` is to write",
+            "$deposit(a, 1);",
+            Some(("a", format!("`a` {VALUE}"))),
+            Ok(()),
+            Err(VARIABLE),
+        ),
+        (
+            "an instance as the levels of `$dumpvars`",
+            "$dumpvars(a);",
+            Some(("a", format!("`a` {VALUE}"))),
+            Ok(()),
+            Err(VARIABLE),
+        ),
+        (
+            "the name of a module definition, which is no scope",
+            "$dumpvars(0, mid);",
+            Some(("mid", "nothing declares `mid`".to_owned())),
+            Err(BIND),
+            Ok(()),
+        ),
+        (
+            "a name nothing declares",
+            "$dumpvars(0, missing);",
+            Some(("missing", "nothing declares `missing`".to_owned())),
+            Err(BIND),
+            Ok(()),
+        ),
+        (
+            "an instance array without an index",
+            "$dumpvars(0, a.u1);",
+            Some((
+                "u1",
+                "`u1` is an array: a hierarchical name selects one element of it with an index \
+                 (IEEE 1800 §23.6)"
+                    .to_owned(),
+            )),
+            Err(BIND),
+            Ok(()),
+        ),
+        (
+            "an index of one instance",
+            "$dumpvars(0, a.u0[0]);",
+            Some(("u0", "`u0` is no array and takes no index".to_owned())),
+            Err(BIND),
+            Ok(()),
+        ),
+        (
+            "an element past an instance array",
+            "$dumpvars(0, a.u1[2]);",
+            Some(("u1", "`u1` has no element 2".to_owned())),
+            Err(BIND),
+            Ok(()),
+        ),
+        (
+            "an index that is no constant",
+            "$dumpvars(0, a.u1[i]);",
+            Some((
+                "i",
+                "`i` is a variable: a constant expression may only read parameters, localparams, \
+                 specparams, genvars and the members of enums"
+                    .to_owned(),
+            )),
+            Err("Scope index expression is not constant: i"),
+            Ok(()),
+        ),
+        (
+            "an element of an instance array",
+            "$dumpvars(0, a.u1[1]);",
+            None,
+            Err("Assertion"),
+            Ok(()),
+        ),
+        (
+            "the scope list of `$dumpports`",
+            "$dumpports(a, \"p.dump\");",
+            None,
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "the module instance of `$sdf_annotate`",
+            "$sdf_annotate(\"a.sdf\", a);",
+            None,
+            Ok(()),
+            Ok(()),
+        ),
+        (
+            "a path from `$root`",
+            "$dumpvars(0, $root.top);",
+            None,
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "the name of a module definition, which is no scope, given to `$printtimescale`",
+            "$printtimescale(mid);",
+            Some(("mid", "nothing declares `mid`".to_owned())),
+            Err(BIND),
+            Ok(()),
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "scope-arguments-apart");
+    let mut failures = Vec::new();
+    const STATEMENT: &str = "module top; mid a(); integer i; initial begin ";
+    let line = format!("{modules}{STATEMENT}");
+    for (index, (name, item, report, icarus, verilator)) in rows.iter().enumerate() {
+        let program = format!("{line}{item} end endmodule\n");
+        let parsed = Language::SystemVerilog.parse(&program);
+        assert!(parsed.is_ok(), "{name}: {}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let errors: Vec<String> = found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let position = diagnostic.loc.and_then(|loc| found.design.position(loc));
+                let position = position.expect("a position").to_string();
+                let place = position.strip_prefix("top.sv:").unwrap_or(&position);
+                format!("{place}: {}", diagnostic.message)
+            })
+            .collect();
+        // The column of `at`, a name among the arguments of the call, in the
+        // third line of the program, where the item stands after `STATEMENT`.
+        let reported = report.as_ref().map_or_else(Vec::new, |(at, message)| {
+            let arguments = item.find('(').expect("a call") + 1;
+            let column = STATEMENT.len()
+                + arguments
+                + item[arguments..]
+                    .find(at)
+                    .expect("`at` is an argument of the item")
+                + 1;
+            vec![format!("3:{column}: {message}")]
+        });
+        assert_eq!(errors, reported, "{name}: {}", found.render());
+        assert!(found.design.is_complete(), "{name}");
+        let source = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let expected = match *simulator {
+                "iverilog" => icarus,
+                _ => verilator,
+            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            let as_recorded = match expected {
+                Ok(()) => accepted,
+                Err(message) => !accepted && printed.contains(message),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "{simulator} {version} reads {name} otherwise than recorded: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

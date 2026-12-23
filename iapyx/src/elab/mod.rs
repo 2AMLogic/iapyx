@@ -1839,7 +1839,11 @@ impl Elaborator<'_> {
                 .with_note(declaration, "declared here"),
             );
         } else if self.is_module_scope(ctx, name) {
-            self.unsupported(Section::Names, loc, "a reference to a module scope");
+            self.error(
+                Code::Undeclared,
+                loc,
+                format!("`{name}` names an instance and cannot be used as a value"),
+            );
         } else {
             self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
         }

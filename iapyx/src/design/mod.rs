@@ -696,6 +696,12 @@ impl Builder {
         self.design.exprs[id.index()].kind = ExprKind::Ref(object);
     }
 
+    /// Gives the argument of a system task the scope it names, which is
+    /// known when the whole hierarchy is lowered.
+    pub fn set_scope_reference(&mut self, id: ExprId, found: Found) {
+        self.design.exprs[id.index()].kind = ExprKind::Scope(found);
+    }
+
     pub fn add_stmt(&mut self, stmt: Stmt) -> StmtId {
         let id = StmtId::from(self.design.stmts.len() as u32);
         self.design.stmts.push(stmt);
@@ -1463,6 +1469,7 @@ impl Design {
             ExprKind::Unary { .. } => 13,
             ExprKind::Const(_)
             | ExprKind::Ref(_)
+            | ExprKind::Scope(_)
             | ExprKind::Concat(_)
             | ExprKind::Replicate { .. }
             | ExprKind::Select { .. }
@@ -1477,11 +1484,13 @@ impl Design {
             out.push('(');
         }
         let expr = self.expr(id);
+        let named = self.reference_names.contains_key(&id);
         match &expr.kind {
-            ExprKind::Ref(_) | ExprKind::Unsupported if self.reference_names.contains_key(&id) => {
+            ExprKind::Ref(_) | ExprKind::Scope(_) | ExprKind::Unsupported if named => {
                 out.push_str(&self.reference_names[&id]);
             }
             ExprKind::Unsupported => out.push_str("<unsupported>"),
+            ExprKind::Scope(_) => out.push_str("<scope>"),
             ExprKind::Const(value) => self.write_const(out, value),
             ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
             ExprKind::Unary { op, operand } => {
@@ -1963,7 +1972,7 @@ impl Design {
     /// name: the name of a `delay_value` is one identifier, not a path.
     fn is_delay_value(&self, id: ExprId) -> bool {
         match &self.expr(id).kind {
-            ExprKind::Ref(_) => !self.reference_names.contains_key(&id),
+            ExprKind::Ref(_) | ExprKind::Scope(_) => !self.reference_names.contains_key(&id),
             ExprKind::MinTypMax { .. } => true,
             ExprKind::Const(constant) => match constant {
                 Const::Int { value, signed } => Self::is_plain_decimal(value, *signed),

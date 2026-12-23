@@ -17,8 +17,8 @@ use iapyx_syntax::SyntaxNode;
 use super::decl::ConstantSite;
 use super::{plan, Ctx, Elaborator, LexicalDeclaration, NonValueName};
 use crate::design::{
-    path_segments, Code, DefKind, Design, Diagnostic, Edge, Element, ExprId, ExprKind, InstanceId,
-    Loc, ObjKind, ObjectId, ScopeId, Section, SubroutineId, SubroutineKind,
+    path_segments, Code, DefKind, Design, Diagnostic, Edge, Element, ExprId, ExprKind, Found,
+    InstanceId, Loc, ObjKind, ObjectId, ScopeId, Section, SubroutineId, SubroutineKind,
 };
 use crate::typing::data_type::DataType;
 use crate::typing::scope::{hierarchical_name_error, identifier_key};
@@ -101,9 +101,25 @@ struct Reference {
     /// Whether the name is a whole argument of a system task or function,
     /// which can take a scope, `$dumpvars(0, top.u)`.
     argument: bool,
+    /// The one select after the name, where the name is such an argument.
+    index: Option<IndexSelect>,
     /// Whether the diagnostics of the declaration the name stands in are
     /// held back until a call reaches the subroutine.
     held: bool,
+}
+
+/// The one select after the last name of an argument of a system task,
+/// `top.u[1]`: an instance select where the name leads to a scope (IEEE
+/// 1800 §23.6), and a select of the object where it leads to one. Which it
+/// is, is known when the path is resolved.
+#[derive(Clone, Debug)]
+struct IndexSelect {
+    /// The argument's own expression, the select included.
+    whole: ExprId,
+    /// The index, where the select is a constant expression.
+    value: Option<i64>,
+    /// What reading the index reported, for a name that leads to a scope.
+    diagnostics: Vec<Diagnostic>,
 }
 
 /// A type an assignment compares: one that was known where the assignment
@@ -272,10 +288,18 @@ impl Elaborator<'_> {
     }
 
     /// Notes that a reference is a whole argument of a system task or
-    /// function.
+    /// function, the selects after the name included.
     pub(super) fn pass_reference(&mut self, expr: ExprId) {
-        if let Some(&index) = self.references.by_expr.get(&expr) {
-            self.references.met[index].argument = true;
+        let mut base = expr;
+        while let ExprKind::Select { base: inner, .. } = self.design().expr(base).kind {
+            base = inner;
+        }
+        if let Some(&index) = self.references.by_expr.get(&base) {
+            let reference = &mut self.references.met[index];
+            reference.argument = true;
+            if let Some(select) = &mut reference.index {
+                select.whole = expr;
+            }
         }
     }
 
@@ -354,6 +378,19 @@ impl Elaborator<'_> {
     /// index of each part is a constant expression, read in the instance
     /// the name is written in.
     pub(super) fn dotted_name(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
+        self.path_reference(ctx, node, loc, false)
+    }
+
+    /// The name an argument of a system task is, where it can name a scope
+    /// of the design, `$dumpvars(0, top.u)` (IEEE 1364-2005 §17.1.1.2, §12.5;
+    /// IEEE 1800 §21.7.1.2, §23.6): held for the resolution as a
+    /// hierarchical name is, and an error there when neither an object nor a
+    /// scope answers to it.
+    pub(super) fn scope_name(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc) -> ExprId {
+        self.path_reference(ctx, node, loc, true)
+    }
+
+    fn path_reference(&mut self, ctx: Ctx, node: &SyntaxNode, loc: Loc, argument: bool) -> ExprId {
         let qualified = node
             .children_with_tokens()
             .any(|part| part.kind() == COLON2)
@@ -413,6 +450,23 @@ impl Elaborator<'_> {
             .last_mut()
             .map(|(_, _, selects)| std::mem::take(selects))
             .unwrap_or_default();
+        // An argument of a system task can name a scope instead, and its one
+        // index then selects an element of an instance array, `top.u[1]`
+        // (IEEE 1800 §23.6). The index is read here, where the scope of the
+        // name is; what reading it reported waits for the path, and is
+        // dropped where the name leads to an object.
+        let read = match (argument, selects.as_slice()) {
+            (true, [select]) => {
+                let counted = (self.report_attempts, self.error_attempts);
+                let outer = self.deferring.replace(Vec::new());
+                let value = self.instance_select(ctx, select);
+                let diagnostics = self.deferring.take().unwrap_or_default();
+                self.deferring = outer;
+                (self.report_attempts, self.error_attempts) = counted;
+                Some((value, diagnostics))
+            }
+            _ => None,
+        };
         let mut segments = Vec::with_capacity(parts.len());
         for (name, at, written) in parts {
             let index = match written.as_slice() {
@@ -438,6 +492,11 @@ impl Elaborator<'_> {
             });
         }
         let base = self.unread_expr(loc);
+        let index = read.map(|(value, diagnostics)| IndexSelect {
+            whole: base,
+            value,
+            diagnostics,
+        });
         self.builder
             .set_reference_name(base, reference_text(root, &segments));
         self.references
@@ -452,6 +511,7 @@ impl Elaborator<'_> {
             selects: selects.iter().map(|select| self.loc(select)).collect(),
             written: false,
             argument: false,
+            index,
             held: self.deferring.is_some(),
         };
         self.references.met.push(reference);
@@ -566,6 +626,17 @@ impl Elaborator<'_> {
 
     fn resolve_reference(&mut self, tree: &Tree, reference: &Reference) {
         let loc = self.design().expr(reference.expr).loc;
+        // Where the argument of a system task names a scope, the one select
+        // after the name is the index of an element of an instance array.
+        let mut indexed = reference.clone();
+        if let Some(value) = reference.index.as_ref().and_then(|index| index.value) {
+            indexed
+                .segments
+                .last_mut()
+                .expect("a name has a segment")
+                .index = Some(value);
+        }
+        let reference = &indexed;
         let object = match self.find(tree, reference) {
             Ok(Target::Object(object)) => object,
             Ok(Target::Node(node)) => {
@@ -581,7 +652,15 @@ impl Elaborator<'_> {
                 return;
             }
             Err(Miss::Fault(diagnostic)) => {
-                self.report(diagnostic);
+                // Where the one index is no constant, that is the error
+                // where the path misses its element, and not the element.
+                let at_last = reference
+                    .segments
+                    .last()
+                    .is_some_and(|last| diagnostic.loc == Some(last.loc));
+                if !(at_last && self.report_index(reference)) {
+                    self.report(diagnostic);
+                }
                 return;
             }
         };
@@ -601,8 +680,23 @@ impl Elaborator<'_> {
         }
     }
 
-    /// A path that ends at a scope: a value nowhere, and an argument some
-    /// system tasks take.
+    /// What reading the index of an element reported, for a name that leads
+    /// to a scope. Says whether anything was reported.
+    fn report_index(&mut self, reference: &Reference) -> bool {
+        let Some(diagnostics) = reference.index.as_ref().map(|index| &index.diagnostics) else {
+            return false;
+        };
+        if diagnostics.is_empty() {
+            return false;
+        }
+        for diagnostic in diagnostics.clone() {
+            self.report(diagnostic);
+        }
+        true
+    }
+
+    /// A path that ends at a scope: an argument some system tasks take, and
+    /// a value nowhere.
     fn scope_as_value(&mut self, tree: &Tree, reference: &Reference, node: Node, loc: Loc) {
         let name = reference_text(reference.root, &reference.segments);
         if let Node::Scope(scope) = node {
@@ -618,7 +712,38 @@ impl Elaborator<'_> {
             }
         }
         if reference.argument {
-            self.unsupported(Section::Names, loc, "a reference to a module scope");
+            if self.report_index(reference) {
+                return;
+            }
+            // The selects past the one index name no variable of a scope.
+            if let Some(&select) = reference
+                .selects
+                .get(usize::from(reference.index.is_some()))
+            {
+                let the = match node {
+                    Node::Instance(_) => "an instance".to_owned(),
+                    Node::Scope(_) => format!("a {}", self.called_node(tree, node).0),
+                };
+                self.error(
+                    Code::Undeclared,
+                    select,
+                    format!("`{name}` names {the}, and a select of it names no variable"),
+                );
+                return;
+            }
+            let found = match node {
+                Node::Instance(instance) => Found::Instance(instance),
+                Node::Scope(scope) => Found::Scope(scope),
+            };
+            let expr = reference
+                .index
+                .as_ref()
+                .map_or(reference.expr, |index| index.whole);
+            self.builder.set_reference_name(expr, name.clone());
+            self.builder.set_scope_reference(expr, found);
+            if expr != reference.expr {
+                self.builder.set_scope_reference(reference.expr, found);
+            }
             return;
         }
         let the = match node {

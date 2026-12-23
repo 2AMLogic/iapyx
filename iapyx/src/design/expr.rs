@@ -199,6 +199,11 @@ pub enum ExprKind {
     /// A name that resolves to an object of the design. A hierarchical name
     /// can resolve to an object of another instance.
     Ref(ObjectId),
+    /// A name of a scope of the design, as a whole argument of a system task
+    /// takes one, `$dumpvars(0, top.u)`: an instance, or the scope of a
+    /// block, a generate block, a task or a function (IEEE 1364-2005
+    /// §17.1.1.2, §12.5; IEEE 1800 §21.7.1.2, §23.6). A scope is no value.
+    Scope(super::Found),
     Unary {
         op: UnaryOp,
         operand: ExprId,
@@ -252,7 +257,9 @@ impl Expr {
     /// Every expression this one takes as an operand, in order.
     pub fn operands(&self) -> Vec<ExprId> {
         match &self.kind {
-            ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Unsupported => Vec::new(),
+            ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Scope(_) | ExprKind::Unsupported => {
+                Vec::new()
+            }
             ExprKind::Unary { operand, .. } => vec![*operand],
             ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
             ExprKind::Conditional {
