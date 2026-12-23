@@ -4432,18 +4432,65 @@ fn a_case_equality_of_type_references_is_read_where_an_equality_is() {
     }
 }
 
-/// No comparison reads a string beside a real, or an unpacked array, so a
-/// generate `case` that holds such an expression is reported at it whichever
-/// arm would be selected: the types of all the expressions determine the
-/// comparison (IEEE 1800-2017 §12.5, §27.5).
+/// No comparison reads a string beside a real, an unpacked array or a call
+/// of a `void` function, so a generate `case` that holds such an expression
+/// is reported at it whichever arm would be selected: the types of all the
+/// expressions determine the comparison (IEEE 1800-2017 §12.5, §27.5). A
+/// type parameter is a type, not a value, and is reported where its value
+/// is read. Each is an error of the program, in the words the same `case`
+/// of a constant function is reported in.
 #[test]
 fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an_arm() {
-    for (selector, items, at) in [
-        ("S", &["\"AB\"", "1.5"][..], "1.5"),
-        ("S", &["1.5", "\"AB\""], "1.5"),
-        ("R", &["5.0", "S"], "R"),
-        ("1", &["1", "L"], "L"),
-        ("L", &["1"], "L"),
+    let declarations = "localparam string S = \"AB\";
+                localparam real R = 5.0;
+                localparam int L[2] = '{1, 2};
+                localparam type T = int;
+                function automatic void v(); endfunction";
+    for (selector, items, at, message) in [
+        (
+            "S",
+            &["\"AB\"", "1.5"][..],
+            "1.5",
+            "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
+        ),
+        (
+            "S",
+            &["1.5", "\"AB\""],
+            "1.5",
+            "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
+        ),
+        (
+            "R",
+            &["5.0", "S"],
+            "R",
+            "the selector of a `case` shall be integral or a string where an arm is a string, and this is a real",
+        ),
+        (
+            "1",
+            &["1", "L"],
+            "L",
+            "an arm of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+        ),
+        (
+            "L",
+            &["1"],
+            "L",
+            "the selector of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+        ),
+        (
+            "v()",
+            &["1", "2"],
+            "v()",
+            "the selector of a `case` shall be integral, a real or a string, and this is a void",
+        ),
+        (
+            "1",
+            &["v()", "2"],
+            "v()",
+            "an arm of a `case` shall be integral, a real or a string, and this is a void",
+        ),
+        ("T", &["1", "2"], "T", "`int` is a type, not a value"),
+        ("1", &["2", "T"], "T", "`int` is a type, not a value"),
     ] {
         let arms: String = (1..)
             .zip(items)
@@ -4451,9 +4498,7 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
             .collect();
         let program = format!(
             "module top;
-               localparam string S = \"AB\";
-               localparam real R = 5.0;
-               localparam int L[2] = '{{1, 2}};
+               {declarations}
                case ({selector})
                  {arms}
                endcase
@@ -4463,13 +4508,8 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("{program}: {}", found.render());
         };
-        assert!(
-            diagnostic
-                .message
-                .contains("comparing different types in a generate case"),
-            "{program}: {}",
-            found.render()
-        );
+        assert_eq!(diagnostic.code, Code::Parameter, "{program}: {}", found.render());
+        assert_eq!(diagnostic.message, message, "{program}: {}", found.render());
         let loc = diagnostic.loc.expect("a place");
         assert_eq!(
             &program[loc.start as usize..loc.end as usize],
@@ -4477,6 +4517,29 @@ fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an
             "{program}"
         );
         assert!(found.design.find("top.arm1").is_none(), "{program}");
+
+        let returns: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: return {index};\n"))
+            .collect();
+        let called = format!(
+            "module top;
+               {declarations}
+               function automatic int f();
+                 case ({selector})
+                   {returns}
+                   default: return 0;
+                 endcase
+               endfunction
+               localparam int F = f();
+             endmodule"
+        );
+        let found = systemverilog(&called);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{called}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter, "{called}: {}", found.render());
+        assert_eq!(diagnostic.message, message, "{called}: {}", found.render());
     }
 }
 
@@ -30913,6 +30976,144 @@ fn disable_fork_wait_fork_and_a_nonblocking_trigger_require_systemverilog() {
     assert!(matches!(stmt(&found, stmts[2]).kind, StmtKind::Wait { .. }));
 }
 
+#[test]
+fn an_event_trigger_holds_the_element_of_an_event_array_or_an_instance_array_it_selects() {
+    let found = systemverilog(concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  int i;\n",
+        "  sub u[2] ();\n",
+        "  initial begin\n",
+        "    -> e[0];\n",
+        "    -> e[1];\n",
+        "    -> e[i];\n",
+        "    ->> #2 e[1];\n",
+        "    -> u[1].e;\n",
+        "    -> $root.top.u[1].e;\n",
+        "    @(u[1].e) i = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        "begin -> e[0]; -> e[1]; -> e[i]; ->> #2 e[1]; -> u[1].e; -> $root.top.u[1].e; \
+         @(u[1].e) i = 1; end"
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let element = |id: StmtId| {
+        let StmtKind::Trigger {
+            event,
+            nonblocking,
+            control,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no trigger", found.design.stmt_text(id));
+        };
+        let ExprKind::Select {
+            base,
+            select: Select::Bit(index),
+        } = &expr(&found, *event).kind
+        else {
+            panic!("`{}` names no one element", found.design.expr_text(*event));
+        };
+        (
+            refers(&found, *base),
+            found.design.expr_text(*index),
+            *nonblocking,
+            control.is_some(),
+        )
+    };
+    assert_eq!(
+        element(stmts[0]),
+        ("e".to_owned(), "0".to_owned(), false, false)
+    );
+    assert_eq!(
+        element(stmts[1]),
+        ("e".to_owned(), "1".to_owned(), false, false)
+    );
+    assert_ne!(stmt(&found, stmts[0]).kind, stmt(&found, stmts[1]).kind);
+    assert_eq!(
+        element(stmts[2]),
+        ("e".to_owned(), "i".to_owned(), false, false)
+    );
+    let mut objects = Vec::new();
+    references(&found, stmts[2], &mut objects);
+    assert_eq!(
+        objects
+            .iter()
+            .map(|object| found.design.object_path(*object))
+            .collect::<Vec<_>>(),
+        ["top.e", "top.i"]
+    );
+    let StmtKind::Trigger {
+        event,
+        nonblocking: true,
+        control: Some(iapyx::design::TimingControl::Delay(delay)),
+    } = &stmt(&found, stmts[3]).kind
+    else {
+        panic!("`->> #2 e[1];` is a trigger with a delay control");
+    };
+    assert_eq!(found.design.expr_text(*event), "e[1]");
+    assert_eq!(
+        integer(&found, delay.values[0]),
+        (32, "00000000000000000000000000000010".to_owned(), true)
+    );
+    assert_eq!(
+        hierarchical_names(&found),
+        [
+            "u[1].e = top.u[1].e",
+            "$root.top.u[1].e = top.u[1].e",
+            "u[1].e = top.u[1].e",
+        ]
+    );
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[6]).kind else {
+        panic!("`@(u[1].e) i = 1;` is an event control");
+    };
+    let Ref(waited) = expr(&found, control.items[0].expr).kind else {
+        panic!("`@(u[1].e)` refers to no object");
+    };
+    for id in [stmts[4], stmts[5]] {
+        let StmtKind::Trigger {
+            event,
+            nonblocking: false,
+            control: None,
+        } = &stmt(&found, id).kind
+        else {
+            panic!("`{}` is no blocking trigger", found.design.stmt_text(id));
+        };
+        let Ref(triggered) = expr(&found, *event).kind else {
+            panic!("`{}` refers to no object", found.design.expr_text(*event));
+        };
+        assert_eq!(triggered, waited);
+    }
+
+    let verilog = concat!(
+        "module sub; event e; endmodule\n",
+        "module top;\n",
+        "  event e[2];\n",
+        "  sub u[1:0] ();\n",
+        "  initial begin -> e[1]; -> u[1].e; end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::Verilog2005.parse(verilog);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+    let found = plain(verilog);
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == Code::Unsupported),
+        "{}",
+        found.render()
+    );
+}
+
 /// In the body of a constant function, `disable fork`, `wait fork` and `->>`
 /// are reported where they stand, as a `disable` of no block, a `wait` and
 /// an event trigger are.
@@ -39156,5 +39357,34 @@ fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
             .unwrap()
             .join()
             .unwrap();
+    }
+}
+
+/// The parser reads a drive strength and a delay after any instantiated
+/// name, for a primitive (Annex A `udp_instantiation`). An instance of a
+/// module takes neither, and a `#5` or a `#(1:2:3)` there is a parameter
+/// value the parser did not read as one: elaboration reports each, rather
+/// than leaving the parameter at its default.
+#[test]
+fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
+    const BARE: &str = "a parameter value of an instance written without parentheses \
+                        (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const RANGE: &str = "a `min:typ:max` as a parameter value of an instance \
+                         (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const STRENGTH: &str = "`sub` is not a primitive: its instance takes no drive strength";
+
+    for (written, message) in [
+        ("#5", BARE),
+        ("#(1:2:3)", RANGE),
+        ("(strong0, strong1)", STRENGTH),
+        ("(strong0, strong1) #(1)", STRENGTH),
+    ] {
+        let found = systemverilog(&format!(
+            "module sub #(parameter P = 1) (input a); endmodule\n\
+             module top;\n  wire a;\n  sub {written} u1 (a);\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{written}: {}", found.render());
+        assert!(errors[0].ends_with(message), "{written}: {errors:?}");
     }
 }

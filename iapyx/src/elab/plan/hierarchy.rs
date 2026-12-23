@@ -519,20 +519,20 @@ impl Context<'_> {
         let read = const_fn::expression(self, node, None, comparison.context());
         match self.record(read).value {
             Value::Error => Err(node.text_range()),
-            value => const_fn::typed_value(&value).ok_or_else(|| self.uncompared(node)),
+            Value::Type(ty) => Err(self.uncompared(node, format!("`{ty}` is a type, not a value"))),
+            value => const_fn::typed_value(&value).ok_or_else(|| {
+                self.uncompared(
+                    node,
+                    "an unpacked array cannot be compared in a `case`".to_owned(),
+                )
+            }),
         }
     }
 
-    /// Reports an expression of a generate `case` that does not compare with
-    /// the others, and gives its place.
-    fn uncompared(&mut self, node: &SyntaxNode) -> TextRange {
-        let file = self.builder.file(self.scope);
-        self.builder.unsupported(
-            node,
-            file,
-            Section::Generate,
-            "not supported yet: comparing different types in a generate case",
-        );
+    /// Reports an expression of a generate `case` that no comparison reads,
+    /// with the rule it breaks, and gives its place.
+    fn uncompared(&mut self, node: &SyntaxNode, rule: String) -> TextRange {
+        self.report(node, rule);
         node.text_range()
     }
 
@@ -1569,15 +1569,22 @@ impl Builder {
                 if let Some(selected) = const_fn::case_of_types(&mut cx, &expressions) {
                     chosen = selected?.map(|index| items[index].1.clone());
                 } else {
-                    let comparison =
-                        CaseComparison::of(&const_fn::case_types(&mut cx, &expressions))
-                            .map_err(|index| cx.uncompared(expressions[index]))?;
+                    let types = const_fn::case_types(&mut cx, &expressions);
+                    let comparison = CaseComparison::of(&types).map_err(|index| {
+                        cx.uncompared(expressions[index], CaseComparison::refused(&types, index))
+                    })?;
                     let selector = cx.compared(&selector_node, comparison)?;
                     for (pattern, item) in &items {
                         let value = cx.compared(pattern, comparison)?;
                         if comparison
                             .matches(&selector, &value, DontCares::None)
-                            .ok_or_else(|| cx.uncompared(pattern))?
+                            .ok_or_else(|| {
+                                cx.uncompared(
+                                    pattern,
+                                    "an arm of a generate `case` cannot be compared with its selector"
+                                        .to_owned(),
+                                )
+                            })?
                         {
                             chosen = Some(item.clone());
                             break;
@@ -2015,6 +2022,11 @@ impl Builder {
                 }
             }
         };
+        if let Some(definition) = definition {
+            if design.definitions[definition].kind != DefinitionKind::Primitive {
+                self.refuse_primitive_parts(file, inst, &target);
+            }
+        }
         let overrides = inst
             .params()
             .map(|params| self.parse_overrides(scope, &params))
@@ -2029,6 +2041,32 @@ impl Builder {
             if !duplicates.contains(&instance.syntax().text_range()) {
                 self.instance_array(design, scope, &instance, &target);
             }
+        }
+    }
+
+    /// Reports the drive strength or the delay of an instance of `target`,
+    /// which is no primitive. The parser reads both for a primitive without
+    /// knowing what the name is, so a `#5` or a `#(1:2:3)` here is a
+    /// parameter value it did not read as one; dropping it would leave the
+    /// parameter at its default without a word.
+    fn refuse_primitive_parts(&mut self, file: usize, inst: &ast::Instantiation, target: &str) {
+        if let Some(strength) = inst.drive_strength() {
+            self.diagnostics.push(Diagnostic::error(
+                Code::Definition,
+                loc(file, strength.text_range()),
+                format!("`{target}` is not a primitive: its instance takes no drive strength"),
+            ));
+        } else if let Some(delay) = inst.delay() {
+            let parenthesized = delay
+                .syntax()
+                .children_with_tokens()
+                .any(|part| part.kind() == LPAREN);
+            let what = if parenthesized {
+                "a `min:typ:max` as a parameter value of an instance"
+            } else {
+                "a parameter value of an instance written without parentheses"
+            };
+            self.unsupported(delay.syntax(), file, Section::Hierarchy, what);
         }
     }
 

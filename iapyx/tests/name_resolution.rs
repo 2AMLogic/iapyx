@@ -4943,6 +4943,29 @@ fn this_and_super_in_an_inline_constraint_name_the_object_being_randomized() {
     );
 }
 
+/// `super` in an inline constraint of an object whose class has no base
+/// class is reported once, at `super` (IEEE 1800 §8.15): the member after it
+/// is not reported again as one the class of the object does not declare.
+#[test]
+fn super_in_an_inline_constraint_of_a_class_with_no_base_is_reported_once() {
+    let program = concat!(
+        "class D; rand int d; endclass\n",
+        "module top;\n",
+        "  D q = new;\n",
+        "  initial void'(q.randomize() with { super.d > 1; });\n",
+        "endmodule\n",
+    );
+    error_at(
+        program,
+        4,
+        "super",
+        &[
+            "`super` is used in class `D`, which has no base class",
+            "(super.d)",
+        ],
+    );
+}
+
 /// A function in a constraint does not change the constraints (§18.5.12),
 /// so `rand_mode()` and `constraint_mode()` are reported in an inline
 /// constraint on a handle too, where the class of the object supplies them:
