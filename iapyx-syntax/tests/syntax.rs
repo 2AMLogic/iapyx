@@ -2645,6 +2645,28 @@ fn body_item_recovery_preserves_the_missing_semicolon_diagnostic() {
 }
 
 #[test]
+fn a_modport_without_its_port_list_is_reported_once() {
+    for (open, close) in [
+        ("module a;", "endmodule"),
+        ("package p;", "endpackage"),
+        ("interface i;", "endinterface"),
+    ] {
+        // The white space before the `;` is not the token reported.
+        for declaration in ["modport m;", "(* keep *) modport m;", "modport m ;"] {
+            let source = format!("{open}\n{declaration}\n{close}");
+            let parsed = Language::SystemVerilog.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{source}\n{}", parsed.render("t.sv"));
+            };
+            assert_eq!(diagnostic.message, "expected `(`, found `;`", "{source}");
+            let semicolon = open.len() + "\n".len() + declaration.len() - ";".len();
+            assert_eq!(diagnostic.range, TextRange::at(semicolon, 1), "{source}");
+            assert_eq!(parsed.syntax().text(), source);
+        }
+    }
+}
+
+#[test]
 fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
     // Each pair differs only in the white space before the offending
     // token, which the recovery's error node emits before it skips.
