@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1055**: fix(syntax): read the instance select in the target of a disable
+- **Issue #1053** (closed): syntax: the target of a disable reads no instance select, disable a[1].b;
+- **Issue #1052** (closed): elab: a module instance with a drive strength reports a second error of a user-defined primitive
 - **PR #1050**: test(elab): give new differential tests and rows files of their own
 - **PR #1045**: fix(syntax): read `$unit::` names as targets and trigger events
 - **Issue #1046** (closed): The tail of the disagreement table and of elaboration_differential.rs conflicts between every pair of concurrent elaboration PRs
