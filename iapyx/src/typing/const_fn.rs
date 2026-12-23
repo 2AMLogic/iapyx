@@ -1023,22 +1023,24 @@ impl<'a> Evaluator<'a> {
         // has the type of its declaration in the body, as `input n;
         // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
         let mut declared = BTreeMap::new();
-        for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
+        let items: Vec<_> = function.items().map(ast::Item::from_node).collect();
+        for item in &items {
+            if let ast::Item::Var(decl) = item {
                 for item in decl.names() {
                     let Some(name) = item.name() else { continue };
                     declared
                         .entry(identifier_key(name).to_owned())
-                        .or_insert_with(|| (decl.clone(), item));
+                        .or_insert(item);
                 }
             }
         }
         let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
-        // The items of the body not read for a completing declaration yet.
-        let mut items = function.items().collect::<Vec<_>>().into_iter();
-        // The frame binds each port as the loop reads its type, and what
-        // the body declares before a declaration that completes a port.
-        let mut frame = Frame::declarations(self.scope, function);
+        // The frame of the walk binds each port as the loop reads its type.
+        let mut body = BodyWalk {
+            frame: Frame::declarations(self.scope, function),
+            items: items.into_iter(),
+            types: BTreeMap::new(),
+        };
         let mut types = Vec::with_capacity(ports.len());
         let mut earlier = BTreeMap::new();
         let mut previous = DataType::logic();
@@ -1065,7 +1067,7 @@ impl<'a> Evaluator<'a> {
                 .child_node(SyntaxKind::DECL_ITEM)
                 .and_then(ast::DeclItem::cast);
             let key = identifier_key(port_name);
-            let port_type = if let Some((decl, variable)) = declared.get(key) {
+            let port_type = if let Some(variable) = declared.get(key) {
                 let in_header = header
                     .as_ref()
                     .is_some_and(|h| h.text_range().contains(port.syntax().text_range().start));
@@ -1073,12 +1075,11 @@ impl<'a> Evaluator<'a> {
                     .as_ref()
                     .is_some_and(|i| i.unpacked_dimensions().next().is_some());
                 self.complete_port(
-                    &mut frame,
-                    &mut items,
+                    &mut body,
                     range,
                     &previous,
                     implicit && !in_header && !array_port,
-                    (decl, variable),
+                    variable,
                 )?
             } else if let Some(item) = item {
                 signature.with_dimensions(&previous, &item)
@@ -1088,123 +1089,52 @@ impl<'a> Evaluator<'a> {
             if port_type == DataType::Error {
                 return None;
             }
-            earlier.insert(key.to_owned(), Binding::variable(port_type.clone()));
-            frame.bind(
-                port_name,
-                Local::Variable(
-                    Binding::Value {
-                        ty: port_type.clone(),
-                        value: None,
-                    },
-                    None,
-                ),
-            );
+            let binding = Binding::variable(port_type.clone());
+            earlier.insert(key.to_owned(), binding.clone());
+            body.frame.bind(port_name, Local::Variable(binding, None));
             types.push(Some(port_type));
         }
         Some(types)
     }
 
-    /// Read, where the body declares it, the declaration that completes a
-    /// port: the arguments before it are bound, and the parameters, typedefs
-    /// and variables the body declares before it are bound as a frame of a
-    /// call binds them. The port then has the type of the two declarations
-    /// together, or the later one is a duplicate. `items` is what of the body
-    /// no completing declaration has read yet: a declaration that completes a
-    /// later port is, until the port reaches it, a variable of its own type.
+    /// Combine the two parts of a non-ANSI input: the port has the type of
+    /// the variable declaration that completes it, read where the body
+    /// declares it (`BodyWalk`). A complete port or a conflicting range makes
+    /// the later variable a duplicate declaration.
     fn complete_port(
         &mut self,
-        frame: &mut Frame<'_>,
-        items: &mut impl Iterator<Item = SyntaxNode>,
+        body: &mut BodyWalk<'_>,
         range: TextRange,
         port: &DataType,
         can_complete: bool,
-        completion: (&ast::VarDecl, &ast::DeclItem),
-    ) -> Option<DataType> {
-        // The declarations before the completing one are read as a call
-        // reads them, and a parameter initializer among them may call a
-        // constant function, this one included: one call deep.
-        if self.spendings.calls.get() >= self.options.max_call_depth {
-            let _ = self.call_too_deep(range);
-            return None;
-        }
-        self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let completed = self.read_completion(frame, items, port, can_complete, completion);
-        self.spendings.calls.set(self.spendings.calls.get() - 1);
-        completed
-    }
-
-    fn read_completion(
-        &mut self,
-        frame: &mut Frame<'_>,
-        items: &mut impl Iterator<Item = SyntaxNode>,
-        port: &DataType,
-        can_complete: bool,
-        completion: (&ast::VarDecl, &ast::DeclItem),
-    ) -> Option<DataType> {
-        let (decl, variable) = completion;
-        let end = decl.syntax().text_range().start;
-        while let Some(item) = items.next().filter(|item| item.text_range().end <= end) {
-            match ast::Item::from_node(item) {
-                ast::Item::Param(decl) => {
-                    frame
-                        .declare_parameters(self, &decl, FrameMode::CheckConstant)
-                        .ok()?;
-                }
-                ast::Item::Typedef(decl) => {
-                    frame.declare_typedef(self, &decl).ok()?;
-                }
-                ast::Item::Var(decl) => {
-                    let ty = frame.variable_type(self, &decl)?;
-                    for variable in decl.names() {
-                        let Some(name) = variable.name() else {
-                            continue;
-                        };
-                        let item_type = frame.declarator_type(self, name, &ty, &variable);
-                        frame.bind(
-                            name,
-                            Local::Variable(
-                                Binding::Value {
-                                    ty: item_type,
-                                    value: None,
-                                },
-                                None,
-                            ),
-                        );
-                    }
-                }
-                _ => continue,
-            }
-        }
-        frame.read_declarations(self, |inner| {
-            inner.complete_port_type(port, can_complete, decl, variable)
-        })
-    }
-
-    /// Combine the two parts of a non-ANSI input. A complete port or a
-    /// conflicting range makes the later variable a duplicate declaration.
-    fn complete_port_type(
-        &mut self,
-        port: &DataType,
-        can_complete: bool,
-        decl: &ast::VarDecl,
         variable: &ast::DeclItem,
     ) -> Option<DataType> {
+        let name = variable.name()?;
         if can_complete {
-            let base = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
-            let body = self.with_dimensions(&base, variable);
-            if body == DataType::Error || *port == DataType::Error {
+            // The declarations before the completing one are read as a call
+            // reads them, and a parameter initializer among them may call a
+            // constant function, this one included: one call deep.
+            if self.spendings.calls.get() >= self.options.max_call_depth {
+                let _ = self.call_too_deep(range);
                 return None;
             }
-            if compatible_port_range(port, &body) {
+            self.spendings.calls.set(self.spendings.calls.get() + 1);
+            let declared = body.declared_type(self, name);
+            self.spendings.calls.set(self.spendings.calls.get() - 1);
+            let declared = declared?;
+            if declared == DataType::Error || *port == DataType::Error {
+                return None;
+            }
+            if compatible_port_range(port, &declared) {
                 return Some(if port.sign() == Some(Sign::Signed) {
-                    body.with_sign(Sign::Signed)
+                    declared.with_sign(Sign::Signed)
                 } else {
-                    body
+                    declared
                 });
             }
         }
         self.invalid_function_body(validate::declared_twice(
-            variable.name()?,
+            name,
             name_range(variable.syntax()),
         ));
         None
@@ -1381,6 +1311,59 @@ fn modified_locals(function: &ast::FunctionDecl) -> HashSet<String> {
         .collect()
 }
 
+/// One walk of the declarations of a function body, for the types they give
+/// the ports they complete. The body is read once and in its order, however
+/// many ports it completes and in whatever order: an initializer among the
+/// declarations may call another function whose ports are read the same way,
+/// so a second reading would multiply through the calls.
+struct BodyWalk<'a> {
+    /// The ports read so far, and what the items read so far declare.
+    frame: Frame<'a>,
+    /// The items not read yet.
+    items: std::vec::IntoIter<ast::Item>,
+    /// The type each variable declaration read so far gives its name, among
+    /// the declarations before it. A port reached after its completing
+    /// declaration was read takes its type from here.
+    types: BTreeMap<String, DataType>,
+}
+
+impl BodyWalk<'_> {
+    /// The type the body declares the variable `name` with. Reads the items
+    /// up to that declaration, when it has not been read yet, and binds what
+    /// they declare as a frame of a call binds it. `None` when one of them is
+    /// not read.
+    fn declared_type(&mut self, evaluator: &mut Evaluator<'_>, name: &str) -> Option<DataType> {
+        while !self.types.contains_key(identifier_key(name)) {
+            match self.items.next()? {
+                ast::Item::Param(decl) => {
+                    self.frame
+                        .declare_parameters(evaluator, &decl, FrameMode::CheckConstant)
+                        .ok()?;
+                }
+                ast::Item::Typedef(decl) => {
+                    self.frame.declare_typedef(evaluator, &decl).ok()?;
+                }
+                ast::Item::Var(decl) => {
+                    let ty = self.frame.variable_type(evaluator, &decl)?;
+                    for variable in decl.names() {
+                        let Some(name) = variable.name() else {
+                            continue;
+                        };
+                        let ty = self.frame.declarator_type(evaluator, name, &ty, &variable);
+                        self.types
+                            .entry(identifier_key(name).to_owned())
+                            .or_insert_with(|| ty.clone());
+                        self.frame
+                            .bind(name, Local::Variable(Binding::variable(ty), None));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.types.get(identifier_key(name)).cloned()
+    }
+}
+
 impl<'a> Frame<'a> {
     /// A frame of `function` that holds declarations only: no call has bound
     /// an argument, and the result has no type. A name the body has not
@@ -1438,6 +1421,10 @@ impl Frame<'_> {
             _ => None,
         };
         port.unwrap_or_else(|| {
+            // With no dimension to read there is nothing to set a scope up for.
+            if item.unpacked_dimensions().next().is_none() {
+                return ty.clone();
+            }
             self.read_declarations(evaluator, |inner| inner.with_dimensions(ty, item))
         })
     }

@@ -14078,6 +14078,189 @@ fn a_completed_argument_reads_the_local_parameters_of_its_function() {
     }
 }
 
+/// A function whose body completes several non-ANSI arguments, and what each
+/// tool makes of the constant call of it.
+struct CompletedArguments {
+    module: &'static str,
+    body: &'static str,
+    /// The sum of the widths of the arguments, or the message of the refusal.
+    ours: Result<u64, &'static str>,
+    iverilog: Result<u64, &'static str>,
+    verilator: Result<u64, &'static str>,
+}
+
+/// Holds each program to what `docs/elaboration-coverage.md` records: `Q`,
+/// the constant call that adds up the widths of the arguments, and in iapyx
+/// the widths of the function it lowers, which are the same.
+fn check_completed_arguments(name: &str, programs: &[CompletedArguments]) {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", name);
+    let path = work.path().join("top.sv");
+    for (index, program) in programs.iter().enumerate() {
+        let CompletedArguments { module, body, .. } = program;
+        let names: Vec<&str> = ["a", "b", "c"]
+            .into_iter()
+            .filter(|name| body.contains(&format!(" {name};")))
+            .collect();
+        let widths: Vec<String> = names.iter().map(|name| format!("$bits({name})")).collect();
+        let source = format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {body}\n    f = {};\n  \
+             endfunction\n  localparam int Q = f({});\n  initial $display(\"out=%0d\", Q);\n\
+             endmodule\n",
+            widths.join(" + "),
+            vec!["1"; names.len()].join(", "),
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        match program.ours {
+            Ok(expected) => {
+                assert!(
+                    !found.has_errors() && found.design.is_complete(),
+                    "{module} {body}: {}",
+                    found.render()
+                );
+                let parameter = match found.design.find("top.Q") {
+                    Some(Found::Object(object)) => found.design.object(object),
+                    other => panic!("`top.Q` is {other:?}, not an object"),
+                };
+                let ObjKind::Param { value, .. } = &parameter.kind else {
+                    panic!("`top.Q` is not a parameter: {module} {body}");
+                };
+                assert_eq!(
+                    value,
+                    &Some(iapyx::design::Const::int(expected, 32, true)),
+                    "{module} {body}"
+                );
+                let subroutine = found
+                    .design
+                    .subroutines()
+                    .iter()
+                    .find(|subroutine| subroutine.name == "f")
+                    .expect("the function");
+                let lowered: u64 = subroutine
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        let object = found.design.object(argument.object);
+                        let width = found.design.r#type(object.ty).width();
+                        width.expect("the width of an argument")
+                    })
+                    .sum();
+                assert_eq!(lowered, expected, "{module} {body}");
+            }
+            Err(message) => assert!(
+                found.has_errors() && found.render().contains(message),
+                "{module} {body}: {}",
+                found.render()
+            ),
+        }
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, expected) = if *simulator == "iverilog" {
+                (run_iverilog(&path, work.path(), index), program.iverilog)
+            } else {
+                (run_verilator(&path, work.path(), index), program.verilator)
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(printed), Ok(sum)) => lines(printed) == [format!("out={sum}")],
+                (Err(error), Err(message)) => error.contains(message),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads {module} {body} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
+/// Every declaration that completes an argument is read among the
+/// declarations of the body before it (IEEE 1364-2005 §10.3.1), and not only
+/// the first: one that stands earlier in the body than the one before it in
+/// the order of the arguments, and one that completes two arguments, leave
+/// what follows them in the scope of the next. The last program has a
+/// parameter of the module that the constant call must not read in place of
+/// the function's own; Icarus Verilog refuses its scalar port.
+#[test]
+fn every_completing_declaration_reads_the_names_declared_before_it() {
+    check_completed_arguments(
+        "completed-arguments-before",
+        &[
+            CompletedArguments {
+                module: "",
+                body: "input [7:0] a; input [7:0] b; input [3:0] c; reg [7:0] b; \
+                       localparam N = 8; reg [N-1:0] a; localparam M = 4; reg [M-1:0] c;",
+                ours: Ok(20),
+                iverilog: Ok(20),
+                verilator: Ok(20),
+            },
+            CompletedArguments {
+                module: "",
+                body: "input [7:0] a; input [7:0] b; input [2:0] c; reg [7:0] a, b; \
+                       localparam Z = 3; reg [Z-1:0] c;",
+                ours: Ok(19),
+                iverilog: Ok(19),
+                verilator: Ok(19),
+            },
+            CompletedArguments {
+                module: "",
+                body: "input [7:0] a; input [7:0] b; input [2:0] c; reg [7:0] a, b; \
+                       reg [2:0] v; reg [$bits(v)-1:0] c;",
+                ours: Ok(19),
+                iverilog: Ok(19),
+                verilator: Ok(19),
+            },
+            CompletedArguments {
+                module: "localparam int Z = 2;",
+                body: "input [7:0] a; input [7:0] b; input c; reg [7:0] a, b; \
+                       localparam Z = 4; reg [Z-1:0] c;",
+                ours: Ok(20),
+                iverilog: Err("vectored net declaration"),
+                verilator: Ok(20),
+            },
+        ],
+    );
+}
+
+/// A declaration that completes an argument does not read a name the body
+/// declares after it, whichever argument it completes: `N` is the module's
+/// three, or no name at all. Icarus Verilog reads the port with a range so
+/// and refuses the scalar one; Verilator reads the later `N`, and refuses
+/// the range that conflicts with it.
+#[test]
+fn a_completing_declaration_reads_no_name_declared_after_it() {
+    check_completed_arguments(
+        "completed-arguments-after",
+        &[
+            CompletedArguments {
+                module: "localparam int N = 3;",
+                body: "input [7:0] a; input [2:0] b; reg [N-1:0] b; localparam N = 8; \
+                       reg [N-1:0] a;",
+                ours: Ok(11),
+                iverilog: Ok(11),
+                verilator: Err("conflicts with type declaration: 'b'"),
+            },
+            CompletedArguments {
+                module: "localparam int N = 3;",
+                body: "input [7:0] a; input b; reg [N-1:0] b; localparam N = 8; reg [N-1:0] a;",
+                ours: Ok(11),
+                iverilog: Err("vectored net declaration"),
+                verilator: Ok(16),
+            },
+            CompletedArguments {
+                module: "",
+                body: "input [7:0] a; input b; reg [N-1:0] b; localparam N = 8; reg [N-1:0] a;",
+                ours: Err("`N` is not a name this scope knows"),
+                iverilog: Err("Unable to bind parameter `N'"),
+                verilator: Ok(16),
+            },
+        ],
+    );
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does
