@@ -1275,6 +1275,15 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - By name, a top-level instance of the name is read before the built-in method (§23.8), and one without the rest of the path, as in `get_randstate.len()`, is reported at the first name it lacks, as both references do.
 - A method the class or its base declares under the name is the one that is read, after `this`, after `super` and by name;
 - after `::` the name is reported as one the class does not declare, and a name no class encloses is reported as declared nowhere.
+- The names of an inline constraint of `randomize()`, `obj.randomize() with { ... }`, are searched in the class of the object being randomized first, then where the call is written (§18.7): on a handle, on an element of an array, in parentheses, after a call, as a statement, on a handle that is a member, after `this`, after `super` and by name in a method of a class that is not static;
+- a property a base class declares, an enum literal, a method and a member read through a property are read in the class, each as it is after `this`, and an array method inside the constraint finds its own iterator (§7.12).
+- With an identifier list, `with (a, b) { ... }`, only a name of the list is searched in the class; the list does not apply to `this`, and a name of the list that is no member of the class is reported in the list (§18.7.1).
+- `this` and `super` in an inline constraint name the object being randomized and its base class, not the object of the scope the call is written in: a member the class of the object lacks is reported after `this` and after `super`, and never read where the call is written.
+- `local::` is allowed in an inline constraint only (Annex A, footnote 43): it skips the class and searches where the call is written, in an enclosing scope, through a wildcard import and as `local::this`, and is reported anywhere else.
+- A member the class hides is reported when the constraint is written outside the class (§8.18), and read without a report in one the class writes on its own object.
+- An object whose type a type parameter gives has the names of its constraint read in each specialization the design uses (§8.25): in the class of the object where the specialization has the member, and where the call is written where it has not.
+- Verilator 5.054 refuses the call on a complex expression, `super` on a handle, `local::this` and `local::` in a call on the object of its own class, which the standard allows; the resolver follows the standard.
+- `rand_mode` and `constraint_mode` are not called in an inline constraint on a handle either, by name, after `this` or on a handle, as a function in a constraint does not change the constraints (§18.5.12).
 - A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
 - The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`.
 - An interface class shall be declared before it is implemented or extended, and neither a class nor an interface class takes a forward typedef of one: the name in the clause is reported, wherever the clause is written (§8.26.4).
@@ -1369,6 +1378,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `object_of_class`
 - `own_object_method`
 - `called_object_method`
+- `constraint_block`
+- `constraint_list`
+- `walk_inline_constraint`
+- `constraint_object`
+- `own_object`
+- `check_constraint_list`
+- `inline_constraints_at`
+- `resolve_in_constraint`
+- `resolve_outside_constraint`
+- `read_in_object`
+- `object_class`
+- `base_receivers`
 - `super_new_call`
 - `super_new_calls_in`
 - `late_super_new_calls`
@@ -1601,6 +1622,14 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_constraint_does_not_call_rand_mode_or_constraint_mode`
 - `tests/name_resolution.rs::builtin_object_methods_are_called_by_name_without_parentheses`
 - `tests/name_resolution.rs::a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it`
+- `tests/name_resolution.rs::an_inline_constraint_searches_the_class_of_the_object_being_randomized`
+- `tests/name_resolution.rs::a_name_the_class_and_the_caller_declare_binds_to_the_member_and_local_to_the_caller`
+- `tests/name_resolution.rs::an_identifier_list_limits_the_names_searched_in_the_class`
+- `tests/name_resolution.rs::local_is_allowed_in_an_inline_constraint_only_and_skips_the_class`
+- `tests/name_resolution.rs::this_and_super_in_an_inline_constraint_name_the_object_being_randomized`
+- `tests/name_resolution.rs::a_member_hidden_in_the_class_is_reported_from_an_inline_constraint_outside_it`
+- `tests/name_resolution.rs::an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization`
+- `tests/name_resolution.rs::a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle`
 
 ### §17.2, §17.3
 
@@ -2140,7 +2169,8 @@ calls a class makes on its own object in
 `builtin_methods_a_class_calls_on_its_own_object_match_the_references` and
 `builtin_methods_in_the_body_of_a_class_match_the_references`. The
 properties read in the arguments a class header gives its base class are
-among `ACCEPTED`, with both references.
+among `ACCEPTED`, with both references. The inline constraints of
+`randomize()` have a table of their own, below.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -2182,6 +2212,38 @@ among `ACCEPTED`, with both references.
 | `C v; type(v) x;`, `x.strlen()` and `x.puts("x")`, `C` declaring both, and the same through `typedef type(v) T` and `localparam type T = type(v)` | Accept | Syntax error at `type(v)` | Accept: the type `type(v)` writes is not computed (§6.23) |
 | `localparam type T = string; T s;`, `s.strlen()` and `s.puts("x")` | Reject, `Unknown built-in string method 'strlen'`, and the same for `puts` | Reject, `Method strlen is not a string method.` for the first, and `Enable of unknown task` for `s.puts` | Reject at the method |
 | The class `D #(type T = A) extends T`, `d.len()`, `A` declaring no `len` | Reject, `Class method 'len' not found in class 'D#(class A)'` | Syntax error | Accept, by the gap above |
+
+## Inline constraint probes against the pinned simulators
+
+These probes used Icarus Verilog 13.0 (`-g2012 -s top`) and Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`), the versions in
+`tools/oracle/pins.toml`. Icarus Verilog 13.0 refuses `randomize() with` at
+syntax, so Verilator 5.054 is the one reference for every probe.
+`iapyx/tests/name_resolution_differential.rs` runs each program in
+`inline_constraints_match_verilator_or_the_standard`, holding the resolver
+to the last column. `q` is a handle of the class `D`, which declares the
+property `d`; `lim` is a variable of the module the call is written in.
+
+| Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
+|---|---|---|---|
+| `q.randomize() with { d > lim; }`, `with { this.d > lim; }` and `with (d) { d > lim; }` | Accept | Reject, `syntax error` | Accept: `d` is the property of `D` and `lim` the variable of the module (§18.7, §18.7.1) |
+| The same on `arr[0].randomize()`, on `(q).randomize()` and as a statement | Accept | Reject, `syntax error` | Accept |
+| The same on `make().randomize()` | Reject, `Unsupported: 'randomize() with' on complex expressions` | Reject, `syntax error` | Accept: the result of the call is the object randomized (§13.4.1, §18.7) |
+| A property a base class declares, an enum literal, a method called with its argument and `h.e` through a property `h` | Accept | Reject, `syntax error` | Accept: each is read in the class as it is after `this` |
+| `req.randomize() with { addr > lim; }`, `req` inherited from `seq #(txn)` and of the type of its parameter | Accept | Reject, `syntax error` | Accept |
+| `u.randomize() with { z > lim; }` in a generic class, `u` of the type of a parameter | Accept | Reject, `syntax error` | Accept, in each specialization the design uses (§8.25) |
+| `with { d > local::lim; }`, `lim` in an enclosing scope of the call or supplied by a wildcard import | Accept | Reject, `syntax error` | Accept: `local::` searches the scope of the call (§18.7) |
+| `with { d > local::d; }`, the caller not declaring `d` | Reject, `Can't find definition of scope/variable/func: 'd'` | Reject, `syntax error` | Reject at `local::d` alone |
+| `with { 1 > this.lim; }` in a method of a class that declares `lim`, `D` not declaring it | Reject, `Can't find definition of variable/method: 'lim'` | Reject, `syntax error` | Reject: `this` is the object of `D` |
+| `with (both) { d > lim; }` and `with () { d > lim; }` | Reject, `Can't find definition of variable: 'd'` | Reject, `syntax error` | Reject at `d`: a name outside the list is not searched in the class (§18.7.1) |
+| `with (both) { this.d > lim; }` | Accept | Reject, `syntax error` | Accept: the list does not apply to `this` |
+| `with (nosuch) { this.d > lim; }` | Reject, `Identifier 'nosuch' in 'with (...)' identifier list is not a member of the randomize() target class` | Reject, `syntax error` | Reject in the list |
+| A property `local` or `protected` in `D`, the call written outside `D` | Reject, `'d' is hidden as 'local'`, and the same for `protected` | Reject, `syntax error` | Reject: the member is hidden where the name is written (§8.18) |
+| `r = local::x;` outside an inline constraint | Reject, `Illegal 'local::' outside 'randomize() with'` | Reject, `syntax error` | Reject: `local::` is allowed in an inline constraint only (Annex A, footnote 43) |
+| `rand_mode(0)`, `this.rand_mode(0)` and `q.rand_mode(0)` in the constraint of `q` | Reject, `Calling implicit class method 'rand_mode' without being under class` by name and after `this`, and `'rand_mode()' with arguments cannot be called as a function` on the handle | Reject, `syntax error` | Reject: a function in a constraint does not change the constraints (§18.5.12) |
+| `with { super.b > 1; }` on a handle, `D` extending a class that declares `b` | Reject, `'super' used outside class` | Reject, `syntax error` | Accept: `super` names the base class of the object randomized (§18.7, §8.15) |
+| `with { d > local::this.lim; }` in a method of a class that declares `lim` | Reject, `syntax error` at `this` | Reject, `syntax error` | Accept: `local::this` is the object of the scope of the call (§18.7) |
+| `randomize() with { x > local::x; }` in a method whose argument is `x` | Reject, `Illegal 'local::' outside 'randomize() with'` | Reject, `syntax error` | Accept: the object randomized is the object of the class, and `local::x` its argument (§18.7) |
 
 ## Upward reference probes against the pinned simulators
 

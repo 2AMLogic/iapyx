@@ -595,6 +595,9 @@ pub(crate) struct Builder {
     pub(super) item_in: Option<TextRange>,
     /// Lexically nested iterator names of array method predicates (§7.12).
     pub(super) array_iterators: Vec<resolve::ArrayIterator>,
+    /// The inline constraints whose constraint blocks are being read, the
+    /// innermost last (§18.7).
+    pub(super) inline_constraints: Vec<resolve::InlineConstraint>,
     /// The range of the expression of a `with` filter of a cross's bin,
     /// and the cross: the coverpoints it lists stand for the crossed values
     /// in it (IEEE 1800 §19.6.1.2).
@@ -722,6 +725,7 @@ impl Builder {
             checker_scope: None,
             item_in: None,
             array_iterators: Vec::new(),
+            inline_constraints: Vec::new(),
             crossed_in: None,
             in_bins: None,
             coverage_options: BTreeSet::new(),
