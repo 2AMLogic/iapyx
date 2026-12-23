@@ -101,6 +101,26 @@ impl Use {
     }
 }
 
+/// The object whose built-in `randomize` is called (IEEE 1800 §18.11): the
+/// scope of the class of the object, and whether a type parameter gives
+/// that class, which reads the arguments of the call in each specialization
+/// the design uses.
+#[derive(Clone, Copy)]
+pub(crate) struct Randomized {
+    pub class: ScopeId,
+    pub held: bool,
+}
+
+/// Whether `node` is the `foreach` of a constraint (IEEE 1800 §18.5.8.1).
+/// The parser reads it as the `if` of a constraint is, whose first token
+/// tells the two apart.
+fn is_constraint_foreach(node: &SyntaxNode) -> bool {
+    node.kind() == PROPERTY_IF
+        && node
+            .first_token()
+            .is_some_and(|token| token.kind() == KW_foreach)
+}
+
 /// The full span distinguishes a queried type from a qualifier starting at the same name.
 pub(super) fn source_loc(file: FileId, node: &SyntaxNode) -> crate::design::Loc {
     let range = node.text_range();
@@ -7696,6 +7716,12 @@ impl Builder {
                     queue(pending, inner, child);
                 }
             }
+            // The `foreach` of a constraint declares its loop variables for
+            // its body (IEEE 1800 §18.5.8.1), as the statement does.
+            PROPERTY_IF if is_constraint_foreach(&child) => {
+                let inner = self.constraint_loop(scope, file, &child);
+                queue(pending, inner, child);
+            }
             UNPACKED_DIMENSION => {
                 if let Some(path) = dimension_path(&child) {
                     self.actual_uses
@@ -7820,6 +7846,12 @@ impl Builder {
         let parsed_callee = call.child_node(PATH_EXPR).map(|path| path::parse(&path));
         let mut object = Vec::new();
         let mut receivers = Vec::new();
+        // Where the name called is written, when the callee is a path.
+        let called = call.child_node(PATH_EXPR).and_then(|path| {
+            path.child_nodes(PATH_NAME)
+                .last()
+                .map(|last| Use::at(file, &last))
+        });
         for inner in call.children() {
             if inner.kind() == PATH_EXPR {
                 let usage = if constraint.is_some() {
@@ -7865,6 +7897,19 @@ impl Builder {
                     }
                 }
             } else {
+                // The arguments of a `randomize` name the variables of the
+                // object (§18.11) or of the scope (§18.12), read as such.
+                let randomized = (self.wildcard_uses.is_none() && inner.kind() == ARG_LIST)
+                    .then(|| {
+                        called.as_ref().and_then(|at| {
+                            self.randomized
+                                .get(at)
+                                .copied()
+                                .map(Some)
+                                .or_else(|| self.scope_randomize.contains(at).then_some(None))
+                        })
+                    })
+                    .flatten();
                 if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                     let callee = call.child_node(PATH_EXPR);
                     let system = callee
@@ -7876,6 +7921,13 @@ impl Builder {
                         self.system_type_operand(scope, file, &inner);
                     }
                     let written = callee.as_ref().map(compact);
+                    // The arguments of a `randomize` held for the
+                    // specializations of a generic class are read in each.
+                    let deferred = randomized.is_some()
+                        || called
+                            .as_ref()
+                            .and_then(|at| self.dependent_members.get(at))
+                            .is_some_and(|member| member.name == "randomize");
                     // A path held at a type parameter, `T::new(.y(1))`, has
                     // its named arguments read in each specialization, after
                     // the name it calls resolves there.
@@ -7912,6 +7964,7 @@ impl Builder {
                                 }
                             }
                             Some((Some(member), false)) => member.arguments = Some(inner.clone()),
+                            _ if deferred => {}
                             _ => self.named_arguments(
                                 scope,
                                 file,
@@ -7920,11 +7973,236 @@ impl Builder {
                             ),
                         },
                     }
+                    if deferred {
+                        let written = compact(call);
+                        match randomized {
+                            // A read held for the specializations of a generic
+                            // class reads its arguments in each of them.
+                            Some(Some(randomized)) => {
+                                if !randomized.held {
+                                    self.object_randomize_arguments(
+                                        scope,
+                                        file,
+                                        &inner,
+                                        randomized.class,
+                                        &written,
+                                        false,
+                                    );
+                                }
+                            }
+                            Some(None) => {
+                                self.scope_randomize_arguments(file, &inner, &written);
+                                self.walk(scope, file, &inner);
+                            }
+                            None => {}
+                        }
+                        continue;
+                    }
                 }
                 self.walk(scope, file, &inner);
             }
         }
+        // The constraint of the scope randomize function reads the variables
+        // of its scope; it names none after `with` (§18.12, Syntax 18-11).
+        if called
+            .as_ref()
+            .is_some_and(|at| self.scope_randomize.contains(at))
+        {
+            if let Some(list) = call
+                .child_node(WITH_CLAUSE)
+                .filter(|with| self.wildcard_uses.is_none() && with.child_node(NAME).is_some())
+            {
+                let callee = compact(&call.child_node(PATH_EXPR).unwrap_or_else(|| call.clone()));
+                self.error(
+                    file,
+                    list.text_range(),
+                    format!(
+                        "the scope randomize function takes no list of variables after `with`: its constraint reads the variables of the scope ({callee} {}, §18.12)",
+                        compact(&list)
+                    ),
+                );
+            }
+        }
         receivers
+    }
+
+    /// Notes that the member `segment` of a value of the class whose scope
+    /// is `class` is the `randomize` built into every object, for its
+    /// arguments to be read in that class (§18.11). A value whose type a
+    /// type parameter gives is `held`.
+    fn note_randomized(
+        &mut self,
+        cursor: &Cursor,
+        segment: &Segment,
+        file: FileId,
+        class: Option<ScopeId>,
+        held: bool,
+    ) {
+        let Some(class) = class.filter(|&class| self.scopes[class].kind == ScopeKind::Class) else {
+            return;
+        };
+        if matches!(cursor, Cursor::Builtin) && segment.text == "randomize" {
+            self.randomized
+                .insert(Use::at(file, &segment.node), Randomized { class, held });
+        }
+    }
+
+    /// Each argument of the `randomize` built into every object names a
+    /// variable of the object, so it is read in the class `class` of the
+    /// object and not where the call is written (IEEE 1800 §18.11): a
+    /// property the class inherits included, a method or any other member
+    /// not. A name the class declares no variable as, and an argument that
+    /// is no name, are reported at the argument; a path after `this` is
+    /// read where it is written, and `null` names none. What is reported
+    /// once is when the call is read in each specialization.
+    fn object_randomize_arguments(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        arguments: &SyntaxNode,
+        class: ScopeId,
+        text: &str,
+        once: bool,
+    ) {
+        let owner = self.elements[self.scopes[class].element.expect("the scope of a class")]
+            .name
+            .clone();
+        let rule =
+            format!("the arguments of `randomize` name variables of the object ({text}, §18.11)");
+        for argument in arguments.child_nodes(ARG) {
+            let path = (!argument
+                .children_with_tokens()
+                .any(|element| element.kind() == DOT))
+            .then(|| argument.child_node(EXPR))
+            .flatten()
+            .filter(|expression| expression.children().count() == 1)
+            .and_then(|expression| expression.child_node(PATH_EXPR));
+            let Some(path) = path else {
+                // `null` names no variable (§18.7).
+                if argument
+                    .first_token()
+                    .is_some_and(|token| token.kind() == KW_null)
+                {
+                    continue;
+                }
+                self.report_randomize(
+                    file,
+                    argument.text_range(),
+                    &format!(
+                        "`{}` is no name of a variable of the object: {rule}",
+                        compact(&argument)
+                    ),
+                    once,
+                );
+                continue;
+            };
+            let parsed = path::parse(&path);
+            let [name] = parsed.segments.as_slice() else {
+                // A member after `this` or `super` is read where it is written.
+                if parsed
+                    .segments
+                    .first()
+                    .is_some_and(|first| first.keyword.is_some())
+                {
+                    self.walk(scope, file, &argument);
+                } else {
+                    self.report_randomize(
+                        file,
+                        argument.text_range(),
+                        &format!(
+                            "`{}` is no name of a variable of the object: {rule}",
+                            compact(&argument)
+                        ),
+                        once,
+                    );
+                }
+                continue;
+            };
+            if name.system || name.keyword.is_some() || !name.selects.is_empty() {
+                self.report_randomize(
+                    file,
+                    argument.text_range(),
+                    &format!(
+                        "`{}` is no name of a variable of the object: {rule}",
+                        compact(&argument)
+                    ),
+                    once,
+                );
+                continue;
+            }
+            match self.member_in(None, class, &name.text) {
+                Some(symbol) if self.symbols[symbol].kind == SymbolKind::Var => {
+                    if !self.references.iter().any(|read| read.node == path) {
+                        self.references.push(Reference {
+                            node: path,
+                            scope,
+                            file,
+                            target: Some(Target::Member(symbol)),
+                            instance: None,
+                            sites: Vec::new(),
+                        });
+                    }
+                    self.check_member_access(symbol, scope, file, &name.node, text, || None);
+                }
+                Some(symbol) => self.report_randomize(
+                    file,
+                    name.node.text_range(),
+                    &format!(
+                        "`{}` is {} of the class `{owner}`, not a variable: {rule}",
+                        name.text,
+                        self.symbols[symbol].kind.as_str()
+                    ),
+                    once,
+                ),
+                None => self.report_randomize(
+                    file,
+                    name.node.text_range(),
+                    &format!(
+                        "`{}` is not a variable of the class `{owner}`: {rule}",
+                        name.text
+                    ),
+                    once,
+                ),
+            }
+        }
+    }
+
+    /// Reports a diagnostic of an argument of `randomize`, unless `once` is
+    /// set and it is listed already.
+    fn report_randomize(&mut self, file: FileId, range: TextRange, message: &str, once: bool) {
+        if once
+            && self.diagnostics.iter().any(|diagnostic| {
+                diagnostic.file == file
+                    && diagnostic.range == range
+                    && diagnostic.message == message
+            })
+        {
+            return;
+        }
+        self.error(file, range, message.to_owned());
+    }
+
+    /// The arguments of the scope randomize function name variables of the
+    /// scope the call is written in (IEEE 1800 §18.12, Syntax 18-11). A
+    /// name, its selects included, is read where it is written as any other
+    /// is; `null` and an expression are reported at the argument.
+    fn scope_randomize_arguments(&mut self, file: FileId, arguments: &SyntaxNode, text: &str) {
+        for argument in arguments.child_nodes(ARG) {
+            let path = argument
+                .child_node(EXPR)
+                .filter(|expression| expression.children().count() == 1)
+                .and_then(|expression| expression.child_node(PATH_EXPR));
+            if path.is_none() {
+                self.error(
+                    file,
+                    argument.text_range(),
+                    format!(
+                        "`{}` is not a variable; the arguments of the scope randomize function name variables of the scope ({text}, §18.12)",
+                        compact(&argument)
+                    ),
+                );
+            }
+        }
     }
 
     /// A member, or a method, read after the argument list of a call (IEEE
@@ -8012,6 +8290,7 @@ impl Builder {
             let arguments = rest.iter().find(|part| part.kind() == ARG_LIST);
             let filter = rest.iter().find(|part| part.kind() == WITH_CLAUSE);
             let iterator = filter.and_then(|filter| array_iterator(filter, arguments));
+            let mut randomize = false;
             // A `with` clause that is an inline constraint of a call of
             // `randomize()` is read once the receiver of the call is known.
             let constraint = rest
@@ -8027,6 +8306,7 @@ impl Builder {
                 // receiver of the member that follows it.
                 let receiver = format!("{}{written}", selects.written);
                 let name_text = path::identifier_text(name.text());
+                randomize = name_text == "randomize";
                 let index_dimension = selects.iterator_index(name_text);
                 steps.push(ResultStep {
                     parenthesized,
@@ -8052,12 +8332,15 @@ impl Builder {
             }
             // Argument and index expressions are read once at the call site,
             // even when the callee or one of its members has several targets.
+            // The arguments of a `randomize` wait for the call to be read:
+            // they name variables of the object (§18.11).
+            let randomize = randomize && self.wildcard_uses.is_none();
             for part in rest {
                 // The iterator argument declares a name, and its predicate
                 // is walked once the receiver of the array method is known;
-                // so is an inline constraint of `randomize()`.
+                // so are an inline constraint of `randomize()` and its arguments.
                 let later = match part.kind() {
-                    ARG_LIST => iterator.is_some(),
+                    ARG_LIST => iterator.is_some() || randomize,
                     WITH_CLAUSE => iterator.is_some() || constraint.is_some(),
                     _ => false,
                 };
@@ -8678,6 +8961,33 @@ impl Builder {
                     sites,
                 });
             }
+            // The arguments of the `randomize` built into every object name
+            // variables of the object (§18.11): a read in each specialization
+            // reports each problem once. A method of a class named
+            // `randomize` has its arguments read where the call is written.
+            if step.segment.text == "randomize" {
+                if let Some(arguments) = &step.arguments {
+                    let replay = receivers
+                        .iter()
+                        .any(|receiver| receiver.enclosing.is_some());
+                    let at = Use::at(file, name);
+                    match self.randomized.get(&at) {
+                        Some(randomized) if !randomized.held => self.object_randomize_arguments(
+                            scope,
+                            file,
+                            arguments,
+                            randomized.class,
+                            &text,
+                            replay,
+                        ),
+                        // A read held for the specializations of a generic
+                        // class reads them in each.
+                        Some(_) => {}
+                        None if self.dependent_members.contains_key(&at) => {}
+                        None => self.walk(scope, file, arguments),
+                    }
+                }
+            }
             if let Some(member) = self.dependent_members.get_mut(&Use::at(file, name)) {
                 member.arguments = step.arguments;
                 if steps.len() > 0 {
@@ -9060,7 +9370,10 @@ impl Builder {
             return None;
         }
         let members = match self.value_member(&ty, name, is_call, selects.indices) {
-            Ok(cursor) => return Some(cursor),
+            Ok(cursor) => {
+                self.note_randomized(&cursor, segment, file, ty.scope, false);
+                return Some(cursor);
+            }
             Err(members) => members,
         };
         let message = if let Some(message) =
@@ -11478,6 +11791,38 @@ impl Builder {
         })
     }
 
+    /// The scope of the loop variables of the `foreach` of a constraint
+    /// `node`, written in `scope` (IEEE 1800 §18.5.8.1), a block scope of
+    /// its own as the one of the statement is. The third pass declares it
+    /// the first time it reads the loop: the pass that collects the uses a
+    /// wildcard import may supply reads the same names again, and that
+    /// reading finds the scope and declares nothing twice.
+    fn constraint_loop(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) -> ScopeId {
+        let at = (source_loc(file, node), scope);
+        if let Some(&inner) = self.constraint_loops.get(&at) {
+            return inner;
+        }
+        let inner = self.new_scope(
+            ScopeKind::Block,
+            None,
+            Some(scope),
+            Some(node.clone()),
+            file,
+        );
+        self.constraint_loops.insert(at, inner);
+        self.index_scope(inner);
+        // `sites_of` has one list per scope, and a scope nested in another
+        // exists in each instance the other does.
+        if self.instances_built() {
+            let sites = self.sites_of[scope].clone();
+            self.sites_of.push(sites);
+        }
+        for name in node.child_nodes(NAME) {
+            self.declare(inner, name.text(), SymbolKind::Var, node.clone(), file);
+        }
+        inner
+    }
+
     fn reference(
         &mut self,
         scope: ScopeId,
@@ -12030,6 +12375,11 @@ impl Builder {
                 }
             }
             None if !first.system && link != Some(&Link::Scope) => {
+                // A loop variable of a `foreach` of the constraint is
+                // local to the loop and hides a member of the object.
+                if self.declared_in_constraint(scope, constraint, &first.text) {
+                    return self.resolve_parsed(scope, file, node, parsed, usage, site);
+                }
                 let listed = constraint
                     .listed
                     .as_ref()
@@ -12075,6 +12425,26 @@ impl Builder {
             _ => {}
         }
         outside(self, parsed)
+    }
+
+    /// Whether `name`, read in `scope`, is declared by a scope inside the
+    /// constraint block of `constraint`: a loop variable of one of its
+    /// `foreach` constraints (IEEE 1800 §18.5.8.1).
+    fn declared_in_constraint(
+        &self,
+        scope: ScopeId,
+        constraint: &InlineConstraint,
+        name: &str,
+    ) -> bool {
+        std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
+            .map(|scope| &self.scopes[scope])
+            .take_while(|scope| {
+                scope
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| constraint.range.contains(node.text_range().start))
+            })
+            .any(|scope| scope.symbols.contains_key(name))
     }
 
     /// A name read where the call of the first of `contexts` is written: in
@@ -12359,6 +12729,12 @@ impl Builder {
                                 self.called_object_method(scope, first, file, &first.text, call)
                             {
                                 return Resolved::single(found.map(|_| Target::Builtin), None);
+                            }
+                            // Outside a class, `randomize` is the scope
+                            // randomize function (§18.12, §26.7).
+                            if call && first.text == "randomize" && first.selects.is_empty() {
+                                self.scope_randomize.insert(Use::at(file, &first.node));
+                                return Resolved::single(Some(Target::Builtin), None);
                             }
                         }
                         let class = self.std_class(file, &first.text, &miss).filter(|_| {
@@ -16149,12 +16525,27 @@ impl Builder {
         if !object_method(&segment.text, call) {
             return None;
         }
-        let class = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
-            .find(|&id| self.scopes[id].kind == ScopeKind::Class)?;
+        let class = self.class_written_in(scope)?;
         if !call && !is_value_read(&self.nodes_around(scope, file, &segment.node)) {
             return None;
         }
-        Some(self.own_object_method(class, segment, file, text, scope))
+        let found = self.own_object_method(class, segment, file, text, scope);
+        // The arguments of `randomize` name variables of the object (§18.11).
+        if found.is_some() && segment.text == "randomize" {
+            self.randomized.insert(
+                Use::at(file, &segment.node),
+                Randomized { class, held: false },
+            );
+        }
+        Some(found)
+    }
+
+    /// The class a name written at `scope` is in, for the object of which
+    /// the methods built into every object are called there (§8.10, §8.11):
+    /// the innermost class scope around the place.
+    fn class_written_in(&self, scope: ScopeId) -> Option<ScopeId> {
+        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| self.scopes[id].kind == ScopeKind::Class)
     }
 
     /// A static method has no object of its class, so a property or a
@@ -16481,16 +16872,15 @@ impl Builder {
         arguments: Option<&[(SymbolId, ClassArgument)]>,
     ) -> Option<Cursor> {
         match cursor {
+            // The scope randomize function of the built-in package (§18.12).
+            Cursor::Package(package)
+                if Some(package) == self.std && segment.text == builtin::RANDOMIZE =>
+            {
+                self.scope_randomize.insert(Use::at(file, &segment.node));
+                Some(Cursor::Builtin)
+            }
             Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
                 Some(symbol) => self.cursor_of(symbol, None),
-                None if Some(package) == self.std && segment.text == builtin::RANDOMIZE => {
-                    let message = format!(
-                        "`{}` of the built-in package `std` is not supported yet (§18.12) ({path})",
-                        segment.text
-                    );
-                    self.error(file, segment.node.text_range(), message);
-                    None
-                }
                 None => {
                     let name = self.elements[package].name.clone();
                     self.error(
@@ -16730,7 +17120,18 @@ impl Builder {
                     && object_method(&segment.text, is_call)
                     && self.scope_declared(scope, &segment.text).is_none()
                 {
-                    return self.own_object_method(scope, segment, file, text, written_in);
+                    let found = self.own_object_method(scope, segment, file, text, written_in);
+                    // The object is the one of the class the name is written
+                    // in, `super` included: its arguments name its variables (§18.11).
+                    if found.is_some() && segment.text == "randomize" {
+                        if let Some(class) = self.class_written_in(written_in) {
+                            self.randomized.insert(
+                                Use::at(file, &segment.node),
+                                Randomized { class, held: false },
+                            );
+                        }
+                    }
+                    return found;
                 }
                 self.scope_member(scope, segment, file, text)
                     .and_then(|symbol| {
@@ -17551,7 +17952,10 @@ impl Builder {
                 // the call is not searched for it.
                 return Some(Cursor::Builtin);
             }
-            Ok(cursor) => return Some(cursor),
+            Ok(cursor) => {
+                self.note_randomized(&cursor, segment, file, ty.scope, held);
+                return Some(cursor);
+            }
             Err(_) if held => return None,
             Err(members) => members,
         };
