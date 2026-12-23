@@ -666,36 +666,32 @@ fn walk(
         if let Some(message) = message {
             return Err(BodyError::Invalid(node.text_range(), message.into()));
         }
+        if let Some((block, label)) = ast::opened_scope(&node) {
+            // The label belongs to the parent. Only what the block or the
+            // loop declares is discarded on exit.
+            if let Some(label) = label {
+                let parent = blocks.last().copied().unwrap_or(0)..locals.len();
+                declare_local(
+                    &mut locals,
+                    parent,
+                    label.text().to_owned(),
+                    Local::Block(block.text_range()),
+                    label.text_range(),
+                )?;
+            }
+            pending.push(Visit::LeaveScope(locals.len()));
+            blocks.push(locals.len());
+        }
         match node.kind() {
             // After evaluating a constant expression, the conditional's
             // own evaluator has checked both types and the value reads in
             // the selected arm (or both arms for an ambiguous predicate).
             // A second value-only walk would reject legitimate skipped reads.
             CONDITIONAL_EXPR if access == Access::EvaluatedConstant => continue,
-            SEQ_BLOCK => {
-                // The label belongs to the parent. Only the declarations
-                // inside the block are discarded on exit.
-                if let Some(label) = node.child_node(NAME) {
-                    let parent = blocks.last().copied().unwrap_or(0)..locals.len();
-                    declare_local(
-                        &mut locals,
-                        parent,
-                        label.text().to_owned(),
-                        Local::Block(node.text_range()),
-                        label.text_range(),
-                    )?;
-                }
-                pending.push(Visit::LeaveScope(locals.len()));
-                blocks.push(locals.len());
-            }
             // The names of an enum a typedef or a data declaration writes as
             // its type stay in the enclosing scope (§6.19). Any other enum,
             // as one among the members of a struct, scopes its names to itself.
             ENUM_DECL if declared_enum.take() != Some(node.text_range()) => {
-                pending.push(Visit::LeaveScope(locals.len()));
-                blocks.push(locals.len());
-            }
-            FOR_STMT | FOREACH_STMT => {
                 pending.push(Visit::LeaveScope(locals.len()));
                 blocks.push(locals.len());
             }

@@ -750,6 +750,26 @@ endmodule"#,
         Language::SystemVerilog,
     ),
     (
+        "a constant function exits a named block inside a block without a name",
+        concat!(
+            "module top;\n",
+            "  function automatic integer f(input integer x);\n",
+            "    begin\n",
+            "      begin : work\n",
+            "        f = x;\n",
+            "        if (x == 0) disable work;\n",
+            "        f = x + 1;\n",
+            "      end\n",
+            "      f = f + 10;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  localparam A = f(4), B = f(0);\n",
+            "  initial $display(\"%m A=%0d B=%0d\", A, B);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "constant function arguments query complete declaration types",
         concat!(
             "module legacy(q);\n",
@@ -19783,6 +19803,128 @@ fn a_function_body_refuses_the_same_statements_whichever_the_caller() {
             failures.push(format!(
                 "a control inside an assignment, {simulator} {version}: {error}"
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The name of a block is declared in the scope the block stands in, and a
+/// block without a name that declares nothing opens none (IEEE 1800-2017
+/// §9.3.4), nor does a loop that declares no variable. A label before a
+/// statement names a block too (§9.3.5). So a function that reads the name as
+/// a value, or declares it twice, is refused whether a constant expression
+/// or a process calls it. Both references refuse each program; Icarus Verilog
+/// 13.0 has no syntax for a label before a statement.
+#[test]
+fn a_block_name_of_a_function_is_declared_in_one_scope_whichever_the_caller() {
+    use Language::{SystemVerilog, Verilog2005};
+    const BOTH: &[Language] = &[Verilog2005, SystemVerilog];
+    const SV: &[Language] = &[SystemVerilog];
+    const UNBOUND: &str = "Unable to bind wire/reg/memory `W' in `top.f'";
+    const DECLARED: &str = "has already been declared in this scope";
+    const UNREAD: &str = "syntax error";
+    const NO_VALUE: &str = "Found definition of 'W' as a BEGIN but expected a variable";
+    const TWO_BLOCKS: &str = "Duplicate declaration of block: 'x'";
+    const VARIABLE: &str = "Block has the same name as variable: 'v'";
+    const ARGUMENT: &str = "Block has the same name as port: 'n'";
+    // The statements of the function, the languages the program is read as,
+    // the name iapyx reports, and what Icarus Verilog and Verilator report.
+    let cases = [
+        (
+            "begin begin : W r = 1; end end r = W;",
+            BOTH,
+            "W",
+            UNBOUND,
+            NO_VALUE,
+        ),
+        ("W: r = 1; r = W;", SV, "W", UNREAD, NO_VALUE),
+        (
+            "begin begin : x r = 1; end end begin : x r = 2; end",
+            BOTH,
+            "x",
+            DECLARED,
+            TWO_BLOCKS,
+        ),
+        (
+            "for (i = 0; i < 2; i = i + 1) begin begin : x r = 1; end end begin : x r = 2; end",
+            BOTH,
+            "x",
+            DECLARED,
+            TWO_BLOCKS,
+        ),
+        ("x: r = 1; x: r = 2;", SV, "x", UNREAD, TWO_BLOCKS),
+        (
+            "begin begin : v r = 1; end end",
+            BOTH,
+            "v",
+            DECLARED,
+            VARIABLE,
+        ),
+        ("v: r = 1;", SV, "v", UNREAD, VARIABLE),
+        (
+            "begin begin : n r = 1; end end",
+            BOTH,
+            "n",
+            DECLARED,
+            ARGUMENT,
+        ),
+        ("n: r = 1;", SV, "n", UNREAD, ARGUMENT),
+    ];
+    // Each caller, with what iapyx says of a name read and of one declared
+    // twice: the constant-function reader and elaboration word it apart.
+    let callers = [
+        (
+            "localparam P = f(3);",
+            "names a block, not a value",
+            "is declared twice in this scope",
+        ),
+        (
+            "integer p; initial p = f(3);",
+            "names a block and cannot be used as a value",
+            "is declared twice in one scope",
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "block-name-scope");
+    let mut failures = Vec::new();
+    for (index, (body, languages, name, icarus, verilator)) in cases.iter().enumerate() {
+        for (language, (caller, read, twice)) in languages
+            .iter()
+            .flat_map(|language| callers.iter().map(move |caller| (*language, *caller)))
+        {
+            let source = format!(
+                "module top;\n  localparam W = 9;\n  function automatic integer f(input integer n);\n    \
+                 integer r, i, v;\n    begin\n      {body}\n      f = r;\n    end\n  endfunction\n  \
+                 {caller}\nendmodule\n"
+            );
+            let at = format!("case {index}, read as {language:?}, `{caller}`");
+            let error = format!("`{name}` {}", if *name == "W" { read } else { twice });
+            match ours(&source, language) {
+                Err(reported) if reported.contains(&error) => {}
+                outcome => failures.push(format!("{at}: wanted `{error}`, iapyx: {outcome:?}")),
+            }
+            let ending = match language {
+                Verilog2005 => "v",
+                SystemVerilog => "sv",
+            };
+            let path = work.path().join(format!("case{index}.{ending}"));
+            let model = work.path().join(format!("case{index}.vvp"));
+            fs::write(&path, &source).expect("the source");
+            for (simulator, _, version) in &references {
+                let wanted = if *simulator == "iverilog" {
+                    icarus
+                } else {
+                    verilator
+                };
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+                if accepted || !printed.contains(wanted) {
+                    failures.push(format!(
+                        "{at}, {simulator} {version}: accepted {accepted}, printed {printed:?}, \
+                         wanted `{wanted}`"
+                    ));
+                }
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
