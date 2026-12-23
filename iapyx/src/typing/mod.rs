@@ -56,7 +56,7 @@ pub mod diagnostics;
 mod evaluator;
 mod expr;
 pub(crate) mod literal;
-mod methods;
+pub(crate) mod methods;
 mod operators;
 pub(crate) use operators::is_unsized_literal;
 pub mod scope;
