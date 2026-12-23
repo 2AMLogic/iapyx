@@ -41,7 +41,9 @@ any instance, when all are lowered. `Design::find` resolves paths such as
 An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
 its escape sequences decoded, or a time literal); a reference to an
-object; a unary, binary or conditional operator over its operands; a
+object; a scope of the design, which the argument of a system task that
+takes a module names, `$dumpvars(0, top.u)`, and which is no value; a
+unary, binary or conditional operator over its operands; a
 concatenation or a replication; a select of a name, of a concatenation or of
 a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
 of a system task or function by the name after the `$`, or of a task or a
@@ -766,7 +768,38 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   whether its type takes the value and gives one an edge can be detected
   on. A name that is not found is an error once for the module it is
   missing from, whatever the instances. `Design::expr_text` writes the
-  path as it was written, with each index by its value.
+  path as it was written, with each index by its value. A scope is no
+  value, by a path or by the bare name of a module: `` `top` names an
+  instance and cannot be used as a value ``.
+- **Scopes as arguments of system tasks.** Where the syntax of a system
+  task gives it a module, its argument names a scope of the design and the
+  design holds it, `ExprKind::Scope`: `$printtimescale(u)`, the arguments
+  of `$dumpvars` after its levels, `$dumpvars(0, top.u)`, the scope list of
+  `$dumpports` before its file, `$dumpports(u, top.v, "p.dump")`, and the
+  module instance of `$sdf_annotate("a.sdf", u)` (IEEE 1364-2005
+  §17.1.1.2, §17.3.1; IEEE 1800 §20.4.1, §21.7.1.2, §21.7.3.1, §32.9).
+  The name is searched for, and its index read, as a hierarchical name's
+  are (§23.6, §23.8): it names an instance, an element of an instance
+  array, a generate block, a named block or a task, and an object where
+  the last name is one; a name nothing answers to, an array without its
+  index and an index that is no constant are errors where a hierarchical
+  name makes them. The arguments of every other system task are
+  expressions (A.2.2.2), and a scope there is an error at the name,
+  `` `u` names an instance and cannot be used as a value ``. Which
+  variables a dump writes for a scope and its levels is the kernel's.
+  Icarus Verilog 13.0 names the scope `$printtimescale` is given, and
+  elaboration holds the scope of the same path; it compiles `$display(u)`
+  and refuses it at run time, where Verilator 5.054 refuses it at
+  elaboration, and elaboration follows the standard and Verilator 5.054.
+  Verilator 5.054 reads no argument of `$dumpvars`, and Icarus Verilog
+  13.0 stops on an assertion of its own where the last name of the
+  argument is an element of an instance array
+  ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
+  The regressions are
+  `tests/elaboration.rs::a_scope_an_argument_of_a_system_task_names_is_held_in_the_design`,
+  `tests/elaboration_differential.rs::scopes_as_arguments_of_system_tasks_name_what_icarus_verilog_names`
+  and
+  `tests/elaboration_differential.rs::a_scope_is_read_where_a_system_task_takes_one_and_refused_where_one_reads_an_expression`.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
   type of its initializer. A module-body specparam must precede every

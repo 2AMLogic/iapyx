@@ -110,15 +110,17 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "system_calls",
-            Probe {
-                shown: Shown::Reported(Some(Section::Names)),
-                ..UNREAD(concat!(
-                    "module top; reg [7:0] x;\n",
-                    "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
-                    "  initial $dumpvars(0, top);\n",
-                    "endmodule\n",
-                ))
-            },
+            // The calls elaboration reads are held with their arguments, a
+            // scope among them; a system task in an expression is refused
+            // by a rule no diagnostic of this section reports.
+            VERILOG(concat!(
+                "module sub; endmodule\n",
+                "module top; reg [7:0] x;\n",
+                "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
+                "  initial begin $dumpvars(0, top); $dumpvars(1, u); $printtimescale(u); $dumpports(u, \"p.dump\"); end\n",
+                "  sub u();\n",
+                "endmodule\n",
+            )),
         ),
         (
             "nets",
@@ -216,13 +218,13 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "names",
-            // The names of objects are read; a scope as the argument of a
-            // system task is not.
+            // The names of objects are read, and a scope where a system task
+            // takes one; a `disable` through a hierarchy is not.
             UNREAD(concat!(
                 "module top; wire y, z; sub u1 (); assign y = u1.x, z = top.y;\n",
-                "  initial $dumpvars(0, u1);\n",
+                "  initial begin $dumpvars(0, u1); disable u1.b; end\n",
                 "endmodule\n",
-                "module sub; wire x; endmodule\n",
+                "module sub; wire x; task t; begin end endtask endmodule\n",
             )),
         ),
         (
