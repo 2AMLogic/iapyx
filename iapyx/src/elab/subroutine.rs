@@ -70,6 +70,10 @@ struct Formals {
     /// The arguments a variable declaration of the body can complete, each
     /// as its direction declaration writes it.
     incomplete: HashMap<ObjectId, View>,
+    /// The parameter declarations of the body that the type of an argument
+    /// read ahead of the body, in the order of the body, each with the
+    /// diagnostics its reading gave. The body does not read them again.
+    parameters: Vec<(SyntaxNode, Vec<Diagnostic>)>,
 }
 
 /// One actual argument of a call.
@@ -328,6 +332,7 @@ impl Elaborator<'_> {
             ..ctx
         };
         let mut formals = Formals::default();
+        self.body_in_order = Some(own);
         match &header.ports {
             Some(list) => self.header_arguments(inner, list, &mut formals),
             None => self.body_arguments(inner, node, &mut formals),
@@ -336,6 +341,7 @@ impl Elaborator<'_> {
             mut arguments,
             defaults,
             incomplete,
+            parameters,
         } = formals;
         let kind = if header.task {
             SubroutineKind::Task
@@ -372,7 +378,8 @@ impl Elaborator<'_> {
             SubroutineKind::Task => None,
         };
         let (initializers, mut startup) =
-            self.body_variables(inner, node, automatic, incomplete, returns);
+            self.body_variables(inner, node, automatic, incomplete, returns, parameters);
+        self.body_in_order = None;
         // Startup initializers can also name arguments and the return
         // variable, whose types were constructed before the body declarations.
         if !automatic && !initializers.is_empty() {
@@ -970,7 +977,7 @@ impl Elaborator<'_> {
         ctx: Ctx,
         node: &SyntaxNode,
         written: &[SyntaxNode],
-        formals: &Formals,
+        formals: &mut Formals,
         read: impl FnOnce(&mut Self) -> View,
     ) -> View {
         let mut waiting = Vec::new();
@@ -1088,23 +1095,26 @@ impl Elaborator<'_> {
     }
 
     /// Gives an argument the type of the variable declaration that completes
-    /// it, when the body has one, and those the type names theirs before it.
-    /// The declaration is read again in its turn, which reports what is
-    /// wrong with it. One whose type names something else the body declares,
-    /// or an argument that waits itself, waits for the declarations above
-    /// it. The range the argument was declared with is final all the same,
-    /// as the two declarations write the same one. With no such range the
-    /// argument is left, and the result is `false`. `completing` holds the
-    /// arguments being completed, so that a type that names itself waits.
+    /// it, when the body has one, and those the type names theirs before it:
+    /// an argument a declaration of the body completes too, and the
+    /// parameters the body declares above the declaration, which are
+    /// declared here, each once. The declaration is read again in its turn,
+    /// which reports what is wrong with it. It waits when its type names a
+    /// port of the body that is not an argument yet, the one being read or
+    /// one after it, or an argument that waits itself. The range the
+    /// argument was declared with is final all the same, as the two
+    /// declarations write the same one. With no such range the argument is
+    /// left, and the result is `false`. `completing` holds the arguments
+    /// being completed, so that a type that names itself waits.
     fn complete_ahead(
         &mut self,
         ctx: Ctx,
         node: &SyntaxNode,
         argument: ObjectId,
-        formals: &Formals,
+        formals: &mut Formals,
         completing: &mut Vec<ObjectId>,
     ) -> bool {
-        let Some(direction) = formals.incomplete.get(&argument) else {
+        let Some(direction) = formals.incomplete.get(&argument).cloned() else {
             return true;
         };
         if completing.contains(&argument) {
@@ -1137,15 +1147,12 @@ impl Elaborator<'_> {
             .filter_map(|name| name.first_token_text().map(str::to_owned))
             .collect();
         completing.push(argument);
+        let unread = self.unread_ports(ctx, node);
         let waits = named
             .iter()
             .any(|name| match self.design().lookup(ctx.scope, name) {
-                Some(formal) => !self.complete_ahead(ctx, node, formal, formals, completing),
-                None => node
-                    .child_nodes(BLOCK_ITEM)
-                    .flat_map(|item| item.descendants())
-                    .filter(|declared| declared.kind() == NAME)
-                    .any(|declared| is_named(&declared, identifier_key(name))),
+                Some(declared) => !self.complete_ahead(ctx, node, declared, formals, completing),
+                None => !self.reads_ahead(ctx, node, name, &decl, &unread, formals),
             });
         completing.pop();
         let held = self.held_diagnostics();
@@ -1154,15 +1161,95 @@ impl Elaborator<'_> {
             let base = self.view(ctx, &decl, &scan, None);
             Some(self.with_unpacked(ctx, &base, &item))
         } else if item.child_node(UNPACKED_DIMENSION).is_none() {
-            self.with_range_of(direction, &scan)
+            self.with_range_of(&direction, &scan)
         } else {
             None
         };
         if let Some(data) = &data {
-            self.complete_argument(argument, direction, data);
+            self.complete_argument(argument, &direction, data);
         }
         self.take_diagnostics_from(held);
         data.is_some()
+    }
+
+    /// The names the ports of the body declare which no argument of the
+    /// scope declares yet: the port being read and those after it.
+    fn unread_ports(&self, ctx: Ctx, node: &SyntaxNode) -> Vec<String> {
+        node.child_nodes(BLOCK_ITEM)
+            .filter_map(|item| item.child_node(TF_PORT))
+            .flat_map(|port| {
+                port.child_nodes(DECL_ITEM)
+                    .filter_map(|decl| decl.child_node(NAME))
+                    .chain(port.child_nodes(NAME))
+            })
+            .filter_map(|name| name.first_token_text().map(str::to_owned))
+            .filter(|name| self.design().lookup(ctx.scope, name).is_none())
+            .collect()
+    }
+
+    /// Whether the type of the declaration `decl` of the body can read
+    /// `name` ahead of the body. `decl` names it, and no argument of the
+    /// scope declares it. The parameters the body declares above `decl` are
+    /// declared first, each once, when one of them declares `name`: a later
+    /// one reads an earlier one. A port of the body among `unread` makes
+    /// `decl` wait, whether `decl` names the port or one of those
+    /// parameters does. A name nothing above `decl` declares is read where
+    /// it stands, outward or as the body reads it in its turn.
+    fn reads_ahead(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        name: &str,
+        decl: &SyntaxNode,
+        unread: &[String],
+        formals: &mut Formals,
+    ) -> bool {
+        fn is_port(unread: &[String], written: &str) -> bool {
+            unread
+                .iter()
+                .any(|port| identifier_key(port) == identifier_key(written))
+        }
+        if is_port(unread, name) {
+            return false;
+        }
+        let parameters: Vec<SyntaxNode> = node
+            .child_nodes(BLOCK_ITEM)
+            .take_while(|item| item.text_range().end <= decl.text_range().start)
+            .filter_map(|item| item.child_node(PARAM_DECL))
+            .collect();
+        let declares = |parameter: &SyntaxNode| {
+            plan::param::collect(&ast::ParamDecl::from_syntax(parameter.clone()), false)
+                .iter()
+                .any(|declared| identifier_key(&declared.name) == identifier_key(name))
+        };
+        if !parameters.iter().any(declares) {
+            return true;
+        }
+        let mut read = Vec::new();
+        for parameter in parameters {
+            if formals
+                .parameters
+                .iter()
+                .any(|(declared, _)| *declared == parameter)
+            {
+                continue;
+            }
+            if path_names(&parameter).any(|path| {
+                path.first_token_text()
+                    .is_some_and(|written| is_port(unread, written))
+            }) {
+                return false;
+            }
+            read.push(parameter);
+        }
+        for parameter in read {
+            let held = self.held_diagnostics();
+            self.declare_block_parameters(ctx, &parameter);
+            formals
+                .parameters
+                .push((parameter, self.take_diagnostics_from(held)));
+        }
+        true
     }
 
     /// Resolves the shared type once for the declarators of this declaration.
@@ -1188,7 +1275,9 @@ impl Elaborator<'_> {
     /// returned with the variable it initializes, to be lowered in the
     /// scope of the subroutine; read as Verilog-2005 it is refused with
     /// the declaration. Anything else a block item may declare is
-    /// reported where it stands.
+    /// reported where it stands. A parameter declaration a port read ahead
+    /// of the body for the type of an argument, `parameters`, is not read
+    /// again: the diagnostics it gave are reported as its reading had.
     ///
     /// Also returns the diagnostics of the declarations that cannot wait
     /// for a call. A `static` subroutine with an initializer applies it at
@@ -1203,6 +1292,7 @@ impl Elaborator<'_> {
         automatic: bool,
         mut incomplete: HashMap<ObjectId, View>,
         returns: Option<ObjectId>,
+        mut parameters: Vec<(SyntaxNode, Vec<Diagnostic>)>,
     ) -> (Vec<VariableInitializer>, Vec<Diagnostic>) {
         let mut initializers = Vec::new();
         let mut declarations = Vec::new();
@@ -1299,8 +1389,16 @@ impl Elaborator<'_> {
                 }
                 EVENT_DECL => self.declare_event(ctx, None, &decl),
                 PARAM_DECL => {
-                    self.declare_block_parameters(ctx, &decl);
-                    declarations.extend(self.take_diagnostics_from(held));
+                    let read = parameters
+                        .iter()
+                        .position(|(declared, _)| *declared == decl);
+                    match read {
+                        Some(read) => declarations.extend(parameters.swap_remove(read).1),
+                        None => {
+                            self.declare_block_parameters(ctx, &decl);
+                            declarations.extend(self.take_diagnostics_from(held));
+                        }
+                    }
                 }
                 TYPEDEF_DECL => self.unsupported(
                     Section::AggregateTypes,
