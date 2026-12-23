@@ -13104,6 +13104,168 @@ fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
     assert_eq!(reads, vec![scope_of("s"); 2]);
 }
 
+/// A formal argument of a `let`, a property or a sequence that writes no
+/// type, and one declared `untyped`, has the type of the actual at each
+/// use (IEEE 1800 §11.12, §16.8, §16.12): a member of it, a call included,
+/// is read there and not in the declaration, so nothing is reported. Before,
+/// each read was reported as one no variable has.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for program in [
+        "module top; let f(a) = a.x; initial $display(f(1)); endmodule\n",
+        "module top; let f(a) = a.x[3:0] + a.x.y + a.m(); endmodule\n",
+        "module top; let f(untyped a) = a.x; endmodule\n",
+        "module top; let f(untyped a, b) = a.x + b.x; endmodule\n",
+        "module top; let f(a, untyped b) = a.x + b.x; endmodule\n",
+        "module top; T u; let f(a, T c, untyped d) = a.x + c.x + d.x; initial $display(f(u, u, u)); endmodule\n",
+        "module top; let f(a) = a.x; task t; let g(b) = b.x; endtask endmodule\n",
+        "module top; logic clk; property p(b); @(posedge clk) b.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; property p(b, T a); @(posedge clk) b.x |-> a.x; endproperty endmodule\n",
+        "module top; logic clk; property p(T a, untyped b); @(posedge clk) a.x |-> b.x; endproperty endmodule\n",
+        "module top; logic clk; sequence s(b); b.x ##1 b.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(b, T a); b.x ##1 a.x; endsequence endmodule\n",
+        "module top; logic clk; sequence s(T a, untyped b); a.x ##1 b.x; endsequence endmodule\n",
+    ] {
+        let design = resolve(&format!("{t}{program}"));
+        clean(&design);
+    }
+}
+
+/// A formal of a checker that writes no type is untyped (IEEE 1800 §17.2,
+/// §16.8): the direction alone writes none, as do `untyped`, a first bare
+/// formal and a formal after an untyped one. It has the type of the actual
+/// at each instance, so a member of it is not read in the checker.
+#[test]
+fn a_member_of_an_untyped_formal_of_a_checker_is_not_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (formals, read, actuals) in [
+        ("a", "a.x |-> a.x", "clk"),
+        ("untyped a", "a.x |-> a.x", "clk"),
+        ("input a", "a.x |-> a.x", "clk"),
+        ("(* keep *) a", "a.x |-> a.x", "clk"),
+        ("untyped a, b", "b.x |-> b.x", "clk, clk"),
+        ("a, b", "b.x |-> b.x", "clk, clk"),
+        ("T a, untyped b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let program = format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        );
+        clean(&resolve(&program));
+    }
+}
+
+/// A type written in the port list of a property, a sequence or a checker
+/// applies to each formal after it up to the next type, an attributed one
+/// included (IEEE 1800 §16.8): `property p(T a, b)` gives `b` the type `T`,
+/// so a member of `b` is read and one `T` lacks is reported. After a
+/// built-in type, `T a, bit c, b`, the formal is of that type and a member
+/// is reported.
+#[test]
+fn a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    let assertion =
+        |declaration: &str| format!("{t}module top; logic clk; {declaration}endmodule\n");
+    for declaration in [
+        "property p(T a, b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "property p(T a, (* keep *) b); @(posedge clk) a.x |-> b.x; endproperty\n",
+        "sequence s(T a, b); a.x ##1 b.x; endsequence\n",
+        "sequence s(T a, (* keep *) b); a.x ##1 b.x; endsequence\n",
+    ] {
+        let design = resolve(&assertion(declaration));
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{declaration}"
+        );
+    }
+    let checker = |formals: &str, read: &str, actuals: &str| {
+        format!(
+            "{t}module top; logic clk; checker c({formals}); \
+             assert property (@(posedge clk) {read}); endchecker c ck({actuals}); endmodule\n"
+        )
+    };
+    for program in [
+        checker("T a, b", "b.x |-> b.x", "clk, clk"),
+        checker("T a, (* keep *) b", "b.x |-> b.x", "clk, clk"),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "b.x"), Target::Member(_)),
+            "{program}"
+        );
+    }
+    for (program, said) in [
+        (
+            assertion("property p(T a, b); @(posedge clk) b.nope; endproperty\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("sequence s(T a, b); b.nope; endsequence\n"),
+            "`b` is a variable and has no member `nope` (b.nope)",
+        ),
+        (
+            checker("T a, b", "b.nope |-> clk", "clk, clk"),
+            "`b` is an input port and has no member `nope` (b.nope)",
+        ),
+        (
+            assertion("property p(T a, bit c, b); @(posedge clk) b.x; endproperty\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            assertion("sequence s(T a, bit c, b); b.x; endsequence\n"),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            checker("T a, bit c, b", "b.x |-> clk", "clk, clk, clk"),
+            "`b` is an input port and has no member `x` (b.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
+}
+
+/// A formal argument of a task or a function that writes no type is `logic`
+/// (IEEE 1800 §13.3), and a formal of a `let`, a property, a sequence or a
+/// checker that writes a type has it: a member no such type has is reported.
+#[test]
+fn a_member_of_a_formal_that_has_a_type_is_still_reported() {
+    let t = "typedef struct packed { logic [7:0] x; } T;\n";
+    for (program, said) in [
+        (
+            "module top; function f(a, b); return b.x; endfunction endmodule\n".to_owned(),
+            "`b` is a variable and has no member `x` (b.x)",
+        ),
+        (
+            "module top; task t; input a; $display(a.x); endtask endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            "module top; let f(bit a) = a.x; endmodule\n".to_owned(),
+            "`a` is a variable and has no member `x` (a.x)",
+        ),
+        (
+            format!("{t}module top; let f(T a) = a.nope; endmodule\n"),
+            "`a` is a variable and has no member `nope` (a.nope)",
+        ),
+        (
+            "module top; logic clk; property p(sequence s); s.x; endproperty endmodule\n"
+                .to_owned(),
+            "`s` is a variable and has no member `x` (s.x)",
+        ),
+        (
+            "module top; logic clk; checker c(event e); \
+             assert property (@(posedge clk) e.x |-> clk); endchecker c ck(clk); endmodule\n"
+                .to_owned(),
+            "`e` is an input port and has no member `x` (e.x)",
+        ),
+    ] {
+        one_error(&resolve(&program), &[said]);
+    }
+}
+
 // ---- the other language
 
 #[test]

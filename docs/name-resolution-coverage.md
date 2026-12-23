@@ -63,6 +63,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.11 | partial |
 | §33.2, §33.2.1, §33.3.1, §33.4.1, §33.4.2, §33.4.3 | partial |
 | §19.3–§19.10 | partial |
+| §11.12, §16.8, §16.12 | partial |
 | IEEE 1364-2005 | partial |
 
 ### §23.8
@@ -1713,6 +1714,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A checker is a scope: its formal arguments and what its body declares are its names, and a name used in it is resolved in the checker, then in the scope the checker is declared in, a module, an interface, a program, a checker, a package, a generate block or `$unit` included.
 - Under §17.2 an omitted direction inherits from the preceding formal and defaults to `input` for the first formal.
 - If both direction and type are omitted, the first formal is `input untyped` and later formals inherit the preceding type (§16.8, §16.12).
+- A formal that writes no type, the direction alone included, is untyped, and a formal after a typed one has its type (§16.8): a member of an untyped formal is not read in the checker, since it has the type of the actual at each instance, and a member of a typed one is read in the type or reported.
 - The default of a formal is read in the checker.
 - A sequence, a property, a `let` or a function declared in a checker is a scope its body is read in.
 - A checker instantiation names a checker where the instance is written, simply or through a package, and connects its formals as a module's ports are connected (§23.3.2): by position, by name, by an implicit `.name` and by `.*`;
@@ -1726,6 +1728,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A checker instantiated in procedural code (§17.3) is not parsed as an instantiation.
 - The order of a checker's declaration and its instantiation in one scope is not checked.
 - A checker instance is not in the static instance tree, so a generate construct of a checker has no instance to search a hierarchical name from.
+- A member of an untyped formal is not read against the actual of its instance (§11.12, §16.8).
 - Type checking still needs to enforce the type requirement for an explicitly directed formal, the legal types of formals, and the restriction on modifying an input formal.
 
 **Read by**
@@ -1735,6 +1738,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `check_connections`
 - `resolve_targets`
 - `step_member`
+- `untyped_formal`
 
 **Tests**
 
@@ -1743,6 +1747,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker`
 - `tests/name_resolution.rs::a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it`
 - `tests/name_resolution.rs::a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it`
+- `tests/name_resolution.rs::a_member_of_an_untyped_formal_of_a_checker_is_not_reported`
+- `tests/name_resolution.rs::a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type`
 - `tests/name_resolution.rs::the_default_of_a_checker_formal_is_read_in_the_checker`
 - `tests/name_resolution.rs::what_a_checker_declares_in_its_items_is_resolved`
 - `tests/name_resolution.rs::a_checker_instance_connects_its_formals_as_a_module_instance_does`
@@ -2014,6 +2020,33 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins`
 - `tests/name_resolution.rs::the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints`
 
+### §11.12, §16.8, §16.12
+
+**Rules**
+
+- The formal arguments of a `let`, a property and a sequence are the names of a scope its body is read in.
+- A type written in the port list of a property or a sequence applies to each formal after it up to the next type, an attributed one included: `property p(T a, b)` gives `b` the type `T`, so a member of `b` is read in the type and one `T` lacks is reported; after a built-in type, `T a, bit c, b`, the formal is of that type and a member is reported (§16.8).
+- A formal that writes no type before its name, with none written before it in the list, is untyped; so is one declared `untyped`, which is what the keyword is for after a typed formal (§16.8, §16.8.1). It has the type of the actual at each use, so a member of it, a call included, is not read in the declaration and nothing is reported (§11.12, §16.8). A formal that writes a type keeps its members.
+- The port list of a `let` is read by its own rule (§A.2.11): a formal writes a data type or `untyped`, and no direction, which is reported once.
+- The references: Verilator 5.054 accepts `let f(a)` and `let f(untyped a)` reading a member of the formal, answers `Unsupported: let typed ports` to a typed formal, and reads the member of an untyped formal against the actual of each use. Icarus Verilog 13.0 reads no `let`: `sorry: let declarations (f) are not currently supported.` A property, a sequence and a checker with formals it refuses at syntax. Verilator 5.054 answers `Untyped property port following a typed port` to `property p(T a, b)`, and reads every formal of a sequence and of a checker that writes no type as `logic`, refusing a member of it; so the assertion forms have no reference to compare with, and the standard decides.
+
+**What is not resolved**
+
+- A member of an untyped formal is not read against the actual of each use: `let f(a) = a.nope;` with a struct actual, which Verilator 5.054 refuses with `Member 'nope' not found in structure`, resolves with no diagnostic.
+
+**Read by**
+
+- `declare_subprogram`
+- `member_of_value`
+- `untyped_formal`
+
+**Tests**
+
+- `tests/name_resolution.rs::a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in`
+- `tests/name_resolution.rs::a_member_of_an_untyped_formal_of_a_let_a_property_or_a_sequence_is_not_reported`
+- `tests/name_resolution.rs::a_bare_formal_after_a_typed_one_in_a_property_a_sequence_or_a_checker_takes_its_type`
+- `tests/name_resolution.rs::a_member_of_a_formal_that_has_a_type_is_still_reported`
+
 ### IEEE 1364-2005
 
 **Rules**
@@ -2040,7 +2073,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-31 rows: 16 done, 14 partial, 1 not started.
+32 rows: 16 done, 15 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
