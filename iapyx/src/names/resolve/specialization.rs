@@ -874,11 +874,10 @@ impl Builder {
     /// Read each `extends` clause that names a type parameter of the header
     /// of its own class, `extends T`, in every specialization of the generic
     /// class that the design uses: the clause takes a class type (§8.13,
-    /// §8.26.2, A.1.2), and a specialization that gives the parameter a type
-    /// that is no class, an array of class handles included (§7.4), is
-    /// reported at the parameter. A report is made once for each distinct
-    /// diagnostic, as the specializations that give the same type say the
-    /// same; a class no specialization of which is used is not read.
+    /// §8.26.2, A.1.2). A specialization that gives the parameter an
+    /// interface class or a non-class type, including an array of class
+    /// handles (§7.4), is reported at the parameter. Each distinct
+    /// diagnostic is reported once. Unused specializations are not checked.
     fn check_dependent_bases(&mut self, found: &BTreeMap<ElementId, Vec<ClassBindings>>) {
         for base in std::mem::take(&mut self.dependent_bases) {
             let mut readings = Vec::new();
@@ -893,7 +892,7 @@ impl Builder {
                     arguments: Vec::new(),
                 };
                 let actual = self.substituted(&given, enclosing, 0);
-                let Some(problem) = self.base_not_a_class(base.parameter, &actual) else {
+                let Some(problem) = self.invalid_specialized_base(base.parameter, &actual) else {
                     continue;
                 };
                 if !said.contains(&problem) {
@@ -904,28 +903,25 @@ impl Builder {
         }
     }
 
-    /// The diagnostic of an `extends` clause that names the type parameter
-    /// `parameter` of its class's header when `actual` is the type a
-    /// specialization of the class gives it, which is no class the clause
-    /// may extend (IEEE 1800 §8.13, §8.26.2): an array of class handles
-    /// included (§7.4). `None` when the type is a class, and when what is
-    /// given cannot be read as one here: a type parameter that nothing gives
-    /// a type, which its own reading reports, or a type the plan names
-    /// without reading.
-    fn base_not_a_class(&self, parameter: SymbolId, actual: &TypeRef) -> Option<String> {
-        let array = !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty();
-        let class = (!array)
-            .then(|| self.denoted(actual, &[]))
-            .flatten()
-            .and_then(|(scope, _)| self.scopes[scope].element)
-            .is_some_and(|class| self.elements[class].kind == ElementKind::Class);
-        if class {
-            return None;
-        }
+    /// Diagnose `extends T` when the specialization gives `T` a type that
+    /// cannot be extended (IEEE 1800 §8.13, §8.26.2). Return `None` for
+    /// a legal base or a type that is still unresolved.
+    fn invalid_specialized_base(&self, parameter: SymbolId, actual: &TypeRef) -> Option<String> {
         let name = &self.symbols[parameter].name;
-        let given = if array {
+        let given = if !actual.shape.unpacked.is_empty() || !actual.shape.packed.is_empty() {
             "an array type".to_owned()
         } else {
+            if let Some(class) = self
+                .denoted(actual, &[])
+                .and_then(|(scope, _)| self.scopes[scope].element)
+                .map(|id| &self.elements[id])
+                .filter(|element| element.kind == ElementKind::Class)
+            {
+                return class.interface_class.then(|| format!(
+                    "`{name}` is given interface class `{}`, which a class or virtual class cannot extend (§8.26.2)",
+                    class.name
+                ));
+            }
             match &actual.name {
                 TypeName::Symbol(given)
                     if matches!(self.symbols[*given].kind, SymbolKind::TypeParam { .. }) =>

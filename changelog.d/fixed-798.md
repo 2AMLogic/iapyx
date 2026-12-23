@@ -11,10 +11,9 @@
   and it is read where the class is used: through a generic class that
   forwards its own parameter, by the clause of a derived class, through a
   package, as a type argument and in a module instance. A specialization
-  that gives a class is not reported, and a class no specialization of which
-  is used is not read. The clause gives the class no base there, so a member
-  of the class of an element is reported as before. An interface class given
-  to the parameter is not reported. Verilator 5.054 refuses each such program
-  at the argument that gives the type and elaborates the ones that give a
-  class; Icarus Verilog 13.0 stops at the parameterized class header with a
-  syntax error, the legal programs included.
+  that gives an ordinary class is not reported, and a class no specialization
+  of which is used is not read. The clause gives the class no base there, so a
+  member of the class of an element is reported as before. Verilator 5.054
+  refuses each such program at the argument that gives the type and elaborates
+  the ones that give a class; Icarus Verilog 13.0 stops at the parameterized
+  class header with a syntax error, the legal programs included.

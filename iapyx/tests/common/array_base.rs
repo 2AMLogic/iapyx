@@ -6,7 +6,8 @@
 //! typedef that does name the class. Each parameter form is one way a
 //! design gives such a typedef, or another type that is no class, to a type
 //! parameter of a class header that the `extends` clause of that class
-//! names (§8.25).
+//! names (§8.25). The interface-class cases pair a specialization that
+//! gives the parameter an interface class with one that gives it a legal base.
 
 /// One way a clause names the typedef `Via`.
 pub struct Form {
@@ -379,3 +380,77 @@ const GIVEN_INT: ParameterForm = ParameterForm {
 
 pub const PARAMETER_FORMS: [ParameterForm; 5] =
     [DEFAULT_READS, DEFAULT, OVERRIDE, TWO_USES, GIVEN_INT];
+
+/// A used specialization whose base is an interface class, paired with one
+/// whose base is an ordinary class (IEEE 1800-2017 §8.26.2).
+pub struct InterfaceBaseCase {
+    pub name: &'static str,
+    pub at: &'static str,
+    pub interface: String,
+    pub ordinary: String,
+}
+
+pub fn interface_base_cases() -> [InterfaceBaseCase; 9] {
+    fn pair(
+        name: &'static str,
+        at: &'static str,
+        program: impl Fn(&str, &str) -> String,
+    ) -> InterfaceBaseCase {
+        InterfaceBaseCase {
+            name,
+            at,
+            interface: program("interface class IC", "IC"),
+            ordinary: program("class K", "K"),
+        }
+    }
+
+    let derived = |base: &str| format!("class D #(type T = {base}) extends T; endclass\n");
+    let overridable = format!(
+        "class K; endclass\ninterface class IC; endclass\n{}",
+        derived("K")
+    );
+    [
+        pair("default", "2:32", |decl, base| {
+            format!("{decl}; endclass\n{}{USES_DEFAULT}", derived(base))
+        }),
+        pair("override", "3:31", |_, base| {
+            format!("{overridable}module top; D #({base}) d = new; endmodule\n")
+        }),
+        pair("two_uses", "3:31", |_, base| {
+            format!("{overridable}module top; D a = new; D #({base}) b = new; endmodule\n")
+        }),
+        pair("typedef", "3:33", |decl, base| {
+            format!(
+                "{decl}; endclass\ntypedef {base} TIC;\n{}{USES_DEFAULT}",
+                derived("TIC")
+            )
+        }),
+        pair("forwarded", "3:31", |_, base| {
+            format!("{overridable}class G #(type U = {base}); D #(U) d; endclass\nmodule top; G g = new; endmodule\n")
+        }),
+        pair("parameterized", "2:39", |decl, base| {
+            format!(
+                "{decl} #(type V = int); endclass\n{}{USES_DEFAULT}",
+                derived(&format!("{base} #(int)"))
+            )
+        }),
+        pair("import", "3:32", |decl, base| {
+            format!(
+                "package p; {decl}; endclass endpackage\nimport p::*;\n{}{USES_DEFAULT}",
+                derived(base)
+            )
+        }),
+        pair("qualified", "2:35", |decl, base| {
+            format!(
+                "package p; {decl}; endclass endpackage\n{}{USES_DEFAULT}",
+                derived(&format!("p::{base}"))
+            )
+        }),
+        pair("virtual", "2:40", |decl, base| {
+            format!(
+                "{decl}; endclass\nvirtual {}module top; D d; endmodule\n",
+                derived(base)
+            )
+        }),
+    ]
+}
