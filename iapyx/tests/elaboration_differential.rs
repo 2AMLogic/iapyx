@@ -18266,6 +18266,90 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
     }
 }
 
+/// A call of a function declared `void` is no operand of an expression (IEEE
+/// 1800-2017 §13.4.1), and the clause makes no exception where `$bits` reads
+/// the type of the expression alone. There the references part: Icarus
+/// Verilog gives the expression a width, and Verilator and elaboration
+/// refuse the call.
+#[test]
+fn a_void_operand_read_for_its_type_alone_is_refused_where_icarus_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "void-operand-type");
+    let path = work.path().join("top.sv");
+    // The operand of `$bits`, what Icarus Verilog prints for it and what
+    // elaboration says of it.
+    let operands = [
+        (
+            "{h()}",
+            "q=0",
+            "an operand of a concatenation shall be integral, and this is a void",
+        ),
+        (
+            "1 ? h() : 2",
+            "q=32",
+            "the branches of `?:` are `void` and `logic signed [31:0]`",
+        ),
+        (
+            "1 ? 2 : h()",
+            "q=32",
+            "the branches of `?:` are `logic signed [31:0]` and `void`",
+        ),
+        (
+            "int'(h())",
+            "q=32",
+            "the operand of a cast to `int` shall be an integral value, a real or a string, and \
+             this is a void",
+        ),
+        ("h()", "q=0", "and this is a void"),
+        (
+            "h() + 1",
+            "q=32",
+            "`+` needs integral or real operands, not `void`",
+        ),
+        (
+            "-h()",
+            "q=0",
+            "`-` needs an integral or a real operand, and this is a void",
+        ),
+    ];
+    for (index, (operand, printed, refusal)) in operands.into_iter().enumerate() {
+        let source = format!(
+            "module top;\n  function automatic void h(); endfunction\n  \
+             localparam int Q = $bits({operand});\n  initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.has_errors() && found.render().contains(refusal),
+            "{operand}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, as_recorded) = match *simulator {
+                "iverilog" => {
+                    let outcome = run_iverilog(&path, work.path(), index);
+                    let read = matches!(&outcome, Ok(output) if lines(output) == [printed]);
+                    (outcome, read)
+                }
+                _ => {
+                    let outcome = run_verilator(&path, work.path(), index);
+                    let refused = matches!(&outcome, Err(error)
+                        if error.contains("Cannot call a task/void-function as a function: 'h'"));
+                    (outcome, refused)
+                }
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `$bits({operand})` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn pattern_defaults_with_a_variable_fallback_against_the_references() {
     let references = references();
