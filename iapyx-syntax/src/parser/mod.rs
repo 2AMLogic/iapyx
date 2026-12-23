@@ -831,13 +831,7 @@ impl<'s> Parser<'s> {
     /// Skips to the next description, or to the end of the file, inside
     /// the node being built.
     fn recover_to_description(&mut self) {
-        while !self.at(EOF) {
-            let next = self.kind_after_attributes();
-            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config)
-                || self.is_sv() && matches!(next, KW_interface | KW_package | KW_program)
-            {
-                return;
-            }
+        while !self.at(EOF) && !self.at_end_of_description() {
             self.bump();
         }
     }
@@ -909,7 +903,34 @@ impl<'s> Parser<'s> {
     fn description(&mut self, kind: SyntaxKind, end: SyntaxKind) {
         let mark = self.start(kind);
         self.attributes();
-        self.bump(); // module, macromodule or interface
+        self.description_header();
+        if self.is_sv() {
+            self.opt_timeunit_decls();
+        }
+        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
+            self.body_item(kind);
+        }
+        self.expect(end);
+        if self.is_sv() {
+            self.end_label();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
+    /// header has the same grammar as the one that precedes a body.
+    fn extern_declaration(&mut self, kind: SyntaxKind) {
+        let mark = self.start(kind);
+        self.attributes();
+        self.expect(KW_extern);
+        self.attributes();
+        self.description_header();
+        self.complete(mark);
+    }
+
+    fn description_header(&mut self) {
+        self.bump(); // module, macromodule, interface or program
         let header = self.start(MODULE_HEADER);
         self.attributes();
         if self.is_sv() {
@@ -931,18 +952,6 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         self.complete(header);
-        if self.is_sv() {
-            self.opt_timeunit_decls();
-        }
-        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
-            self.body_item();
-        }
-        self.expect(end);
-        if self.is_sv() {
-            self.end_label();
-        }
-        self.eat(SEMI);
-        self.complete(mark);
     }
 
     /// Whether a new description starts at the current token.
@@ -958,15 +967,12 @@ impl<'s> Parser<'s> {
 
     /// The index of the keyword of the description that opens at the token
     /// at `index`. The attribute instances before the keyword are part
-    /// of the description, and so is the `extern` of a program declared
-    /// elsewhere (§A.1.2 of IEEE 1800), the one `extern` header
-    /// `source_text` reads: a list that ends at the description leaves
-    /// them to it.
+    /// of the description, and so is the `extern` of a module, interface
+    /// or program header (§A.1.2 of IEEE 1800).
     fn description_keyword_from(&self, index: usize) -> Option<usize> {
         let start = self.index_after_attributes_from(index);
         if self.tokens[start].kind == KW_extern {
-            let keyword = self.index_after(start);
-            return (self.tokens[keyword].kind == KW_program).then_some(keyword);
+            return self.extern_header_at(start).map(|(keyword, _)| keyword);
         }
         let opens = match self.tokens[start].kind {
             KW_module | KW_macromodule | KW_primitive | KW_config => true,
@@ -974,6 +980,21 @@ impl<'s> Parser<'s> {
             _ => false,
         };
         opens.then_some(start)
+    }
+
+    /// The keyword and declaration kind of an `extern` design-unit header.
+    fn extern_header_at(&self, start: usize) -> Option<(usize, SyntaxKind)> {
+        if self.tokens[start].kind != KW_extern {
+            return None;
+        }
+        let keyword = self.index_after_attributes_from(self.index_after(start));
+        let kind = match self.tokens[keyword].kind {
+            KW_module | KW_macromodule => MODULE_DECL,
+            KW_interface => INTERFACE_DECL,
+            KW_program => PROGRAM_DECL,
+            _ => return None,
+        };
+        Some((keyword, kind))
     }
 
     /// The index of the first non-trivia token after the one at `index`,
@@ -987,9 +1008,8 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether the items of a `body` that lacks its closer end here: at a
-    /// description that IEEE 1800 does not nest in the body. The body is a
-    /// class, a package, a program or an interface, named by its node; the
-    /// grammar nests a module in a module, whose items do not end here.
+    /// description that IEEE 1800 does not nest in the body. Generate
+    /// and specify items (§A.4.2, §A.7.1) cannot be descriptions.
     ///
     /// The keyword opens a description when a name follows it, after an
     /// optional lifetime. `interface class` (§A.1.2) and the anonymous
@@ -1000,10 +1020,14 @@ impl<'s> Parser<'s> {
             return false;
         };
         let nests = match body {
-            CLASS_DECL | PACKAGE_DECL | PROGRAM_DECL => false,
+            // §A.1.4 `non_port_module_item`.
+            MODULE_DECL => matches!(
+                self.tokens[keyword].kind,
+                KW_module | KW_macromodule | KW_interface | KW_program
+            ),
             // §A.1.6 `non_port_interface_item`.
             INTERFACE_DECL => matches!(self.tokens[keyword].kind, KW_interface | KW_program),
-            _ => true,
+            _ => false,
         };
         if nests {
             return false;
@@ -1391,11 +1415,17 @@ impl<'s> Parser<'s> {
 
 impl<'s> Parser<'s> {
     /// One item of a module body (§A.1.4 `module_item`).
-    fn module_item(&mut self) {
+    fn module_item(&mut self, body: SyntaxKind) {
         self.begin_item();
         let mark = self.start(MODULE_ITEM);
         self.attributes();
-        self.item_content();
+        match (body, self.extern_header_at(self.raw())) {
+            (MODULE_DECL, Some((_, kind)))
+            | (INTERFACE_DECL, Some((_, kind @ (INTERFACE_DECL | PROGRAM_DECL)))) => {
+                self.extern_declaration(kind);
+            }
+            _ => self.item_content(),
+        }
         self.complete(mark);
     }
 
@@ -1408,9 +1438,9 @@ impl<'s> Parser<'s> {
     /// item's node emits the white space before that token, which would
     /// otherwise pass for progress, and the item would be reported a
     /// second time on the next pass.
-    fn body_item(&mut self) {
+    fn body_item(&mut self, body: SyntaxKind) {
         let before = self.raw();
-        self.module_item();
+        self.module_item(body);
         self.report_unread_token("module item");
         self.recover_items();
         if self.raw() == before {
@@ -2414,6 +2444,7 @@ impl<'s> Parser<'s> {
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_REGION)
         {
             let before = self.raw();
             self.begin_item();
@@ -2557,6 +2588,7 @@ impl<'s> Parser<'s> {
         }
         while !self.at_any(&[KW_end, EOF])
             && !(context == GenerateContext::Checker && self.at_checker_end())
+            && !self.at_description_outside(GENERATE_BLOCK)
         {
             let before = self.raw();
             self.begin_item();
@@ -2576,7 +2608,7 @@ impl<'s> Parser<'s> {
     fn specify_block(&mut self) {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
-        while !self.at_any(&[KW_endspecify, EOF]) {
+        while !self.at_any(&[KW_endspecify, EOF]) && !self.at_description_outside(SPECIFY_BLOCK) {
             let before = self.raw();
             self.begin_item();
             let item = self.start(SPECIFY_ITEM);

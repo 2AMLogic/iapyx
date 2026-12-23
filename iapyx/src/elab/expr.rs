@@ -752,19 +752,13 @@ impl Elaborator<'_> {
     /// Whether the expression takes a slice of an unpacked array, which the
     /// typing evaluator does not read, or an operand of it does.
     fn has_array_slice(&self, expr: ExprId) -> bool {
-        let found = self.design().expr(expr);
-        let slice = match &found.kind {
+        self.design().walk_expr(expr).any(|expr| match expr.kind {
             ExprKind::Select {
                 base,
                 select: Select::Part { .. } | Select::Up { .. } | Select::Down { .. },
-            } => matches!(self.stored_type(*base), Some(DataType::Array(_))),
+            } => matches!(self.stored_type(base), Some(DataType::Array(_))),
             _ => false,
-        };
-        slice
-            || found
-                .operands()
-                .into_iter()
-                .any(|operand| self.has_array_slice(operand))
+        })
     }
 
     /// Whether an error was reported inside `loc`, held back for a call or

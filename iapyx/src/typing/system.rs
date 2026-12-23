@@ -894,7 +894,7 @@ impl Evaluator<'_> {
         };
         if want {
             let message = format!("`${name}` is not a constant system function");
-            if self.probing_constant && ty.is_some() {
+            if self.value_probe.is_some() && ty.is_some() {
                 self.diags.runtime_value_error(range, message);
             } else {
                 self.diags.error(range, message);
@@ -1267,15 +1267,20 @@ impl Evaluator<'_> {
                 let mut runs =
                     !deferred && (want || !Self::calls_a_function(dimension) || selector_required);
                 let mut trial_read = None;
-                if runs && !want && self.skipped_reads.is_some() {
-                    // While a skipped call's declaration is typed, its formals
-                    // hold no values yet. A dimension that fails only for want
-                    // of a runtime value is read when the call's arguments are
-                    // bound, so defer it like a call's value.
+                if runs && !want {
+                    // While a declaration or the default of a call is typed,
+                    // its formals hold no values yet. A dimension that fails
+                    // only for want of a runtime value is read when a call's
+                    // arguments are bound, so defer it like a call's value.
+                    // A call read for its type alone never needs it.
                     let saved = std::mem::take(self.diags);
                     let read = self.argument(dimension, SELF, true);
                     let trial = std::mem::replace(self.diags, saved);
-                    if trial.has_errors() && !trial.failed_constant_probe() {
+                    if trial.has_errors()
+                        && !trial.failed_constant_probe()
+                        && (self.skipped_reads.is_some()
+                            || self.reads_unvalued_local(dimension.syntax()))
+                    {
                         runs = false;
                     } else {
                         self.diags.extend(trial);
@@ -1295,18 +1300,18 @@ impl Evaluator<'_> {
                         "the dimension shall be a positive constant",
                     );
                 }
-                if !runs
+                let folds = !runs
                     && self
                         .skipped_reads
                         .as_ref()
-                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()))
-                {
+                        .is_some_and(|reads| reads.borrow().folds_call_site_selector(arg.syntax()));
+                if folds {
                     // Only the dimension is needed here. A skipped recursive
                     // call may have a type without a foldable value.
                     evaluated.value =
                         self.skipped_value(|probe| probe.argument(dimension, SELF, true).value);
                 }
-                if deferred || (!runs && evaluated.value.is_none()) {
+                if (deferred && !folds) || (!runs && evaluated.value.is_none()) {
                     if let Some(reads) = &self.skipped_reads {
                         // One is the only positive one-bit dimension number.
                         let count = if evaluated.ty.bit_width() == Some(1) {
@@ -1319,9 +1324,11 @@ impl Evaluator<'_> {
                                 && query_bound(name, dim) == ArrayQuery::NotConstant
                         });
                         let first = bounds.next().unwrap_or(false);
+                        let needs_arguments = self.scope.is_constant_function()
+                            || self.reads_unvalued_local(dimension.syntax());
                         let mut reads = reads.borrow_mut();
                         let site = reads.site();
-                        if self.scope.is_constant_function() {
+                        if needs_arguments {
                             site.deferred_dimensions.push(dimension.syntax().clone());
                         } else {
                             site.call_site_query_args.push(arg.syntax().clone());
@@ -1428,6 +1435,16 @@ impl Evaluator<'_> {
                 want,
             ),
         }
+    }
+
+    /// Whether `node` names an argument or a variable of a function that
+    /// has no value where the function is typed.
+    fn reads_unvalued_local(&self, node: &SyntaxNode) -> bool {
+        std::iter::once(node.clone())
+            .chain(node.descendants())
+            .filter_map(ast::PathExpr::cast)
+            .filter_map(|path| path.segments().next())
+            .any(|name| self.scope.is_unvalued_local(&name))
     }
 
     fn array_dimension_error(

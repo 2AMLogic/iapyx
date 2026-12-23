@@ -1204,6 +1204,56 @@ fn probe_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
 }
 
 #[test]
+fn extern_headers_against_the_references() {
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let scratch = Scratch::new("iapyx-syntax-conformance", "extern-headers");
+    let file = scratch.path().join("probe.sv");
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let header = format!("extern {keyword} dut(input logic a);");
+        let definition = format!("{keyword} dut(input logic a); {end}");
+        let mut probes = vec![
+            (
+                format!("{header}\n{definition}\nmodule top; dut u(1'b1); endmodule"),
+                Verdict::Clean,
+            ),
+            (
+                format!("module top; {header} endmodule"),
+                Verdict::Unsupported,
+            ),
+        ];
+        if matches!(keyword, "interface" | "program") {
+            probes.push((
+                format!("interface host; {header} endinterface\nmodule top; endmodule"),
+                Verdict::Unsupported,
+            ));
+        }
+        for (source, verdict) in probes {
+            let parsed = iapyx_syntax::parse_systemverilog(&source);
+            assert!(parsed.is_ok(), "{source}\n{}", parsed.render("probe.sv"));
+            fs::write(&file, &source).unwrap();
+            assert_eq!(
+                probe_icarus(&iverilog, scratch.path(), &file),
+                Verdict::SyntaxError,
+                "{source}"
+            );
+            assert_eq!(
+                probe_verilator(&verilator, scratch.path(), &file),
+                verdict,
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn every_checker_probe_a_reference_parses_is_parsed() {
     // The forms the checker row of the coverage table claims are read,
     // references or not.
