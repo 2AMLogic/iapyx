@@ -9582,9 +9582,10 @@ impl Builder {
     /// parameter the element does not declare is an error, positional and
     /// named port connections are not mixed in one instantiation, `.*`
     /// binds each port the instantiation does not name to the same name in
-    /// the instantiating scope and is written at most once in the
-    /// connections of an instance (§23.3.2.4; Annex A, footnote 29), the
-    /// first binding the ports, and an ordered connection reaches the port
+    /// the instantiating scope, where an input with a default keeps it
+    /// (§23.3.2.4), and is written at most once in the connections of an
+    /// instance (§23.3.2.4; Annex A, footnote 29), the first binding the
+    /// ports, and an ordered connection reaches the port
     /// at its position in the header (§23.3.2.1), while one past the last
     /// position is an error. What is connected to an interface port is
     /// checked, by name and by position; the compatibility of the other
@@ -9710,6 +9711,9 @@ impl Builder {
                 let selected = matches.by_port[position] == Some(wildcard.index);
                 let wildcard = matches.connections[wildcard.index].connection.syntax();
                 let used = self.used(file, wildcard);
+                // A defaulted input takes its default where the scope has
+                // no name of the port, and nothing is reported (§23.3.2.4).
+                let defaulted = self.defaulted_ports.contains(&symbol);
                 let target = match self.lookup(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
                     Err(Miss::DeclaredLater(symbol)) => {
@@ -9720,7 +9724,7 @@ impl Builder {
                         None
                     }
                     Err(_) => {
-                        if !generic {
+                        if !generic && !defaulted {
                             self.error(
                                 file,
                                 wildcard.text_range(),

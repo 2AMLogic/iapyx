@@ -5342,6 +5342,27 @@ fn a_keyword_literal_is_a_present_tagged_payload() {
 }
 
 #[test]
+fn edge_is_an_edge_identifier_of_a_path_in_systemverilog() {
+    // IEEE 1800 A.7.4: `edge_identifier ::= posedge | negedge | edge`.
+    // Read as Verilog-2005 the text keeps the two edges that parser read
+    // before, and `edge` there is a syntax error.
+    let source =
+        "module m (input clk, d, output reg q); specify (edge clk => (q : d)) = (1, 2); endspecify endmodule";
+    let parsed = ok(source);
+    let path = ast::PathDesc::cast(node(&parsed, PATH_DESC)).unwrap();
+    assert_eq!(path.edge(), Some("edge"));
+    assert_eq!(path.edge_node().unwrap().text(), "edge");
+    assert_eq!(
+        path.inputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["clk"]
+    );
+    assert_eq!(path.data_source().unwrap().text(), "d");
+    assert!(!parse(source).is_ok());
+}
+
+#[test]
 fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
     // `$setup(d, posedge clk &&& en, 1)` (IEEE 1364 §A.7.5.2) reads in both
     // languages; Icarus Verilog 13.0 accepts it in `-g2005` and `-g2012`.

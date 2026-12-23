@@ -16,6 +16,7 @@ mod array;
 pub mod decl;
 pub mod expr;
 pub mod items;
+mod specify;
 pub mod stmt;
 pub(crate) mod subroutine;
 
@@ -260,6 +261,11 @@ pub(crate) struct Elaborator<'a> {
     /// The calls of [`Self::report`], held, repeated or published, so a
     /// caller can tell whether lowering an expression reported anything.
     report_attempts: usize,
+    /// The calls of [`Self::report`] with an error, as `report_attempts`
+    /// counts every one: a caller that lowers a construct to hold it whole
+    /// can tell whether an error was reported for it, in this instance or
+    /// in an earlier one of the same module.
+    error_attempts: usize,
     /// The syntax node each task and function was read from.
     subroutine_nodes: HashMap<SubroutineId, SyntaxNode>,
 }
@@ -312,6 +318,7 @@ fn lower(hierarchy: &plan::Plan) -> (Elaborated, ProceduralBlocks) {
         deferred: HashMap::new(),
         deferring: None,
         report_attempts: 0,
+        error_attempts: 0,
         subroutine_nodes: HashMap::new(),
     };
     elaborator.run();
@@ -456,6 +463,9 @@ impl Elaborator<'_> {
     /// reports each of its constructs once. Returns true on the first report.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) -> bool {
         self.report_attempts += 1;
+        if diagnostic.severity == Severity::Error {
+            self.error_attempts += 1;
+        }
         // Deferred diagnostics report only if a call reaches the subroutine.
         if let Some(deferred) = &mut self.deferring {
             // Reported once when a call reaches the subroutine.
@@ -873,6 +883,7 @@ impl Elaborator<'_> {
                             object: Some(String::new()),
                             members: Vec::new(),
                             direction,
+                            default: false,
                             loc,
                         });
                         continue;
@@ -886,6 +897,7 @@ impl Elaborator<'_> {
                             object: None,
                             members: Vec::new(),
                             direction,
+                            default: direction == Some(Direction::Input) && item.value().is_some(),
                             loc: self.name_loc(item.syntax()),
                         });
                     }
@@ -938,6 +950,7 @@ impl Elaborator<'_> {
                         object: None,
                         members: Vec::new(),
                         direction,
+                        default: false,
                         loc: path.map_or(at, |path| self.loc(&path)),
                     });
                 }
@@ -955,6 +968,7 @@ impl Elaborator<'_> {
                         object: None,
                         members: Vec::new(),
                         direction: None,
+                        default: false,
                         loc,
                     };
                     match port_object(&node) {
@@ -1011,6 +1025,7 @@ impl Elaborator<'_> {
                                     object: None,
                                     members: Vec::new(),
                                     direction: None,
+                                    default: false,
                                     loc: at,
                                 });
                             } else {
@@ -1020,6 +1035,7 @@ impl Elaborator<'_> {
                                     object: Some(name),
                                     members: Vec::new(),
                                     direction: None,
+                                    default: false,
                                     loc: at,
                                 });
                             }
@@ -1030,6 +1046,7 @@ impl Elaborator<'_> {
                                 object: None,
                                 members: Vec::new(),
                                 direction: None,
+                                default: false,
                                 loc: at,
                             };
                             let expression =
@@ -1050,6 +1067,7 @@ impl Elaborator<'_> {
                                 object: None,
                                 members: Vec::new(),
                                 direction: None,
+                                default: false,
                                 loc: at,
                             });
                         }
@@ -1250,6 +1268,7 @@ impl Elaborator<'_> {
                     children: Vec::new(),
                     scope: None,
                     processes: Vec::new(),
+                    paths: Vec::new(),
                     connections,
                     params,
                     time_scale: None,
@@ -1402,6 +1421,7 @@ impl Elaborator<'_> {
             .into_iter()
             .peekable();
         let mut subroutines = Vec::new();
+        let mut path_declarations = specify::PathDeclarations::default();
         // Connections can declare implicit nets. Lower children in source order
         // with the enclosing items so later expressions can see those nets.
         let mut children = scope.children.iter().copied().peekable();
@@ -1422,7 +1442,7 @@ impl Elaborator<'_> {
                 if let Some(declared) = pending.next_if(|next| next.node == *item.syntax()) {
                     subroutines.push(self.lower_subroutine_initializers(ctx, declared));
                 }
-                self.elaborate_item(ctx, item.clone());
+                self.elaborate_item(ctx, item.clone(), &mut path_declarations);
             }
         }
         for child in children {
@@ -1913,7 +1933,7 @@ impl Elaborator<'_> {
 
     /// The second pass over an instance's body: its processes and its
     /// child instances.
-    fn elaborate_item(&mut self, ctx: Ctx, item: Item) {
+    fn elaborate_item(&mut self, ctx: Ctx, item: Item, paths: &mut specify::PathDeclarations) {
         let loc = self.loc(item.syntax());
         match item {
             Item::Assign(node) => self.continuous_assign(ctx, node.syntax()),
@@ -1931,7 +1951,7 @@ impl Elaborator<'_> {
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
-            Item::Specify(block) => self.specify_block(ctx, &block),
+            Item::Specify(block) => self.specify_block(ctx, &block, paths),
             Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
@@ -2042,13 +2062,19 @@ impl Elaborator<'_> {
 
     /// A specify block (IEEE 1364-2005 clause 14; IEEE 1800 clause 30 and
     /// clause 31). A specparam it declares is one of the instance, as a
-    /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
-    /// A path, a system timing check and a pulse style declaration are not
-    /// read yet, each reported where it stands. Inside a generate block, in
-    /// an interface and in a program the block is an error of the design,
-    /// which the definition reported at its keyword; nothing it holds is
-    /// reported again.
-    fn specify_block(&mut self, ctx: Ctx, block: &ast::SpecifyBlock) {
+    /// specparam of the body is (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5),
+    /// and a path it declares is a module path of the instance
+    /// ([`Self::path_declaration`]). A system timing check and a pulse
+    /// style declaration are not read yet, each reported where it stands.
+    /// Inside a generate block, in an interface and in a program the block
+    /// is an error of the design, which the definition reported at its
+    /// keyword; nothing it holds is reported again.
+    fn specify_block(
+        &mut self,
+        ctx: Ctx,
+        block: &ast::SpecifyBlock,
+        paths: &mut specify::PathDeclarations,
+    ) {
         if self.specify_block_misplaced(ctx) {
             return;
         }
@@ -2056,9 +2082,7 @@ impl Elaborator<'_> {
             let loc = self.word_loc(item.syntax());
             match item.kind() {
                 ast::SpecifyKind::Specparam(decl) => self.specparam_declaration(ctx, &decl),
-                ast::SpecifyKind::Path(_) => {
-                    self.unsupported(Section::Specify, loc, "a path declaration")
-                }
+                ast::SpecifyKind::Path(decl) => self.path_declaration(ctx, &item, &decl, paths),
                 ast::SpecifyKind::Pulse(_) => {
                     self.unsupported(Section::Specify, loc, "a pulse style declaration")
                 }

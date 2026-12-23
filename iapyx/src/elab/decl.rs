@@ -26,7 +26,7 @@ use crate::design::{
     SubroutineKind, Type, TypeId,
 };
 use crate::typing::data_type::DataType;
-use crate::typing::scope::identifier_key;
+use crate::typing::scope::{identifier_key, DelayCorner};
 use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
@@ -749,7 +749,7 @@ impl Elaborator<'_> {
     }
 
     /// Store the same signed index that passed the instance's range check.
-    fn port_bound_expr(&mut self, value: i64, source: &SyntaxNode) -> ExprId {
+    pub(super) fn port_bound_expr(&mut self, value: i64, source: &SyntaxNode) -> ExprId {
         let width = if i32::try_from(value).is_ok() { 32 } else { 64 };
         self.builder.add_expr(Expr {
             kind: ExprKind::Const(Const::int(value as u64, width, true)),
@@ -1316,8 +1316,9 @@ impl Elaborator<'_> {
     }
 
     /// The value of a range bound, or of the index or of a bound of the
-    /// select a non-ANSI header writes in a port, in the declaring scope.
-    fn bound_as(
+    /// select a non-ANSI header writes in a port or a module path writes in
+    /// a terminal, in the declaring scope.
+    pub(super) fn bound_as(
         &mut self,
         ctx: Ctx,
         expr: &SyntaxNode,
@@ -1344,7 +1345,9 @@ impl Elaborator<'_> {
             // Keep a specific error on the operand. When the evaluator
             // reported only the failing parameter or function declaration,
             // also explain why this port has no binding.
-            Value::Error if matches!(site, ConstantSite::PortSelect) => {
+            Value::Error
+                if matches!(site, ConstantSite::PortSelect | ConstantSite::PathTerminal) =>
+            {
                 if !self.diagnostics.iter().any(|diagnostic| {
                     diagnostic.severity == Severity::Error
                         && diagnostic.loc.is_some_and(|at| loc.contains(at))
@@ -1445,6 +1448,12 @@ pub(super) enum ConstantSite {
     InputDefault,
     OutputInitializer,
     PortSelect,
+    /// The index or a bound of the select of a terminal of a module path
+    /// (IEEE 1800 A.7.3 `constant_range_expression`).
+    PathTerminal,
+    /// A delay of a module path (IEEE 1800 A.7.4
+    /// `constant_mintypmax_expression`).
+    PathDelay(DelayCorner),
 }
 
 impl ConstantSite {
@@ -1453,14 +1462,19 @@ impl ConstantSite {
             Self::Range => Code::Range,
             Self::BlockParameter => Code::Parameter,
             Self::InputDefault | Self::OutputInitializer | Self::PortSelect => Code::Port,
+            Self::PathTerminal | Self::PathDelay(_) => Code::Path,
         }
     }
 
     /// A Verilog output variable initializer can read an earlier module
     /// specparam (IEEE 1364-2005 §3.12 and A.2.1.2), including through a
-    /// signedness conversion (§5.5.2).
+    /// signedness conversion (§5.5.2). A specify block reads the
+    /// specparams, which are declared for its delays (IEEE 1800 §6.20.5).
     fn allows_specparam_values(self) -> bool {
-        matches!(self, Self::OutputInitializer)
+        matches!(
+            self,
+            Self::OutputInitializer | Self::PathTerminal | Self::PathDelay(_)
+        )
     }
 }
 
@@ -1631,13 +1645,18 @@ impl RangeConstants<'_, '_> {
 
 impl Expressions for RangeConstants<'_, '_> {
     fn expression(&mut self, node: &SyntaxNode, target: Option<&DataType>) -> Read {
+        let corner = match self.site {
+            ConstantSite::PathDelay(corner) => corner,
+            _ => DelayCorner::Typ,
+        };
         let result = self.typed(|site| {
-            super::plan::expression_resolved(
+            super::plan::expression_at_corner(
                 self.elaborator.hierarchy,
                 self.ctx.plan_scope,
                 node,
                 target,
                 site,
+                corner,
             )
         });
         self.record(result)
