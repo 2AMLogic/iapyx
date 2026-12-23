@@ -17288,6 +17288,116 @@ fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() 
     assert_eq!(statements(&again, "top"), printed);
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), so it stands as the operand of any operator, on either side of a
+/// binary one. In the syntax tree it is a token of the operator's node and
+/// not a node of its own, and the operator with a literal on its left, or a
+/// unary operator over one, was reported as not elaborated yet. Each is the
+/// operator over its operands, the literal being the constant of its
+/// characters (IEEE 1800-2017 §5.9, §11.10), and prints as it is written.
+#[test]
+fn an_operator_reads_a_string_literal_as_its_left_operand() {
+    let written = [
+        // On the right, which was read before.
+        "y = v + \"a\";",
+        "b = v == \"abc\";",
+        // On the left.
+        "y = \"a\" + v;",
+        "b = \"abc\" == v;",
+        "b = \"abc\" < v;",
+        "b = \"a\" && v;",
+        // Under a unary operator.
+        "y = -\"a\";",
+        "y = +\"a\";",
+        "y = ~\"a\";",
+        "b = !\"a\";",
+        "b = &\"a\";",
+        // At the start of a chain, and on both sides.
+        "y = \"a\" + v + w;",
+        "y = \"a\" - v * w - \"b\";",
+        "y = \"a\" + \"b\";",
+        "b = \"a\" < v ? \"b\" | v : ^\"c\";",
+    ];
+    let body = written.iter().fold(String::new(), |body, statement| {
+        format!("{body}    {statement}\n")
+    });
+    let source = format!(
+        "module top;\n  reg [23:0] v, w, y;\n  reg b;\n  initial begin\n{body}  end\nendmodule\n"
+    );
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(statements(&found, "top"), written);
+
+        let (_, block) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, block).kind else {
+            panic!("expected an initial block");
+        };
+        let literal = |id: ExprId| match &expr(&found, id).kind {
+            Const(Const::Str(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            kind => panic!("`{kind:?}` is no string literal"),
+        };
+        // `"a" + v`: the literal is the left operand and `v` the right.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[2])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"abc" < v` keeps every character.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[4])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Less);
+        assert_eq!(literal(*lhs), "abc");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `-"a"`, and each other unary operator over the literal.
+        for (index, unary) in [
+            UnaryOp::Minus,
+            UnaryOp::Plus,
+            UnaryOp::BitNot,
+            UnaryOp::LogicalNot,
+            UnaryOp::ReduceAnd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Unary { op, operand } = &expr(&found, rhs_of(&found, stmts[6 + index])).kind else {
+                panic!("expected a unary operator");
+            };
+            assert_eq!(*op, unary);
+            assert_eq!(literal(*operand), "a");
+        }
+        // `"a" + v + w` groups to the left: `("a" + v) + w`.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[11])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(refers(&found, *rhs), "w");
+        let Binary { op, lhs, rhs } = &expr(&found, *lhs).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"a" + "b"`: a literal on each side.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[13])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!((literal(*lhs), literal(*rhs)), ("a".into(), "b".into()));
+    }
+
+    // An attribute instance after the operator stands between it and the
+    // literal (A.8.3), and the operand is read past it.
+    let attributed = "module top;\n  reg [23:0] v, y;\n  initial begin\n    \
+                      y = \"a\" + (* k *) v;\n    y = -(* k *) \"a\";\n  end\nendmodule\n";
+    for found in [plain(attributed), systemverilog(attributed)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(statements(&found, "top"), ["y = \"a\" + v;", "y = -\"a\";"]);
+    }
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
