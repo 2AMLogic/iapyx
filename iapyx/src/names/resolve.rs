@@ -16,7 +16,9 @@ use std::rc::Rc;
 
 mod specialization;
 use specialization::{ConstructorTarget, HandlePath, MemberPrefix};
-pub(super) use specialization::{DependentMember, DependentNew, DependentScope, ScopedMember};
+pub(super) use specialization::{
+    DependentBase, DependentMember, DependentNew, DependentScope, ScopedMember,
+};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl, DataType};
 use iapyx_syntax::syntax::{SyntaxElement, SyntaxNode, SyntaxNodeChildren};
@@ -6641,6 +6643,16 @@ impl Builder {
                             parsed.text()
                         ),
                     );
+                } else if let Some(parameter) = parameter {
+                    let held = DependentBase {
+                        element,
+                        parameter,
+                        file,
+                        range,
+                    };
+                    if !self.dependent_bases.contains(&held) {
+                        self.dependent_bases.push(held);
+                    }
                 }
                 return None;
             }
