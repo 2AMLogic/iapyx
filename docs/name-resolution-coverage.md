@@ -940,7 +940,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Returned class objects expose `get_randstate`, `set_randstate`, `randomize`, `rand_mode` and `constraint_mode`.
 - A class object exposes `srandom` as well, which is built into every object and takes the seed it is given (§18.13.3).
 - Random properties and named constraints expose their respective mode methods (§18.8, §18.9).
-- In a method of a class that is not static, the methods built into every object are read after `this`, after `super` and by name, on the object of the class, as the rules of §8 below say.
+- Where a class has an object, the methods built into every object are read after `this`, after `super` and by name, on the object of the class, as the rules of §8 below say.
 - A predicate can refer to a package or class through `::` even when the iterator has the same name.
 - A string method that takes no argument is recognized with or without parentheses, and one that takes an argument only when it is called (§6.16).
 - An enum written as a return type declares its literals in the scope enclosing the function (§6.19).
@@ -1200,8 +1200,12 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A qualified instance member needs an implicit object of the declaring class or a derived class.
 - A nested class supplies its own object (§8.23).
 - The methods built into every object, `randomize()`, `srandom()` (§18.13.3), `get_randstate()`, `set_randstate()`, `rand_mode()` (§18.8) and `constraint_mode()` (§18.9), are read in a method of a class that is not static as they are on a handle: after `this` (§8.11), in parentheses or not, after `super` and by name, where they are methods of the object of the class, in a derived class, in a nested class, in a method declared outside the class and with an inline constraint (§18.7).
+- They are read the same way wherever else a class has an object: in the initializer of a property that is not static, which runs while the object is constructed (§8.7), in a constraint and in a covergroup of the class (§8.11), and in the arguments the header gives the base class, which the constructor passes on (§8.17).
+- `randomize` and `get_randstate` take no argument (§18.6.1, §18.13.4), so by name too they are called without parentheses (§13.5.5), as a statement, as a value and with a member of the result after them, `get_randstate.len()`;
+- a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
+- A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
 - A method the class or its base declares under the name is the one that is read, after `this`, after `super` and by name;
-- after `::` the name is reported as one the class does not declare, and a name no method of a class encloses is reported as declared nowhere.
+- after `::` the name is reported as one the class does not declare, and a name no class encloses is reported as declared nowhere.
 - A specialized qualifier must agree with the receiver’s value and type parameters (§8.25).
 - The return type before the name of a method declared outside its parameterized class is exempt too, as in `function C::T C::f()` and `function C::D C::g()`.
 - An interface class shall be declared before it is implemented or extended, and neither a class nor an interface class takes a forward typedef of one: the name in the clause is reported, wherever the clause is written (§8.26.4).
@@ -1223,7 +1227,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A name is read in the class it is written in, a class nested in that one included, and in the body of a method of it declared outside the class.
 - A `localparam` of a class is a parameter, not a `local` member, so `C::L` is read anywhere.
 - A static method has no object of its class (§8.10), so a property or a method of the class that is not static is reported at the name when a static method reads or calls it by name, after `::`, after `this` or `super`, in a block of its body and in a method declared outside the class;
-- the methods built into every object are methods of an object, so a static method reports them too, by name and after `this` or `super`;
+- the methods built into every object are methods of an object, so a static method reports them too, by name and after `this` or `super`, and so do the initializer of a static property, which is part of no object (§8.9), and a constant expression in the body of a class, such as a dimension or the value of a parameter;
 - a static member, a local, an argument, a member of a handle and a constructor after `::` are not.
 - A name is reported once, by the first rule it breaks: a nested class without an object of its outer class (§8.23), then a static method without an object (§8.10), then access.
 - A class handle of an instance of an element with a type parameter is the specialization that the instance gives its declared type (§8.25): its members and its methods are read there through a hierarchical name, a named argument of a method called on it names its formal, a member that is `local` is reported as read outside the class (§8.18), and a `new` assigning the handle, or a value whose type the type parameter gives, through the instance constructs the class that instance gives and calls its constructor under the same rule (§8.7, §8.18).
@@ -1241,8 +1245,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 - The types of the arguments and of the return value of a declaration outside the class are not compared with the prototype's, which needs the type system.
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
-- A method built into every object is read after `this`, after `super` and by name in a method of a class that is not static, and nowhere else: not after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax, and not by name in a property initializer of a class, `int y = randomize();`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses;
-- whether the standard reads either is not checked, as it is not at hand.
+- A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
+- whether the standard reads it is not checked.
+- §8.11 does not list the initializer of a property among the places for `this`, and the resolver reads `int y = this.x;` and `int y = this.randomize();` there, as the object exists by then (§8.7): both references accept the first, and Verilator 5.054 the second.
+- A property or a method of the class that is not static is not reported in the initializer of a static property when it is named by name or after `this`, `static int y = this.f();` and `static int y = f();`, which Verilator 5.054 refuses, and Icarus Verilog 13.0 refuses the first and crashes on the second;
+- after `::` it is reported.
 - Verilator 5.054 faults on `extends C#(D)::Inner` (`Extended class is unresolved`), so that form has no differential probe and the standard decides.
 - A member read through a value whose declared type is a type parameter of the enclosing generic class, and a `new` constructing the class such a parameter gives, are read in each specialization of the class the design uses;
 - what is still read in the default specialization: the own type parameters of a generic class nested in a generic one when no specialization of the nested one is used, and a read in nested generic classes, which is read from the innermost that has a used specialization.
@@ -1285,6 +1292,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `scope_declared`
 - `implicit_new`
 - `object_method`
+- `is_value_read`
+- `nodes_around`
+- `object_of_class`
 - `own_object_method`
 - `called_object_method`
 - `super_new_call`
@@ -1505,6 +1515,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::builtin_object_methods_resolve_in_a_method_of_the_class`
 - `tests/name_resolution.rs::a_static_method_does_not_call_a_builtin_object_method_without_an_object`
 - `tests/name_resolution.rs::a_builtin_object_method_is_not_read_without_an_object`
+- `tests/name_resolution.rs::builtin_object_methods_resolve_where_a_class_has_an_object`
+- `tests/name_resolution.rs::a_static_initializer_and_a_constant_of_a_class_have_no_object`
+- `tests/name_resolution.rs::a_constraint_does_not_call_rand_mode_or_constraint_mode`
+- `tests/name_resolution.rs::builtin_object_methods_are_called_by_name_without_parentheses`
 - `tests/name_resolution.rs::a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it`
 
 ### §17.2, §17.3
@@ -1994,7 +2008,8 @@ an aggregate, and a string has no `strlen` or `puts` method.
 refused probe among `REJECTED`, with both references, the accepted ones
 in `builtin_methods_a_receiver_does_have_match_the_references`, and the
 calls a class makes on its own object in
-`builtin_methods_a_class_calls_on_its_own_object_match_the_references`.
+`builtin_methods_a_class_calls_on_its_own_object_match_the_references` and
+`builtin_methods_in_the_body_of_a_class_match_the_references`.
 
 | Probe | Verilator 5.054 | Icarus 13.0 | Resolver |
 |---|---|---|---|
@@ -2011,6 +2026,20 @@ calls a class makes on its own object in
 | `this.randomize() with { x > 3; }` and `randomize() with { x > 3; }` | Accept | Reject, `syntax error` | Accept |
 | The calls after `this` and by name in a nested class, in a method declared outside its class, and after `(this)` | Accept | Reject, `Invalid class item` for the nested class and `syntax error` for the others | Accept |
 | In a static method, `randomize()` by name and `this.srandom(1)` | Reject, `Cannot call non-static member function 'randomize' without object` | Reject, `Enable of unknown task ``randomize''` and `Can't find task srandom in class C` | Reject: a static method has no object (§8.10) |
+| `int y = this.randomize();` in the body of the class, and the same by name and after `super` | Accept | Reject, `randomize is not a method of class C`, and by name ``No function named `randomize'`` | Accept: the object exists while its properties are initialized (§8.7) |
+| `static int y = this.randomize();`, the same by name and after `super`, and the same in a nested class | Reject, `Cannot call non-static member function 'randomize' without object` | Reject, ``No function named `this.randomize'``, and `syntax error` for the nested class | Reject at `randomize`: a static property is part of no object (§8.9) |
+| `static string y = this.get_randstate();` | Accept | Reject, ``No function named `this.get_randstate'`` | Reject at `get_randstate`: it reads the state of an object (§18.13.4), and there is none (§8.9, §8.11) |
+| `int a[this.randomize()];`, and the same by name and after `super` | Reject, `Cannot call non-static member function 'randomize' without object` | Reject, ``No function named `this.randomize'`` | Reject at `randomize`: §8.11 allows `this` in no constant expression |
+| `constraint k { x > this.randomize(); }`, and the same by name and after `super` | Accept | Reject, `sorry: Constraint declarations not supported` | Accept (§8.11, §18.5.12) |
+| `constraint k { this.rand_mode(0) > 0; }`, the same with `constraint_mode`, and both by name and after `super` | Reject, `'rand_mode()' with arguments cannot be called as a function`, then an internal fault | Reject, `sorry: Constraint declarations not supported` | Reject at the method: a constraint does not change the constraints (§18.5.12) |
+| `randomize() with { x > this.rand_mode(0); }`, and the same by name and after `super` | Reject, `'rand_mode()' with arguments cannot be called as a function` | Reject, `syntax error` | Reject at `rand_mode` (§18.5.12) |
+| `covergroup g; coverpoint this.randomize(); endgroup` in the class, and the same by name and after `super` | Accept, and after `super` reject, `'super' used on non-extended class` | Reject, `syntax error` | Accept: §8.11 allows `this` in a covergroup of a class, and `super` names the same object (§8.15) |
+| `class C extends B(randomize());` | Accept | Reject, ``No function named `randomize'`` | Accept: the constructor passes the arguments on (§8.17) |
+| `randomize;` and `void'(randomize);` in a method, and the same after `this` and `super` | Accept | Reject, `Enable of unknown task` | Accept (§13.5.5) |
+| `s = get_randstate;`, `x = randomize;`, `if (!randomize) x = 1;` and `x = get_randstate.len();` in a method, and the same after `this` and `super` | Reject, `Can't find definition of variable: 'get_randstate'`, and `Can't find definition of scope/variable` for the last | Reject, ``Unable to bind wire/reg/memory `get_randstate'`` by name and `Class C has no property get_randstate.` after `this` | Accept: the parentheses of a class method that takes no argument are optional (§13.5.5) |
+| `x = h.randomize;`, `s = h.get_randstate;` and `x = h.get_randstate.len();` on a handle | Accept the first, reject the others, `Member 'get_randstate' not found in class 'C'` | Reject, `sorry: Nested member path not yet supported for class properties.`, and `sorry: Method name nesting is not supported yet.` for the last | Accept (§13.5.5) |
+| `x = srandom;` in a method, and the same after `this` and `super` | Reject, `Can't find definition of variable: 'srandom'` | Reject, ``Unable to bind wire/reg/memory `srandom'`` | Reject at `srandom`: it takes an argument (§18.13.3) |
+| `t = get_randstate;` in a static method, and `s = get_randstate;` outside a class | Reject, `Can't find definition of variable: 'get_randstate'` | Reject, ``Unable to bind wire/reg/memory `get_randstate'`` | Reject at `get_randstate`: neither has an object (§8.10) |
 | `this.bogus()` | Reject, `Can't find definition of task/function: 'bogus'` | Reject, `Can't find task bogus in class C` | Reject at `bogus` |
 | `C::srandom(1)` outside the class | Reject, `Calling implicit class method 'srandom' without being under class` | Reject, `syntax error` | Reject at `srandom` |
 | `srandom(1)` and `rand_mode(0)` outside a class | Reject, `Calling implicit class method 'srandom' without being under class`, and the same for `rand_mode` | Reject, `Enable of unknown task ``srandom''`, and the same for `rand_mode` | Reject at each name |
