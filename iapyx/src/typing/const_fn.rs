@@ -90,6 +90,40 @@ type ResolvedParameters = Rc<HashMap<TextRange, Vec<(String, Binding)>>>;
 pub(super) type CheckedBodyDeclarations =
     HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedParameters)>>;
 
+/// The argument types of each function, by the range of its declaration, as
+/// [`CheckedBodyDeclarations`] holds the parameters of its body.
+#[derive(Default)]
+pub(super) struct ResolvedFormals(HashMap<TextRange, Vec<(ast::FunctionDecl, ResolvedSignature)>>);
+
+/// The type of each argument, by position, and the calls that finding the
+/// types made.
+#[derive(Clone)]
+struct ResolvedSignature {
+    types: Vec<Option<DataType>>,
+    /// The functions this added to those an initializer has to check. `None`
+    /// when no initializer collected them.
+    calls: Option<Vec<ast::FunctionDecl>>,
+}
+
+impl ResolvedFormals {
+    /// The types resolved for `function` with its calls collected or not, as
+    /// `collected` says.
+    fn get(&self, function: &ast::FunctionDecl, collected: bool) -> Option<&ResolvedSignature> {
+        self.0
+            .get(&function.syntax().text_range())?
+            .iter()
+            .find(|(decl, formals)| decl == function && formals.calls.is_some() == collected)
+            .map(|(_, formals)| formals)
+    }
+
+    fn insert(&mut self, function: &ast::FunctionDecl, formals: ResolvedSignature) {
+        self.0
+            .entry(function.syntax().text_range())
+            .or_default()
+            .push((function.clone(), formals));
+    }
+}
+
 /// The bindings of a function body.
 struct Frame<'a> {
     declaring_scope: FunctionScope<'a>,
@@ -920,12 +954,7 @@ impl<'a> Evaluator<'a> {
             return Self::poison();
         };
         if !want {
-            if let Some(calls) = self.initializer_calls {
-                let mut calls = calls.borrow_mut();
-                if !calls.contains(function) {
-                    calls.push(function.clone());
-                }
-            }
+            self.collect_initializer_calls(std::slice::from_ref(function));
             if self.folding_skipped_predicates()
                 && !self.check_skipped_body(node, function, variables, &return_type)
             {
@@ -934,6 +963,18 @@ impl<'a> Evaluator<'a> {
             return Evaluated::new(return_type, None);
         }
         self.call_constant_body(range, function, variables, return_type)
+    }
+
+    /// Add what an initializer calls to the functions it has to check.
+    fn collect_initializer_calls(&self, functions: &[ast::FunctionDecl]) {
+        if let Some(calls) = self.initializer_calls {
+            let mut calls = calls.borrow_mut();
+            for function in functions {
+                if !calls.contains(function) {
+                    calls.push(function.clone());
+                }
+            }
+        }
     }
 
     /// A constant function called one level deeper than the limit allows.
@@ -1426,6 +1467,11 @@ impl<'a> Evaluator<'a> {
     /// port the body completes takes the type of that declaration, read
     /// where the body declares it. `range` is where a call of the function
     /// stands, or the function.
+    ///
+    /// The types depend on the declaration and not on the call, so they are
+    /// resolved once. A body parameter that completes a port can call another
+    /// function whose ports are completed the same way, and resolving each
+    /// again for every call multiplies the work at each step of the chain.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
@@ -1451,7 +1497,39 @@ impl<'a> Evaluator<'a> {
                 return types;
             }
         }
-        formals::resolve(self, function, ports, declaring_scope, range)
+        let resolved = match &self.skipped_reads {
+            Some(reads) => reads.borrow_mut().resolved_formals(),
+            None => Rc::clone(&self.resolved_formals),
+        };
+        let known = resolved
+            .borrow()
+            .get(function, self.initializer_calls.is_some())
+            .cloned();
+        if let Some(formals) = known {
+            self.collect_initializer_calls(formals.calls.as_deref().unwrap_or_default());
+            return Some(formals.types);
+        }
+        // Collect the calls made here apart from those already known, to add
+        // them again when a later initializer takes the types from memory.
+        let errors = self.diags.error_count();
+        let earlier = self.initializer_calls.map(RefCell::take);
+        let types = formals::resolve(self, function, ports, declaring_scope, range);
+        let calls = self
+            .initializer_calls
+            .zip(earlier)
+            .map(|(calls, earlier)| calls.replace(earlier));
+        self.collect_initializer_calls(calls.as_deref().unwrap_or_default());
+        let types = types?;
+        // A declaration that is no port can be in error above the one that
+        // completes a port. Resolve again to report it for the next call.
+        if self.diags.error_count() == errors {
+            let formals = ResolvedSignature {
+                types: types.clone(),
+                calls,
+            };
+            resolved.borrow_mut().insert(function, formals);
+        }
+        Some(types)
     }
 
     /// Initialize the locals and the implicit result after the arguments bind.
@@ -5164,4 +5242,51 @@ fn report<T>(
 ) -> Result<T, ()> {
     evaluator.diags.error(range, message);
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_syntax::Language;
+
+    use super::*;
+    use crate::typing::scope::MapScope;
+
+    /// An initializer checks every function it calls, so it collects `g`,
+    /// which only the type of an argument of `f` names, for each call of
+    /// `f`: after a type query that read `f` and collects nothing, and for
+    /// a second initializer that starts a list of its own.
+    #[test]
+    fn an_initializer_collects_the_calls_of_argument_types_resolved_before() {
+        let parse = Language::SystemVerilog.parse(
+            "module m;\n\
+             function automatic int g(input int x); return x; endfunction\n\
+             function automatic int f(input logic [(1 ? 8 : g(1))-1:0] a); return 1; endfunction\n\
+             wire [31:0] w = f(1);\nendmodule\n",
+        );
+        assert!(parse.is_ok());
+        let mut diagnostics = Diagnostics::new();
+        let mut scope = MapScope::new();
+        for function in parse.syntax().descendants() {
+            if let Some(function) = ast::FunctionDecl::cast(function) {
+                scope.add_item(&ast::Item::Function(function), &mut diagnostics);
+            }
+        }
+        let call = parse
+            .syntax()
+            .descendants()
+            .filter_map(ast::Call::cast)
+            .find(|call| call.syntax().text() == "f(1)")
+            .unwrap();
+        let (first, second) = (RefCell::default(), RefCell::default());
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+        for calls in [&first, &second] {
+            evaluator.initializer_calls = Some(calls);
+            assert_eq!(evaluator.type_of(call.syntax()), DataType::int());
+            let calls = calls.borrow();
+            let names: Vec<_> = calls.iter().filter_map(ast::FunctionDecl::name).collect();
+            assert_eq!(names, ["g", "f"]);
+        }
+        assert!(diagnostics.is_empty(), "{:?}", diagnostics.messages());
+    }
 }
