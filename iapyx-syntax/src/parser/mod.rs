@@ -919,42 +919,66 @@ impl<'s> Parser<'s> {
 
     /// Whether a new description starts at the current token.
     fn at_end_of_description(&self) -> bool {
-        self.opens_description(self.kind())
+        self.description_keyword().is_some()
     }
 
-    /// Whether a keyword opens a description.
-    fn opens_description(&self, kind: SyntaxKind) -> bool {
-        matches!(kind, KW_module | KW_macromodule | KW_primitive | KW_config)
-            || (self.is_sv() && matches!(kind, KW_interface | KW_package | KW_program))
+    /// The index of the keyword of the description that opens at the
+    /// current token. The attribute instances before the keyword are part
+    /// of the description, and so is the `extern` of a program declared
+    /// elsewhere (§A.1.2 of IEEE 1800), the one `extern` header
+    /// `source_text` reads: a list that ends at the description leaves
+    /// them to it.
+    fn description_keyword(&self) -> Option<usize> {
+        let start = self.index_after_attributes();
+        if self.tokens[start].kind == KW_extern {
+            let keyword = self.index_after(start);
+            return (self.tokens[keyword].kind == KW_program).then_some(keyword);
+        }
+        let opens = match self.tokens[start].kind {
+            KW_module | KW_macromodule | KW_primitive | KW_config => true,
+            KW_interface | KW_package | KW_program => self.is_sv(),
+            _ => false,
+        };
+        opens.then_some(start)
+    }
+
+    /// The index of the first non-trivia token after the one at `index`,
+    /// which is not the `EOF` sentinel.
+    fn index_after(&self, index: usize) -> usize {
+        let mut next = index + 1;
+        while self.tokens[next].kind.is_trivia() {
+            next += 1;
+        }
+        next
     }
 
     /// Whether the items of a `body` that lacks its closer end here: at a
-    /// description, after any attribute instances, that IEEE 1800 does not
-    /// nest in the body. The body is a class, a package, a program or an
-    /// interface, named by its node; the grammar nests a module in a
-    /// module, whose items do not end here.
+    /// description that IEEE 1800 does not nest in the body. The body is a
+    /// class, a package, a program or an interface, named by its node; the
+    /// grammar nests a module in a module, whose items do not end here.
     ///
     /// The keyword opens a description when a name follows it, after an
     /// optional lifetime. `interface class` (§A.1.2) and the anonymous
     /// `program ;` of a package (§A.1.11) are items, and a keyword that
     /// stands alone is left to the recovery of the item.
     fn at_description_outside(&self, body: SyntaxKind) -> bool {
-        let start = self.index_after_attributes();
-        let keyword = self.tokens[start].kind;
+        let Some(keyword) = self.description_keyword() else {
+            return false;
+        };
         let nests = match body {
             CLASS_DECL | PACKAGE_DECL | PROGRAM_DECL => false,
             // §A.1.6 `non_port_interface_item`.
-            INTERFACE_DECL => matches!(keyword, KW_interface | KW_program),
+            INTERFACE_DECL => matches!(self.tokens[keyword].kind, KW_interface | KW_program),
             _ => true,
         };
-        if nests || !self.opens_description(keyword) {
+        if nests {
             return false;
         }
-        self.tokens[start + 1..]
-            .iter()
-            .map(|token| token.kind)
-            .find(|kind| !kind.is_trivia() && !kind.is_lifetime())
-            .is_some_and(|kind| matches!(kind, IDENT | ESCAPED_IDENT))
+        let mut name = self.index_after(keyword);
+        while self.tokens[name].kind.is_lifetime() {
+            name = self.index_after(name);
+        }
+        matches!(self.tokens[name].kind, IDENT | ESCAPED_IDENT)
     }
 
     /// A name: a simple or an escaped identifier.
@@ -3474,7 +3498,14 @@ impl<'s> Parser<'s> {
         let label = self.block_header(prefix);
         self.block_items();
         self.block_statements(ends);
-        self.expect(self.kind());
+        // The list may have ended at the next description instead, or at the
+        // end of the file, and neither is the block's to read.
+        let end = if self.at_any(ends) {
+            self.kind()
+        } else {
+            KW_join
+        };
+        self.expect(end);
         if self.is_sv() {
             self.block_end_label(label);
         }

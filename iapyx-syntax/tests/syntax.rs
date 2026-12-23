@@ -2153,6 +2153,22 @@ fn whole_modules(parse: &iapyx_syntax::Parse) -> Vec<String> {
         .collect()
 }
 
+/// The attribute instances of each module at the root of the tree.
+fn module_attributes(parse: &iapyx_syntax::Parse) -> Vec<String> {
+    parse
+        .syntax()
+        .children()
+        .filter_map(ast::ModuleDecl::cast)
+        .map(|module| {
+            let attributes = module.syntax().children();
+            attributes
+                .filter(|node| node.kind() == ATTRIBUTE)
+                .map(|node| node.text().to_string())
+                .collect()
+        })
+        .collect()
+}
+
 /// The text of each node at the root of the tree.
 fn root_texts(parse: &iapyx_syntax::Parse) -> Vec<String> {
     let root = parse.syntax();
@@ -2173,43 +2189,96 @@ fn an_item_body_without_a_closer_ends_at_the_next_description() {
         ("interface i;", "endinterface"),
         ("program p;", "endprogram"),
     ] {
-        let source = |closer: &str, following: usize| {
-            let mut source = format!(
-                "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}\n"
-            );
-            for index in 1..=following {
-                source.push_str(&format!(
-                    "module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
-                ));
-            }
-            source
-        };
         let names = |following: usize| -> Vec<String> {
             (1..=following).map(|index| format!("m{index}")).collect()
         };
-        let [one, ten] = [1, 10].map(|following| {
-            // The closer is all the source lacks.
-            let whole = iapyx_syntax::parse_systemverilog(&source("endfunction", following));
-            assert!(whole.is_ok(), "{}", whole.render("t.sv"));
-            assert_eq!(whole_modules(&whole), names(following), "{open}");
+        // The attributes before a module are part of it (§A.1.2), so the
+        // function and the body around it both end before them.
+        for attributes in ["", "(* keep *)", "(* a, b = 1 *) /* c */ (* keep *)"] {
+            let source = |closer: &str, following: usize| {
+                let mut source = format!(
+                    "{open}\n  function int f(input int n);\n    f = n;\n  {closer}\n{close}\n"
+                );
+                for index in 1..=following {
+                    source.push_str(&format!(
+                        "{attributes} module m{index};\n  int y;\n  initial y = 1;\nendmodule\n"
+                    ));
+                }
+                source
+            };
+            let owned = |following: usize| vec![attributes.replace(" /* c */ ", ""); following];
+            let [one, ten] = [1, 10].map(|following| {
+                // The closer is all the source lacks.
+                let whole = iapyx_syntax::parse_systemverilog(&source("endfunction", following));
+                assert!(whole.is_ok(), "{}", whole.render("t.sv"));
+                assert_eq!(whole_modules(&whole), names(following), "{open}");
+                assert_eq!(module_attributes(&whole), owned(following), "{open}");
 
-            let source = source("", following);
-            let parse = iapyx_syntax::parse_systemverilog(&source);
-            assert_eq!(parse.syntax().text(), source);
+                let source = source("", following);
+                let parse = iapyx_syntax::parse_systemverilog(&source);
+                let rendered = parse.render("t.sv");
+                assert_eq!(parse.syntax().text(), source);
+                assert_eq!(
+                    whole_modules(&parse),
+                    names(following),
+                    "{open}\n{rendered}"
+                );
+                assert_eq!(module_attributes(&parse), owned(following), "{open}");
+                rendered
+            });
             assert_eq!(
-                whole_modules(&parse),
-                names(following),
-                "{open}\n{}",
+                one,
+                format!("t.sv:5:1: error: expected a statement, found `{close}`\n")
+            );
+            assert_eq!(one, ten, "{open} {attributes}");
+        }
+    }
+}
+
+#[test]
+fn a_statement_list_without_its_closer_leaves_the_next_description_whole() {
+    // The list ends at the first token of the description, which is an
+    // attribute instance or the `extern` of a program declared elsewhere
+    // (§A.1.2 of IEEE 1800), and what closes the list does not read it.
+    for list in [
+        "f = n;",
+        "begin f = n;",
+        "fork f = n;",
+        "case (n) 1: f = n;",
+        "randcase 1: f = n;",
+        "randsequence (main) main : { f = n; };",
+    ] {
+        for description in [
+            "(* keep *) module x; endmodule",
+            "(* keep *) package x; int y; endpackage",
+            "(* keep *) extern program x;",
+        ] {
+            let body = format!("class c;\n  function int f(input int n);\n    {list}");
+            let source = format!("{body}\n{description}\nclass good; endclass\n");
+            let parse = iapyx_syntax::parse_systemverilog(&source);
+            assert_eq!(
+                root_texts(&parse),
+                [&body[..], description, "class good; endclass"],
+                "{}",
                 parse.render("t.sv")
             );
-            parse.render("t.sv")
-        });
-        assert_eq!(
-            one,
-            format!("t.sv:5:1: error: expected a statement, found `{close}`\n")
-        );
-        assert_eq!(one, ten, "{open}");
+            assert_eq!(
+                reported_positions(&parse, &source),
+                [position(&source, "(* keep")],
+                "{}",
+                parse.render("t.sv")
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
     }
+
+    // At the end of the file a `fork` lacks its `join`, as any list lacks
+    // its closer.
+    let parse = iapyx_syntax::parse_systemverilog("module m; initial fork x = 1;");
+    assert_eq!(
+        parse.render("t.sv"),
+        "t.sv:1:30: error: expected `join`, found the end of the file\n"
+    );
 }
 
 #[test]
@@ -2225,8 +2294,9 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
     const PACKAGE: &str = "package x; int y; endpackage";
     const INTERFACE: &str = "interface x; int y; endinterface";
     const PROGRAM: &str = "program automatic x; int y; endprogram";
+    const EXTERN_PROGRAM: &str = "extern program x;";
     let nested_nowhere = [MODULE, MACROMODULE, PRIMITIVE, CONFIG, PACKAGE];
-    let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM]].concat();
+    let every = [&nested_nowhere[..], &[INTERFACE, PROGRAM, EXTERN_PROGRAM]].concat();
     for (open, close, outside) in [
         ("class c;", "endclass", &every[..]),
         ("package p;", "endpackage", &every[..]),
@@ -2235,7 +2305,7 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
         ("interface i;", "endinterface", &nested_nowhere[..]),
     ] {
         for description in outside {
-            let source = format!("{open} int z;\n{description}\n");
+            let source = format!("{open} int z;\n{description}\nclass good; endclass\n");
             let parse = iapyx_syntax::parse_systemverilog(&source);
             let keyword = description
                 .trim_start_matches("(* keep *) ")
@@ -2254,7 +2324,11 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
             );
             assert_eq!(
                 root_texts(&parse),
-                [&format!("{open} int z;")[..], description]
+                [
+                    &format!("{open} int z;")[..],
+                    description,
+                    "class good; endclass"
+                ]
             );
             assert_eq!(parse.syntax().text(), source);
         }
@@ -2264,6 +2338,7 @@ fn an_item_body_ends_only_at_a_description_it_cannot_hold() {
     for source in [
         "class c; interface class ic; endclass int z; endclass",
         "class c; (* keep *) interface class ic; endclass int z; endclass",
+        "class c; extern function void f(); extern task t(); int z; endclass",
         "package p; interface class ic; endclass int z; endpackage",
         "program p; interface class ic; endclass int z; endprogram",
         "interface i; interface class ic; endclass int z; endinterface",

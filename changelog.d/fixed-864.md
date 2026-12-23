@@ -6,6 +6,10 @@
   ends at the next module, primitive, configuration or package, and a
   class, a package or a program also at the next interface or program,
   which the grammar nests in an interface only. That source gives 1 error,
-  and all 100 modules are read. A program with a name inside a class, a
-  package or another program, which IEEE 1800 does not allow (§A.1.7,
-  §A.1.9, §A.1.11), was accepted and is now an error.
+  and all 100 modules are read. The attributes before a description, and
+  the `extern` of a program declared elsewhere, stay with it: a body and a
+  statement list that lack a closer both end before them, and a `fork`
+  without its `join` no longer reads the next token as the closer. A
+  program with a name inside a class, a package or another program, which
+  IEEE 1800 does not allow (§A.1.7, §A.1.9, §A.1.11), was accepted and is
+  now an error.
