@@ -163,6 +163,11 @@
 //! gives it. Both references read each delay of a statement and of an
 //! assignment as printed and refuse it without the parentheses; the delay
 //! of a `->>` prints the same way, which Verilator 5.054 alone reads.
+//! Another pins the text a unary operator over a unary expression prints
+//! as (IEEE 1364-2005 A.8.3, A.8.4; IEEE 1800-2017 A.8.3, A.8.4): with the
+//! operand in parentheses, `q = -(-1);`, which both references read. The
+//! text the tree printed before, `q = - -1;`, Icarus Verilog 13.0 refuses
+//! with a syntax error and Verilator 5.054 reads.
 //! Another pins the `edge [ descriptor {, descriptor} ]` list before
 //! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
 //! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
@@ -12174,6 +12179,164 @@ fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_rea
                 "`{statement}`: {simulator} {version} reads a delay of an expression without \
                  its parentheses, where both refuse it: {output}"
             );
+        }
+    }
+}
+
+/// A unary operator applies to a primary (IEEE 1364-2005 A.8.3, A.8.4;
+/// IEEE 1800-2017 A.8.3, A.8.4), so a unary expression as the operand of
+/// a unary operator prints in parentheses: `q = -(-1);`. Before, the tree
+/// printed the two operators with nothing between them, `q = - -1;`,
+/// which Icarus Verilog 13.0 refuses with a syntax error and Verilator
+/// 5.054 reads. Both references read the text as it is printed now, read
+/// as 1364-2005 and as IEEE 1800: every unary operator over a unary
+/// expression, at any depth, inside a binary expression, and a primary as
+/// the operand of a unary operator, which prints as before. Elaboration
+/// reads each text without the parentheses, as Verilator does, and prints
+/// it with them.
+#[test]
+fn a_unary_operator_over_a_unary_expression_is_printed_in_parentheses_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unary-text");
+    let declarations = "  reg [3:0] q, a, b;\n  real r;\n";
+    let module = |body: &str| format!("module top;\n{declarations}{body}endmodule\n");
+    let block = |statements: &[&str]| {
+        statements
+            .iter()
+            .fold(String::from("  initial begin\n"), |block, statement| {
+                format!("{block}    {statement}\n")
+            })
+            + "  end\n"
+    };
+    // Where a reference reads `source` as `language`, and whether it does.
+    let read = |name: &str, language: Language, source: &str| {
+        let path = work.path().join(format!(
+            "{name}.{}",
+            if language.is_systemverilog() {
+                "sv"
+            } else {
+                "v"
+            }
+        ));
+        fs::write(&path, source).expect("the source");
+        references
+            .iter()
+            .map(|(simulator, _path, version)| {
+                let model = work.path().join(format!("{name}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+                (*simulator, version, accepted, output)
+            })
+            .collect::<Vec<_>>()
+    };
+    // The text of each statement of the first process of `source`, read
+    // as `language`.
+    fn printed(language: Language, source: &str) -> Vec<String> {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        found
+            .design
+            .processes_of(top)
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(*body),
+                _ => None,
+            })
+            .flat_map(|body| match &found.design.stmt(body).kind {
+                StmtKind::Block { stmts, .. } => stmts.to_vec(),
+                _ => vec![body],
+            })
+            .map(|stmt| found.design.stmt_text(stmt))
+            .collect()
+    }
+    // Each expression as it is written, and as the design prints it.
+    let cases: &[(&str, &str)] = &[
+        ("q = -(-1);", "q = -(-1);"),
+        ("r = -(+2.5);", "r = -(+2.5);"),
+        ("q = ~(~a);", "q = ~(~a);"),
+        ("q = &(~a);", "q = &(~a);"),
+        ("q = -(-(-a));", "q = -(-(-a));"),
+        ("q = +(-a);", "q = +(-a);"),
+        ("q = !(!a);", "q = !(!a);"),
+        ("q = |(~a);", "q = |(~a);"),
+        ("q = ^(-a);", "q = ^(-a);"),
+        ("q = ~&(-a);", "q = ~&(-a);"),
+        ("q = ~|(-a);", "q = ~|(-a);"),
+        ("q = ~^(-a);", "q = ~^(-a);"),
+        ("r = -(!q);", "r = -(!q);"),
+        ("q = ~(-1);", "q = ~(-1);"),
+        ("q = ~(&(-a));", "q = ~(&(-a));"),
+        ("q = a + -(-1);", "q = a + -(-1);"),
+        ("q = a - -1;", "q = a - -1;"),
+        ("q = a & &b;", "q = a & &b;"),
+        ("q = a ** -1;", "q = a ** -1;"),
+        ("q = -a ** b;", "q = -a ** b;"),
+        ("q = -a[0];", "q = -a[0];"),
+        ("q = -{a, b};", "q = -{a, b};"),
+    ];
+    for (name, language) in [
+        ("verilog", Language::Verilog2005),
+        ("systemverilog", Language::SystemVerilog),
+    ] {
+        let written: Vec<&str> = cases.iter().map(|&(written, _)| written).collect();
+        let expected: Vec<&str> = cases.iter().map(|&(_, printed)| printed).collect();
+        assert_eq!(
+            printed(language, &module(&block(&written))),
+            expected,
+            "elaboration prints a unary operator over a unary expression otherwise than \
+             pinned, read as {language:?}"
+        );
+        let source = module(&block(&expected));
+        for (simulator, version, accepted, output) in read(name, language, &source) {
+            assert!(
+                accepted,
+                "{simulator} {version} refuses a unary operator over a unary expression as \
+                 printed:\n{source}{output}"
+            );
+        }
+    }
+
+    // Without the parentheses, as the tree printed each before: Icarus
+    // Verilog refuses each with a syntax error, where Verilator reads it.
+    // Elaboration reads each too, and prints it with the parentheses.
+    let bare: &[(&str, &str)] = &[
+        ("q = - -1;", "q = -(-1);"),
+        ("r = - +2.5;", "r = -(+2.5);"),
+        ("q = ~ ~a;", "q = ~(~a);"),
+        ("q = ! !a;", "q = !(!a);"),
+        ("q = & -1;", "q = &(-1);"),
+        ("r = - !q;", "r = -(!q);"),
+        ("q = ~ -1;", "q = ~(-1);"),
+    ];
+    for (name, language) in [
+        ("verilog", Language::Verilog2005),
+        ("systemverilog", Language::SystemVerilog),
+    ] {
+        for (index, (statement, parenthesized)) in bare.iter().enumerate() {
+            let source = module(&block(&[statement]));
+            assert_eq!(printed(language, &source), [*parenthesized], "{statement}");
+            for (simulator, version, accepted, output) in
+                read(&format!("{name}bare{index}"), language, &source)
+            {
+                if simulator == "iverilog" {
+                    assert!(
+                        !accepted && output.contains("syntax error"),
+                        "`{statement}` read as {language:?}: Icarus Verilog {version} reads a \
+                         unary operator over a unary expression without its parentheses, which \
+                         it refuses: {output}"
+                    );
+                } else {
+                    assert!(
+                        accepted,
+                        "`{statement}` read as {language:?}: verilator {version} refuses a \
+                         unary operator over a unary expression without its parentheses, which \
+                         it reads: {output}"
+                    );
+                }
+            }
         }
     }
 }
