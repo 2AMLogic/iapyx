@@ -147,6 +147,12 @@
 //! pinned, Icarus Verilog 13.0 refuses each `->>`, neither reads the
 //! `repeat` form, and the blocking `->` with the same controls is pinned
 //! as both references run it.
+//! Another pins the text a delay of one value prints as (IEEE 1364-2005
+//! A.2.2.3; IEEE 1800 A.2.2.3): a name, a number and a `min:typ:max` as
+//! written, and any other expression in the parentheses `delay_control`
+//! gives it. Both references read each delay of a statement and of an
+//! assignment as printed and refuse it without the parentheses; the delay
+//! of a `->>` prints the same way, which Verilator 5.054 alone reads.
 //! Another pins the `edge [ descriptor {, descriptor} ]` list before
 //! the event of a timing check argument (IEEE 1364-2005 A.7.5.3; IEEE 1800
 //! A.7.5.3): both references read the list alike, read as IEEE 1800 and as
@@ -11843,6 +11849,184 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A delay of one value that is an expression prints in the parentheses
+/// `delay_control` gives it (IEEE 1364-2005 A.2.2.3; IEEE 1800-2017
+/// A.2.2.3): `delay_value` is a name, a number or a `min:typ:max`, and any
+/// other expression is a delay only in parentheses. Both references refuse
+/// the text the tree printed for `#(r + b) r = 1;` before, `#r + b r = 1;`,
+/// and read each delay as it is printed now, of a statement and inside a
+/// blocking and a nonblocking assignment. The delay of a `->>` prints the
+/// same way: both refuse it without the parentheses, Verilator 5.054 reads
+/// it with them, and Icarus Verilog 13.0 refuses every `->>`.
+#[test]
+fn a_delay_that_is_an_expression_is_printed_in_parentheses_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "delay-text");
+    let declarations = concat!(
+        "  reg r, b;\n",
+        "  reg [3:0] a;\n",
+        "  reg [7:0] m [1:0];\n",
+        "  integer t;\n",
+        "  event e;\n",
+        "  parameter [7:0] P = 8'd5;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+    );
+    let module = |body: &str| format!("module top;\n{declarations}{body}endmodule\n");
+    let block = |statements: &[&str]| {
+        statements
+            .iter()
+            .fold(String::from("  initial begin\n"), |block, statement| {
+                format!("{block}    {statement}\n")
+            })
+            + "  end\n"
+    };
+    // Where a reference reads `source` as `language`, and whether it does.
+    let read = |name: &str, language: Language, source: &str| {
+        let path = work.path().join(format!(
+            "{name}.{}",
+            if language.is_systemverilog() {
+                "sv"
+            } else {
+                "v"
+            }
+        ));
+        fs::write(&path, source).expect("the source");
+        references
+            .iter()
+            .map(|(simulator, _path, version)| {
+                let model = work.path().join(format!("{name}.vvp"));
+                let flags = reference_flags(simulator, language);
+                let (accepted, output) = reference_stderr(simulator, &flags, &path, &model);
+                (*simulator, version, accepted, output)
+            })
+            .collect::<Vec<_>>()
+    };
+    // Each delay as it is written, and as the design prints it.
+    let verilog: &[(&str, &str)] = &[
+        ("#(r + b) r = 1;", "#(r + b) r = 1;"),
+        ("#(8'd5) r = 1;", "#(8'd5) r = 1;"),
+        ("#(4'b1x) r = 1;", "#(4'b001x) r = 1;"),
+        ("#(-1) r = 1;", "#(-1) r = 1;"),
+        ("#(\"a\") r = 1;", "#(\"a\") r = 1;"),
+        ("#(a[0]) r = 1;", "#(a[0]) r = 1;"),
+        ("#(a[3:0]) r = 1;", "#(a[3:0]) r = 1;"),
+        ("#(m[1]) r = 1;", "#(m[1]) r = 1;"),
+        ("#({r, b}) r = 1;", "#({r, b}) r = 1;"),
+        ("#(f(2)) r = 1;", "#(f(2)) r = 1;"),
+        ("#((r ? 1 : 2)) r = 1;", "#(r ? 1 : 2) r = 1;"),
+        ("#(2147483648) r = 1;", "#(32'sd2147483648) r = 1;"),
+        ("#P r = 1;", "#P r = 1;"),
+        ("#5 r = 1;", "#5 r = 1;"),
+        ("#1.5 r = 1;", "#1.5 r = 1;"),
+        ("#t r = 1;", "#t r = 1;"),
+        ("#(1:2:3) r = 1;", "#(1:2:3) r = 1;"),
+        ("r = #(r + b) b;", "r = #(r + b) b;"),
+        ("r <= #(r + b) b;", "r <= #(r + b) b;"),
+        ("r = #5 b;", "r = #5 b;"),
+    ];
+    let systemverilog: &[(&str, &str)] = &[
+        ("#(r + b) r = 1;", "#(r + b) r = 1;"),
+        ("#1ns r = 1;", "#1ns r = 1;"),
+        ("#(1.5ns) r = 1;", "#1.5ns r = 1;"),
+        ("#('1) r = 1;", "#('1) r = 1;"),
+        ("r = #(r + b) b;", "r = #(r + b) b;"),
+        ("r <= #(r + b) b;", "r <= #(r + b) b;"),
+    ];
+    // The text of each statement of the first process of `source`, read
+    // as `language`.
+    fn printed(language: Language, source: &str) -> Vec<String> {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let top = found.design.roots()[0];
+        found
+            .design
+            .processes_of(top)
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(*body),
+                _ => None,
+            })
+            .flat_map(|body| match &found.design.stmt(body).kind {
+                StmtKind::Block { stmts, .. } => stmts.to_vec(),
+                _ => vec![body],
+            })
+            .map(|stmt| found.design.stmt_text(stmt))
+            .collect()
+    }
+    for (name, language, cases) in [
+        ("verilog", Language::Verilog2005, verilog),
+        ("systemverilog", Language::SystemVerilog, systemverilog),
+    ] {
+        let written: Vec<&str> = cases.iter().map(|(written, _)| *written).collect();
+        let expected: Vec<&str> = cases.iter().map(|(_, printed)| *printed).collect();
+        assert_eq!(
+            printed(language, &module(&block(&written))),
+            expected,
+            "elaboration prints the delays otherwise than pinned, read as {language:?}"
+        );
+        let source = module(&block(&expected));
+        for (simulator, version, accepted, output) in read(name, language, &source) {
+            assert!(
+                accepted,
+                "{simulator} {version} refuses a delay of an expression as printed:\n{source}{output}"
+            );
+        }
+    }
+
+    // The delay of a `->>`, which Icarus Verilog 13.0 refuses with or
+    // without the parentheses of the delay.
+    let triggers = ["->> #(r + b) e;", "->> #5 e;"];
+    assert_eq!(
+        printed(Language::SystemVerilog, &module(&block(&triggers))),
+        triggers
+    );
+    for (simulator, version, accepted, output) in read(
+        "trigger",
+        Language::SystemVerilog,
+        &module(&block(&triggers)),
+    ) {
+        if simulator == "iverilog" {
+            assert!(
+                !accepted,
+                "Icarus Verilog {version} reads `->>`, which docs/elaboration-coverage.md \
+                 records that it refuses: {output}"
+            );
+        } else {
+            assert!(
+                accepted,
+                "verilator {version} refuses the delays of a `->>` as printed: {output}"
+            );
+        }
+    }
+
+    // Without the parentheses, as the tree printed each before: a syntax
+    // error for both references.
+    let bare = [
+        (Language::Verilog2005, "#r + b r = 1;"),
+        (Language::Verilog2005, "#8'd5 r = 1;"),
+        (Language::Verilog2005, "#-1 r = 1;"),
+        (Language::Verilog2005, "r = #r + b b;"),
+        (Language::SystemVerilog, "->> #r + b e;"),
+    ];
+    for (index, (language, statement)) in bare.into_iter().enumerate() {
+        let source = module(&block(&[statement]));
+        for (simulator, version, accepted, output) in
+            read(&format!("bare{index}"), language, &source)
+        {
+            assert!(
+                !accepted && output.contains("syntax error"),
+                "`{statement}`: {simulator} {version} reads a delay of an expression without \
+                 its parentheses, where both refuse it: {output}"
+            );
+        }
+    }
 }
 
 /// Each fixture pairs a loop with a `break` or a `continue` (IEEE 1800
