@@ -168,6 +168,12 @@
 //! operand in parentheses, `q = -(-1);`, which both references read. The
 //! text the tree printed before, `q = - -1;`, Icarus Verilog 13.0 refuses
 //! with a syntax error and Verilator 5.054 reads.
+//! Another holds an operator with a string literal as its left operand,
+//! and a unary operator over one (IEEE 1800-2017 §5.9, §11.10): read as
+//! IEEE 1800 and as 1364-2005, both references print the same for it as
+//! for the operator over the sized number of the literal's characters.
+//! Elaboration prints the same where the operands are constants, and
+//! lowers each statement over variables to the text it is written as.
 //! Another pins the text an infinite real and an infinite time literal
 //! print as: `1e999` for a real, and `10^309` and its unit for a time
 //! literal, since both references refuse an exponent before a unit. Both
@@ -259,6 +265,12 @@
 //! refuses it with a syntax error, Verilator 5.054 reads it, and elaboration
 //! reports it at the literal, where all three read the one digit the
 //! grammar writes.
+//! Another pins an underscore in the number of a time literal, `1_000ns`
+//! (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): Icarus Verilog 13.0 refuses
+//! it with `Invalid timeunit constant ('_' is not supported).`, Verilator
+//! 5.054 reads it as the number without the underscore, and elaboration
+//! reads it as Verilator does, where all three read the number written
+//! without it.
 //! Another pins a `.*` written more than once in the connections of
 //! an instance (IEEE 1800 §23.3.2.4; Annex A, footnote 29): Verilator 5.054
 //! refuses each `.*` after the first with `Duplicate .* in an instance`,
@@ -2713,6 +2725,68 @@ fn a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it()
                         "{simulator} {version} {changed}: `{literal}` as a {place}: {printed}"
                     ));
                 }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An underscore in the number of a time literal, `1_000ns` and `1_0.2_5ns`
+/// (IEEE 1800-2017 §5.8, A.8.4; §5.7.1, A.8.7): `time_literal` writes
+/// `unsigned_number time_unit` or `fixed_point_number time_unit`, and each
+/// of the numbers is decimal digits with an underscore between two of them.
+/// Icarus Verilog 13.0 refuses each with `Invalid timeunit constant ('_' is
+/// not supported).` and Verilator 5.054 reads it. Elaboration follows the
+/// standard and Verilator: the underscore is ignored, and all three print
+/// the same for the numbers written without it. `elaboration-coverage.md`
+/// records the disagreement.
+#[test]
+fn an_underscore_in_the_number_of_a_time_literal_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "time-literal-underscore");
+    let changed = "reads an underscore in the number of a time literal otherwise than \
+                   docs/elaboration-coverage.md records; make the record again";
+    let refusal = "Invalid timeunit constant ('_' is not supported).";
+    let printed = ["top P=1000 Q=1025"];
+    let module = |p: &str, q: &str| {
+        format!(
+            "module top;\n  timeunit 1ns; timeprecision 1ps;\n  \
+             localparam real P = {p}, Q = {q};\n  \
+             initial $display(\"%m P=%0d Q=%0d\", P, Q * 100);\nendmodule\n"
+        )
+    };
+    // Each program, and whether Icarus Verilog 13.0 reads it.
+    let programs = [
+        (module("1_000ns", "1_0.2_5ns"), false),
+        (module("1000ns", "10.25ns"), true),
+    ];
+    let mut failures = Vec::new();
+    for (index, (program, icarus_reads)) in programs.into_iter().enumerate() {
+        match ours(&program, Language::SystemVerilog) {
+            Ok(found) if found == printed => {}
+            found => failures.push(format!("iapyx {changed}: {found:?}")),
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let found = if *simulator == "iverilog" {
+                match run_iverilog(&source, work.path(), index) {
+                    Ok(output) if icarus_reads && lines(&output) == printed => Ok(()),
+                    // What is refused is the underscore, as the message says.
+                    Err(error) if !icarus_reads && error.contains(refusal) => Ok(()),
+                    found => Err(format!(
+                        "was expected to {}: {found:?}",
+                        if icarus_reads { "read it" } else { "refuse it" }
+                    )),
+                }
+            } else {
+                match run_verilator(&source, work.path(), index) {
+                    Ok(output) if lines(&output) == printed => Ok(()),
+                    found => Err(format!("was expected to read it: {found:?}")),
+                }
+            };
+            if let Err(error) = found {
+                failures.push(format!("{simulator} {version} {changed}: {error}"));
             }
         }
     }
@@ -8316,6 +8390,164 @@ fn a_case_of_reals_in_a_constant_function_matches_both_references() {
     }
 }
 
+/// A `case` over type references takes the first arm that holds a type
+/// matching the selector's (IEEE 1800-2017 §6.23), as a generate construct
+/// and in a constant function, where a `casez` and a `casex` select alike.
+/// Icarus Verilog 13.0 does not parse a type reference, so Verilator 5.054
+/// alone gives the arms. The last two constructs have no default: a generate
+/// construct makes no block, and a function goes on after the `case`.
+#[test]
+fn a_case_over_type_references_selects_the_arm_verilator_selects() {
+    let cases: [(&str, &[&str], u32); 7] = [
+        ("type(bus_t)", &["type(bit [12:0])", "type(real)"], 1),
+        (
+            "type(bus_t)",
+            &[
+                "type(real), type(int)",
+                "type(logic [12:0]), type(bit [12:0])",
+            ],
+            2,
+        ),
+        ("type(bus_t)", &["type(real)"], 0),
+        ("type(i)", &["type(int)", "type(bit signed [31:0])"], 1),
+        ("type(i)", &["type(integer)", "type(i + i)"], 2),
+        ("type(i)", &["type(bit signed [0:31])"], 0),
+        ("type(i == 0)", &["type(logic)", "type(bit)"], 2),
+    ];
+    let items: String = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (selector, items, _))| {
+            generated_case(index, selector, items)
+                + &["case", "casez", "casex"]
+                    .iter()
+                    .enumerate()
+                    .map(|(form, keyword)| {
+                        called_case(10 * (form + 1) + index, keyword, selector, items)
+                    })
+                    .collect::<String>()
+        })
+        .collect();
+    let program = format!(
+        r#"module top;
+           parameter type bus_t = bit [12:0];
+           int i;
+           {items}
+           if (type(bus_t) === type(bit [12:0])) begin : same initial $display("%m"); end
+           else begin : unlike initial $display("%m"); end
+           if (type(bus_t) !== type(bit [12:0])) begin : differs initial $display("%m"); end
+           else begin : alike initial $display("%m"); end
+           case (type(bus_t)) type(real): begin : none initial $display("%m"); end endcase
+           function automatic int after();
+             case (type(bus_t)) type(real): return 1; endcase
+             return 9;
+           endfunction
+           localparam int A = after();
+           initial $display("%m after=%0d", A);
+           endmodule
+"#
+    );
+    let mut expected = case_lines(cases.iter().enumerate().flat_map(|(index, case)| {
+        [
+            ('g', index, case.2),
+            ('f', 10 + index, case.2),
+            ('f', 20 + index, case.2),
+            ('f', 30 + index, case.2),
+        ]
+    }));
+    expected.extend(["top.same", "top.alike", "top after=9"].map(str::to_owned));
+    expected.sort();
+    assert_eq!(ours(&program, Language::SystemVerilog).unwrap(), expected);
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-types");
+    let source = work.path().join("top.sv");
+    fs::write(&source, &program).unwrap();
+    for (simulator, _, _) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 0).unwrap_err();
+            assert!(error.contains("syntax error"), "{simulator}: {error}");
+        } else {
+            let output = run_verilator(&source, work.path(), 0).unwrap();
+            assert_eq!(lines(&output), expected, "{simulator}");
+        }
+    }
+}
+
+/// A type reference beside a value in a `case` is an error here whichever
+/// item would match (IEEE 1800-2017 §6.23). Verilator 5.054 refuses each
+/// too, but one: in a constant function whose selector is a value it reads
+/// no item after the one that matches, and takes that one. A type after the
+/// match that names nothing is not read in a generate construct, as a value
+/// there is not; Verilator refuses it.
+#[test]
+fn a_type_reference_beside_a_value_in_a_case_is_refused_beside_verilator() {
+    const NO_REFERENCE: &str = "is not a type reference";
+    const NO_VALUE: &str = "is a type, not a value";
+    let refused = "Case(type) statement requires items that have type() items";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-type-value");
+    let source = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    let after = "Can't find definition of variable: 'missing'";
+    for (case, ours_reports, verilator_reports) in [
+        (
+            generated_case(0, "type(int)", &["1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            generated_case(0, "type(int)", &["type(int)", "1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            called_case(0, "case", "type(int)", &["type(int)", "1"]),
+            Some(NO_REFERENCE),
+            Some(refused),
+        ),
+        (
+            generated_case(0, "1", &["1", "type(int)"]),
+            Some(NO_VALUE),
+            Some("Generate Case item does not evaluate to constant"),
+        ),
+        (
+            called_case(0, "case", "1", &["1", "type(int)"]),
+            Some(NO_VALUE),
+            None,
+        ),
+        (
+            generated_case(0, "type(int)", &["type(int)", "type(missing)"]),
+            None,
+            Some(after),
+        ),
+    ] {
+        let program = format!("module top;\n{case}endmodule\n");
+        match (ours(&program, Language::SystemVerilog), ours_reports) {
+            (Err(error), Some(message)) => {
+                assert!(error.contains(message), "{program}: {error}");
+            }
+            (Ok(lines), None) => assert_eq!(lines, ["top.g0_1"], "{program}"),
+            (read, _) => panic!("{program}: {read:?}"),
+        }
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, version) in &references {
+            let (flags, reports): (&[&str], _) = if *simulator == "iverilog" {
+                (&["-g2012"], Some("syntax error"))
+            } else {
+                (
+                    &["--lint-only", "--timing", "-Wno-fatal"],
+                    verilator_reports,
+                )
+            };
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            assert!(
+                accepted == reports.is_none() && printed.contains(reports.unwrap_or_default()),
+                "{simulator} {version} reads {program}: {printed}"
+            );
+        }
+    }
+}
+
 /// An `x` or a `z` bit of an integral expression equals no bit of a string,
 /// so a `case` does not match the two (IEEE 1800-2017 §12.5, §6.16), and a
 /// `casez` and a `casex` pass over the bits that are do-not-cares to them
@@ -13655,6 +13887,157 @@ fn a_unary_operator_over_a_unary_expression_is_printed_in_parentheses_as_the_ref
     }
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), and any operator takes one as an operand and reads it as the one
+/// number of its characters, eight bits each (IEEE 1800-2017 §5.9, §11.10).
+/// Elaboration read the operator with the literal on its right alone: with
+/// the literal on its left, and under a unary operator, the operator was
+/// reported as not elaborated yet. Both references read every form, read
+/// as 1364-2005 and as IEEE 1800, and print the same for it as for the
+/// operator over the sized number of the literal's characters, `8'd97` for
+/// `"a"`. Elaboration prints what they print where the operands are
+/// constants, and lowers each statement over variables to the text it is
+/// written as.
+#[test]
+fn an_operator_reads_a_string_literal_on_its_left_as_the_references_read_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "string-operand");
+    // An expression of constants with a string literal as an operand, and
+    // its value: `P` is `"abc"` in 24 bits and `Q` is 5.
+    let constants: &[(&str, &str, u32)] = &[
+        ("add", "\"a\" + P", 6_382_276),
+        ("eq", "\"abc\" == P", 1),
+        ("lt", "\"abc\" < P", 0),
+        ("gt", "\"abd\" > P", 1),
+        ("land", "\"a\" && P", 1),
+        ("neg", "-\"a\"", 159),
+        ("plus", "+\"a\"", 97),
+        ("not", "~\"a\"", 158),
+        ("lnot", "!\"a\"", 0),
+        ("rand", "&\"a\"", 0),
+        ("chain", "\"a\" + P + Q", 6_382_281),
+        ("both", "\"a\" + \"b\"", 195),
+        ("shift", "\"ab\" << 4", 5664),
+        // Three characters of eight bits each sum in eight bits.
+        ("wrap", "{\"a\" + \"z\" + \"z\"}", 85),
+    ];
+    // An assignment over variables: what it assigns to, its right-hand side
+    // with string literals, the same with each literal written as the sized
+    // number of its characters, and the value assigned: `v` is `"abc"` and
+    // `w` is 5, in 24 bits each.
+    let assignments: &[(&str, &str, &str, &str, u32)] = &[
+        ("right_add", "y", "v + \"a\"", "v + 8'd97", 6_382_276),
+        ("right_eq", "b", "v == \"abc\"", "v == 24'd6382179", 1),
+        ("add", "y", "\"a\" + v", "8'd97 + v", 6_382_276),
+        ("eq", "b", "\"abc\" == v", "24'd6382179 == v", 1),
+        ("lt", "b", "\"abc\" < v", "24'd6382179 < v", 0),
+        ("gt", "b", "\"abd\" > v", "24'd6382180 > v", 1),
+        ("land", "b", "\"a\" && v", "8'd97 && v", 1),
+        ("neg", "y", "-\"a\"", "-8'd97", 16_777_119),
+        ("plus", "y", "+\"a\"", "+8'd97", 97),
+        ("not", "y", "~\"a\"", "~8'd97", 16_777_118),
+        ("lnot", "b", "!\"a\"", "!8'd97", 0),
+        ("rand", "b", "&\"a\"", "&8'd97", 0),
+        ("chain", "y", "\"a\" + v + w", "8'd97 + v + w", 6_382_281),
+        ("both", "y", "\"a\" + \"b\"", "8'd97 + 8'd98", 195),
+        ("shift", "y", "\"ab\" << 4", "16'd24930 << 4", 398_880),
+        (
+            "wrap",
+            "y",
+            "{\"a\" + \"z\" + \"z\"}",
+            "{8'd97 + 8'd122 + 8'd122}",
+            85,
+        ),
+    ];
+    // What is assigned beside `target`, for the number form.
+    let twin = |target: &str| if target == "y" { "z" } else { "c" };
+    let mut program = String::from(
+        "module top;\n  parameter [23:0] P = \"abc\";\n  parameter [7:0] Q = 5;\n  \
+         reg [23:0] v, w, y, z;\n  reg b, c;\n  initial begin\n",
+    );
+    // A probe elaboration prints as well: `%m` marks it.
+    for (label, expression, _) in constants {
+        program.push_str(&format!(
+            "    $display(\"%m {label} %0d\", {expression});\n"
+        ));
+    }
+    program.push_str("    v = \"abc\";\n    w = 5;\n");
+    for (label, target, literal, number, _) in assignments {
+        let twin = twin(target);
+        program.push_str(&format!(
+            "    {target} = {literal};\n    {twin} = {number};\n    \
+             $display(\"{label} %0d %0d\", {target}, {twin});\n"
+        ));
+    }
+    program.push_str("  end\nendmodule\n");
+
+    let mut probes: Vec<String> = constants
+        .iter()
+        .map(|(label, _, value)| format!("top {label} {value}"))
+        .collect();
+    probes.sort();
+    // With the literal and with its number, each reference prints one value.
+    let mut printed = probes.clone();
+    printed.extend(
+        assignments
+            .iter()
+            .map(|(label, _, _, _, value)| format!("{label} {value} {value}")),
+    );
+    printed.sort();
+    // The assignments of the block as elaboration prints them: each as it
+    // is written, the literal form and the number form alike.
+    let mut written = vec!["v = \"abc\";".to_owned(), "w = 5;".to_owned()];
+    for (_, target, literal, number, _) in assignments {
+        written.push(format!("{target} = {literal};"));
+        written.push(format!("{} = {number};", twin(target)));
+    }
+
+    for (index, (language, icarus, verilator)) in [
+        (Language::Verilog2005, "-g2005", "1364-2005"),
+        (Language::SystemVerilog, "-g2012", "1800-2017"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(ours(&program, language).unwrap(), probes, "{language:?}");
+        let parsed = language.parse(&program);
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let lowered: Vec<String> = found
+            .design
+            .processes_of(found.design.roots()[0])
+            .filter_map(|process| match &found.design.process(process).kind {
+                ProcessKind::Procedural { body, .. } => Some(*body),
+                _ => None,
+            })
+            .flat_map(|body| match &found.design.stmt(body).kind {
+                StmtKind::Block { stmts, .. } => stmts.to_vec(),
+                _ => vec![body],
+            })
+            .filter(|stmt| matches!(found.design.stmt(*stmt).kind, StmtKind::Assign { .. }))
+            .map(|stmt| found.design.stmt_text(stmt))
+            .collect();
+        assert_eq!(lowered, written, "{language:?}");
+
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog_as(icarus, &source, work.path(), index)
+            } else {
+                run_verilator_as(Some(verilator), &source, work.path(), index)
+            };
+            assert_eq!(
+                lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"))),
+                printed,
+                "{simulator} {version} reads an operator over a string literal otherwise \
+                 than over its number, read as {language:?}"
+            );
+        }
+    }
+}
+
 /// A real literal that overflows reads as an infinity in both references,
 /// and the tree printed it `inf`, a name neither reference binds: no
 /// literal spells an infinity (IEEE 1364-2005 A.8.7). An infinite real
@@ -17893,6 +18276,90 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
     }
 }
 
+/// A call of a function declared `void` is no operand of an expression (IEEE
+/// 1800-2017 §13.4.1), and the clause makes no exception where `$bits` reads
+/// the type of the expression alone. There the references part: Icarus
+/// Verilog gives the expression a width, and Verilator and elaboration
+/// refuse the call.
+#[test]
+fn a_void_operand_read_for_its_type_alone_is_refused_where_icarus_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "void-operand-type");
+    let path = work.path().join("top.sv");
+    // The operand of `$bits`, what Icarus Verilog prints for it and what
+    // elaboration says of it.
+    let operands = [
+        (
+            "{h()}",
+            "q=0",
+            "an operand of a concatenation shall be integral, and this is a void",
+        ),
+        (
+            "1 ? h() : 2",
+            "q=32",
+            "the branches of `?:` are `void` and `logic signed [31:0]`",
+        ),
+        (
+            "1 ? 2 : h()",
+            "q=32",
+            "the branches of `?:` are `logic signed [31:0]` and `void`",
+        ),
+        (
+            "int'(h())",
+            "q=32",
+            "the operand of a cast to `int` shall be an integral value, a real or a string, and \
+             this is a void",
+        ),
+        ("h()", "q=0", "and this is a void"),
+        (
+            "h() + 1",
+            "q=32",
+            "`+` needs integral or real operands, not `void`",
+        ),
+        (
+            "-h()",
+            "q=0",
+            "`-` needs an integral or a real operand, and this is a void",
+        ),
+    ];
+    for (index, (operand, printed, refusal)) in operands.into_iter().enumerate() {
+        let source = format!(
+            "module top;\n  function automatic void h(); endfunction\n  \
+             localparam int Q = $bits({operand});\n  initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            found.has_errors() && found.render().contains(refusal),
+            "{operand}: {}",
+            found.render()
+        );
+
+        fs::write(&path, source).expect("the source");
+        for (simulator, _, version) in &references {
+            let (outcome, as_recorded) = match *simulator {
+                "iverilog" => {
+                    let outcome = run_iverilog(&path, work.path(), index);
+                    let read = matches!(&outcome, Ok(output) if lines(output) == [printed]);
+                    (outcome, read)
+                }
+                _ => {
+                    let outcome = run_verilator(&path, work.path(), index);
+                    let refused = matches!(&outcome, Err(error)
+                        if error.contains("Cannot call a task/void-function as a function: 'h'"));
+                    (outcome, refused)
+                }
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `$bits({operand})` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn pattern_defaults_with_a_variable_fallback_against_the_references() {
     let references = references();
@@ -18880,6 +19347,14 @@ fn a_completed_argument_can_use_the_width_of_a_later_argument() {
             "reg [W-1:0] a;",
             "N",
             8,
+            true,
+        ),
+        (
+            "localparam int W = 3;",
+            "parameter W = 4; input a; input [W-1:0] b;",
+            "reg [N-1:0] a;",
+            "100*$bits(a) + N",
+            404,
             true,
         ),
     ]
@@ -20749,6 +21224,109 @@ fn assignment_types_agree_with_the_references() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The packed widths are observable through truncation of 21 (10101).
+/// Group independent calls in a single model per language and reference.
+#[test]
+fn subroutine_body_ports_match_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "mixed-subroutine-declarations");
+    let path = work.path().join("top.v");
+    let common = r#"
+module top;
+    localparam K = 2;
+    function [7:0] first; parameter N=8; input [N-1:0] a; first=a; endfunction
+    task t; reg [7:0] x; input [7:0] a; begin x=a; $display("task=%0d", x); end endtask
+    function [7:0] last; input [7:0] a; parameter N=8; reg [N-1:0] x;
+        begin x=a; last=x; end endfunction
+    function [15:0] f1; parameter N=4; input [N-1:0] a; f1=a; endfunction
+    function [15:0] f2; parameter K=4; input [K-1:0] a; f2=a; endfunction
+    function [15:0] f3; parameter N=2; localparam M=N*2; input [M-1:0] a; f3=a; endfunction
+    task narrow; parameter N=4; input [N-1:0] a; $display("narrow=%0d",a); endtask
+    function [K-1:0] ret; parameter K=4; input [7:0] a; ret=a; endfunction
+    function [15:0] later; input [K-1:0] a; parameter K=4; later=a; endfunction
+    localparam C1=f1(21), C2=f2(21);
+    initial begin
+        $display("constant=%0d,%0d",C1,C2);
+        $display("original=%0d,%0d",first(5),last(5)); t(5); narrow(21);
+        $display("ports=%0d,%0d,%0d",f1(21),f2(21),f3(21));
+        $display("order=%0d,%0d",ret(21),later(21));
+    end
+endmodule"#;
+    let sizes = r#"
+module top;
+    function [15:0] f4; input [3:0] a; localparam N=$bits(a); input [N-1:0] b; f4=b; endfunction
+    function [15:0] f5; input a; integer a; localparam N=$bits(a)/8; input [N-1:0] b; f5=b; endfunction
+    function [15:0] f6; input a; localparam N=$bits(a)+3; integer a; input [N-1:0] b; f6=b; endfunction
+    function [15:0] f7; reg [3:0] x; localparam N=$bits(x); input [N-1:0] a; f7=a; endfunction
+    function [15:0] f8; input a; localparam N=$bits(a)+3; integer a; reg [N-1:0] x;
+        begin x=21; f8=x; end endfunction
+    localparam C7=f7(21);
+    initial $display("sizes=%0d,%0d,%0d,%0d,%0d constant=%0d",f4(1,21),f5(1,21),f6(1,21),f7(21),f8(1),C7);
+endmodule"#;
+    let duplicate = r#"module top; function [15:0] f; parameter a=4; input [3:0] a;
+        f=a; endfunction initial $display("f=%0d", f(21)); endmodule"#;
+    for (index, source) in [common, sizes, duplicate].into_iter().enumerate() {
+        fs::write(&path, source).unwrap();
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            if source == duplicate {
+                assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+                assert!(found.render().contains("`a` is declared twice"));
+            } else {
+                assert!(found.diagnostics.is_empty(), "{}", found.render());
+            }
+            let sv = language.is_systemverilog();
+            for (simulator, _, version) in &references {
+                let icarus = *simulator == "iverilog";
+                if !icarus && !sv && source == sizes {
+                    continue;
+                } // Verilator requires SV for $bits.
+                let output = if icarus {
+                    run_iverilog_as(
+                        if sv { "-g2012" } else { "-g2005" },
+                        &path,
+                        work.path(),
+                        index,
+                    )
+                } else {
+                    run_verilator_as(
+                        Some(if sv { "1800-2023" } else { "1364-2005" }),
+                        &path,
+                        work.path(),
+                        index,
+                    )
+                };
+                if icarus && source == duplicate {
+                    let error = output.unwrap_err();
+                    assert!(error.contains("'a' has already been declared"), "{error}");
+                    continue;
+                }
+                let printed = output
+                    .unwrap_or_else(|error| panic!("{simulator} {version}, {language:?}: {error}"));
+                let expected = match index {
+                    0 => vec![
+                        "constant=5,5",
+                        "narrow=5",
+                        if icarus { "order=1,1" } else { "order=5,5" },
+                        "original=5,5",
+                        "ports=5,5,5",
+                        "task=5",
+                    ],
+                    1 => vec!["sizes=5,5,21,5,21 constant=5"],
+                    _ => vec!["f=5"],
+                };
+                assert_eq!(
+                    lines(&printed),
+                    expected,
+                    "{simulator} {version}, {language:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Objects with a value of their own each, read through every kind of path

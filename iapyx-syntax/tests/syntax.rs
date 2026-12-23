@@ -3902,6 +3902,52 @@ fn an_attribute_instance_after_an_operator_is_read_and_dropped() {
 }
 
 #[test]
+fn a_binary_operator_is_read_past_a_string_literal_on_its_left() {
+    // A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+    // A.8.4), and it stands in the tree as a token of the operator's node,
+    // beside the operator, where every other operand is a node. The
+    // operator is the token that is not the literal, on either side of it.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (expression, op, kind) in [
+            (r#"v + "a""#, "+", PLUS),
+            (r#""a" + v"#, "+", PLUS),
+            (r#""abc" == v"#, "==", EQ2),
+            (r#""abc" < v"#, "<", LT),
+            (r#""a" && v"#, "&&", AND2),
+            (r#""a" - "b""#, "-", DASH),
+            (r#""a" * (* k *) v"#, "*", STAR),
+            (r#""a"/* c */|v"#, "|", PIPE),
+        ] {
+            let parsed = language.parse(&format!(
+                "module m;\n  reg [23:0] v, y;\n  initial y = {expression};\nendmodule\n"
+            ));
+            assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+            let binary =
+                ast::BinaryExpr::cast(parsed.syntax().descendant(BINARY_EXPR).unwrap()).unwrap();
+            assert_eq!(binary.syntax().text(), expression, "{language:?}");
+            assert_eq!(binary.op(), Some(op), "{language:?}: {expression}");
+            let token = binary.op_token().unwrap();
+            assert_eq!(token.kind(), kind, "{language:?}: {expression}");
+            assert_eq!(token.text(), op, "{language:?}: {expression}");
+        }
+        // Each operator of a chain that starts at a literal.
+        let parsed = language.parse(concat!(
+            "module m;\n",
+            "  reg [23:0] v, w, y;\n",
+            "  initial y = \"a\" - v + w;\n",
+            "endmodule\n",
+        ));
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let sum = ast::BinaryExpr::cast(parsed.syntax().descendant(BINARY_EXPR).unwrap()).unwrap();
+        assert_eq!(sum.syntax().text(), "\"a\" - v + w", "{language:?}");
+        assert_eq!(sum.op(), Some("+"), "{language:?}");
+        let difference = ast::BinaryExpr::cast(sum.lhs().unwrap()).unwrap();
+        assert_eq!(difference.syntax().text(), "\"a\" - v", "{language:?}");
+        assert_eq!(difference.op(), Some("-"), "{language:?}");
+    }
+}
+
+#[test]
 fn a_call_takes_an_attribute_instance_before_its_argument_list() {
     // `hierarchical_identifier [ attribute_instance ] ( list_of_arguments )`
     // of IEEE 1800 (A.8.2), which Icarus Verilog 13.0 reads in its
@@ -5521,6 +5567,34 @@ fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
     );
     assert_eq!(task.items().count(), 2);
     assert_eq!(task.statements().count(), 1);
+}
+
+#[test]
+fn subroutine_body_ports_can_follow_block_items() {
+    let declarations =
+        "parameter N = 4; (* keep *) input [N-1:0] a; reg b; input c; event e; input d;";
+    for (open, close, statement) in [
+        ("function f", "endfunction", "f = a;"),
+        ("task t", "endtask", "b = c;"),
+    ] {
+        let source = format!("module top; {open}; {declarations} {statement} {close} endmodule");
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let parsed = language.parse(&source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
+            let items: Vec<_> = parsed
+                .syntax()
+                .descendants()
+                .filter(|n| n.kind() == BLOCK_ITEM)
+                .map(|n| n.child_after_attributes().unwrap().kind())
+                .collect();
+            assert_eq!(
+                items,
+                [PARAM_DECL, TF_PORT, VAR_DECL, TF_PORT, EVENT_DECL, TF_PORT]
+            );
+            let late = source.replace(close, &format!("input late; {close}"));
+            assert!(!language.parse(&late).is_ok(), "{late}");
+        }
+    }
 }
 
 /// The delays of a tree, of nets, assignments, gates and statements.

@@ -567,7 +567,7 @@ impl Elaborator<'_> {
         // subroutine both know is the argument, the local item (IEEE
         // 1800-2017 §23.9); the names the subroutine does not declare are
         // read where it is declared (§13.5.3). The constant evaluator reads
-        // a default by the same rule (`BoundArguments` in
+        // a default by the same rule (`SignatureScope` in
         // `typing/const_fn.rs`). A call that leaves the argument out
         // passes it.
         for (index, default) in defaults {
@@ -1218,6 +1218,12 @@ impl Elaborator<'_> {
                 if !self.complete_ahead(ctx, node, argument, formals) {
                     waiting.push(argument);
                 }
+            } else if let (Some(text), Some(port)) = (name.first_token_text(), written.first()) {
+                // A port stands among the declarations of the body (IEEE
+                // 1800-2017 §13.3, §13.4), and is read before them: what
+                // the body declares above it under the name is read ahead,
+                // as for a declaration that completes an argument.
+                self.reads_ahead(ctx, node, text, port, formals);
             }
         }
         let needed = written
@@ -1640,7 +1646,16 @@ impl Elaborator<'_> {
                                 } = formals.read.swap_remove(position);
                                 (variables, Some(diagnostics))
                             }
-                            None => (self.declaration_views(ctx, &decl), None),
+                            None => {
+                                // As for a parameter below: an argument the
+                                // type names has its completed type.
+                                for name in type_names(&decl, decl.child_nodes(DECL_ITEM)) {
+                                    if let Some(named) = self.design().lookup(ctx.scope, &name) {
+                                        self.complete_ahead(ctx, node, named, formals);
+                                    }
+                                }
+                                (self.declaration_views(ctx, &decl), None)
+                            }
                         };
                     for (name, view) in views {
                         let written = decl
@@ -1719,6 +1734,17 @@ impl Elaborator<'_> {
                             declarations.extend(formals.read.swap_remove(position).diagnostics)
                         }
                         None => {
+                            // An argument the parameter names has the type
+                            // its declaration completes it with, wherever
+                            // that declaration stands, as for one read ahead.
+                            for path in path_names(&decl) {
+                                let named = path
+                                    .first_token_text()
+                                    .and_then(|name| self.design().lookup(ctx.scope, name));
+                                if let Some(named) = named {
+                                    self.complete_ahead(ctx, node, named, formals);
+                                }
+                            }
                             self.declare_block_parameters(ctx, &decl);
                             declarations.extend(self.take_diagnostics_from(held));
                         }
@@ -1758,6 +1784,7 @@ impl Elaborator<'_> {
     /// declarations must agree on ranges and signing supplied by both.
     fn complete_argument(&mut self, object: ObjectId, direction: &View, data: &View) {
         let port = self.design().object(object);
+        let declared = port.loc;
         let port_ty = self.design().r#type(direction.ty);
         let data_ty = self.design().r#type(data.ty);
         if port_ty.is_error() {
@@ -1787,7 +1814,14 @@ impl Elaborator<'_> {
         } else {
             data.ty
         };
-        self.builder.set_object_type(object, ty);
+        // A variable declared above its direction declares the argument
+        // where it stands, so a declaration of the body between the two
+        // reads it (IEEE 1800-2017 §6.5, §13.3, §13.4).
+        if data.loc.unit == declared.unit && data.loc.start < declared.start {
+            self.builder.set_object_declaration(object, ty, data.loc);
+        } else {
+            self.builder.set_object_type(object, ty);
+        }
     }
 
     /// How many diagnostics the declaration being read holds back.

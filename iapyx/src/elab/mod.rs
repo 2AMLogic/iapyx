@@ -1856,8 +1856,11 @@ impl Elaborator<'_> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
         if let Some(previous) = self.design().lookup(scope, &name) {
             let previous = self.design().object(previous);
-            // Constants are lowered before other objects, even if they appear later.
-            let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
+            // Specparams are lowered early, and non-ANSI subroutine ports reserve
+            // their names before the interleaved body declarations are read.
+            let (loc, first) = if (matches!(previous.kind, ObjKind::Specparam { .. })
+                || previous.port.is_some())
+                && previous.loc.unit == loc.unit
                 && previous.loc.start > loc.start
             {
                 (previous.loc, loc)

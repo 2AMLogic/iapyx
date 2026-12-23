@@ -4167,6 +4167,271 @@ fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
     }
 }
 
+/// The names the `case` programs over type references read.
+const TYPE_CASE_NAMES: &str = "parameter type bus_t = bit [12:0];
+     bit [12:0] a_bus; int i; integer n; real r;";
+
+/// A `case` whose selector and items are all type references selects the
+/// first arm that holds a type matching the selector's (IEEE 1800-2017
+/// §6.23, §6.22.1), else the default, else nothing, as a generate construct
+/// and in a constant function. A type has no do-not-care bit, so `casez` and
+/// `casex`, which are no generate construct, select as `case` does. Each
+/// program is the selector, the items of each arm, and the number of the arm
+/// it selects, 0 for the default.
+#[test]
+fn a_case_over_type_references_selects_the_first_arm_whose_type_matches() {
+    for (selector, items, selected) in [
+        ("type(bus_t)", &["type(bit [12:0])", "type(real)"][..], 1),
+        (
+            "type(bus_t)",
+            &["type(real), type(int)", "type(logic [12:0]), type(a_bus)"],
+            2,
+        ),
+        ("type(bus_t)", &["type(real)"], 0),
+        ("type(bus_t)", &["type(bit [0:12])", "type(bus_t)"], 2),
+        // Both match: the first runs.
+        ("type(i)", &["type(int)", "type(bit signed [31:0])"], 1),
+        ("type(i)", &["type(n)", "type(i + i)"], 2),
+        ("type(i == 0)", &["type(bit)"], 1),
+        ("type(r)", &["type(realtime)"], 1),
+        // Grouping parentheses change nothing.
+        ("(type(i))", &["(type(real)), ((type(int)))"], 1),
+    ] {
+        for default in [true, false] {
+            let arms = |arm: &dyn Fn(usize) -> String| -> String {
+                (1..)
+                    .zip(items)
+                    .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                    .chain(default.then(|| format!("default: {}\n", arm(0))))
+                    .collect()
+            };
+            let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+            let returned = arms(&|index| format!("return {index};"));
+            let functions: String = ["case", "casez", "casex"]
+                .iter()
+                .map(|keyword| {
+                    format!(
+                        "function automatic int f_{keyword}();
+                           {keyword} ({selector})
+                             {returned}
+                           endcase
+                           return 9;
+                         endfunction
+                         localparam int P_{keyword} = f_{keyword}();\n"
+                    )
+                })
+                .collect();
+            let program = format!(
+                "module top;
+                   {TYPE_CASE_NAMES}
+                   case ({selector})
+                     {generated}
+                   endcase
+                   {functions}
+                 endmodule"
+            );
+            let found = systemverilog(&program);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{program}: {}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{program}");
+            for arm in 0..=items.len() {
+                assert_eq!(
+                    found.design.find(&format!("top.arm{arm}")).is_some(),
+                    arm == selected && (arm > 0 || default),
+                    "arm {arm} of the generate construct: {program}"
+                );
+            }
+            let returned = if selected == 0 && !default {
+                9
+            } else {
+                selected
+            };
+            for keyword in ["case", "casez", "casex"] {
+                assert_eq!(
+                    top_parameter(&found, &format!("P_{keyword}")),
+                    Some(Const::int(returned as u64, 32, true)),
+                    "the `{keyword}` of the constant function: {program}"
+                );
+            }
+        }
+    }
+}
+
+/// A generate `case` over type references reads the types of its own
+/// instance, reads no type after the one that matches, as it reads no value
+/// there, and reports a type it cannot read once. In a constant function
+/// every item is read.
+#[test]
+fn a_case_over_type_references_reads_the_types_of_its_instance_up_to_the_match() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter type T = int) ();\n",
+        "  case (type(T))\n",
+        "    type(int): begin : whole wire w; end\n",
+        "    type(real): begin : float wire w; end\n",
+        "    default: begin : other wire w; end\n",
+        "  endcase\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a ();\n",
+        "  leaf #(real) b ();\n",
+        "  leaf #(.T(logic [3:0])) c ();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, taken) in [("a", "whole"), ("b", "float"), ("c", "other")] {
+        for block in ["whole", "float", "other"] {
+            assert_eq!(
+                found
+                    .design
+                    .find(&format!("top.{instance}.{block}"))
+                    .is_some(),
+                block == taken,
+                "top.{instance}.{block}"
+            );
+        }
+    }
+
+    let generated = |items: &str| {
+        systemverilog(&format!(
+            "module top; int i; case (type(i)) {items} endcase endmodule"
+        ))
+    };
+    let called = |items: &str| {
+        systemverilog(&format!(
+            "module top; function automatic int f(); int k; case (type(k)) {items} endcase \
+             return 9; endfunction localparam int P = f(); endmodule"
+        ))
+    };
+    let after = generated("type(int): begin : a wire w; end type(missing): begin : b wire w; end");
+    assert!(after.diagnostics.is_empty(), "{}", after.render());
+    assert!(after.design.find("top.a").is_some());
+    for found in [
+        generated("type(missing): begin : b wire w; end type(int): begin : a wire w; end"),
+        called("type(missing): return 2; type(int): return 1;"),
+        called("type(int): return 1; type(missing): return 2;"),
+    ] {
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`missing` is not a name this scope knows"
+        );
+        assert!(found.design.find("top.a").is_none());
+    }
+}
+
+/// A type reference is compared with another type reference alone (IEEE
+/// 1800-2017 §6.23), so one beside a value in a `case` is one error of the
+/// program, whichever item would match: at the item that is no type
+/// reference where the selector is one, and at the type reference where the
+/// selector is a value.
+#[test]
+fn a_type_reference_beside_a_value_in_a_case_is_an_error_whichever_item_matches() {
+    const NO_REFERENCE: &str =
+        "is not a type reference: every item of a `case` over a `type ( expression )` is one";
+    const NO_VALUE: &str = "`type ( expression )` is a type, not a value";
+    for (selector, items, at, message) in [
+        ("type(bus_t)", &["7"][..], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real)", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(bit [12:0])", "7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["type(real), 7"], "7", NO_REFERENCE),
+        ("type(bus_t)", &["(7)"], "(7)", NO_REFERENCE),
+        ("7", &["type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7", "type(int)"], "type(int)", NO_VALUE),
+        ("7", &["7, (type(int))"], "type(int)", NO_VALUE),
+    ] {
+        let arms = |arm: &dyn Fn(usize) -> String| -> String {
+            (1..)
+                .zip(items)
+                .map(|(index, item)| format!("{item}: {}\n", arm(index)))
+                .collect()
+        };
+        let generated = arms(&|index| format!("begin : arm{index} wire w; end"));
+        let returned = arms(&|index| format!("return {index};"));
+        for case in [
+            format!("case ({selector}) {generated} endcase"),
+            format!(
+                "function automatic int f(); case ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+            format!(
+                "function automatic int f(); casez ({selector}) {returned} endcase return 9; \
+                 endfunction localparam int P = f();"
+            ),
+        ] {
+            let program = format!("module top;\n{TYPE_CASE_NAMES}\n{case}\nendmodule");
+            let found = systemverilog(&program);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{program}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert!(
+                diagnostic.message.contains(message),
+                "{program}: {}",
+                found.render()
+            );
+            let loc = diagnostic.loc.expect("a place");
+            assert_eq!(
+                &program[loc.start as usize..loc.end as usize],
+                at,
+                "{program}"
+            );
+            assert!(found.design.find("top.arm1").is_none(), "{program}");
+        }
+    }
+}
+
+/// `===` and `!==` compare two type references as `==` and `!=` do (IEEE
+/// 1800-2017 §6.23) wherever elaboration reads a constant: a parameter, a
+/// range bound, the condition of an `if` generate and a constant function.
+#[test]
+fn a_case_equality_of_type_references_is_read_where_an_equality_is() {
+    for (equal, unequal) in [("==", "!="), ("===", "!==")] {
+        let found = systemverilog(&format!(
+            "module top;
+               parameter type bus_t = bit [12:0];
+               localparam bit SAME = type(bus_t) {equal} type(bit [12:0]);
+               localparam bit DIFF = type(bus_t) {unequal} type(real);
+               localparam bit NONE = type(bus_t) {unequal} type(bit [12:0]);
+               wire [(type(bus_t) {equal} type(bit [12:0])) + 2:0] w;
+               if (type(bus_t) {equal} type(bit [12:0])) begin : t wire w; end
+               if (type(bus_t) {unequal} type(bit [12:0])) begin : e wire w; end
+               function automatic int f();
+                 int k;
+                 if (type(k) {unequal} type(int)) return 1;
+                 return type(k) {equal} type(int) ? 5 : 6;
+               endfunction
+               localparam int F = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{equal}: {}", found.render());
+        for (name, value, width, signed) in [
+            ("SAME", 1, 1, false),
+            ("DIFF", 1, 1, false),
+            ("NONE", 0, 1, false),
+            ("F", 5, 32, true),
+        ] {
+            assert_eq!(
+                top_parameter(&found, name),
+                Some(Const::int(value, width, signed)),
+                "{equal}: {name}"
+            );
+        }
+        let width = found.design.object(object(&found, "top.w")).ty;
+        assert_eq!(
+            found.design.r#type(width).packed,
+            [iapyx::design::Dim::new(3, 0)],
+            "{equal}"
+        );
+        assert!(found.design.find("top.t").is_some(), "{equal}");
+        assert!(found.design.find("top.e").is_none(), "{equal}");
+    }
+}
+
 /// No comparison reads a string beside a real, or an unpacked array, so a
 /// generate `case` that holds such an expression is reported at it whichever
 /// arm would be selected: the types of all the expressions determine the
@@ -17288,6 +17553,116 @@ fn a_unary_operator_over_a_unary_expression_writes_its_operand_in_parentheses() 
     assert_eq!(statements(&again, "top"), printed);
 }
 
+/// A string literal is a primary (IEEE 1364-2005 A.8.4; IEEE 1800-2017
+/// A.8.4), so it stands as the operand of any operator, on either side of a
+/// binary one. In the syntax tree it is a token of the operator's node and
+/// not a node of its own, and the operator with a literal on its left, or a
+/// unary operator over one, was reported as not elaborated yet. Each is the
+/// operator over its operands, the literal being the constant of its
+/// characters (IEEE 1800-2017 §5.9, §11.10), and prints as it is written.
+#[test]
+fn an_operator_reads_a_string_literal_as_its_left_operand() {
+    let written = [
+        // On the right, which was read before.
+        "y = v + \"a\";",
+        "b = v == \"abc\";",
+        // On the left.
+        "y = \"a\" + v;",
+        "b = \"abc\" == v;",
+        "b = \"abc\" < v;",
+        "b = \"a\" && v;",
+        // Under a unary operator.
+        "y = -\"a\";",
+        "y = +\"a\";",
+        "y = ~\"a\";",
+        "b = !\"a\";",
+        "b = &\"a\";",
+        // At the start of a chain, and on both sides.
+        "y = \"a\" + v + w;",
+        "y = \"a\" - v * w - \"b\";",
+        "y = \"a\" + \"b\";",
+        "b = \"a\" < v ? \"b\" | v : ^\"c\";",
+    ];
+    let body = written.iter().fold(String::new(), |body, statement| {
+        format!("{body}    {statement}\n")
+    });
+    let source = format!(
+        "module top;\n  reg [23:0] v, w, y;\n  reg b;\n  initial begin\n{body}  end\nendmodule\n"
+    );
+    for found in [plain(&source), systemverilog(&source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(statements(&found, "top"), written);
+
+        let (_, block) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, block).kind else {
+            panic!("expected an initial block");
+        };
+        let literal = |id: ExprId| match &expr(&found, id).kind {
+            Const(Const::Str(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+            kind => panic!("`{kind:?}` is no string literal"),
+        };
+        // `"a" + v`: the literal is the left operand and `v` the right.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[2])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"abc" < v` keeps every character.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[4])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Less);
+        assert_eq!(literal(*lhs), "abc");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `-"a"`, and each other unary operator over the literal.
+        for (index, unary) in [
+            UnaryOp::Minus,
+            UnaryOp::Plus,
+            UnaryOp::BitNot,
+            UnaryOp::LogicalNot,
+            UnaryOp::ReduceAnd,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Unary { op, operand } = &expr(&found, rhs_of(&found, stmts[6 + index])).kind else {
+                panic!("expected a unary operator");
+            };
+            assert_eq!(*op, unary);
+            assert_eq!(literal(*operand), "a");
+        }
+        // `"a" + v + w` groups to the left: `("a" + v) + w`.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[11])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(refers(&found, *rhs), "w");
+        let Binary { op, lhs, rhs } = &expr(&found, *lhs).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!(literal(*lhs), "a");
+        assert_eq!(refers(&found, *rhs), "v");
+        // `"a" + "b"`: a literal on each side.
+        let Binary { op, lhs, rhs } = &expr(&found, rhs_of(&found, stmts[13])).kind else {
+            panic!("expected a binary operator");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!((literal(*lhs), literal(*rhs)), ("a".into(), "b".into()));
+    }
+
+    // An attribute instance after the operator stands between it and the
+    // literal (A.8.3), and the operand is read past it.
+    let attributed = "module top;\n  reg [23:0] v, y;\n  initial begin\n    \
+                      y = \"a\" + (* k *) v;\n    y = -(* k *) \"a\";\n  end\nendmodule\n";
+    for found in [plain(attributed), systemverilog(attributed)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(statements(&found, "top"), ["y = \"a\" + v;", "y = -\"a\";"]);
+    }
+}
+
 /// A real literal that overflows reads as an infinity, as Icarus Verilog
 /// 13.0 and Verilator 5.054 read it, and prints as a literal again. No
 /// literal spells an infinity (IEEE 1364-2005 A.8.7), so the tree printed
@@ -26322,7 +26697,7 @@ fn matches_patterns_and_a_type_as_a_value_are_refused_in_the_typing_layers_words
         (
             "type(P)",
             "`type ( expression )` is a type, not a value: it is compared with another `type ( \
-             expression )` by `==` or `!=`",
+             expression )` by `==`, `!=`, `===` or `!==`, or in a `case`",
         ),
     ] {
         // The typing layer's own words for the expression.
@@ -37695,6 +38070,413 @@ fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
         read("return;"),
         ["top.v:2:17: nothing declares `return`".to_owned()]
     );
+}
+
+#[test]
+fn subroutine_body_ports_read_the_declarations_before_them() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations, arguments, name, width) in [
+            ("", "parameter N = 4; input [N-1:0] a;", "21", "a", 4),
+            ("", "parameter N=8; input [N-1:0] a;", "5", "a", 8),
+            (
+                "",
+                "input [7:0] a; parameter N=8; reg [N-1:0] x;",
+                "5",
+                "a",
+                8,
+            ),
+            (
+                "",
+                "integer a; localparam N=$bits(a); input a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+            (
+                "localparam N = 2;",
+                "parameter N = 4; input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "parameter N = 2; localparam M = N * 2; input [M-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input [3:0] a; localparam N = $bits(a); input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; integer a; localparam N = $bits(a)/8; input [N-1:0] b;",
+                "1,21",
+                "b",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                35,
+            ),
+            (
+                "",
+                "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;",
+                "21",
+                "a",
+                4,
+            ),
+            (
+                "",
+                "input a; localparam N = $bits(a)+3; integer a; reg [N-1:0] x;",
+                "1",
+                "x",
+                35,
+            ),
+            (
+                "localparam N = 2;",
+                "input [N-1:0] a; parameter N = 4;",
+                "21",
+                "a",
+                2,
+            ),
+            ("", "integer a; input a;", "21", "a", 32),
+            ("", "reg [3:0] a; input [3:0] a;", "21", "a", 4),
+            (
+                "",
+                "input a; reg [$bits(a)-1:0] x; localparam N=$bits(x); integer a; input [N-1:0] b;",
+                "1,21",
+                "b",
+                32,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = {name}; endfunction initial $display(f({arguments})); endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            let id = found.design.lookup(routine.own, name).unwrap();
+            assert_eq!(
+                found.design.r#type(found.design.object(id).ty).width(),
+                Some(width),
+                "{declarations}"
+            );
+        }
+        let found = read(
+            "module top; task t; reg [7:0] x; input [7:0] a; x=a; endtask initial t(5); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [7:0]"]);
+        let found = read(
+            "module top; localparam N=2; function [N-1:0] f; parameter N=4;
+            input [7:0] a; f=a; endfunction task t; parameter N=4; input [N-1:0] a;
+            $display(f(a)); endtask initial t(21); endmodule",
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(argument_types(&found, "t"), ["logic [3:0]"]);
+        let (f, _) = subroutine(&found, "f");
+        let result = found.design.lookup(f.own, "f").unwrap();
+        assert_eq!(
+            found.design.r#type(found.design.object(result).ty).width(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn subroutine_body_ports_size_constant_calls() {
+    for read in [plain, systemverilog] {
+        for (outer, declarations) in [
+            ("", "parameter N = 4; input [N-1:0] a;"),
+            ("localparam N = 2;", "parameter N = 4; input [N-1:0] a;"),
+            ("", "reg [3:0] x; localparam N = $bits(x); input [N-1:0] a;"),
+            (
+                "localparam N = 4;",
+                "reg [N-1:0] a; parameter N = 2; input [3:0] a;",
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; {outer} function [15:0] f; {declarations}
+                f = a; endfunction wire [f(21)-1:0] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(found.design.r#type(w.ty).width(), Some(5));
+        }
+        let recursive = read(
+            "module top; function [7:0] f; parameter N=f(1);
+            input [N-1:0] a; f=a; endfunction wire [f(21):0] w; endmodule",
+        );
+        assert!(recursive.has_errors(), "{}", recursive.render());
+    }
+}
+
+/// A port reads the declarations above it, and the declaration that
+/// completes a port reads those above itself, which can stand below the next
+/// port. A constant call reads both as the lowered function does.
+#[test]
+fn subroutine_body_ports_and_their_completions_read_the_declarations_above_each() {
+    for read in [plain, systemverilog] {
+        for (declarations, arguments, a, b) in [
+            // `N` is the module's in `b` and the function's in `a`.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; reg [N-1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            (
+                "input a; parameter N = 2; input [N-1:0] b; reg [N-1:0] a;",
+                "1,1",
+                2,
+                2,
+            ),
+            // `b` names a declaration that waits for `a`, so it waits too.
+            (
+                "input a; localparam M = $bits(a); input [M-1:0] b; input [7:0] c;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                8,
+            ),
+            (
+                "input a; reg [$bits(a)-1:0] v; input [$bits(v)-1:0] b; input [7:0] c;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                8,
+            ),
+            // A variable declared below `b` does not hide the module's `N`.
+            (
+                "input a; input [N-1:0] b; reg [6:0] N; reg [1:0] a;",
+                "1,1",
+                2,
+                3,
+            ),
+            // The declaration of `x` is read on the way to that of `a`, and
+            // `M` stays there for `b`.
+            (
+                "input a; input x; input b; reg [1:0] x; reg [2:0] a;
+                localparam M = 5; reg [M-1:0] b;",
+                "1,1,1",
+                3,
+                5,
+            ),
+            // The declaration that completes `a` declares `q` too.
+            (
+                "input a; input b; reg [1:0] a, q; reg [$bits(q)+2:0] b;",
+                "1,1",
+                2,
+                5,
+            ),
+            // `b` needs `a`, whose declaration reads `J` below `b`. The
+            // parameters above `b` are read once, in their place.
+            (
+                "input a; localparam M = 1; localparam K = 2; input [$bits(a)-1:0] b;
+                localparam J = K + 3; reg [J-1:0] a;",
+                "1,1",
+                5,
+                5,
+            ),
+            // Two ports each need a declaration below the next one, and the
+            // second reads the parameter read ahead for the first.
+            (
+                "input x; input a; input [$bits(x)-1:0] y; localparam J = 5; reg [J-1:0] x;
+                input [$bits(a)-1:0] b; localparam L = J + 1; reg [L-1:0] a;",
+                "1,1,1,1",
+                6,
+                6,
+            ),
+            // `N` is read ahead for `a` and stays the module's in `b`.
+            (
+                "input a; input [$bits(a)-1:0] y; input [N-1:0] b; localparam N = 6;
+                reg [N-1:0] a;",
+                "1,1,1",
+                6,
+                3,
+            ),
+            // A variable, and an argument its declaration completes, above
+            // the port that needs `a`.
+            (
+                "input a; reg [7:0] c; input [$bits(a)-1:0] b; reg [$bits(c)-1:0] a;",
+                "1,1",
+                8,
+                8,
+            ),
+            (
+                "reg [3:0] c; input a; input [$bits(a)-1:0] b; input c;
+                localparam J = $bits(c); reg [J-1:0] a;",
+                "1,1,1",
+                4,
+                4,
+            ),
+            // A parameter of the body sizes `b`, whose width completes `a`
+            // above it.
+            (
+                "parameter W = 4; input a; input [W-1:0] b; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                4,
+                4,
+            ),
+            // `b` keeps the module's `N` when a declaration below reads it.
+            (
+                "input a; input [N-1:0] b; parameter N = 2; localparam J = $bits(b);
+                reg [J-1:0] a;",
+                "1,1",
+                3,
+                3,
+            ),
+            // `J` reads the type `a` has once the body completes it, from
+            // the declaration below `J` and the port above it.
+            (
+                "input [7:0] c; input a; localparam J = $bits(a) + 1; input [J-1:0] b;
+                reg [$bits(c)-1:0] a;",
+                "1,1,1",
+                8,
+                9,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; function integer f; {declarations}
+                f = 100 * $bits(a) + $bits(b); endfunction
+                wire [f({arguments}):1] w; endmodule"
+            ));
+            assert!(
+                found.diagnostics.is_empty(),
+                "{declarations}: {}",
+                found.render()
+            );
+            let (routine, _) = subroutine(&found, "f");
+            for (name, width) in [("a", a), ("b", b)] {
+                let id = found.design.lookup(routine.own, name).unwrap();
+                assert_eq!(
+                    found.design.r#type(found.design.object(id).ty).width(),
+                    Some(width),
+                    "{declarations}: `{name}`"
+                );
+            }
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(100 * a + b),
+                "{declarations}: the constant call"
+            );
+        }
+    }
+}
+
+/// A port waits for the declaration that completes an argument it names,
+/// and that declaration reads a port after the waiting one: the argument of
+/// the function, not the module's `c`. A name the body declares between the
+/// two is not one the waiting port reads.
+#[test]
+fn a_constant_call_reads_a_port_after_the_one_that_waits() {
+    for read in [plain, systemverilog] {
+        for (declarations, b) in [
+            (
+                "input a; input [$bits(a)-1:0] b; input [7:0] c; reg [$bits(c)-1:0] a;",
+                8,
+            ),
+            (
+                "input a; input [$bits(a)+N-1:0] b; localparam N = 5; input [N-1:0] c;
+                reg [$bits(c)-1:0] a;",
+                8,
+            ),
+        ] {
+            let found = read(&format!(
+                "module top; localparam N = 3; localparam c = 0; function integer f;
+                {declarations} f = $bits(b); endfunction wire [f(1,1,1):1] w; endmodule"
+            ));
+            let w = found.design.object(object(&found, "top.w"));
+            assert_eq!(
+                found.design.r#type(w.ty).width(),
+                Some(b),
+                "{declarations}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn subroutine_body_ports_diagnose_names_in_constant_call_ranges() {
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        for (bound, message) in [
+            ("ZZZ", "`ZZZ` is not a name this scope knows"),
+            (
+                "s.Q",
+                "`s.Q` is a hierarchical name: a constant expression reads none \
+                 (IEEE 1800-2017 §6.20.2, §11.2.1)",
+            ),
+        ] {
+            for (declaration, column) in [
+                (format!("input [{bound}-1:0] a;"), 8),
+                (format!("reg [{bound}-1:0] a; input a;"), 6),
+                (format!("parameter N={bound}; input [N-1:0] a;"), 13),
+            ] {
+                let found = read(&format!(
+                    "module sub; parameter Q = 3; endmodule\n\
+                     module top; sub s();\n\
+                     function [15:0] f;\n\
+                     {declaration}\n\
+                     f = a; endfunction\n\
+                     wire [f(21)-1:0] w; endmodule"
+                ));
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("{file}:4:{column}: {message}")],
+                    "{declaration}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
+    for read in [plain, systemverilog] {
+        for (declarations, diagnostic) in [
+            ("parameter a=4; input [3:0] a;", "`a` is declared twice"),
+            ("parameter N=missing; input [N-1:0] a;", "missing"),
+        ] {
+            let found = read(&format!(
+                "module top; function f; {declarations} f=a; endfunction
+                initial $display(f(5)); endmodule"
+            ));
+            let errors = problems(&found, Severity::Error);
+            assert_eq!(
+                errors.iter().filter(|e| e.contains(diagnostic)).count(),
+                1,
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().all(|e| !e.contains("takes no arguments")),
+                "{errors:?}"
+            );
+            if declarations.starts_with("parameter a") {
+                assert_eq!(errors.len(), 1, "{errors:?}");
+            }
+        }
+    }
 }
 
 // ---- a long expression ------------------------------------------------------

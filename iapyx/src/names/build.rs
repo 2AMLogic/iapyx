@@ -383,7 +383,7 @@ pub(super) fn completes_constraint(declaration: &SyntaxNode) -> bool {
 }
 
 /// Where a declaration names what it declares, or where it starts.
-fn named_range(declaration: &SyntaxNode) -> TextRange {
+pub(super) fn named_range(declaration: &SyntaxNode) -> TextRange {
     declaration
         .child_node(NAME)
         .map_or_else(|| declaration.text_range(), |name| name.text_range())
@@ -569,6 +569,10 @@ pub(crate) struct Builder {
     /// file. A constraint has no scope of its own: the block is read in the
     /// scope of the class.
     pub(super) out_of_block_constraints: BTreeMap<SymbolId, (SyntaxNode, FileId)>,
+    /// The class and the member each refused declaration outside a class
+    /// names, as it writes them: the prototype it names is not reported a
+    /// second time, for the body it is then without.
+    pub(super) refused_outside: BTreeSet<(String, String)>,
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
@@ -622,6 +626,19 @@ pub(crate) struct Builder {
     /// Whether this walk reported a nesting past the limit, so that it
     /// reports one once.
     pub(super) depth_reported: bool,
+    /// The scope of the loop variables of each `foreach` of a constraint
+    /// (IEEE 1800 §18.5.8.1), by where it is written and the scope it is
+    /// written in. The third pass declares it where it reads the loop, and
+    /// a later pass reads the same scope.
+    pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Each call of the `randomize` built into every object, by where its
+    /// name is written (IEEE 1800 §18.11): the scope of the class of the
+    /// object, and whether the type of the object depends on a type
+    /// parameter, which reads the arguments in each specialization.
+    pub(super) randomized: BTreeMap<resolve::Use, resolve::Randomized>,
+    /// Each call of the scope randomize function, by where its name is
+    /// written (IEEE 1800 §18.12).
+    pub(super) scope_randomize: BTreeSet<resolve::Use>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -716,6 +733,7 @@ impl Builder {
             out_of_block: BTreeMap::new(),
             out_of_block_bodies: BTreeMap::new(),
             out_of_block_constraints: BTreeMap::new(),
+            refused_outside: BTreeSet::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
             bound: BTreeMap::new(),
@@ -733,6 +751,9 @@ impl Builder {
             walk_depth: 0,
             walk_depth_limit: resolve::MAX_WALK_DEPTH,
             depth_reported: false,
+            constraint_loops: BTreeMap::new(),
+            randomized: BTreeMap::new(),
+            scope_randomize: BTreeSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -794,7 +815,7 @@ impl Builder {
         }
     }
 
-    fn new_scope(
+    pub(super) fn new_scope(
         &mut self,
         kind: ScopeKind,
         name: Option<String>,
@@ -2928,12 +2949,11 @@ impl Builder {
                     if let Some((node, text)) =
                         genvar.and_then(|node| path::identifier(&node).map(|text| (node, text)))
                     {
-                        if spec
-                            .descendant_tokens()
-                            .any(|token| token.kind() == KW_genvar)
-                        {
-                            self.declare(inner, &text, SymbolKind::Genvar, node, file);
-                        }
+                        // Each block of the loop declares an implicit
+                        // localparam of the genvar's name (§27.4), for a
+                        // genvar declared in the loop header as for one
+                        // declared before the loop.
+                        self.declare(inner, &text, SymbolKind::Genvar, node, file);
                         self.loop_indices.insert(inner, text);
                     }
                 }
