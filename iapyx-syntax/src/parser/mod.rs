@@ -831,13 +831,7 @@ impl<'s> Parser<'s> {
     /// Skips to the next description, or to the end of the file, inside
     /// the node being built.
     fn recover_to_description(&mut self) {
-        while !self.at(EOF) {
-            let next = self.kind_after_attributes();
-            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config)
-                || self.is_sv() && matches!(next, KW_interface | KW_package | KW_program)
-            {
-                return;
-            }
+        while !self.at(EOF) && !self.at_end_of_description() {
             self.bump();
         }
     }
@@ -909,7 +903,34 @@ impl<'s> Parser<'s> {
     fn description(&mut self, kind: SyntaxKind, end: SyntaxKind) {
         let mark = self.start(kind);
         self.attributes();
-        self.bump(); // module, macromodule or interface
+        self.description_header();
+        if self.is_sv() {
+            self.opt_timeunit_decls();
+        }
+        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
+            self.body_item(kind);
+        }
+        self.expect(end);
+        if self.is_sv() {
+            self.end_label();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// An external design-unit declaration (§A.1.2 of IEEE 1800). Its
+    /// header has the same grammar as the one that precedes a body.
+    fn extern_declaration(&mut self, kind: SyntaxKind) {
+        let mark = self.start(kind);
+        self.attributes();
+        self.expect(KW_extern);
+        self.attributes();
+        self.description_header();
+        self.complete(mark);
+    }
+
+    fn description_header(&mut self) {
+        self.bump(); // module, macromodule, interface or program
         let header = self.start(MODULE_HEADER);
         self.attributes();
         if self.is_sv() {
@@ -931,18 +952,6 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         self.complete(header);
-        if self.is_sv() {
-            self.opt_timeunit_decls();
-        }
-        while !self.at_any(&[end, EOF]) && !self.at_description_outside(kind) {
-            self.body_item();
-        }
-        self.expect(end);
-        if self.is_sv() {
-            self.end_label();
-        }
-        self.eat(SEMI);
-        self.complete(mark);
     }
 
     /// Whether a new description starts at the current token.
@@ -958,15 +967,12 @@ impl<'s> Parser<'s> {
 
     /// The index of the keyword of the description that opens at the token
     /// at `index`. The attribute instances before the keyword are part
-    /// of the description, and so is the `extern` of a program declared
-    /// elsewhere (§A.1.2 of IEEE 1800), the one `extern` header
-    /// `source_text` reads: a list that ends at the description leaves
-    /// them to it.
+    /// of the description, and so is the `extern` of a module, interface
+    /// or program header (§A.1.2 of IEEE 1800).
     fn description_keyword_from(&self, index: usize) -> Option<usize> {
         let start = self.index_after_attributes_from(index);
         if self.tokens[start].kind == KW_extern {
-            let keyword = self.index_after(start);
-            return (self.tokens[keyword].kind == KW_program).then_some(keyword);
+            return self.extern_header_at(start).map(|(keyword, _)| keyword);
         }
         let opens = match self.tokens[start].kind {
             KW_module | KW_macromodule | KW_primitive | KW_config => true,
@@ -974,6 +980,21 @@ impl<'s> Parser<'s> {
             _ => false,
         };
         opens.then_some(start)
+    }
+
+    /// The keyword and declaration kind of an `extern` design-unit header.
+    fn extern_header_at(&self, start: usize) -> Option<(usize, SyntaxKind)> {
+        if self.tokens[start].kind != KW_extern {
+            return None;
+        }
+        let keyword = self.index_after_attributes_from(self.index_after(start));
+        let kind = match self.tokens[keyword].kind {
+            KW_module | KW_macromodule => MODULE_DECL,
+            KW_interface => INTERFACE_DECL,
+            KW_program => PROGRAM_DECL,
+            _ => return None,
+        };
+        Some((keyword, kind))
     }
 
     /// The index of the first non-trivia token after the one at `index`,
@@ -1394,11 +1415,17 @@ impl<'s> Parser<'s> {
 
 impl<'s> Parser<'s> {
     /// One item of a module body (§A.1.4 `module_item`).
-    fn module_item(&mut self) {
+    fn module_item(&mut self, body: SyntaxKind) {
         self.begin_item();
         let mark = self.start(MODULE_ITEM);
         self.attributes();
-        self.item_content();
+        match (body, self.extern_header_at(self.raw())) {
+            (MODULE_DECL, Some((_, kind)))
+            | (INTERFACE_DECL, Some((_, kind @ (INTERFACE_DECL | PROGRAM_DECL)))) => {
+                self.extern_declaration(kind);
+            }
+            _ => self.item_content(),
+        }
         self.complete(mark);
     }
 
@@ -1411,9 +1438,9 @@ impl<'s> Parser<'s> {
     /// item's node emits the white space before that token, which would
     /// otherwise pass for progress, and the item would be reported a
     /// second time on the next pass.
-    fn body_item(&mut self) {
+    fn body_item(&mut self, body: SyntaxKind) {
         let before = self.raw();
-        self.module_item();
+        self.module_item(body);
         self.report_unread_token("module item");
         self.recover_items();
         if self.raw() == before {
@@ -1687,9 +1714,9 @@ impl<'s> Parser<'s> {
     }
 
     /// `specparam [range] name = expr {, ...} ;` (§13.2). A name that
-    /// begins `PATHPULSE$` followed by `= ( ... )` is a
-    /// `pulse_control_specparam` (A.2.4): a reject limit and an optional
-    /// error limit.
+    /// begins `PATHPULSE$` followed by `= ( ... )`, with nothing after the
+    /// parentheses, is a `pulse_control_specparam` (A.2.4): a reject limit
+    /// and an optional error limit.
     fn specparam_decl(&mut self) {
         let mark = self.start(SPECPARAM_DECL);
         self.bump();
@@ -1717,14 +1744,44 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a `pulse_control_specparam` (A.2.4) is assigned here: a
-    /// simple identifier beginning `PATHPULSE$`, then `= (`. Without the
-    /// parenthesis the name is that of an ordinary specparam, which the
-    /// grammar allows, so the value decides.
+    /// simple identifier beginning `PATHPULSE$`, then `= (`, where the
+    /// parentheses hold the limits. Without them the name is that of an
+    /// ordinary specparam, which the grammar allows, so the value decides.
     fn at_pulse_control(&self) -> bool {
         self.at(IDENT)
             && self.text().starts_with("PATHPULSE$")
             && self.nth(1) == EQ
             && self.nth(2) == LPAREN
+            && self.parentheses_hold_pulse_limits()
+    }
+
+    /// Whether the first parentheses ahead are the list of a
+    /// `pulse_control_specparam` rather than an operand of one expression,
+    /// as those of `(3 + 1) * 2` are: they hold a list, or they are the
+    /// whole of the value. Parentheses nothing closes are reported where the
+    /// list ends.
+    fn parentheses_hold_pulse_limits(&self) -> bool {
+        let mut depth = 0usize;
+        let mut ahead = self.tokens[self.raw()..]
+            .iter()
+            .map(|token| token.kind)
+            .filter(|kind| !kind.is_trivia())
+            .skip_while(|&kind| kind != LPAREN);
+        for kind in ahead.by_ref() {
+            match kind {
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                COMMA if depth == 1 => return true,
+                SEMI | KW_endspecify | KW_endmodule => return true,
+                _ => {}
+            }
+        }
+        matches!(ahead.next(), None | Some(COMMA | SEMI | EOF))
     }
 
     /// `( reject [, error] )`: the limits of a `PATHPULSE$` specparam

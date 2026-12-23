@@ -798,9 +798,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   path by the rules above, whether or not a path connects them. As the name
   of a port may hold a `$`, `PATHPULSE$a$b$c` is read at each `$` that leaves
   such an end on both sides, and is an error when two of the readings name
-  paths. A `PATHPULSE$` name is declared once. A limit is a constant
-  expression, possibly a `min:typ:max` (A.2.4), and the error limit is at
-  least as large as the reject limit at each corner (§30.7). The standard has
+  paths. A `PATHPULSE$` name is declared once in its module, among the
+  objects, instances, blocks, tasks, functions and genvars whose namespace it
+  shares (§3.13): the later of two declarations is the error, and a limit
+  declared first keeps its paths. A limit is a constant expression, possibly a
+  `min:typ:max` (A.2.4), and the error limit is at least as large as the
+  reject limit at each corner (§30.7). A parameter, a localparam or a
+  specparam a limit names is read at the corner too, from its default or from
+  the override that gives it its value. The standard has
   no rule for a negative limit, which is held as it is written, as is one
   with an `x` or a `z`.
   The outputs of a pulse style or a showcancelled declaration are those a
@@ -808,8 +813,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   path declaration that names one of their bits as an output (§30.7.4.1,
   §30.7.4.2). The standard does not say what two declarations that
   contradict each other for one output mean, and the instance holds both.
-  Anything else is an error under the code `path`, and a declaration that is
-  reported gives nothing to an instance. The range of a specparam declaration
+  Anything else is an error, and a declaration that is reported gives nothing
+  to an instance: a name declared twice under the code `duplicate`, a terminal
+  or an output nothing declares under `undeclared`, and what breaks a rule
+  of clause 30 under `path`. The range of a specparam declaration
   that gives pulse limits is reported as not elaborated yet. Neither
   reference applies a limit or a style, so
   [the standard decides](elaboration-coverage.md#where-the-references-disagree)

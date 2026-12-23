@@ -163,21 +163,22 @@ impl Elaborator<'_> {
     /// the select is nested in a concatenation, index or replication count.
     fn selected_scalar(&self, expr: ExprId) -> Option<ObjectId> {
         let design = self.design();
-        let expr = design.expr(expr);
-        if let ExprKind::Select { base, .. } = expr.kind {
-            if let ExprKind::Ref(object) = design.expr(base).kind {
-                let ty = design.r#type(design.object(object).ty);
-                if ty.unpacked.is_empty()
-                    && ty.packed.is_empty()
-                    && matches!(ty.element, Element::Logic | Element::Bit)
-                {
-                    return Some(object);
-                }
+        for expr in design.walk_expr(expr) {
+            let ExprKind::Select { base, .. } = expr.kind else {
+                continue;
+            };
+            let ExprKind::Ref(object) = design.expr(base).kind else {
+                continue;
+            };
+            let ty = design.r#type(design.object(object).ty);
+            if ty.unpacked.is_empty()
+                && ty.packed.is_empty()
+                && matches!(ty.element, Element::Logic | Element::Bit)
+            {
+                return Some(object);
             }
         }
-        expr.operands()
-            .into_iter()
-            .find_map(|operand| self.selected_scalar(operand))
+        None
     }
 
     fn unread(&mut self, actual: ExprId, loc: Loc) -> Share {

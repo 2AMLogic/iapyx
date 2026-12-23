@@ -211,9 +211,10 @@ the file still parses.
   spelling and without an edge as well, and so does this parser.
 - `specparam PATHPULSE$ = ( reject , error )` is a
   `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
-  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  begins `PATHPULSE$` and whose whole value stands in parentheses takes one or
   two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
-  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  `PATHPULSE$ = 1` and `PATHPULSE$ = (3 + 1) * 2` are ordinary specparams, as
+  the grammar reads them. A
   limit is a `constant_mintypmax_expression`, and here the references
   disagree: Icarus Verilog 13.0 reports a syntax error for
   `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
