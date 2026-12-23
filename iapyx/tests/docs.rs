@@ -17,6 +17,15 @@ use std::path::{Component, Path, PathBuf};
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
 const CHANGELOG: &str = "CHANGELOG.md";
+const CHANGE_FILES: &str = "changelog.d";
+const CHANGE_KINDS: [&str; 6] = [
+    "added",
+    "changed",
+    "deprecated",
+    "removed",
+    "fixed",
+    "security",
+];
 const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
@@ -628,6 +637,74 @@ fn changelog_problems(md: &str) -> Vec<String> {
     problems
 }
 
+/// What `## [Unreleased]` holds when it should hold nothing (CONTRIBUTING.md,
+/// "Releases"). Between releases a change is a file of its own under
+/// `changelog.d/`, so that no two pull requests write to the same lines of
+/// the changelog; a release collects the files under its own heading.
+fn unreleased_problems(md: &str) -> Vec<String> {
+    let held: Vec<&str> = md
+        .lines()
+        .skip_while(|line| !line.starts_with("## [Unreleased"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("## ["))
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    match held.first() {
+        Some(first) => vec![format!(
+            "`## [Unreleased]` holds {} lines, the first `{first}`: a change not yet released is a file under `{CHANGE_FILES}/`",
+            held.len()
+        )],
+        None => Vec::new(),
+    }
+}
+
+/// What keeps a file of `changelog.d/` from being collected into a release
+/// (CONTRIBUTING.md, "Releases"). Its name is `<kind>-<issue>.md` in lower
+/// case, with words after the number or in its place, and it holds bullets
+/// as the changelog carries them and nothing else. These are the rules of
+/// `scripts/collect-changelog.sh`, which refuses what is reported here.
+fn change_file_problems(name: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let named = name
+        .strip_suffix(".md")
+        .and_then(|stem| stem.split_once('-'))
+        .is_some_and(|(kind, rest)| {
+            CHANGE_KINDS.contains(&kind)
+                && rest.split('-').all(|word| {
+                    !word.is_empty()
+                        && word
+                            .bytes()
+                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                })
+        });
+    if !named {
+        problems.push(format!(
+            "{name}: the name is not `<kind>-<issue>.md` in lower case, with a kind of {}",
+            CHANGE_KINDS.join(", ")
+        ));
+    }
+    if text.is_empty() {
+        problems.push(format!("{name}: holds no change"));
+    }
+    for (index, line) in text.lines().enumerate() {
+        let bullet = line
+            .strip_prefix("- ")
+            .is_some_and(|text| !text.is_empty() && !text.starts_with(' '));
+        let continuation = line.starts_with("  ") && line.chars().any(|found| found != ' ');
+        if index == 0 && !bullet {
+            problems.push(format!(
+                "{name}:1: a change file opens with a bullet, `- ` and its text"
+            ));
+        } else if !bullet && !continuation {
+            problems.push(format!(
+                "{name}:{}: neither a bullet nor a continuation line indented by two spaces",
+                index + 1
+            ));
+        }
+    }
+    problems
+}
+
 /// Read the licence identifiers from `licenses.allow` in file order.
 fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
     let config = toml_edit::Document::parse(deny).map_err(|err| format!("{DENY}: {err}"))?;
@@ -956,6 +1033,35 @@ fn the_changelog_opens_with_unreleased_and_dates_every_release() {
 }
 
 #[test]
+fn a_change_not_yet_released_is_a_file_of_its_own() {
+    let mut problems = unreleased_problems(&read(CHANGELOG));
+    // No directory is no change file: the state right after a release.
+    let mut names: Vec<String> = fs::read_dir(repo_root().join(CHANGE_FILES))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| !name.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in names {
+        let relative = format!("{CHANGE_FILES}/{name}");
+        if !repo_root().join(&relative).is_file() {
+            problems.push(format!("{relative}: not a file"));
+            continue;
+        }
+        problems.extend(
+            change_file_problems(&name, &read(&relative))
+                .into_iter()
+                .map(|problem| format!("{CHANGE_FILES}/{problem}")),
+        );
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
 fn every_benchmark_has_its_section_and_baselines_for_two_designs() {
     let problems = benchmark_problems(&read(BENCHMARKS), &read(BENCHMARKS_TABLE));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -1232,6 +1338,113 @@ fn a_changelog_entry_out_of_form_is_reported() {
         changelog_problems("# Changelog\n"),
         ["no `## [` entry heading"]
     );
+}
+
+#[test]
+fn a_line_under_unreleased_is_reported() {
+    let md = "\
+# Changelog
+
+- A bullet of the header is not a change.
+
+## [Unreleased]
+
+### Added
+
+- A change.
+  Its second line.
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Released.
+";
+    assert_eq!(
+        unreleased_problems(md),
+        ["`## [Unreleased]` holds 3 lines, the first `### Added`: a change not yet released is a file under `changelog.d/`"]
+    );
+    let empty = "\
+# Changelog
+
+## [Unreleased](https://example.invalid/compare/v0.1.0...HEAD)
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Released.
+";
+    assert!(unreleased_problems(empty).is_empty());
+    assert!(unreleased_problems("# Changelog\n\n## [Unreleased]\n").is_empty());
+    assert!(unreleased_problems("# Changelog\n").is_empty());
+}
+
+#[test]
+fn a_change_file_out_of_form_is_reported() {
+    let change = "- A change.\n  Its second line.\n- Another of the same kind.\n";
+    for name in [
+        "fixed-804.md",
+        "added-178-foreach.md",
+        "security-words-alone.md",
+        "changed-2state.md",
+    ] {
+        assert!(change_file_problems(name, change).is_empty(), "{name}");
+    }
+    for name in [
+        "Fixed-804.md",
+        "fixed-804.txt",
+        "fixed-804",
+        "fixed.md",
+        "fixed-.md",
+        "fixed-804-.md",
+        "fixed--804.md",
+        "fixed_804.md",
+        "fixed-Foreach.md",
+        "fixed-804 copy.md",
+        "804-fixed.md",
+        "misc-804.md",
+        "README.md",
+    ] {
+        assert_eq!(
+            change_file_problems(name, change),
+            [format!(
+                "{name}: the name is not `<kind>-<issue>.md` in lower case, with a kind of added, changed, deprecated, removed, fixed, security"
+            )]
+        );
+    }
+    let name = "added-1.md";
+    assert_eq!(
+        change_file_problems(name, ""),
+        ["added-1.md: holds no change"]
+    );
+    for text in [
+        "\n- A change.\n",
+        "A change.\n",
+        "  A continuation line first.\n",
+        "-  A change after two spaces.\n",
+        "-\n",
+        "* A change.\n",
+    ] {
+        assert_eq!(
+            change_file_problems(name, text)[0],
+            "added-1.md:1: a change file opens with a bullet, `- ` and its text",
+            "{text:?}"
+        );
+    }
+    for second in [
+        "",
+        "### Fixed",
+        " Its second line.",
+        "Its second line.",
+        "  ",
+    ] {
+        assert_eq!(
+            change_file_problems(name, &format!("- A change.\n{second}\n- Another.\n")),
+            ["added-1.md:2: neither a bullet nor a continuation line indented by two spaces"],
+            "{second:?}"
+        );
+    }
 }
 
 #[test]
