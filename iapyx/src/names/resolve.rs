@@ -14618,13 +14618,17 @@ impl Builder {
     }
 
     /// A local instance or scope can lead to a differently connected port
-    /// in each instance of the enclosing element (§25.3).
+    /// in each instance of the enclosing element (§25.3). A class has no
+    /// instances of its own, so a name written in its body is read in each
+    /// instance of the module or generate block that declares the class
+    /// (§23.8 step a).
     fn downward(
         &self,
         scope: ScopeId,
         site: Option<InstanceId>,
         cursor: impl Fn(Option<InstanceId>) -> Option<Cursor>,
     ) -> Head {
+        let scope = self.scope_outside_classes(scope);
         let sites = self.sites(scope);
         if site.is_none() && sites.len() > 1 {
             return Head::Downward(
