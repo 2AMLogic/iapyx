@@ -10,6 +10,4 @@
   yet, as through any hierarchy. Read as Verilog-2005 each stays a syntax
   error. Verilator 5.054 reads every form but the `for` header, which it
   refuses with a path that starts with an identifier too; Icarus Verilog
-  13.0 has no `$root` and refuses each. A `defparam` whose target starts at
-  `$root` parses and is reported as not elaborated yet until its target is
-  resolved (#1019).
+  13.0 has no `$root` and refuses each.
