@@ -16387,6 +16387,102 @@ fn verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_th
     }
 }
 
+/// Read as Verilog-2005, a declaration in a block without a name is refused
+/// by Icarus Verilog 13.0 wherever the block stands: in the module, in a
+/// branch of a generate construct the design does not take and in a module
+/// only such a branch instantiates, in a process and in the body of a task
+/// or a function, called or not, and in a function only a constant
+/// expression calls. Verilator reads each. An `event`, a `parameter` and a
+/// `localparam` of the form are the one disagreement: Icarus Verilog reads
+/// the three under `-g2005`, where it refuses a variable, and elaboration
+/// keeps the reading of the standard, as `elaboration-coverage.md` records.
+#[test]
+fn a_declaration_in_a_block_without_a_name_is_refused_wherever_icarus_refuses_it() {
+    const REFUSAL: &str = "Variable declaration in unnamed block requires SystemVerilog.";
+    const MESSAGE: &str = "a declaration in a block without a name requires SystemVerilog";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unnamed-block-placement");
+    // Elaboration reports the declaration once. Icarus Verilog refuses the
+    // program under `-g2005`, or reads it where `read` says the standard
+    // disagrees with it; Verilator reads it as 1364-2005.
+    let check = |name: &str, program: &str, read: bool| {
+        let error = ours(program, Language::Verilog2005).unwrap_err();
+        assert_eq!(error.matches(MESSAGE).count(), 1, "{program}\n{error}");
+        let source = work.path().join(format!("{name}.v"));
+        fs::write(&source, program).expect("the source");
+        let model = work.path().join(format!("{name}.vvp"));
+        for (simulator, _, version) in &references {
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if *simulator != "iverilog" {
+                assert!(
+                    accepted,
+                    "Verilator {version} reads this as 1364-2005 otherwise than \
+                     docs/elaboration-coverage.md records; make the record again:\n\
+                     {program}\n{printed}"
+                );
+            } else if read {
+                assert!(
+                    accepted,
+                    "Icarus Verilog {version} refuses this as Verilog-2005, which \
+                     docs/elaboration-coverage.md records it reads; make the record \
+                     again:\n{program}\n{printed}"
+                );
+            } else {
+                assert!(
+                    !accepted && printed.contains(REFUSAL),
+                    "Icarus Verilog {version} reads this as Verilog-2005 otherwise than \
+                     docs/elaboration-coverage.md records; make the record again:\n\
+                     {program}\n{printed}"
+                );
+            }
+        }
+    };
+    let forms = [
+        "initial begin integer i; i = 1; end",
+        "initial fork integer i; i = 1; join",
+        "task t; begin integer i; i = 1; end endtask",
+        "function f; input a; begin integer i; i = a; f = i; end endfunction",
+        "task t; begin integer i; i = 1; end endtask initial t;",
+    ];
+    let places = [
+        "module top;\nFORM\nendmodule\n",
+        "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        "module leaf;\nFORM\nendmodule\nmodule top;\n\
+         generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+    ];
+    for (row, form) in forms.iter().enumerate() {
+        for (column, around) in places.iter().enumerate() {
+            check(
+                &format!("case{row}{column}"),
+                &around.replace("FORM", form),
+                false,
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered.
+    check(
+        "constant",
+        "module top;\nfunction f; input a; begin integer i; i = a; f = i; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+        false,
+    );
+    // The disagreement: Icarus Verilog 13.0 reads an `event`, a `parameter`
+    // and a `localparam` of the form under `-g2005`, in a process and in a
+    // branch the design does not take, where it refuses a variable.
+    let declarations = ["event e;", "parameter N = 1;", "localparam N = 1;"];
+    let arounds = [("", ""), ("generate if (0) begin : g ", " end endgenerate")];
+    for (row, declaration) in declarations.iter().enumerate() {
+        for (column, (before, after)) in arounds.iter().enumerate() {
+            let program = format!(
+                "module top;\n{before}initial begin {declaration} end{after}\n\
+                                   endmodule\n"
+            );
+            check(&format!("read{row}{column}"), &program, true);
+        }
+    }
+}
+
 /// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,
 /// §7.6, §13.5). Icarus 13.0 rejects even the compatible array forms.
 #[test]

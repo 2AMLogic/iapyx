@@ -735,8 +735,9 @@ impl Elaborator<'_> {
     /// walk, in a package, a checker and a class too, whose other items it
     /// does not read. The walk also refuses the defaults and the
     /// initializers Verilog-2005 does not give a task, a function or a
-    /// block. The stack is explicit: it passes through expressions, which
-    /// nest as deep as an operator chain is long.
+    /// block, and a declaration in a block without a name. The stack is
+    /// explicit: it passes through expressions, which nest as deep as an
+    /// operator chain is long.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
         let mut pending: Vec<(SyntaxNode, Option<Place>)> = vec![(root.clone(), None)];
         while let Some((node, place)) = pending.pop() {
@@ -780,6 +781,7 @@ impl Elaborator<'_> {
                     place
                 }
                 SEQ_BLOCK | PAR_BLOCK => {
+                    self.refuse_verilog_2005_unnamed_block_declarations(&node);
                     self.refuse_verilog_2005_initializers(&node);
                     place
                 }

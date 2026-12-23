@@ -34689,6 +34689,204 @@ fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written
     );
 }
 
+/// Read as Verilog-2005, a declaration in a block without a name is a
+/// syntax error of the text, as a default value of an argument and a
+/// variable declaration assignment are, so where the block stands decides
+/// nothing: it is reported once for each block in a branch of a generate
+/// construct the design takes or not, in a module no instance reaches, in
+/// one two instances share, and in the body of a task or a function,
+/// whether or not a call reaches the subroutine. A block has one report
+/// whatever it declares, where Icarus Verilog 13.0 reports each of its
+/// declarations. IEEE 1800 reads every form.
+#[test]
+fn a_declaration_in_a_block_without_a_name_is_reported_wherever_it_is_written() {
+    const UNNAMED: &str = "a declaration in a block without a name requires SystemVerilog";
+    const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (line, written) in program.lines().enumerate() {
+            for (index, part) in written.split('@').enumerate() {
+                if index > 0 {
+                    let column = text.len() - text.rfind('\n').map_or(0, |at| at + 1) + 1;
+                    marks.push(format!("{}:{column}", line + 1));
+                }
+                text.push_str(part);
+            }
+            text.push('\n');
+        }
+        (text, marks)
+    }
+    // Items with an `@` where each error stands, and the messages in order.
+    let forms: [(&str, &[&str]); 13] = [
+        // The blocks of a process.
+        ("initial begin @integer c; c = 1; end", &[UNNAMED]),
+        ("initial fork @integer c; c = 1; join", &[UNNAMED]),
+        // Two declarations in one block: one report, at the first.
+        ("initial begin @integer c; reg d; c = 1; end", &[UNNAMED]),
+        ("initial begin @integer c, d; c = 1; end", &[UNNAMED]),
+        // A block without a name inside another: one for each.
+        (
+            "initial begin @integer c; begin @integer d; d = 1; end end",
+            &[UNNAMED, UNNAMED],
+        ),
+        // A block of a task or of a function nothing calls, and of one a
+        // process calls.
+        ("task t; begin @integer c; c = 1; end endtask", &[UNNAMED]),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction",
+            &[UNNAMED],
+        ),
+        (
+            "task t; begin @integer c; c = 1; end endtask initial t;",
+            &[UNNAMED],
+        ),
+        (
+            "function f; input a; begin @integer c; c = a; f = c; end endfunction \
+             initial $display(f(1));",
+            &[UNNAMED],
+        ),
+        // Every declaration, not a variable alone.
+        ("initial begin @event e; end", &[UNNAMED]),
+        (
+            "initial begin @parameter N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        (
+            "initial begin @localparam N = 1; $display(N); end",
+            &[UNNAMED],
+        ),
+        // The declaration, then the `=` of its initializer, in source order.
+        (
+            "initial begin @integer c @= 0; c = 1; end",
+            &[UNNAMED, BLOCK],
+        ),
+    ];
+    let places = [
+        ("a module", "module top;\nFORM\nendmodule\n"),
+        (
+            "a branch not taken",
+            "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "a branch taken",
+            "module top;\ngenerate if (1) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "two iterations of a loop",
+            "module top;\ngenvar i;\ngenerate for (i = 0; i < 2; i = i + 1) begin : g\nFORM\n\
+             end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module no instance reaches",
+            "module leaf;\nFORM\nendmodule\nmodule top;\n\
+             generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module of two instances",
+            "module leaf;\nFORM\nendmodule\nmodule top;\nleaf u();\nleaf v();\nendmodule\n",
+        ),
+    ];
+    for (form, messages) in forms {
+        for (place, around) in places {
+            let (program, at) = unmark(&around.replace("FORM", form));
+            assert_eq!(at.len(), messages.len(), "{program}");
+            let found = plain(&program);
+            let wanted: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .map(|(at, message)| format!("top.v:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .all(|diagnostic| diagnostic.code == Code::Syntax),
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            let found = systemverilog(&program);
+            assert!(
+                !found.has_errors(),
+                "{place}, read as IEEE 1800\n{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered. It
+    // stands in the module: one in a generate block is no constant function
+    // (IEEE 1800 §13.4.3).
+    let (program, at) = unmark(
+        "module top;\nfunction f; input a; begin @integer c; c = a; f = c; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+    );
+    let found = plain(&program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:{}: {UNNAMED}", at[0])],
+        "{program}\n{}",
+        found.render()
+    );
+    let found = systemverilog(&program);
+    assert!(
+        !found.has_errors(),
+        "a constant function, read as IEEE 1800\n{program}\n{}",
+        found.render()
+    );
+    // Forms Verilog-2005 has, which the check passes over: a generate block
+    // without a name that declares is no statement block, a declaration of
+    // a task or of a function stands before its statement and not in a
+    // block, and a named block is named wherever it stands.
+    let read = [
+        (
+            "a generate block without a name that declares, taken",
+            "module top;\ngenerate if (1) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, not taken",
+            "module top;\ngenerate if (0) begin reg r; initial r = 0; end endgenerate\n\
+             endmodule\n",
+        ),
+        (
+            "a generate block without a name that declares, in a loop",
+            "module top;\ngenvar i;\n\
+             generate for (i = 0; i < 2; i = i + 1) begin reg r; initial r = 0; end\n\
+             endgenerate\nendmodule\n",
+        ),
+        (
+            "a declaration of a task before its statement",
+            "module top;\ntask t; integer c; begin c = 1; end endtask\nendmodule\n",
+        ),
+        (
+            "a named block inside a block without a name",
+            "module top;\ninitial begin begin : b integer c; c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a block that declares nothing inside a named one",
+            "module top;\ninteger c;\ninitial begin : b begin c = 1; end end\nendmodule\n",
+        ),
+        (
+            "a named `fork` block",
+            "module top;\ninitial fork : b integer c; c = 1; join\nendmodule\n",
+        ),
+    ];
+    for (what, program) in read {
+        for found in [plain(program), systemverilog(program)] {
+            assert!(!found.has_errors(), "{what}\n{program}\n{}", found.render());
+        }
+    }
+}
+
 #[test]
 fn subroutine_initializers_bind_forward_and_recursive_calls() {
     let found = systemverilog(concat!(
