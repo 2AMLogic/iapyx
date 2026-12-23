@@ -19155,6 +19155,170 @@ fn a_base_named_by_a_class_header_type_parameter_depends_on_the_specialization()
 }
 
 #[test]
+fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_class() {
+    use array_base::PARAMETER_FORMS;
+
+    // The base a header type parameter names is read in each specialization
+    // the design uses (§8.25). One that gives the parameter a type that is
+    // no class, an array of class handles (§6.18, §7.4) or a built-in type,
+    // is reported at the name of the parameter in the clause: the clause
+    // takes a class type (§8.13, §8.26.2, A.1.2). It gives the class no base
+    // there, so a member of the class of an element is not read. A use
+    // that gives a class is not reported, and what two uses give alike is
+    // said once. Verilator 5.054 refuses the same programs at the argument
+    // that gives the type.
+    for form in &PARAMETER_FORMS {
+        let program = form.no_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+        let program = form.a_class();
+        assert_eq!(
+            rendered(&resolve(&program)),
+            form.scalar_reported("t.sv", &program),
+            "{}: {program}",
+            form.name
+        );
+    }
+}
+
+#[test]
+fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
+    let given =
+        |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
+    let array = given("an array type");
+    let base = |typedefs: &str, default: &str, uses: &str| {
+        format!(
+            "class K; int k; endclass\n\
+             {typedefs}\
+             class D #(type T = {default}) extends T; endclass\n\
+             {uses}"
+        )
+    };
+    // A generic class no specialization of which is used is not read, as a
+    // member read in it is not.
+    clean(&resolve(&base(
+        "typedef K Via[2];\n",
+        "Via",
+        "module top; endmodule\n",
+    )));
+    // Each kind of array, and more than one dimension.
+    for dimension in ["[$]", "[]", "[int]", "[2][3]"] {
+        error_at(
+            &base(
+                &format!("typedef K Via{dimension};\n"),
+                "Via",
+                "module top; D d = new; endmodule\n",
+            ),
+            3,
+            "T;",
+            &[&array],
+        );
+    }
+    // Another type that is no class: a packed vector, an aggregate written
+    // in place, and a typedef of a built-in type, of a struct and of an enum.
+    for (typedefs, default, what) in [
+        ("", "bit [3:0]", "an array type"),
+        ("", "struct { int q; }", "`struct { int q; }`"),
+        ("typedef int TI;\n", "TI", "`TI`"),
+        ("typedef struct { int q; } S;\n", "S", "`S`"),
+        ("typedef enum { A, B } E;\n", "E", "`E`"),
+    ] {
+        error_at(
+            &base(typedefs, default, "module top; D d = new; endmodule\n"),
+            2 + typedefs.lines().count(),
+            "T;",
+            &[&given(what)],
+        );
+    }
+    // What two uses give, each is said.
+    let said = rendered(&resolve(&base(
+        "typedef K Via[2];\n",
+        "int",
+        "module top; D a = new; D #(Via) b = new; endmodule\n",
+    )));
+    assert_eq!(said.len(), 2, "{said:?}");
+    for expected in [given("`int`"), array.clone()] {
+        let expected = format!("t.sv:3:33: error: {expected}");
+        assert!(said.contains(&expected), "{said:?} lacks {expected:?}");
+    }
+    // The specialization is read where the class is used: through another
+    // generic class that forwards its own parameter, by the clause of a
+    // derived class, through a package, through a typedef, as a type
+    // argument and in a module instantiated more than once.
+    let forwarded = format!(
+        "{}\
+         class E #(type U = K) extends D #(U); endclass\n",
+        base("typedef K Via[2];\n", "K", "")
+    );
+    error_at(
+        &format!("{forwarded}module top; E #(Via) e = new; endmodule\n"),
+        3,
+        "T;",
+        &[&array],
+    );
+    for uses in [
+        "module top; E e = new; endmodule\n",
+        "module top; E #(K) e = new; endmodule\n",
+        "module top; endmodule\n",
+    ] {
+        clean(&resolve(&format!("{forwarded}{uses}")));
+    }
+    error_at(
+        &format!(
+            "{}class F extends D #(Via); endclass\nmodule top; endmodule\n",
+            base("typedef K Via[2];\n", "K", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        "class K; int k; endclass\n\
+         package p; typedef K Via[2]; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+        2,
+        "T;",
+        &[&array],
+    );
+    clean(&resolve(
+        "class K; int k; endclass\n\
+         package p; typedef K Via; class D #(type T = Via) extends T; endclass; endpackage\n\
+         module top; p::D d = new; endmodule\n",
+    ));
+    error_at(
+        &format!(
+            "{}typedef D TD;\nmodule top; TD d = new; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}class Box #(type X); endclass\nmodule top; Box #(D #(Via)) b; endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+    error_at(
+        &format!(
+            "{}module m; D d = new; endmodule\nmodule top; m u1(); m u2(); endmodule\n",
+            base("typedef K Via[2];\n", "Via", "")
+        ),
+        3,
+        "T;",
+        &[&array],
+    );
+}
+
+#[test]
 fn a_value_parameter_in_the_class_header_cannot_name_a_base_class() {
     error_at(
         concat!(

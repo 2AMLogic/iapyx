@@ -1561,7 +1561,7 @@ impl Evaluator<'_> {
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
-    /// Type-check all three expressions and read the typical one in the
+    /// Type-check all three expressions and read the selected corner in the
     /// context of the enclosing operand (IEEE 1800-2017 §11.11).
     pub(crate) fn min_typ_max(
         &mut self,
@@ -1571,13 +1571,13 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = min_typ_max.syntax();
         let values = operands(node);
-        let Some(typical) = values.get(1).or_else(|| values.first()) else {
+        let Some(selected) = self.scope.delay_corner().select(&values) else {
             return self.error(node.text_range(), "`min:typ:max` has no values");
         };
-        // The minimum and the maximum are typed and not read.
+        // The other corners are typed without reading their values.
         let valid = values
             .iter()
-            .filter(|value| *value != typical)
+            .filter(|value| *value != selected)
             .all(|value| {
                 let ty = self.element_type(value);
                 ty != DataType::Error && (!want || self.check_untaken_expression(value))
@@ -1589,7 +1589,7 @@ impl Evaluator<'_> {
             zero_replication: false,
             ..ctx
         };
-        self.value_of_element(typical, at, want)
+        self.value_of_element(selected, at, want)
     }
 }
 

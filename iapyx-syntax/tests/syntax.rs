@@ -3687,6 +3687,116 @@ fn an_edge_sensitive_path_takes_a_parenthesised_list_of_outputs() {
 }
 
 #[test]
+fn a_state_dependent_path_holds_its_condition_beside_its_declaration() {
+    // The `if ( expression )` and the `ifnone` stand before the path
+    // declaration, in the specify item (A.7.4), and the polarity operator
+    // of a path before its `=>` or `*>` is not the one of its data source.
+    let source = "module m (input a, b, output y);\n  specify\n    \
+        if (a & b) (a => y) = 1;\n    \
+        ifnone (a => y) = 2;\n    \
+        (b +=> y) = 3;\n    \
+        (b -*> y) = 3;\n    \
+        (posedge a *> (y -: b)) = 3;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    let items: Vec<ast::SpecifyItem> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::SpecifyItem::cast)
+        .collect();
+    assert_eq!(items.len(), 5);
+    assert!(items
+        .iter()
+        .all(|item| matches!(item.kind(), ast::SpecifyKind::Path(_))));
+    assert_eq!(items[0].condition().unwrap().text(), "a & b");
+    assert!(!items[0].is_ifnone());
+    assert_eq!(items[1].condition(), None);
+    assert!(items[1].is_ifnone());
+    assert_eq!(items[1].path_condition().unwrap().text(), "ifnone");
+    assert_eq!(items[2].path_condition(), None);
+    assert!(!items[2].is_ifnone());
+
+    let paths: Vec<ast::PathDesc> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDesc::cast)
+        .collect();
+    let polarity: Vec<Option<String>> = paths
+        .iter()
+        .map(|path| path.polarity().map(|token| token.text().to_string()))
+        .collect();
+    assert_eq!(
+        polarity,
+        [
+            None,
+            None,
+            Some("+".to_string()),
+            Some("-".to_string()),
+            None
+        ]
+    );
+    assert_eq!(paths[4].data_source_polarity(), Some("-"));
+    assert_eq!(
+        paths
+            .iter()
+            .map(ast::PathDesc::has_parenthesized_destinations)
+            .collect::<Vec<_>>(),
+        [false, false, false, false, true]
+    );
+    assert_eq!(paths[3].edge_node(), None);
+    assert_eq!(paths[4].edge_node().unwrap().text(), "posedge");
+}
+
+#[test]
+fn the_delays_of_a_path_are_a_list_with_or_without_parentheses() {
+    // A.7.4 `path_delay_value` is a `list_of_path_delay_expressions`, in
+    // parentheses or not. A parenthesis at the start opens the list unless
+    // it opens the first value alone.
+    let source = "module m (input a, b, output y);\n  specify\n    \
+        (a => y) = 1;\n    \
+        (a => y) = (1);\n    \
+        (a => y) = 1, 2;\n    \
+        (a => y) = (1, 2, 3);\n    \
+        (a => y) = 1:2:3, 4:5:6;\n    \
+        (a => y) = (1:2:3, 4:5:6);\n    \
+        (a => y) = (1 + 2) * 3, (4);\n    \
+        (a => y) = (1:2:3), (4:5:6);\n    \
+        (a => y) = (1) ? 2 : 3;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let delays: Vec<Vec<String>> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDecl::cast)
+        .map(|path| {
+            path.delays()
+                .map(|delay| delay.text().to_string())
+                .collect()
+        })
+        .collect();
+    let expected: [&[&str]; 9] = [
+        &["1"],
+        &["1"],
+        &["1", "2"],
+        &["1", "2", "3"],
+        &["1:2:3", "4:5:6"],
+        &["1:2:3", "4:5:6"],
+        &["(1 + 2) * 3", "(4)"],
+        &["(1:2:3)", "(4:5:6)"],
+        &["(1) ? 2 : 3"],
+    ];
+    assert_eq!(delays, expected);
+
+    // A list in parentheses is the whole value: nothing follows it.
+    for source in [
+        "module m (input a, output y); specify (a => y) = (1, 2), 3; endspecify endmodule",
+        "module m (input a, output y); specify (a => y) = ((1, 2)); endspecify endmodule",
+        "module m (input a, output y); specify (a => y) = (); endspecify endmodule",
+    ] {
+        assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
+    }
+}
+
+#[test]
 fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
     // The first two declarations compile in both references with exit 0.
     // A limit is a `constant_mintypmax_expression` (A.2.4), so the third

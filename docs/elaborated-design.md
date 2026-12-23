@@ -13,7 +13,7 @@ where it reads a construct, and what it shares with
 
 A [`Design`](../iapyx/src/design/mod.rs) owns everything it holds, in
 tables an index points into. The indices are plain `u32` newtypes
-(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`), cheap to copy
+(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`, `PathId`), cheap to copy
 and free of lifetimes, and every part of the design says where it was
 written. The kernel reads the tables and nothing else: a design holds no
 syntax, so running one never looks at the text it came from.
@@ -21,12 +21,13 @@ syntax, so running one never looks at the text it came from.
 | Table | What it holds | Key fields |
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order, a port with the object it binds when the header names it apart from the port or binds the port to a select of it, and with the objects of the concatenation it binds; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, the module paths its specify blocks declare, its port connections, the part of its object, or the concatenation of its objects, each port binds where the header gives one, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge, delay and vector kind; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | subroutines | A task or a function (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) | name; the scope declaring it and the instance; the scope of its own, holding its arguments with their directions and the default value of an input, the variable a function returns its result through and the variables of its body; whether it is a task or a function and whether the function is `void`; whether it is `automatic`; the statement of its body, or nothing when no call the design lowers reaches it |
+| module paths | A path a specify block declares between ports of its instance (IEEE 1364-2005 clause 14; IEEE 1800 clause 30) | the instance and its scope; the condition, `if (expression)` or `ifnone`, or none; the edge of the source an edge-sensitive path names; the sources and the destinations, each a reference to a port of the instance or a select of one whose index or bounds are constants; the polarity operator; whether the connection is parallel, `=>`, or full, `*>`; the data source of an edge-sensitive path with its polarity; the delays as they are written, one, two, three, six or twelve; where it was written |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -694,13 +695,51 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A specparam a specify block declares is one of the instance too, with
   those of the body, and a specify block that declares nothing else is read
   whole (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). In a specify block, a
-  path, a system timing check and a pulse style declaration are reported
+  system timing check and a pulse style declaration are reported
   where each stands, and a `PATHPULSE$` specparam, whose pulse limits
   nothing reads, with them. A specify block inside a generate block, in an
   interface and in a program is an error of the design at its keyword,
   reported once with its definition, as a specparam is in each (IEEE
   1364-2005 A.1.4; IEEE 1800 A.1.4, A.1.6 and A.1.7); one written directly
   in a generate region belongs to the module, as a specparam of one does.
+- **Module paths.** A path declaration of a specify block is a module
+  path of each instance of its module (IEEE 1364-2005 clause 14; IEEE 1800
+  §30.4, §30.5), which `Design::paths_of` lists in the order they are
+  written and `Design::path_text` writes back. The design holds what the
+  declaration says and runs nothing: which delay a transition takes, the
+  delays to and from `x`, a negative delay read as zero and the pulses a
+  path filters are the kernel's. The source of a path is a net of an input
+  or an inout port and its destination a net or a variable of an output or
+  an inout port (§30.4.1), each a scalar or a vector (§30.4); anything
+  else is an error at the name. A terminal may select a bit or a part of
+  its port (A.7.3): the index and the bounds are constant expressions the
+  instance reads, with its parameters and its specparams, so two instances
+  of one module can hold different selects, and the design holds the
+  values. A part select runs as the range of the declaration does, an
+  indexed one has a positive width and a scalar takes no select (§11.5.1).
+  A select outside the range of the port is an error too: it names no net
+  connected to a port, where the same select in an expression reads `x`.
+  A parallel connection `=>` joins one source and one destination of the
+  same number of bits, and a full connection `*>` joins lists of any
+  (§30.4.5, §30.4.6). An edge-sensitive path gives its destination a data
+  source in parentheses, `(posedge clk => (q +: d))`, with or without the
+  edge, which is `posedge`, `negedge` or, read as IEEE 1800, `edge`
+  (§30.4.3, A.7.4); the data source and the condition of a
+  state-dependent path are expressions of the instance, lowered as any
+  other, and the operators Table 30-1 lists for a condition are not
+  checked. `ifnone` stands before a simple path, and an `ifnone` path and
+  an unconditional simple path that connect the same bit of a source to
+  the same bit of a destination are an error at the later of the two
+  (§30.4.4.4). The delays are one, two, three, six or twelve constant
+  expressions (§30.5.1), each possibly a `min:typ:max`, in parentheses or
+  not (A.7.4 `path_delay_value`); the typing layer's evaluator checks the
+  complete delay at each corner. A delay that reads a net, a variable or a
+  nonconstant system function is an error. The design keeps each valid
+  expression as it is written. A declaration that is reported gives no
+  instance a path. Icarus Verilog 13.0 elaborates paths under
+  `-gspecify` and Verilator 5.054 ignores a specify block, and
+  [where the references disagree](elaboration-coverage.md#where-the-references-disagree)
+  records what Icarus Verilog reads otherwise.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -1073,4 +1112,5 @@ capsaicin in [sources.md](sources.md), which names the commit read.
 - `iapyx/tests/design_boundary.rs` fails if the `design` module imports
   the syntax tree, which is what keeps the kernel from re-parsing.
 - `cargo run -p iapyx --example elaborate -- --tree FILE...` prints a
-  design from files, for reading one by hand.
+  design from files, for reading one by hand, the module paths of each
+  instance among its lines.
