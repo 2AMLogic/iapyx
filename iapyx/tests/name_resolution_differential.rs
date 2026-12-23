@@ -514,6 +514,14 @@
 //! `package_names_hidden_before_the_scope_operator_follow_the_standard`
 //! holds each to its own verdict.
 //!
+//! The programs about the built-in package `std` (IEEE 1800-2017 §26.7) name
+//! its classes, `mailbox`, `semaphore` and `process`. Icarus Verilog 13.0
+//! answers `syntax error` to each, so Verilator 5.054 is their one
+//! reference. `std_classes_agree_with_verilator` holds both to the verdicts
+//! they share, and `std_class_disagreements_with_verilator_follow_the_standard`
+//! holds each to its own on the rest, among them a mailbox with no type
+//! argument and a user package that exports a class `mailbox`.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -16073,6 +16081,283 @@ fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
         ),
     ];
     check_with_verilator("package-names-hidden", programs);
+}
+
+/// The classes of the built-in package `std` are read with no declaration
+/// (IEEE 1800-2017 §26.7) and have the methods of §15.3, §15.4 and §9.7 and
+/// no other, and a declaration of the user comes before them. Icarus Verilog
+/// 13.0 answers `syntax error` to each program, so Verilator 5.054 is their
+/// one reference, and it agrees.
+#[test]
+fn std_classes_agree_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "the_types",
+            "module top; process p; mailbox #(int) m; semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_types_after_std",
+            "module top; std::mailbox #(int) m = new; std::semaphore s = new(1); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_method",
+            "module top; initial begin process p; p = process::self(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        ("an_import", "module top; import std::*; endmodule\n", &[], &[]),
+        (
+            "an_import_by_name",
+            "module top; import std::process; process p; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "after_the_unit_scope",
+            "module top; $unit::mailbox #(int) m; initial $unit::process::self().kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_semaphore",
+            "module top; semaphore s = new(1); int i; initial begin s.put(); s.put(2); s.get(); s.get(2); i = s.try_get(); i = s.try_get(2); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_mailbox",
+            "module top; mailbox #(int) m = new(4); int i; initial begin m.put(1); i = m.try_put(1); m.get(i); i = m.try_get(i); m.peek(i); i = m.try_peek(i); i = m.num(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_process",
+            "module top; process p; process::state q; string r; initial begin p = process::self(); q = p.status(); p.kill(); p.await(); p.suspend(); p.resume(); p.srandom(1); r = p.get_randstate(); p.set_randstate(r); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_states_of_a_process",
+            "module top; process p; initial begin p = process::self(); if (p.status() inside {process::FINISHED, process::RUNNING, process::WAITING, process::SUSPENDED, process::KILLED}) $display(p.status().name()); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_base_class",
+            "class S extends semaphore; function new(); super.new(1); endfunction endclass\nclass M extends std::mailbox #(int); endclass\nmodule top; S s = new; M m = new; initial begin s.get(); m.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_argument",
+            "class C #(type T = process); T t; endclass\nmodule sub #(type T = int); mailbox #(T) m = new; endmodule\nmodule top; C c; C #(mailbox #(int)) d; sub #(semaphore) s(); initial c.t.kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_cast_an_index_type_and_a_type_query",
+            "module top; process p; int a[process]; initial begin p = process'(null); a[p] = $bits(process); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_package_that_exports_std",
+            "package p; import std::*; export std::*; process a; endpackage\nmodule top; import p::*; process b; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_and_that_of_std",
+            "class mailbox; int k; endclass\nmodule top; mailbox m = new; std::mailbox #(int) b = new; initial begin m.k = 1; b.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_a_package_imported_in_the_module",
+            "package p; class process; int k; endclass endpackage\nmodule top; import p::*; process a; std::process b; initial begin a.k = 1; b.kill(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_and_a_module_of_the_name",
+            "module process(input a); endmodule\nmodule top; int semaphore; wire a; process u(a); initial semaphore = 1; std::semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_class_is_used",
+            "module top; mailbox #(int) m; int mailbox; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "no_method_of_a_semaphore",
+            "module top; semaphore s; initial s.peek(1); endmodule\n",
+            &["Class method 'peek' not found in class 'semaphore'"],
+            &["top.sv:1:36: error: `s` is a variable and has no member `peek` (s.peek)"],
+        ),
+        (
+            "no_method_of_a_mailbox",
+            "module top; mailbox #(int) m; initial m.size(); endmodule\n",
+            &["Class method 'size' not found in class 'mailbox#(int)'"],
+            &["top.sv:1:41: error: `m` is a variable and has no member `size` (m.size)"],
+        ),
+        (
+            "no_method_of_a_process",
+            "module top; process p; initial p.stop(); endmodule\n",
+            &["Class method 'stop' not found in class 'process'"],
+            &["top.sv:1:34: error: `p` is a variable and has no member `stop` (p.stop)"],
+        ),
+        (
+            "no_static_method_of_a_process",
+            "module top; initial process::stop(); endmodule\n",
+            &["Can't find definition of task/function: 'stop'"],
+            &["top.sv:1:30: error: `stop` is not declared in class `process` (process::stop)"],
+        ),
+        (
+            "no_function_of_std",
+            "module top; int a; initial std::nosuch(a); endmodule\n",
+            &["Can't find definition of task/function: 'nosuch'"],
+            &["top.sv:1:33: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "no_type_of_std",
+            "module top; std::nosuch a; endmodule\n",
+            &["Can't find typedef/interface: 'nosuch'"],
+            &["top.sv:1:18: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "an_undeclared_variable",
+            "module top; int x; initial x = process; endmodule\n",
+            &["Data type used where a non-data type is expected: 'process'"],
+            &["top.sv:1:32: error: `process` is not declared"],
+        ),
+        (
+            "a_class_of_the_unit_declared_after_its_use",
+            "module top; mailbox m; endmodule\nclass mailbox; int k; endclass\n",
+            &["Reference to 'mailbox' before declaration"],
+            &["top.sv:1:13: error: `mailbox` is used before its declaration"],
+        ),
+        (
+            "a_method_declared_outside_its_class",
+            "function int mailbox::nosuch(int k); return 1; endfunction\nmodule top; endmodule\n",
+            &["extern not found that declares 'nosuch'"],
+            &["`mailbox::nosuch` is declared in another scope than the class `mailbox`"],
+        ),
+    ];
+    check_with_verilator("std-classes", programs);
+}
+
+/// Where Verilator 5.054 and the resolver differ on the built-in package
+/// `std`, the resolver follows IEEE 1800-2017: a mailbox with no type
+/// argument is typeless (§15.4.9), the names of `std` are available "unless
+/// they are redefined by user code" (§26.7), an object of `process` is not
+/// constructed and its class not extended (§9.7), a `bind` directive does
+/// not see what is imported into `$unit` (§23.11), and an import of a name
+/// into `$unit` after a use that read it from `std` there is illegal (§26.3).
+#[test]
+fn std_class_disagreements_with_verilator_follow_the_standard() {
+    let untyped = "Class parameter type without default value is never given value";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_mailbox_with_no_type_argument",
+            "module top; mailbox m = new; initial m.put(1); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_of_the_mailbox_by_name",
+            "module top; import std::mailbox; mailbox #(int) m; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_wildcard_in_the_unit",
+            "package p; class mailbox; int k; endclass endpackage\nimport p::*;\nmodule top; mailbox m = new; initial m.k = 1; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_name_in_the_unit",
+            "package p; class semaphore; int k; endclass endpackage\nimport p::semaphore;\nmodule top; semaphore s = new; initial s.k = 1; endmodule\n",
+            &["Member 'k' not found in class 'semaphore'"],
+            &[],
+        ),
+        (
+            "two_user_packages_that_export_the_name",
+            "package p; class mailbox; endclass endpackage\npackage q; class mailbox; endclass endpackage\nimport p::*; import q::*;\nmodule top; mailbox m; endmodule\n",
+            &[untyped],
+            &["top.sv:4:13: error: `mailbox` is ambiguous: it is exported by `p` and `q`"],
+        ),
+        (
+            "a_class_declared_later_in_the_module",
+            "module top; mailbox m; class mailbox; int k; endclass initial m.k = 1; endmodule\n",
+            &["Reference to 'mailbox' before declaration"],
+            &[],
+        ),
+        (
+            "a_user_package_named_process",
+            "package process; int k; endpackage\nmodule top; initial process::k = 1; endmodule\n",
+            &["Can't find definition of scope/variable/func: 'k'"],
+            &[],
+        ),
+        (
+            "a_user_package_named_std",
+            "package std; int k; endpackage\nmodule top; initial std::k = 1; endmodule\n",
+            &["Redeclaring the 'std' package is not allowed"],
+            &[],
+        ),
+        (
+            "an_interface_named_mailbox_as_the_type_of_a_port",
+            "interface mailbox; logic d; endinterface\nmodule sub(mailbox m); initial m.d = 1; endmodule\nmodule top; mailbox m(); sub s(m); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_into_the_unit_after_the_use",
+            "package p; class mailbox; int k; endclass endpackage\nmailbox #(int) m;\nimport p::mailbox;\nmodule top; endmodule\n",
+            &[],
+            &["top.sv:2:1: error: `mailbox` is not declared"],
+        ),
+        (
+            "a_variable_used_before_its_declaration",
+            "module top; initial process = 1; int process; endmodule\n",
+            &[],
+            &["top.sv:1:21: error: `process` is used before its declaration"],
+        ),
+        (
+            "a_variable_before_the_type_and_the_scope_operator",
+            "module top; int process; process p; initial process::self(); endmodule\n",
+            &[],
+            &[
+                "top.sv:1:26: error: `process` is a variable, not a type",
+                "top.sv:1:45: error: `process` is a variable; `::` needs a package, a type or a class",
+            ],
+        ),
+        (
+            "a_process_constructed",
+            "module top; process p = new; endmodule\n",
+            &[],
+            &["top.sv:1:25: error: `new` is `local` in the class `process`"],
+        ),
+        (
+            "a_process_extended",
+            "class C extends process; endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &["top.sv:1:17: error: `process` is the built-in class `process`, which cannot be extended (§9.7)"],
+        ),
+        (
+            "an_actual_of_a_bind",
+            "module sub #(type T = int); endmodule\nmodule m; endmodule\nmodule top; m a(); bind m sub #(.T(process)) s(); endmodule\n",
+            &[],
+            &["top.sv:3:36: error: `process` is not declared: a `bind` directive reads its names in its target scope"],
+        ),
+    ];
+    check_with_verilator("std-class-disagreements", programs);
 }
 
 /// The class scope resolution operator takes a class type before `::` (IEEE
