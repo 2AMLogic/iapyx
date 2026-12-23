@@ -2181,16 +2181,24 @@ impl Elaborator<'_> {
                     Direction::Input => "",
                 };
                 match direction {
-                    Direction::Output | Direction::Inout if !self.is_lvalue(expr) => {
-                        valid = false;
-                        self.actual_error(
-                            expr,
-                            Code::Call,
-                            format!(
-                                "the actual of {takes} `{formal}` of the {the} `{name}` shall be an \
-                                 lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
-                            ),
-                        );
+                    // The actual is an expression a procedural assignment
+                    // can write (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5):
+                    // a name it cannot write is the assignment's error, and
+                    // the only one of the actual.
+                    Direction::Output | Direction::Inout => {
+                        if !self.check_writable_target(expr) {
+                            valid = false;
+                        } else if !self.is_lvalue(expr) {
+                            valid = false;
+                            self.actual_error(
+                                expr,
+                                Code::Call,
+                                format!(
+                                    "the actual of {takes} `{formal}` of the {the} `{name}` shall \
+                                     be an lvalue (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5.2)"
+                                ),
+                            );
+                        }
                     }
                     Direction::Ref
                         if !matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) =>
