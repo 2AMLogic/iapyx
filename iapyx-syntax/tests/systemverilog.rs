@@ -1876,6 +1876,310 @@ fn unit_scope_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
     }
 }
 
+/// A hierarchical name that starts at `$root` is read where one that
+/// starts with an identifier is the target of a write, or names an event,
+/// a block or a task (IEEE 1800-2017 A.9.3 `hierarchical_identifier`, in
+/// the `variable_lvalue` of A.8.5, the `event_trigger` of A.6.5, the
+/// `disable_statement` and the `subroutine_call_statement` of A.6.9): it
+/// is no
+/// system task enable, which the `$` of `$root` alone would make it. The
+/// `$root` is the first segment of the path.
+#[test]
+fn root_names_the_target_of_an_assignment_at_the_start_of_a_statement() {
+    let parsed = ok(concat!(
+        "module leaf; reg [3:0] x, y; wire w; event e; task t; input integer a; endtask endmodule\n",
+        "module top; leaf u(); event b; wire [7:0] q;\n",
+        "  assign $root.top.u.w = 1;\n",
+        "  assign {$root.top.u.x, $root.top.u.y} = 8;\n",
+        "  initial begin\n",
+        "    $root.top.u.x = 1;\n",
+        "    $root.top.u.x <= 2;\n",
+        "    force $root.top.u.x = 3;\n",
+        "    release $root.top.u.x;\n",
+        "    assign $root.top.u.x = 4;\n",
+        "    deassign $root.top.u.x;\n",
+        "    {$root.top.u.x, $root.top.u.y} = 8;\n",
+        "    -> $root.top.e;\n",
+        "    ->> $root.top.e;\n",
+        "    $root.top.u.t(3);\n",
+        "    disable $root.top.b;\n",
+        "    $display(\"x\", $root.top.u.x);\n",
+        "    $finish;\n",
+        "    $stop;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(
+        statements
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "nonblocking",
+            "procd",
+            "procd",
+            "procd",
+            "procd",
+            "blocking",
+            "trigger",
+            "trigger",
+            "task",
+            "disable",
+            "task",
+            "task",
+            "task",
+        ]
+    );
+    let targets = |parsed: &iapyx_syntax::Parse| -> Vec<String> {
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == LVALUE)
+            .map(|node| node.text().to_string())
+            .collect()
+    };
+    assert_eq!(
+        targets(&parsed),
+        [
+            "$root.top.u.w",
+            "{$root.top.u.x, $root.top.u.y}",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "{$root.top.u.x, $root.top.u.y}",
+        ]
+    );
+    // Every path from `$root`, as written and as the view reads it.
+    let paths: Vec<(String, Vec<String>)> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == PATH_EXPR)
+        .filter_map(ast::PathExpr::cast)
+        .filter(|path| {
+            path.segments()
+                .next()
+                .is_some_and(|segment| segment == "$root")
+        })
+        .map(|path| (path.syntax().text().to_string(), path.segments().collect()))
+        .collect();
+    assert_eq!(
+        paths
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "$root.top.u.w",
+            "$root.top.u.x",
+            "$root.top.u.y",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.y",
+            "$root.top.e",
+            "$root.top.e",
+            "$root.top.u.t",
+            "$root.top.b",
+            "$root.top.u.x",
+        ]
+    );
+    for (text, segments) in &paths {
+        assert_eq!(segments[0], "$root", "{text}");
+        assert_eq!(segments.join("."), *text, "{text}");
+    }
+    let StmtKind::Blocking(plain) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let target = ast::PathExpr::cast(plain.lvalue().unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        target.segments().collect::<Vec<_>>(),
+        ["$root", "top", "u", "x"]
+    );
+    assert!(target.is_system());
+    assert_eq!(target.selects().count(), 0);
+    assert_eq!(plain.value().unwrap().text(), "1");
+    let StmtKind::ProcdAssign(release) = statements[3].kind() else {
+        panic!("{:?}", statements[3].kind());
+    };
+    assert_eq!(release.keyword(), Some("release"));
+    assert_eq!(release.lvalue().unwrap().text(), "$root.top.u.x");
+    assert!(release.value().is_none());
+    let StmtKind::Blocking(concatenation) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    assert_eq!(
+        concatenation.lvalue().unwrap().expr().unwrap().kind(),
+        CONCAT
+    );
+    assert_eq!(concatenation.value().unwrap().text(), "8");
+    let StmtKind::Trigger(trigger) = statements[7].kind() else {
+        panic!("{:?}", statements[7].kind());
+    };
+    assert!(!trigger.is_nonblocking());
+    assert_eq!(
+        trigger.event().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "e"]
+    );
+    let StmtKind::Trigger(deferred) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind());
+    };
+    assert!(deferred.is_nonblocking());
+    assert_eq!(
+        deferred.event().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "e"]
+    );
+    let StmtKind::Task(call) = statements[9].kind() else {
+        panic!("{:?}", statements[9].kind());
+    };
+    let call = call.call().expect("the task enable is a call");
+    assert_eq!(
+        call.callee().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "u", "t"]
+    );
+    let args = |call: &ast::Call| -> Vec<String> {
+        call.args()
+            .map(|args| args.exprs().map(|arg| arg.text().to_string()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(args(&call), ["3"]);
+    let StmtKind::Disable(disable) = statements[10].kind() else {
+        panic!("{:?}", statements[10].kind());
+    };
+    assert_eq!(
+        disable.target().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "b"]
+    );
+    // A system task at the start of a statement is a call, as before.
+    let calls: Vec<(String, Vec<String>)> = statements[11..]
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Task(task) => {
+                let call = task.call().expect("the task enable is a call");
+                (
+                    call.callee().unwrap().syntax().text().to_string(),
+                    args(&call),
+                )
+            }
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                "$display".to_string(),
+                vec!["\"x\"".to_string(), "$root.top.u.x".to_string()],
+            ),
+            ("$finish".to_string(), vec![]),
+            ("$stop".to_string(), vec![]),
+        ]
+    );
+    // A select, a compound assignment, `++` and `--`, a delay, the
+    // initializer and the step of a `for` header (A.6.8) and a `defparam`
+    // (§12.2.1) read the same path as without `$root`.
+    let parsed = ok(concat!(
+        "module leaf; parameter P = 1; reg [3:0] x; endmodule\n",
+        "module top; integer i; leaf u();\n",
+        "  defparam $root.top.u.P = 3;\n",
+        "  initial $root.top.u.x[2] = 1;\n",
+        "  initial step: (* keep *) $root.top.u.x += 3;\n",
+        "  initial $root.top.u.x++;\n",
+        "  initial --$root.top.u.x;\n",
+        "  initial if (i) $root.top.u.x <= #1 0;\n",
+        "  initial for ($root.top.i = 0; $root.top.i < 2; $root.top.i++) ;\n",
+        "endmodule\n",
+    ));
+    let outer: Vec<Stmt> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == INITIAL)
+        .filter_map(ast::Initial::cast)
+        .filter_map(|initial| initial.statement())
+        .collect();
+    assert_eq!(
+        outer
+            .iter()
+            .map(|stmt| stmt.kind().name())
+            .collect::<Vec<_>>(),
+        [
+            "blocking",
+            "blocking",
+            "increment",
+            "increment",
+            "if",
+            "for"
+        ]
+    );
+    assert_eq!(
+        targets(&parsed),
+        [
+            "$root.top.u.P",
+            "$root.top.u.x[2]",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.u.x",
+            "$root.top.i",
+            "$root.top.i",
+        ]
+    );
+    let selected = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == LVALUE)
+        .nth(1)
+        .unwrap();
+    let selected =
+        ast::PathExpr::cast(ast::Lvalue::cast(selected).unwrap().expr().unwrap()).unwrap();
+    assert_eq!(
+        selected
+            .selects()
+            .map(|select| select.text().to_string())
+            .collect::<Vec<_>>(),
+        ["[2]"]
+    );
+    // IEEE 1364-2005 has no `$root`: read as Verilog-2005 each form is
+    // refused, as a system task enable followed by what it does not take.
+    for item in [
+        "assign $root.top.u.w = 1;",
+        "initial $root.top.u.x = 1;",
+        "initial $root.top.u.x <= 2;",
+        "initial force $root.top.u.x = 3;",
+        "initial release $root.top.u.x;",
+        "initial assign $root.top.u.x = 4;",
+        "initial deassign $root.top.u.x;",
+        "initial -> $root.top.e;",
+        "initial $root.top.u.t(3);",
+        "initial disable $root.top.b;",
+        "initial $root.top.u.x++;",
+        "initial for ($root.top.i = 0; $root.top.i < 2; $root.top.i = $root.top.i + 1) ;",
+    ] {
+        let source = format!("module m; {item} endmodule");
+        assert!(!Language::Verilog2005.parse(&source).is_ok(), "{item}");
+    }
+    // `$root` alone is a system task enable, and the `.` of the path takes a name.
+    for (statement, found) in [
+        ("$root = 1;", "found `=`"),
+        ("$root. = 1;", "expected a name"),
+        ("$root.top = 1;", "none"),
+    ] {
+        let source = format!("module m; initial {statement} endmodule");
+        let parsed = round_trip(&source);
+        assert_eq!(parsed.is_ok(), found == "none", "{statement}");
+        if found != "none" {
+            assert!(parsed.render("test.sv").contains(found), "{statement}");
+        }
+    }
+}
+
 #[test]
 fn a_statement_that_opens_with_a_parenthesis_is_reported_once() {
     // A.8.5 gives no left-hand side in parentheses, and no member of one:

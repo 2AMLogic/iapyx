@@ -170,6 +170,8 @@ enum PathStart {
     Name,
     /// A `$unit::` statement target or task name takes ordinary call arguments.
     UnitScope,
+    /// A `$root.` statement target or task name takes ordinary call arguments.
+    RootPath,
     /// An expression starting with a system identifier uses system call arguments.
     SystemExpr,
 }
@@ -1970,11 +1972,17 @@ impl<'s> Parser<'s> {
     }
 
     /// A left-hand side: a hierarchical identifier with selects, or a
-    /// concatenation (§A.4.2... §5.1).
+    /// concatenation (§A.4.2... §5.1). In IEEE 1800 the identifier may
+    /// start at `$root.` (§A.9.3).
     fn lvalue(&mut self) {
         let target = self.range();
         let mark = self.start(LVALUE);
-        self.lvalue_expr(PathStart::Name);
+        let start = if self.at_root_path() {
+            PathStart::RootPath
+        } else {
+            PathStart::Name
+        };
+        self.lvalue_expr(start);
         self.check_write_target(mark + 1, target);
         self.complete(mark);
     }
@@ -3640,6 +3648,7 @@ impl<'s> Parser<'s> {
                 self.complete(mark);
             }
             SYSTEM_IDENT if self.at_unit_scope() => self.assignment_or_enable(PathStart::UnitScope),
+            SYSTEM_IDENT if self.at_root_path() => self.assignment_or_enable(PathStart::RootPath),
             SYSTEM_IDENT => self.system_task_enable(),
             MACRO_CALL => self.macro_stmt(),
             IDENT | ESCAPED_IDENT | LBRACE | KW_this | KW_super => {
@@ -4060,9 +4069,16 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN)
     }
 
-    /// A hierarchical identifier without selects: `top.u1.block`.
+    /// A hierarchical identifier without selects: `top.u1.block`, in
+    /// IEEE 1800 one that starts at `$root` (§A.9.3).
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
+        if self.at_root_path() {
+            let root = self.start(PATH_NAME);
+            self.bump();
+            self.complete(root);
+            self.expect(DOT);
+        }
         self.hier_name_segments();
         self.complete(mark);
     }

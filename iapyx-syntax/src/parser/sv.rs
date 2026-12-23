@@ -120,6 +120,14 @@ impl<'s> Parser<'s> {
         self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$unit" && self.nth(1) == COLON2
     }
 
+    /// Whether `$root .` stands here: the root of the instance tree, with
+    /// which a `hierarchical_identifier` starts (§A.9.3, §23.3.1). `$root`
+    /// is lexed as a system identifier, and alone it is the name of a
+    /// system task.
+    pub(super) fn at_root_path(&self) -> bool {
+        self.is_sv() && self.at(SYSTEM_IDENT) && self.text() == "$root" && self.nth(1) == DOT
+    }
+
     /// The number of tokens of the `$unit ::` that opens a scoped name
     /// here: `2`, or `0` when none does.
     fn unit_scope_prefix(&self) -> usize {

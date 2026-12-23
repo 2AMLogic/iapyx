@@ -2350,6 +2350,20 @@ impl Builder {
                 ));
                 continue;
             };
+            // A target from `$root` (IEEE 1800 §23.3.1) is searched from
+            // the root of the instance tree, which `resolve_defparams`
+            // does not read: the defparam is reported and not applied.
+            if ast::PathExpr::cast(path.clone()).is_some_and(|path| path.name() == Some("$root")) {
+                self.defparam_diagnostics.push(
+                    Diagnostic::error(
+                        Code::Unsupported,
+                        loc(file, path.text_range()),
+                        "not supported yet: a defparam target that starts at `$root`".to_owned(),
+                    )
+                    .in_section(Section::Parameters),
+                );
+                continue;
+            }
             let Some(value_node) = ast::exprs(&item).next() else {
                 continue;
             };
