@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #1041**: fix: read a bare number after a module name as a parameter value
+- **PR #1040**: fix: report a name a function declares twice once, however called
+- **PR #1037**: fix: match escaped and plain spellings of a genvar in generate loops
+- **PR #1020**: fix: read a member of an untyped formal of a let or an assertion
+- **Issue #1016** (closed): elab: read `#5` and `#(1:2:3)` after a module name as parameter values
+- **Issue #995** (closed): A parameter that collides with an argument is reported twice when a function is both constant-called and called
+- **Issue #1034** (closed): Elaboration refuses an escaped identifier as the genvar in a loop generate header
+- **Issue #993** (closed): names: a member read on an untyped formal of a let, property, sequence or checker is refused
 - **PR #1035**: fix: declare a block name for its whole scope in constant functions
 - **PR #1033**: test(syntax): pin a const ref port declared in a subroutine body
 - **PR #1025**: fix(syntax): read a `$root` path as the target of an assignment
