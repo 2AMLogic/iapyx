@@ -333,7 +333,7 @@ impl Elaborator<'_> {
         let condition = if item.is_ifnone() {
             PathCondition::Ifnone
         } else if let Some(written) = item.condition() {
-            let condition = self.lower_expr(ctx, &written);
+            let condition = self.lower_expr(ctx.in_specify_block(), &written);
             whole &= self.is_read(condition);
             PathCondition::If(condition)
         } else {
@@ -438,7 +438,7 @@ impl Elaborator<'_> {
         }
         let data_source = match desc.data_source() {
             Some(written) => {
-                let expr = self.lower_expr(ctx, &written);
+                let expr = self.lower_expr(ctx.in_specify_block(), &written);
                 whole &= self.is_read(expr);
                 Some(DataSource {
                     polarity: match desc.data_source_polarity() {

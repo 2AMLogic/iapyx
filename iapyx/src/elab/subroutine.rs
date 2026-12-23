@@ -10,6 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode};
 
 use super::decl::{ConstantSite, View};
 use super::expr::binary_op;
+use super::hierarchical::Typed;
 use super::{direction_of, plan, Ctx, Elaborator, NonValueName};
 use crate::body_rules::{self, Body, Rule};
 use crate::design::{
@@ -402,6 +403,30 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Read as Verilog-2005, a declaration in a block without a name is a
+    /// syntax error at the first declaration of the block: in the grammar
+    /// of a block a block item declaration follows a block identifier, so a
+    /// block that declares has a name (IEEE 1364-2005 §9.8.1), as Icarus
+    /// Verilog refuses it where Verilator reads it. `node` is the block,
+    /// and one report is made for it whatever it declares, where Icarus
+    /// Verilog reports each: a block inside it is checked as a node of its
+    /// own, and a declaration before the statement of a task or of a
+    /// function is none of a block. As for a default
+    /// ([`Self::refuse_verilog_2005_defaults`]), each block a file writes
+    /// is checked, once; lowering opens its scope and reports none again.
+    pub(super) fn refuse_verilog_2005_unnamed_block_declarations(&mut self, node: &SyntaxNode) {
+        if node.language().is_systemverilog() || node.child_node(NAME).is_some() {
+            return;
+        }
+        if let Some(first) = node.child_node(BLOCK_ITEM) {
+            self.error(
+                Code::Syntax,
+                self.loc(&first),
+                "a declaration in a block without a name requires SystemVerilog".to_owned(),
+            );
+        }
+    }
+
     /// One task or function. Its name shares the namespace of the scope
     /// with every object, block label, instance and generate block of it,
     /// so a second declaration of it is reported at the later one. The
@@ -648,7 +673,10 @@ impl Elaborator<'_> {
         quiet: bool,
     ) {
         let target = self.design().r#type(self.design().object(object).ty);
-        if target.is_error() || matches!(self.design().expr(value).kind, ExprKind::Unsupported) {
+        if target.is_error()
+            || matches!(self.design().expr(value).kind, ExprKind::Unsupported)
+                && !self.is_reference(value)
+        {
             return;
         }
         let target = plan::data_type(target);
@@ -670,7 +698,9 @@ impl Elaborator<'_> {
             Err(found) => {
                 if quiet {
                     for diagnostic in found {
-                        if diagnostic.code != Code::Unsupported {
+                        if diagnostic.code != Code::Unsupported
+                            && !self.reads_reference_at(diagnostic.loc)
+                        {
                             self.error(
                                 Code::Assignment,
                                 diagnostic.loc.unwrap_or(loc),
@@ -682,21 +712,17 @@ impl Elaborator<'_> {
                 None
             }
         };
+        if self.awaits_type(value) {
+            let (target, source) = (Typed::Known(target), Typed::Awaited(value));
+            self.check_assignment_later(ctx, target, Some(source), false, node);
+            return;
+        }
         // A resolved object or function has a declared type even if typing
         // an operand encountered an unsupported construct.
         let Some(source) = self.initializer_stored_type(value).or(queried) else {
             return;
         };
-        if target.incompatible_assignment_from(&source) {
-            self.error(
-                Code::Assignment,
-                loc,
-                format!(
-                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
-                    node.text()
-                ),
-            );
-        }
+        self.compare_assignment_types(&target, &source, loc, node.text());
     }
 
     /// Query an initializer or one of its bounds in its lexical scope. Calls
@@ -2188,9 +2214,7 @@ impl Elaborator<'_> {
                             );
                         }
                     }
-                    Direction::Ref
-                        if !matches!(self.design().expr(expr).kind, ExprKind::Ref(_)) =>
-                    {
+                    Direction::Ref if !self.names_object(expr) => {
                         valid = false;
                         self.actual_error(
                             expr,
