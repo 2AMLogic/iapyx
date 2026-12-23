@@ -556,10 +556,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A call read only for its type, in a type query or an untaken arm, binds
   no values, so a dimension an argument selects there decides nothing. A
   call in a skipped operand, as in `0 && f(1)`, binds its arguments to
-  find which reads its defaults would make, and a call a function body
-  makes is checked as the same call written in the operand is. In a constant
-  initializer, iapyx accepts `$bits(f(7))`, `1 ? 9 : f(7)` and `0 && f(7)`.
-  Both pinned references diagnose the variable read at `P` in all three.
+  find which statements and arms of its body it would reach. Its defaults
+  are held to the rule of an evaluated call, one the call does not use
+  included, so `0 && f(7)` reports the read of `P` too. A call a function
+  body makes is checked as the same call written in the operand is. In a
+  constant initializer, iapyx accepts `$bits(f(7))` and `1 ? 9 : f(7)`,
+  which type the call alone. Both pinned references diagnose the variable
+  read at `P` in all three.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records how the pinned references handle each call.
   A default on an `output`, an `inout` or a `ref` argument is not read. A

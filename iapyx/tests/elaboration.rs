@@ -13492,10 +13492,14 @@ endmodule"
 
 #[test]
 fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
+    // A default the call does not use is read where the call is constant
+    // too, so the default of `x` cannot name `N`, which the call defines;
+    // `N` is read in the arms the call does not take.
     let found = systemverilog(
         "module top;
   integer v;
-  function automatic int f(input int x = N);
+  localparam int D = 2;
+  function automatic int f(input int x = D);
     if (x == 0) begin : unused
       int v = 3;
       for (int i = 0; i < x; i++) v += i;
@@ -31841,27 +31845,24 @@ fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module(
     let (f, _) = subroutine(&found, "f");
     assert_eq!(path_of(&found, f.arguments[1].default.unwrap()), "top.f.P");
 
-    // A call that is typed but not run: the module's `P` is a variable,
-    // which a constant expression does not read, and the default reads
-    // the argument, so the call is legal.
-    for (operator, left, expected) in [("&&", 0, 0), ("||", 1, 1), ("->", 0, 1)] {
+    // A call in an operand that is not read holds its default to the same
+    // rule, and the name is the argument there too (§11.4.7, §13.4.3).
+    for (operator, left) in [("&&", 0), ("||", 1), ("->", 0)] {
         let found = systemverilog(&format!(
-            "module leaf; endmodule module top; int P; \
+            "module top; localparam P = 6; \
              function automatic int f(input int P = 2, input int b = P); return b; endfunction \
-             localparam S = {left} {operator} f(7); \
-             if (S == {expected}) begin : valid leaf u(); end endmodule"
+             localparam S = {left} {operator} f(7); endmodule"
         ));
+        let errors = problems(&found, Severity::Error);
         assert!(
-            found.diagnostics.is_empty(),
+            !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|error| error.contains("`P` is a variable")),
             "{operator}: {}",
             found.render()
         );
-        assert_eq!(
-            top_parameter(&found, "S"),
-            Some(Const::int(expected, 1, false)),
-            "{operator}"
-        );
-        assert!(found.design.find("top.valid.u").is_some(), "{operator}");
+        assert_eq!(top_parameter(&found, "S"), None, "{operator}");
     }
 
     // The value a call that is not run would have selects the arm of a
@@ -31870,7 +31871,8 @@ fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module(
     for (value, legal) in [(7, true), (6, false)] {
         let found = systemverilog(&format!(
             "module top; localparam P = 6; logic signal; \
-             function automatic int f(input int P = 2, input int b = P); return b; endfunction \
+             function automatic int f(input int P = 2, input int b = $bits(P)); \
+               return P; endfunction \
              localparam S = 0 && (f(7) == {value} ? 1 : signal); endmodule"
         ));
         let errors = problems(&found, Severity::Error);
@@ -31937,73 +31939,80 @@ fn a_name_in_a_default_value_is_an_earlier_argument_before_a_name_of_the_module(
     assert_eq!(top_parameter(&found, "Q"), Some(Const::int(9, 32, true)));
 }
 
-/// Two calls that are typed but not run each check a default they leave
-/// out with their own arguments: the calls share the syntax of the default,
-/// and the arm its condition leaves for `f(0)` is the arm `f(1)` reads. The
-/// read of a variable there is an error whichever call comes first, and
-/// `f(0)` alone stays legal (IEEE 1800-2017 §11.4.7, §11.4.11, §13.5.3).
-/// The module's `a` is 1, and the default reads the argument (§23.9).
+/// Two calls that are typed but not run are each checked with their own
+/// arguments: `f(0)` leaves the arm that calls `g` and `f(1)` reaches the
+/// default of `g`, which reads a variable. The read is an error whichever
+/// call comes first, and `f(0)` alone stays legal (IEEE 1800-2017 §11.4.7,
+/// §11.4.11, §13.4.3). A default that reads the argument itself is an error
+/// in each call: the name is the argument, not the module's `a` (§23.9).
 #[test]
 fn each_call_that_is_not_run_checks_a_default_with_its_own_arguments() {
-    for (initializer, variable) in [
-        ("0 && f(0)", None),
-        ("0 && (f(0) + f(0))", None),
-        ("0 && f(1)", Some("signal")),
-        ("f(0) + f(1)", Some("a")),
-        ("0 && (f(0) + f(1))", Some("signal")),
-        ("0 && (f(1) + f(0))", Some("signal")),
+    let in_body = "function automatic int g(input int x = signal); return x; endfunction \
+                   function automatic int f(input int a); return a ? g() : 1; endfunction";
+    let in_default = "function automatic int f(input int a, input int b = a ? signal : 1); \
+                      return b; endfunction";
+    for (initializer, legal) in [
+        ("0 && f(0)", true),
+        ("0 && (f(0) + f(0))", true),
+        ("0 && f(1)", false),
+        ("f(0) + f(1)", false),
+        ("0 && (f(0) + f(1))", false),
+        ("0 && (f(1) + f(0))", false),
     ] {
-        let found = systemverilog(&format!(
-            "module top; localparam int a = 1; int signal; \
-             function automatic int f(input int a, input int b = a ? signal : 1); \
-               return b; endfunction \
-             localparam int Q = {initializer}; endmodule"
-        ));
-        if let Some(variable) = variable {
-            let errors = problems(&found, Severity::Error);
-            assert!(
-                !errors.is_empty()
-                    && errors
-                        .iter()
-                        .all(|error| error.contains(&format!("`{variable}` is a variable"))),
-                "{initializer}: {}",
-                found.render()
-            );
-        } else {
-            assert!(
-                found.diagnostics.is_empty(),
-                "{initializer}: {}",
-                found.render()
-            );
-            assert_eq!(
-                top_parameter(&found, "Q"),
-                Some(Const::int(0, 32, true)),
-                "{initializer}"
-            );
+        for (function, variable) in [
+            (in_body, (!legal).then_some("signal")),
+            (in_default, Some("a")),
+        ] {
+            let found = systemverilog(&format!(
+                "module top; localparam int a = 1; int signal; {function} \
+                 localparam int Q = {initializer}; endmodule"
+            ));
+            if let Some(variable) = variable {
+                let errors = problems(&found, Severity::Error);
+                assert!(
+                    !errors.is_empty()
+                        && errors
+                            .iter()
+                            .all(|error| error.contains(&format!("`{variable}` is a variable"))),
+                    "{initializer}: {}",
+                    found.render()
+                );
+            } else {
+                assert!(
+                    found.diagnostics.is_empty(),
+                    "{initializer}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    top_parameter(&found, "Q"),
+                    Some(Const::int(0, 32, true)),
+                    "{initializer}"
+                );
+            }
         }
     }
 }
 
 /// A call that a function body makes reads its default as the same call in
 /// the operand does, whether the body passes a literal or its own argument
-/// and however many functions stand between them. In a skipped operand
-/// `f(1)` reads the first arm, so the read there shall be constant, and
-/// `f(0)` leaves it (IEEE 1800-2017 §11.4.7, §11.4.11, §13.4.3). A type
+/// and however many functions stand between them. The default reads an
+/// argument, which is a variable, so in a skipped operand each call the
+/// operand reaches is an error (IEEE 1800-2017 §11.4.7, §13.4.3). A type
 /// query and an untaken arm read no value of the default at all.
 #[test]
 fn a_call_in_a_function_body_that_is_not_run_reads_a_default_as_a_direct_call_does() {
-    for (arm, variable) in [("$bits(s)", "s"), ("signal_value", "signal_value")] {
+    for arm in ["$bits(s)", "signal_value"] {
         for (call, read) in [
             ("f(1)", true),
-            ("f(0)", false),
+            ("f(0)", true),
             ("one()", true),
-            ("zero()", false),
+            ("zero()", true),
             ("outer_one()", true),
-            ("outer_zero()", false),
+            ("outer_zero()", true),
             ("forward(1)", true),
-            ("forward(0)", false),
+            ("forward(0)", true),
             ("by_default(1)", true),
-            ("by_default(0)", false),
+            ("by_default(0)", true),
             // The body leaves the arm or the statement that makes the call.
             ("untaken_arm()", false),
             ("untaken_statement()", false),
@@ -32039,6 +32048,12 @@ fn a_call_in_a_function_body_that_is_not_run_reads_a_default_as_a_direct_call_do
                 ));
                 let errors = problems(&found, Severity::Error);
                 if illegal {
+                    // The default of `by_default` reads its own argument.
+                    let variable = if call.starts_with("by_default") {
+                        "x"
+                    } else {
+                        "a"
+                    };
                     let reported = format!("`{variable}` is a variable");
                     assert!(
                         !errors.is_empty() && errors.iter().all(|error| error.contains(&reported)),
@@ -34335,7 +34350,7 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
         )
     };
     let two = "function automatic int f(input int a, input int b = a + 1); return b; endfunction";
-    let three = "function automatic int f(input int a, input int b = a + 1, input int c = b); \
+    let three = "function automatic int f(input int a, input int b = 2, input int c = b); \
                  return c; endfunction";
     let nested = "function automatic int g(input int a, input int b = a + 1); return b; \
                   endfunction\n  \
@@ -34347,8 +34362,8 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
     for (functions, call, position, name) in [
         (two, "f(4)", "3:55", "a"),
         (two, "f(.a(4))", "3:55", "a"),
-        (three, "f(4)", "3:55", "a"),
-        (three, "f(4, 5)", "3:76", "b"),
+        (three, "f(4)", "3:72", "b"),
+        (three, "f(4, 5)", "3:72", "b"),
         (nested, "f(4)", "3:55", "a"),
         (skipped, "f(4)", "3:60", "a"),
     ] {
@@ -34384,6 +34399,535 @@ fn a_constant_call_does_not_read_an_omitted_default_among_the_bound_arguments() 
                 assert_eq!(*value, Some(int_const(expected)), "{functions}, {call}");
             }
             other => panic!("top.Q is {other:?}"),
+        }
+    }
+}
+
+/// A constant call checks a default the call does not use. Every default
+/// value of a constant function shall be a constant expression (IEEE
+/// 1800-2017 §13.4.3), and supplying the argument does not waive that:
+/// `localparam int Q = f(4, 9);` is refused at the name in the default for
+/// `b = v`, a variable of the module, and for `b = a + 1`, an argument of
+/// the function (§11.2.1), by position and by name, for a later default
+/// that reads an argument the call supplies, for the default of a function
+/// a constant function calls, and where the call is the operand of `&&`
+/// that the other operand leaves unread (§11.4.7). Icarus Verilog 13.0
+/// refuses each; where Verilator 5.054 parts is in
+/// `docs/elaboration-coverage.md`. A default that names a parameter of
+/// the module, `K + 1`, is a constant expression, and so is one that reads
+/// the type of an argument and not its value, `$bits(a)` (§20.6.2). The
+/// same function, called where the call runs, is read as before.
+#[test]
+fn a_constant_call_checks_a_default_the_call_does_not_use() {
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int K = 4;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let variable = |position: &str, name: &str| {
+        format!(
+            "top.sv:{position}: `{name}` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let module_variable =
+        "int v; function automatic int f(input int a, input int b = v); return b; endfunction";
+    let argument = "function automatic int f(input int a, input int b = a + 1); return b; \
+                    endfunction";
+    let later = "function automatic int f(input int a, input int b, input int c = a + 1); \
+                 return c; endfunction";
+    let nested = "int v; function automatic int g(input int a, input int b = v); return b; \
+                  endfunction\n  \
+                  function automatic int f(input int x); return g(x, 9); endfunction";
+    // Typing a replication probes f(1) for its count. That optional fold
+    // skips g's default, which the subsequent constant call must check.
+    let probed = "int v; function automatic int g(input int z = v); return z; endfunction\n  \
+                  function automatic int f(input int x = 0 && g(0)); return x; endfunction";
+    // An omitted default is checked the same way where the operand is not
+    // read, and an argument it names is a variable there, not a name the
+    // scope does not know.
+    for (functions, call, position, name) in [
+        (module_variable, "f(4, 9)", "3:62", "v"),
+        (module_variable, "f(.a(4), .b(9))", "3:62", "v"),
+        (module_variable, "0 && f(4, 9)", "3:62", "v"),
+        (module_variable, "0 && f(4)", "3:62", "v"),
+        (argument, "f(4, 9)", "3:55", "a"),
+        (argument, "f(.a(4), .b(9))", "3:55", "a"),
+        (argument, "0 && f(4, 9)", "3:55", "a"),
+        (argument, "0 && f(4)", "3:55", "a"),
+        (later, "f(4, 5, 6)", "3:68", "a"),
+        (nested, "f(4)", "3:62", "v"),
+        (probed, r#"$bits({f(1){"a"}}) + f(1)"#, "3:49", "v"),
+    ] {
+        let found = read(functions, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position, name)],
+            "{functions}, {call}: {}",
+            found.render()
+        );
+    }
+    let constant = "function automatic int f(input int a, input int b = K + 1); return b; \
+                    endfunction";
+    let query = "function automatic int f(input int a, input int b = $bits(a)); return b; \
+                 endfunction";
+    for (functions, call) in [
+        (constant, "f(4, 9)"),
+        (constant, "f(.a(4), .b(9))"),
+        (query, "f(4, 9)"),
+    ] {
+        let found = read(functions, call);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{functions}, {call}: {}",
+            found.render()
+        );
+        match &found.design.object(object(&found, "top.Q")).kind {
+            ObjKind::Param { value, .. } => {
+                assert_eq!(*value, Some(int_const(9)), "{functions}, {call}");
+            }
+            other => panic!("top.Q is {other:?}"),
+        }
+    }
+    // Where the call runs, the default is read only when the call uses it.
+    let found = systemverilog(
+        "module top;\n  \
+         int v; function automatic int f(input int a, input int b = v); return b; endfunction\n  \
+         task automatic t();\n    int x = f(4, 9);\n    $display(\"x=%0d\", x);\n  endtask\n  \
+         initial t();\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    // A default that gives no value is reported at the default, as an
+    // argument that gives none is at the call.
+    let found = systemverilog(
+        "module top;\n  \
+         function automatic void g(); $display(1); endfunction\n  \
+         function automatic int f(input int a, input int b = g()); return b; endfunction\n  \
+         localparam int Q = f(4, 9);\nendmodule\n",
+    );
+    assert!(
+        has(
+            &problems(&found, Severity::Error),
+            "top.sv:3:55: the default value of the argument `b` of `f` is not a constant"
+        ),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn constant_calls_check_every_entry_of_a_pattern_default() {
+    for bit_one in ["1: 1'b1,", ""] {
+        for call in ["f(2'b01)", "0 && f(2'b01)", "f()", "0 && f()"] {
+            let read = |fallback: &str| {
+                systemverilog(&format!(
+                    "module top;\nint v;\n\
+                     function automatic int f(input logic [1:0] x = '{{0: 1'b0, {bit_one} default:\n\
+                     {fallback}}}); return x; endfunction\n\
+                     localparam int Q = {call};\nendmodule"
+                ))
+            };
+            for (fallback, position) in [("v", "4:1"), ("1 ? v : 0", "4:5")] {
+                let found = read(fallback);
+                assert!(
+                    has(
+                        &problems(&found, Severity::Error),
+                        &format!("top.sv:{position}: `v` is a variable")
+                    ),
+                    "{bit_one} default: {fallback}, {call}: {}",
+                    found.render()
+                );
+                assert_eq!(top_parameter(&found, "Q"), None);
+            }
+            // The unselected conditional arm may name a variable. With bit 1
+            // omitted, the selected zero supplies it when the call uses x's default.
+            let found = read("0 ? v : 0");
+            assert!(
+                found.diagnostics.is_empty(),
+                "{bit_one} {call}: {}",
+                found.render()
+            );
+            let expected = match call {
+                "f(2'b01)" => 1,
+                "f()" if !bit_one.is_empty() => 2,
+                _ => 0,
+            };
+            assert_eq!(top_parameter(&found, "Q"), Some(int_const(expected)));
+        }
+    }
+}
+
+#[test]
+fn an_unused_default_is_checked_in_each_parameterized_instance() {
+    let found = systemverilog(
+        "module child #(parameter int P = 0) ();
+           int v;
+           function automatic int f(input int x = P ? v : 3); return x; endfunction
+           localparam int Q = f(4) + f(5);
+         endmodule
+         module top; child good(); child #(.P(1)) bad(); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:55: `v` is a variable: a constant expression may only read parameters, \
+          localparams, specparams, genvars and the members of enums"
+        ],
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.good.Q")).kind {
+        ObjKind::Param { value, .. } => assert_eq!(*value, Some(int_const(9))),
+        other => panic!("top.good.Q is {other:?}"),
+    }
+}
+
+/// A short-circuit operand checks constant-function defaults in the same
+/// declaration scope and value context as a direct call (§13.4.3).
+#[test]
+fn short_circuit_calls_check_the_same_defaults_as_direct_calls() {
+    let read = |declarations: &str, prefix: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n{declarations}\nlocalparam int Q = {prefix}{call};\nendmodule"
+        ))
+    };
+    let nested = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                  function automatic int f(input int a); return g(a); endfunction";
+    let void = "function automatic void g(); endfunction\n\
+                function automatic int f(input int a, input int b=g()); return b; endfunction";
+    let shadow = "localparam int a=7;\n\
+                      function automatic int f(input int a, input int b=a+1); return b; endfunction";
+    let conditional = "int v; localparam int P=0;\n\
+                           function automatic int f(input int b=P ? v : 3); return b; endfunction";
+    let chosen_variable = "int v;\n\
+                           function automatic int f(input int b=1 ? v : 3); return b; endfunction";
+    let untaken = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                   function automatic int f(input int a); return 1 ? a : g(a); endfunction";
+    let untaken_statement = "int v;\nfunction automatic int g(input int x=v); return x; endfunction\n\
+                             function automatic int f(input int a); if (0) return g(a); return a; endfunction";
+    for (prefix, skipped_value) in [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ] {
+        for (declarations, call, diagnostic) in [
+            (chosen_variable, "f(9)", "top.sv:3:42: `v` is a variable"),
+            (nested, "f(4)", "top.sv:3:38: `v` is a variable"),
+            (
+                void,
+                "f(4,9)",
+                "top.sv:3:51: the default value of the argument `b` of `f` is not a constant",
+            ),
+            // The name is the argument before the parameter (§23.9).
+            (shadow, "f(4,9)", "top.sv:3:51: `a` is a variable"),
+            (shadow, "f(4)", "top.sv:3:51: `a` is a variable"),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                has(&problems(&found, Severity::Error), diagnostic),
+                "{prefix}{call}: {}",
+                found.render()
+            );
+            assert_eq!(top_parameter(&found, "Q"), None);
+        }
+        for (declarations, call, direct_value) in [
+            (untaken, "f(4)", 4),
+            (untaken_statement, "f(4)", 4),
+            (conditional, "f(9)", 9),
+            (conditional, "f()", 3),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value)))
+            );
+        }
+        // Checking an unused default never needs the result of an endless
+        // recursion. A call in a predicate can also supply its own input.
+        for declarations in [
+            "function automatic int g(); return g(); endfunction
+             function automatic int f(input int b=g()); return b; endfunction",
+            "int v; function automatic int f(input int b=f(1) ? 2 : v); return b; endfunction",
+        ] {
+            let found = read(declarations, prefix, "f(9)");
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}f(9): {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(9)))
+            );
+        }
+    }
+}
+
+/// A call in the body of a constant function checks the defaults of its
+/// function where the body reaches it, and the answer is the same whether
+/// the constant expression reads the outer call or skips it (§13.4.3): the
+/// index of a select is computed as any operand is, an operand that `&&`,
+/// `||` or `->` skips is checked as one at the top of a constant expression
+/// is, and a statement that a `return`, a `break`, a `continue`, a `disable`
+/// or a branch leaves out calls nothing.
+#[test]
+fn a_call_in_a_constant_function_body_checks_defaults_where_the_body_reaches_it() {
+    let read = |helper: &str, body: &str, prefix: &str| {
+        systemverilog(&format!(
+            "module top;\nint v;\n\
+             function automatic int g(input int x = v); return x; endfunction\n\
+             {helper}\nfunction automatic int f(input int a);\n{body}\nendfunction\n\
+             localparam int Q = {prefix}f(1);\nendmodule\n"
+        ))
+    };
+    let indexes = "function automatic int h(input int y); return y[g(0)]; endfunction";
+    let calls = "function automatic int h(input int y); return g(y); endfunction";
+    let returns = "function automatic int h(input int y); if (y) return 3; return g(y); \
+                   endfunction";
+    let prefixes = [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ];
+    for (prefix, skipped_value) in prefixes {
+        for (helper, body) in [
+            // The index of a select, of a part-select, of a target and in a
+            // function the body calls.
+            ("", "return a[g(0)];"),
+            ("", "return a[g(0) +: 1];"),
+            ("", "int r; r = 0; r[g(0)] = 1; return r;"),
+            (indexes, "return a[h(0)];"),
+            // The operand a logical operator of the body skips.
+            ("", "return 0 && g(a);"),
+            ("", "return 1 || g(a);"),
+            ("", "return 0 -> g(a);"),
+            ("", "int i; i = a; return 0 && g(i);"),
+            ("", "return 0 && a[g(0)];"),
+            ("", "return 0 && (a ? g(a) : 1);"),
+            (calls, "return 0 && h(a);"),
+            // A return the call does not take leaves the next one reached.
+            ("", "if (!a) return 3; return g(a);"),
+        ] {
+            let found = read(helper, body, prefix);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [
+                    "top.sv:3:40: `v` is a variable: a constant expression may only read \
+                     parameters, localparams, specparams, genvars and the members of enums"
+                ],
+                "{prefix}f(1), {helper} {body}: {}",
+                found.render()
+            );
+        }
+        for (helper, body, direct_value) in [
+            ("", "if (a) return 3; return g(a);", 3),
+            ("", "if (a) return 3; else return g(a);", 3),
+            ("", "return 3; return g(a);", 3),
+            ("", "if (a) return 3; return g();", 3),
+            ("", "if (a) return 3; else return g();", 3),
+            ("", "if (a) return 3; return a[g(0)];", 3),
+            ("", "if (a) return 3; return 0 && g(a);", 3),
+            ("", "int i; i = a; if (i) return 3; return g(a);", 3),
+            ("", "int i; i = a; return i ? 3 : g(a);", 3),
+            (
+                "",
+                "for (int i = 0; i < 4; i++) if (i == 2) return i; return g(a);",
+                2,
+            ),
+            (
+                "",
+                "int r; r = 1; for (int i = 0; i < 4; i++) begin if (i == 0) break; \
+                 r = g(a); end return r;",
+                1,
+            ),
+            (
+                "",
+                "int r; r = 1; for (int i = 0; i < 4; i++) begin continue; r = g(a); end \
+                 return r;",
+                1,
+            ),
+            (
+                "",
+                "int r; r = 1; begin : b disable b; r = g(a); end return r;",
+                1,
+            ),
+            ("", "case (a) 1: return 3; default: return g(a); endcase", 3),
+            (calls, "if (a) return 3; return h(a);", 3),
+            (returns, "return h(a);", 3),
+            (returns, "return 0 && h(a);", 0),
+            // An index in an arm that is not taken is not computed.
+            ("", "return 1 ? 3 : a[g(0)];", 3),
+            ("", "return a[0 ? g(0) : 0];", 1),
+            ("", "return 0 && (a ? 1 : g(a));", 0),
+            // A type query runs no call.
+            ("", "return 0 && $bits(g(a));", 0),
+        ] {
+            let found = read(helper, body, prefix);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}f(1), {helper} {body}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value))),
+                "{prefix}f(1), {helper} {body}"
+            );
+        }
+        // A skipped operand that calls its own function is not followed for
+        // ever, with a default the recursion may reach or without one.
+        let recursive = "function automatic int h(input int n); return n != 0 && h(n - 1); \
+                         endfunction";
+        let found = read(recursive, "return h(a);", prefix);
+        assert!(found.diagnostics.is_empty(), "{prefix}: {}", found.render());
+        let endless = "function automatic int k(input int n); return 0 && h(n + 1); endfunction\n\
+                       function automatic int h(input int n); if (k(n)) return g(n); return 0; \
+                       endfunction";
+        let found = read(endless, "return h(a);", prefix);
+        assert!(
+            has(
+                &problems(&found, Severity::Error),
+                "top.sv:3:40: `v` is a variable"
+            ),
+            "{prefix}: {}",
+            found.render()
+        );
+    }
+}
+
+/// What the functions of a skipped call read is checked as a call that runs
+/// checks it (§13.4.3): a variable of the module in the index of a select
+/// is an error where the body computes the index, a function declared
+/// `void` gives no value to a branch of a conditional or to a cast
+/// (§13.4.1), and a recursion is followed with the arguments of each call.
+#[test]
+fn a_skipped_call_checks_what_its_functions_read_as_a_direct_call_does() {
+    let read = |declarations: &str, prefix: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\nint v; localparam int K = 5; localparam int L[2] = '{{1, 2}};\n\
+             {declarations}\nlocalparam int Q = {prefix}{call};\nendmodule\n"
+        ))
+    };
+    let helper = |body: &str| {
+        format!(
+            "function automatic int h(); {body} endfunction\n\
+             function automatic int f(input int a = h()); return a; endfunction"
+        )
+    };
+    let body = |statements: &str| {
+        format!("function automatic int f(input int a); {statements} endfunction")
+    };
+    let default = |value: &str| {
+        format!(
+            "function automatic void h(); endfunction\n\
+             function automatic int f(input int a = {value}); return a; endfunction"
+        )
+    };
+    // `f` reaches the default of `g`, which names `v`, for some arguments.
+    let recursive = |statements: &str| {
+        format!(
+            "function automatic int g(input int x = v); return x; endfunction\n\
+             function automatic int f(input int n); {statements} endfunction"
+        )
+    };
+    let ends = &recursive("if (n == 0) return 1; if (n < 0) return g(n); return 0 && f(n - 1);");
+    let twice = &recursive(
+        "if (n == 0) return 1; if (n < 0) return g(n); return 0 && (f(n - 1) + f(n - 1));",
+    );
+    let repeats = &recursive("if (n < 0) return g(n); return 0 && f(n);");
+    let endless = &recursive("if (n < 0) return g(n); return 0 && f(n + 1);");
+    let spreads = &recursive("if (n < 0) return g(n); return 0 && (f(2 * n) + f(2 * n + 1));");
+    let prefixes = [
+        ("", None),
+        ("0 && ", Some(0)),
+        ("1 || ", Some(1)),
+        ("0 -> ", Some(1)),
+    ];
+    for (prefix, skipped_value) in prefixes {
+        for (declarations, call, position) in [
+            (&helper("return K[v];"), "f(9)", "3:38"),
+            (&helper("return K[v +: 2];"), "f(9)", "3:38"),
+            (&helper("return L[v];"), "f(9)", "3:38"),
+            (&helper("int r; r[v] = 1; return r;"), "f(9)", "3:38"),
+            (&helper("if (!K) return 1; return K[v];"), "f(9)", "3:56"),
+            (&body("return a[v];"), "f(9)", "3:49"),
+            (&body("if (a[v]) return 1; return 2;"), "f(9)", "3:46"),
+            (ends, "f(-1)", "3:40"),
+            (endless, "f(1)", "3:40"),
+            (spreads, "f(1)", "3:40"),
+        ] {
+            let found = read(declarations, prefix, call);
+            // A direct call also reports that the default gives no value.
+            assert_eq!(
+                problems(&found, Severity::Error).first(),
+                Some(&format!(
+                    "top.sv:{position}: `v` is a variable: a constant expression may only read \
+                     parameters, localparams, specparams, genvars and the members of enums"
+                )),
+                "{prefix}{call}, {declarations}"
+            );
+        }
+        for (value, diagnostic) in [
+            (
+                "1 ? h() : 0",
+                "4:40: the branches of `?:` are `void` and `logic signed [31:0]`",
+            ),
+            (
+                "0 ? h() : 0",
+                "4:40: the branches of `?:` are `void` and `logic signed [31:0]`",
+            ),
+            (
+                "int'(h())",
+                "4:45: the operand of a cast to `int` shall be an integral value, a real or a \
+                 string, and this is a void",
+            ),
+            (
+                "8'(h())",
+                "4:43: the operand of a cast to `logic [7:0]` shall be an integral value, a real \
+                 or a string, and this is a void",
+            ),
+        ] {
+            let found = read(&default(value), prefix, "f(9)");
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("top.sv:{diagnostic}")],
+                "{prefix}f(9), {value}"
+            );
+        }
+        for (declarations, call, direct_value) in [
+            // An index that reads a local, one the body does not reach, and
+            // one read for its type alone.
+            (&helper("int i; i = 0; return K[i];"), "f(9)", 9),
+            (&helper("if (K) return 1; return K[v];"), "f(9)", 9),
+            (&helper("if (!K) return K[v]; return 1;"), "f(9)", 9),
+            (&helper("return K ? 1 : K[v];"), "f(9)", 9),
+            (&helper("return K[K ? 0 : v];"), "f(9)", 9),
+            (&helper("return $bits(K[v]);"), "f(9)", 9),
+            (&body("if (a) return 3; return a[v];"), "f(9)", 3),
+            (ends, "f(1)", 0),
+            (ends, "f(20)", 0),
+            (twice, "f(20)", 0),
+            (repeats, "f(1)", 0),
+        ] {
+            let found = read(declarations, prefix, call);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{prefix}{call}, {declarations}: {}",
+                found.render()
+            );
+            assert_eq!(
+                top_parameter(&found, "Q"),
+                Some(int_const(skipped_value.unwrap_or(direct_value))),
+                "{prefix}{call}, {declarations}"
+            );
         }
     }
 }
