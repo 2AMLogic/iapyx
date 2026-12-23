@@ -197,6 +197,7 @@ impl<'a> FormalTypes<'a> {
                 // An argument gives its type alone. The frame of the body
                 // holds no value but those of its parameters.
                 constant_call: self.header.is_some(),
+                default: None,
             };
             let mut signature = evaluator.in_scope(&scope);
             if formal.base.is_none() {

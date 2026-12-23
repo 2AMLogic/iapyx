@@ -238,6 +238,10 @@
 //! holds each reference to its own verdict. A static method has no object
 //! (§8.10), and a call after the name of the class or outside a class
 //! names none: both references refuse those and the resolver reports them.
+//! `builtin_methods_in_the_body_of_a_class_match_the_references` does the
+//! same for the other places in a class, an initializer, a constraint, a
+//! covergroup and a dimension (§8.7, §8.11, §18.5.12), and for the calls
+//! without parentheses (§13.5.5).
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -509,6 +513,14 @@
 //! resolution operator; the resolver reports the name, and
 //! `package_names_hidden_before_the_scope_operator_follow_the_standard`
 //! holds each to its own verdict.
+//!
+//! The programs about the built-in package `std` (IEEE 1800-2017 §26.7) name
+//! its classes, `mailbox`, `semaphore` and `process`. Icarus Verilog 13.0
+//! answers `syntax error` to each, so Verilator 5.054 is their one
+//! reference. `std_classes_agree_with_verilator` holds both to the verdicts
+//! they share, and `std_class_disagreements_with_verilator_follow_the_standard`
+//! holds each to its own on the rest, among them a mailbox with no type
+//! argument and a user package that exports a class `mailbox`.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -4367,6 +4379,313 @@ fn a_method_named_through_its_package_follows_the_standard() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A constraint declared outside its class, `constraint D::k { ... }`
+/// (IEEE 1800 §18.5.1), with what Verilator 5.054 and the resolver report,
+/// each by a fragment, and nothing for a program accepted. Icarus Verilog
+/// 13.0 refuses the prototype of a constraint at syntax, so Verilator is the
+/// one reference. Each program ends with a module `top` that constructs a
+/// `D`, unless it declares `top` itself.
+struct OutsideConstraint<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a [&'a str],
+    ours: &'a [&'a str],
+}
+
+/// Holds Verilator and the resolver each to its own verdict on each program.
+fn check_outside_constraints(scratch: &str, programs: &[OutsideConstraint<'_>]) {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, probe) in programs.iter().enumerate() {
+        let name = probe.name;
+        let mut program = probe.program.to_owned();
+        if !program.contains("module top;") {
+            program.push_str("module top; D q = new; endmodule\n");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        if !ours_as_expected(&ours, probe.ours) {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        if !verdict_as_expected(&verdict, probe.verilator) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Verilator 5.054 and the resolver agree on a constraint whose block is
+/// written outside its class, in the scope of the class and after it (IEEE
+/// 1800 §18.5.1). Each reads the names of the block in the class, whatever
+/// the enclosing scope declares, and the block declares no name in that
+/// scope. Each refuses a name nothing declares, a block for no prototype, a
+/// second block and one before the class. Where they differ is
+/// `external_constraint_disagreements_with_verilator_follow_the_standard`.
+#[test]
+fn external_constraints_agree_with_verilator() {
+    macro_rules! class {
+        () => {
+            "class D; rand int d; extern constraint k; endclass\n"
+        };
+    }
+    macro_rules! block {
+        () => {
+            "constraint D::k { d > 3; }\n"
+        };
+    }
+    const NO_PROTOTYPE: &str = "extern not found that declares 'k'";
+    const SECOND: &str = "Duplicate declaration of constraint: 'k'";
+    const NO_CLASS: &str = "Package/class for 'External definition :: reference' not found: 'D'";
+    let accepted = |name, program| OutsideConstraint {
+        name,
+        program,
+        verilator: &[],
+        ours: &[],
+    };
+    check_outside_constraints(
+        "external-constraints",
+        &[
+            accepted("a property of the class", concat!(class!(), block!())),
+            accepted(
+                "a property a variable of the unit has the name of",
+                concat!("int d;\n", class!(), block!()),
+            ),
+            accepted(
+                "an inherited property",
+                concat!(
+                    "class B; rand int e; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > e; }\n",
+                ),
+            ),
+            accepted(
+                "a local property",
+                concat!(
+                    "class D; local rand int d; extern constraint k; endclass\n",
+                    block!(),
+                ),
+            ),
+            accepted(
+                "an enum literal of the class",
+                concat!(
+                    "class D; typedef enum {A, B} e_t; rand e_t d; extern constraint k; endclass\n",
+                    "constraint D::k { d == A; }\n",
+                ),
+            ),
+            accepted(
+                "a method of the class",
+                concat!(
+                    "class D; rand int d; function int f(); return 3; endfunction\n",
+                    "  extern constraint k; endclass\n",
+                    "constraint D::k { d > f(); }\n",
+                ),
+            ),
+            accepted(
+                "a property through a handle",
+                concat!(
+                    "class H; rand int e; endclass\n",
+                    "class D; rand int d; rand H h; extern constraint k; endclass\n",
+                    "constraint D::k { d > h.e; }\n",
+                ),
+            ),
+            accepted(
+                "this and super",
+                concat!(
+                    "class B; rand int b; endclass\n",
+                    "class D extends B; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { this.d > super.b; }\n",
+                ),
+            ),
+            accepted(
+                "the implicit prototype",
+                concat!("class D; rand int d; constraint k; endclass\n", block!()),
+            ),
+            accepted(
+                "each form of a constraint",
+                concat!(
+                    "class D; rand int d, e; rand bit b; extern constraint k; endclass\n",
+                    "constraint D::k { solve b before d; b -> d > 3; if (b) e > 1; else e < 1;\n",
+                    "  d inside {1, [4:e]}; soft d > 2; }\n",
+                ),
+            ),
+            accepted(
+                "a parameterized class",
+                concat!(
+                    "class D #(int N = 4); rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > N; }\n",
+                ),
+            ),
+            accepted(
+                "a parameter between the class and the block",
+                concat!(
+                    class!(),
+                    "parameter P = 3;\n",
+                    "constraint D::k { d > P; }\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a package",
+                concat!(
+                    "package pk;\n",
+                    class!(),
+                    block!(),
+                    "endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+            ),
+            accepted(
+                "a class and its block in a module",
+                concat!(
+                    "module top;\n",
+                    class!(),
+                    block!(),
+                    "D q = new; endmodule\n"
+                ),
+            ),
+            accepted(
+                "two classes with a constraint of one name",
+                concat!(
+                    class!(),
+                    block!(),
+                    "class E; rand int e; extern constraint k; endclass\n",
+                    "constraint E::k { e > 3; }\n",
+                ),
+            ),
+            accepted(
+                "a variable of the scope with the name of the constraint",
+                concat!(class!(), "int k;\n", block!()),
+            ),
+            accepted(
+                "constraint_mode of the constraint",
+                concat!(
+                    class!(),
+                    block!(),
+                    "module top; D q = new; initial q.k.constraint_mode(0); endmodule\n",
+                ),
+            ),
+            OutsideConstraint {
+                name: "a name nothing declares",
+                program: concat!(class!(), "constraint D::k { d > nosuch; }\n"),
+                verilator: &["Can't find definition of variable: 'nosuch'"],
+                ours: &["`nosuch` is not declared"],
+            },
+            OutsideConstraint {
+                name: "a class with no prototype",
+                program: concat!("class D; rand int d; endclass\n", block!()),
+                verilator: &[NO_PROTOTYPE],
+                ours: &["`D` declares no constraint `k`"],
+            },
+            OutsideConstraint {
+                name: "a name that is no class",
+                program: concat!("int D;\n", block!(), "module top; endmodule\n"),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` names `D`, which the scope does not declare as a class"],
+            },
+            OutsideConstraint {
+                name: "a second block",
+                program: concat!(class!(), block!(), block!()),
+                verilator: &[SECOND],
+                ours: &["`D::k` is declared outside the class again"],
+            },
+            OutsideConstraint {
+                name: "a constraint with its block in the class",
+                program: concat!(
+                    "class D; rand int d; constraint k { d > 1; } endclass\n",
+                    block!(),
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` has its block in the class"],
+            },
+            OutsideConstraint {
+                name: "a pure constraint",
+                program: concat!(
+                    "virtual class D; rand int d; pure constraint k; endclass\n",
+                    block!(),
+                    "class E extends D; constraint k { d > 3; } endclass\n",
+                    "module top; E q = new; endmodule\n",
+                ),
+                verilator: &[SECOND],
+                ours: &["the constraint `k` of `D` is pure"],
+            },
+            OutsideConstraint {
+                name: "a block before the class",
+                program: concat!(block!(), class!()),
+                verilator: &[NO_CLASS],
+                ours: &["`D::k` is declared before the class `D`"],
+            },
+        ],
+    );
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a constraint
+/// declared outside its class, the resolver follows the standard. §18.5.1:
+/// the block is in the scope of the class, so one in a module for a class
+/// of the compilation unit is outside it; Verilator reads it. A nested
+/// class is declared in the scope of its outer class (§8.23), where its
+/// constraint is completed, and a class is named through its package
+/// (§26.2) and through `$unit` (§3.12.1) there as anywhere, as in
+/// `function int pk::D::m()`; Verilator refuses the first at syntax and the
+/// others as unsupported.
+#[test]
+fn external_constraint_disagreements_with_verilator_follow_the_standard() {
+    const UNSUPPORTED: &str = "Unsupported: extern constraint definition with class-in-class";
+    check_outside_constraints(
+        "external-constraints-differ",
+        &[
+            OutsideConstraint {
+                name: "a block in another scope than the class",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "module top; constraint D::k { d > 3; }\n",
+                    "D q = new; endmodule\n",
+                ),
+                verilator: &[],
+                ours: &["`D::k` is declared in another scope than the class `D`"],
+            },
+            OutsideConstraint {
+                name: "a nested class, in the class that declares it",
+                program: concat!(
+                    "class C; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint D::k { d > 3; } endclass\n",
+                    "module top; C::D q = new; endmodule\n",
+                ),
+                verilator: &["syntax error, unexpected IDENTIFIER-::"],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through its package",
+                program: concat!(
+                    "package pk; class D; rand int d; extern constraint k; endclass\n",
+                    "constraint pk::D::k { d > 3; } endpackage\n",
+                    "module top; pk::D q = new; endmodule\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+            OutsideConstraint {
+                name: "a class named through the unit",
+                program: concat!(
+                    "class D; rand int d; extern constraint k; endclass\n",
+                    "constraint $unit::D::k { d > 3; }\n",
+                ),
+                verilator: &[UNSUPPORTED],
+                ours: &[],
+            },
+        ],
+    );
 }
 
 /// Icarus Verilog 13.0 reads no class, so Verilator 5.054 is the one
@@ -9666,7 +9985,9 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
                 ),
                 verilator: "Cannot call non-static member function 'randomize' without object",
                 iverilog: "Enable of unknown task ``randomize''",
-                ours: &["`randomize` is not declared"],
+                ours: &[
+                    "`randomize` is a method of an object of the class `C`, so the static method `f` does not call it without an object (randomize)",
+                ],
             },
             Typed {
                 name: "after this in a static method",
@@ -9705,6 +10026,271 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
             },
         ],
     );
+}
+
+/// Where else in a class the methods built into every object are read, and
+/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §13.5.5,
+/// §18.5.12), each program with the verdict of each reference. Icarus
+/// Verilog 13.0 has none of the methods and reads neither a constraint nor
+/// a covergroup, so it refuses every program. Verilator 5.054 agrees with
+/// the resolver on the initializer of a property, a constraint and a
+/// covergroup, except that it reads `get_randstate()` in the initializer
+/// of a static property, which has no object (§8.9). After it reports a
+/// mode method in a constraint it stops on an internal fault. It reads a
+/// method without parentheses as a statement only, and `randomize` on a
+/// handle too, where §13.5.5 makes them optional in any call.
+#[test]
+fn builtin_methods_in_the_body_of_a_class_match_the_references() {
+    struct Row {
+        name: String,
+        item: String,
+        verilator: &'static str,
+        iverilog: &'static str,
+        ours: Option<String>,
+    }
+    let mut rows = Vec::new();
+    let mut row = |name: &str, item: String, verilator, iverilog, ours: Option<String>| {
+        rows.push(Row {
+            name: name.to_owned(),
+            item,
+            verilator,
+            iverilog,
+            ours,
+        });
+    };
+    let method = |statement: String| format!("function void f(); {statement}; endfunction");
+    let no_object = |method: &str, owner: &str, place: &str, written: &str| {
+        Some(format!(
+            "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+        ))
+    };
+    let without_object = "Cannot call non-static member function 'randomize' without object";
+    let no_constraint = "sorry: Constraint declarations not supported";
+    let property = "the initializer of the static property `y`";
+    for (prefix, owner) in [("this.", "C"), ("", "C"), ("super.", "B")] {
+        let written = format!("{prefix}randomize");
+        row(
+            "the initializer of a property",
+            format!("int y = {prefix}randomize();"),
+            "",
+            match prefix {
+                "this." => "randomize is not a method of class C",
+                "super." => "randomize is not a method of class B",
+                _ => "No function named `randomize'",
+            },
+            None,
+        );
+        row(
+            "the initializer of a static property",
+            format!("static int y = {prefix}randomize();"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, property, &written),
+        );
+        row(
+            "a dimension",
+            format!("int a[{prefix}randomize()];"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, "a constant expression", &written),
+        );
+        row(
+            "a constraint",
+            format!("constraint k {{ x > {prefix}randomize(); }}"),
+            "",
+            no_constraint,
+            None,
+        );
+        for (mode, refused) in [
+            (
+                "rand_mode",
+                "'rand_mode()' with arguments cannot be called as a function",
+            ),
+            (
+                "constraint_mode",
+                "'constraint_mode()' with arguments cannot be called as a function",
+            ),
+        ] {
+            row(
+                "a mode method in a constraint",
+                format!("constraint k {{ {prefix}{mode}(0) > 0; }}"),
+                refused,
+                no_constraint,
+                Some(format!(
+                    "`{mode}` changes how an object is randomized, so a constraint does not call it ({prefix}{mode})"
+                )),
+            );
+        }
+        row(
+            "a mode method in an inline constraint",
+            method(format!(
+                "void'(randomize() with {{ x > {prefix}rand_mode(0); }})"
+            )),
+            "'rand_mode()' with arguments cannot be called as a function",
+            "syntax error",
+            Some(format!(
+                "`rand_mode` changes how an object is randomized, so a constraint does not call it ({prefix}rand_mode)"
+            )),
+        );
+        row(
+            "a covergroup",
+            format!(
+                "covergroup g; coverpoint {prefix}randomize(); endgroup function new(); g = new; endfunction"
+            ),
+            if prefix == "super." {
+                "'super' used on non-extended class"
+            } else {
+                ""
+            },
+            "syntax error",
+            None,
+        );
+        for statement in [
+            format!("{prefix}randomize"),
+            format!("void'({prefix}randomize)"),
+        ] {
+            row(
+                "a statement without parentheses",
+                method(statement),
+                "",
+                "Enable of unknown task",
+                None,
+            );
+        }
+        for (value, verilator) in [
+            (
+                format!("s = {prefix}get_randstate"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}randomize"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("if (!{prefix}randomize) x = 1"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}get_randstate.len()"),
+                "Can't find definition of scope/variable",
+            ),
+        ] {
+            row(
+                "a value without parentheses",
+                method(value),
+                verilator,
+                "Unable to elaborate",
+                None,
+            );
+        }
+        row(
+            "a method that needs an argument, without parentheses",
+            method(format!("x = {prefix}srandom")),
+            "Can't find definition of variable",
+            "Unable to elaborate",
+            Some("`srandom` is not declared".to_owned()),
+        );
+    }
+    for (value, verilator) in [
+        ("x = h.randomize", ""),
+        (
+            "s = h.get_randstate",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+        (
+            "x = h.get_randstate.len()",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+    ] {
+        row(
+            "a value without parentheses on a handle",
+            format!("C h; {}", method(value.to_owned())),
+            verilator,
+            "Unable to elaborate",
+            None,
+        );
+    }
+    row(
+        "get_randstate() in the initializer of a static property",
+        "static string y = this.get_randstate();".to_owned(),
+        "",
+        "No function named",
+        no_object("get_randstate", "C", property, "this.get_randstate"),
+    );
+    row(
+        "a value without parentheses in a static method",
+        "static string t; static function void f(); t = get_randstate; endfunction".to_owned(),
+        "Can't find definition of variable",
+        "Unable to elaborate",
+        no_object(
+            "get_randstate",
+            "C",
+            "the static method `f`",
+            "get_randstate",
+        ),
+    );
+    row(
+        "a static property of a nested class",
+        "class Inner; static int y = this.randomize(); endclass".to_owned(),
+        without_object,
+        "syntax error",
+        no_object("randomize", "Inner", property, "this.randomize"),
+    );
+    row(
+        "a declaration of the name",
+        "string get_randstate; function void f(); s = get_randstate; x = get_randstate.len(); endfunction"
+            .to_owned(),
+        "",
+        "sorry: Method name nesting is not supported yet",
+        None,
+    );
+    let programs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                format!("{}: {}", row.name, row.item),
+                format!(
+                    "class B; endclass\nclass C extends B;\n  rand int x;\n  string s;\n  {}\nendclass\nmodule top; C c = new; endmodule\n",
+                    row.item
+                ),
+            )
+        })
+        .collect();
+    let ours: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.ours.as_deref().into_iter().collect())
+        .collect();
+    let mut typed: Vec<Typed<'_>> = rows
+        .iter()
+        .zip(&programs)
+        .zip(&ours)
+        .map(|((row, (name, program)), ours)| Typed {
+            name,
+            program,
+            verilator: row.verilator,
+            iverilog: row.iverilog,
+            ours,
+        })
+        .collect();
+    typed.push(Typed {
+        name: "a value without parentheses outside a class",
+        program: "module top; string s; initial s = get_randstate; endmodule\n",
+        verilator: "Can't find definition of variable",
+        iverilog: "Unable to bind wire/reg/memory `get_randstate' in `top'",
+        ours: &["`get_randstate` is not declared"],
+    });
+    typed.push(Typed {
+        name: "the arguments the header gives the base class",
+        program: concat!(
+            "class B; function new(int a); endfunction endclass\n",
+            "class C extends B(randomize()); endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        verilator: "",
+        iverilog: "No function named `randomize'",
+        ours: &[],
+    });
+    check_typed("builtin-methods-in-the-body-of-a-class", &typed);
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
@@ -15495,6 +16081,283 @@ fn package_names_hidden_before_the_scope_operator_follow_the_standard() {
         ),
     ];
     check_with_verilator("package-names-hidden", programs);
+}
+
+/// The classes of the built-in package `std` are read with no declaration
+/// (IEEE 1800-2017 §26.7) and have the methods of §15.3, §15.4 and §9.7 and
+/// no other, and a declaration of the user comes before them. Icarus Verilog
+/// 13.0 answers `syntax error` to each program, so Verilator 5.054 is their
+/// one reference, and it agrees.
+#[test]
+fn std_classes_agree_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "the_types",
+            "module top; process p; mailbox #(int) m; semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_types_after_std",
+            "module top; std::mailbox #(int) m = new; std::semaphore s = new(1); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_static_method",
+            "module top; initial begin process p; p = process::self(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        ("an_import", "module top; import std::*; endmodule\n", &[], &[]),
+        (
+            "an_import_by_name",
+            "module top; import std::process; process p; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "after_the_unit_scope",
+            "module top; $unit::mailbox #(int) m; initial $unit::process::self().kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_semaphore",
+            "module top; semaphore s = new(1); int i; initial begin s.put(); s.put(2); s.get(); s.get(2); i = s.try_get(); i = s.try_get(2); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_mailbox",
+            "module top; mailbox #(int) m = new(4); int i; initial begin m.put(1); i = m.try_put(1); m.get(i); i = m.try_get(i); m.peek(i); i = m.try_peek(i); i = m.num(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_methods_of_a_process",
+            "module top; process p; process::state q; string r; initial begin p = process::self(); q = p.status(); p.kill(); p.await(); p.suspend(); p.resume(); p.srandom(1); r = p.get_randstate(); p.set_randstate(r); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "the_states_of_a_process",
+            "module top; process p; initial begin p = process::self(); if (p.status() inside {process::FINISHED, process::RUNNING, process::WAITING, process::SUSPENDED, process::KILLED}) $display(p.status().name()); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_base_class",
+            "class S extends semaphore; function new(); super.new(1); endfunction endclass\nclass M extends std::mailbox #(int); endclass\nmodule top; S s = new; M m = new; initial begin s.get(); m.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_type_argument",
+            "class C #(type T = process); T t; endclass\nmodule sub #(type T = int); mailbox #(T) m = new; endmodule\nmodule top; C c; C #(mailbox #(int)) d; sub #(semaphore) s(); initial c.t.kill(); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_cast_an_index_type_and_a_type_query",
+            "module top; process p; int a[process]; initial begin p = process'(null); a[p] = $bits(process); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_package_that_exports_std",
+            "package p; import std::*; export std::*; process a; endpackage\nmodule top; import p::*; process b; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_the_unit_and_that_of_std",
+            "class mailbox; int k; endclass\nmodule top; mailbox m = new; std::mailbox #(int) b = new; initial begin m.k = 1; b.put(1); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_class_of_a_package_imported_in_the_module",
+            "package p; class process; int k; endclass endpackage\nmodule top; import p::*; process a; std::process b; initial begin a.k = 1; b.kill(); end endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_and_a_module_of_the_name",
+            "module process(input a); endmodule\nmodule top; int semaphore; wire a; process u(a); initial semaphore = 1; std::semaphore s; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "a_variable_declared_after_the_class_is_used",
+            "module top; mailbox #(int) m; int mailbox; endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "no_method_of_a_semaphore",
+            "module top; semaphore s; initial s.peek(1); endmodule\n",
+            &["Class method 'peek' not found in class 'semaphore'"],
+            &["top.sv:1:36: error: `s` is a variable and has no member `peek` (s.peek)"],
+        ),
+        (
+            "no_method_of_a_mailbox",
+            "module top; mailbox #(int) m; initial m.size(); endmodule\n",
+            &["Class method 'size' not found in class 'mailbox#(int)'"],
+            &["top.sv:1:41: error: `m` is a variable and has no member `size` (m.size)"],
+        ),
+        (
+            "no_method_of_a_process",
+            "module top; process p; initial p.stop(); endmodule\n",
+            &["Class method 'stop' not found in class 'process'"],
+            &["top.sv:1:34: error: `p` is a variable and has no member `stop` (p.stop)"],
+        ),
+        (
+            "no_static_method_of_a_process",
+            "module top; initial process::stop(); endmodule\n",
+            &["Can't find definition of task/function: 'stop'"],
+            &["top.sv:1:30: error: `stop` is not declared in class `process` (process::stop)"],
+        ),
+        (
+            "no_function_of_std",
+            "module top; int a; initial std::nosuch(a); endmodule\n",
+            &["Can't find definition of task/function: 'nosuch'"],
+            &["top.sv:1:33: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "no_type_of_std",
+            "module top; std::nosuch a; endmodule\n",
+            &["Can't find typedef/interface: 'nosuch'"],
+            &["top.sv:1:18: error: `nosuch` is not exported by package `std` (std::nosuch)"],
+        ),
+        (
+            "an_undeclared_variable",
+            "module top; int x; initial x = process; endmodule\n",
+            &["Data type used where a non-data type is expected: 'process'"],
+            &["top.sv:1:32: error: `process` is not declared"],
+        ),
+        (
+            "a_class_of_the_unit_declared_after_its_use",
+            "module top; mailbox m; endmodule\nclass mailbox; int k; endclass\n",
+            &["Reference to 'mailbox' before declaration"],
+            &["top.sv:1:13: error: `mailbox` is used before its declaration"],
+        ),
+        (
+            "a_method_declared_outside_its_class",
+            "function int mailbox::nosuch(int k); return 1; endfunction\nmodule top; endmodule\n",
+            &["extern not found that declares 'nosuch'"],
+            &["`mailbox::nosuch` is declared in another scope than the class `mailbox`"],
+        ),
+    ];
+    check_with_verilator("std-classes", programs);
+}
+
+/// Where Verilator 5.054 and the resolver differ on the built-in package
+/// `std`, the resolver follows IEEE 1800-2017: a mailbox with no type
+/// argument is typeless (§15.4.9), the names of `std` are available "unless
+/// they are redefined by user code" (§26.7), an object of `process` is not
+/// constructed and its class not extended (§9.7), a `bind` directive does
+/// not see what is imported into `$unit` (§23.11), and an import of a name
+/// into `$unit` after a use that read it from `std` there is illegal (§26.3).
+#[test]
+fn std_class_disagreements_with_verilator_follow_the_standard() {
+    let untyped = "Class parameter type without default value is never given value";
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "a_mailbox_with_no_type_argument",
+            "module top; mailbox m = new; initial m.put(1); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_of_the_mailbox_by_name",
+            "module top; import std::mailbox; mailbox #(int) m; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_wildcard_in_the_unit",
+            "package p; class mailbox; int k; endclass endpackage\nimport p::*;\nmodule top; mailbox m = new; initial m.k = 1; endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "a_user_package_imported_by_name_in_the_unit",
+            "package p; class semaphore; int k; endclass endpackage\nimport p::semaphore;\nmodule top; semaphore s = new; initial s.k = 1; endmodule\n",
+            &["Member 'k' not found in class 'semaphore'"],
+            &[],
+        ),
+        (
+            "two_user_packages_that_export_the_name",
+            "package p; class mailbox; endclass endpackage\npackage q; class mailbox; endclass endpackage\nimport p::*; import q::*;\nmodule top; mailbox m; endmodule\n",
+            &[untyped],
+            &["top.sv:4:13: error: `mailbox` is ambiguous: it is exported by `p` and `q`"],
+        ),
+        (
+            "a_class_declared_later_in_the_module",
+            "module top; mailbox m; class mailbox; int k; endclass initial m.k = 1; endmodule\n",
+            &["Reference to 'mailbox' before declaration"],
+            &[],
+        ),
+        (
+            "a_user_package_named_process",
+            "package process; int k; endpackage\nmodule top; initial process::k = 1; endmodule\n",
+            &["Can't find definition of scope/variable/func: 'k'"],
+            &[],
+        ),
+        (
+            "a_user_package_named_std",
+            "package std; int k; endpackage\nmodule top; initial std::k = 1; endmodule\n",
+            &["Redeclaring the 'std' package is not allowed"],
+            &[],
+        ),
+        (
+            "an_interface_named_mailbox_as_the_type_of_a_port",
+            "interface mailbox; logic d; endinterface\nmodule sub(mailbox m); initial m.d = 1; endmodule\nmodule top; mailbox m(); sub s(m); endmodule\n",
+            &[untyped],
+            &[],
+        ),
+        (
+            "an_import_into_the_unit_after_the_use",
+            "package p; class mailbox; int k; endclass endpackage\nmailbox #(int) m;\nimport p::mailbox;\nmodule top; endmodule\n",
+            &[],
+            &["top.sv:2:1: error: `mailbox` is not declared"],
+        ),
+        (
+            "a_variable_used_before_its_declaration",
+            "module top; initial process = 1; int process; endmodule\n",
+            &[],
+            &["top.sv:1:21: error: `process` is used before its declaration"],
+        ),
+        (
+            "a_variable_before_the_type_and_the_scope_operator",
+            "module top; int process; process p; initial process::self(); endmodule\n",
+            &[],
+            &[
+                "top.sv:1:26: error: `process` is a variable, not a type",
+                "top.sv:1:45: error: `process` is a variable; `::` needs a package, a type or a class",
+            ],
+        ),
+        (
+            "a_process_constructed",
+            "module top; process p = new; endmodule\n",
+            &[],
+            &["top.sv:1:25: error: `new` is `local` in the class `process`"],
+        ),
+        (
+            "a_process_extended",
+            "class C extends process; endclass\nmodule top; C c; endmodule\n",
+            &[],
+            &["top.sv:1:17: error: `process` is the built-in class `process`, which cannot be extended (§9.7)"],
+        ),
+        (
+            "an_actual_of_a_bind",
+            "module sub #(type T = int); endmodule\nmodule m; endmodule\nmodule top; m a(); bind m sub #(.T(process)) s(); endmodule\n",
+            &[],
+            &["top.sv:3:36: error: `process` is not declared: a `bind` directive reads its names in its target scope"],
+        ),
+    ];
+    check_with_verilator("std-class-disagreements", programs);
 }
 
 /// The class scope resolution operator takes a class type before `::` (IEEE

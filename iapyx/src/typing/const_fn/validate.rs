@@ -491,9 +491,10 @@ fn referenced_bodies(
                 // Earlier arguments are local to a default (§23.9). A
                 // skipped constant operand also needs their resolved types
                 // to distinguish an enum query from a struct member read.
+                let ports: Vec<_> = call.function.ports().collect();
                 let mut earlier = Vec::new();
                 let mut bound = BTreeMap::new();
-                for (position, port) in call.function.ports().take(index).enumerate() {
+                for (position, port) in ports.iter().take(index).enumerate() {
                     let Some(name) = port.name() else { continue };
                     earlier.push((name.to_owned(), Local::Port));
                     if let Some(Some(ty)) = formals.get(position) {
@@ -508,6 +509,7 @@ fn referenced_bodies(
                     names: super::SignatureNames::Arguments(&bound),
                     values: None,
                     constant_call: false,
+                    default: Some((&ports, index)),
                 };
                 let checked = walk(
                     vec![Visit::Node(default, default_access)],
@@ -1307,7 +1309,9 @@ fn check_path(
             ConstantName::Other if scope.function(&[name]).is_some() => {
                 format!("`{name}` names a function: call it with parentheses")
             }
-            ConstantName::Other => format!("`{name}` is not a name this scope knows"),
+            ConstantName::Other => scope
+                .non_value_error(name)
+                .unwrap_or_else(|| format!("`{name}` is not a name this scope knows")),
             _ => return Ok(()),
         }
     };

@@ -1456,7 +1456,10 @@ impl Design {
             ExprKind::Unary { op, operand } => {
                 out.push_str(op.symbol());
                 let mut text = String::new();
-                self.write_expr(&mut text, *operand, 13);
+                // A unary operator applies to a primary (IEEE 1364-2005
+                // A.8.3; IEEE 1800-2017 A.8.3), so a unary operand is
+                // written in parentheses.
+                self.write_expr(&mut text, *operand, 14);
                 // `-` then `-2` must not read as the one token `--`.
                 if text.starts_with(|c| "+-&|^~!<>=*/%".contains(c)) {
                     out.push(' ');

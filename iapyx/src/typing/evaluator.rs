@@ -39,7 +39,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
-use crate::typing::const_fn::CheckedBodyDeclarations;
+use crate::typing::const_fn::{CheckedBodyDeclarations, ResolvedFormals};
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::expr::ReadPath;
@@ -303,6 +303,9 @@ pub(super) struct SkippedReads {
     unbound: SkippedSite,
     pub path: Vec<SyntaxNode>,
     pub functions: Vec<ast::FunctionDecl>,
+    /// The argument types resolved at each path. Resolving them records what
+    /// it finds at the path of the call, so another path resolves them again.
+    resolved_formals: Vec<(Vec<SyntaxNode>, Rc<RefCell<ResolvedFormals>>)>,
     visited_query_args: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
     required_query_args: Vec<(Vec<SyntaxNode>, SyntaxNode)>,
     pending_call_site_selectors: RefCell<Vec<(Vec<SyntaxNode>, SyntaxNode)>>,
@@ -350,6 +353,22 @@ impl SkippedReads {
                 self.sites.len() - 1
             });
         &mut self.sites[index].1
+    }
+
+    /// The argument types resolved at the current path since the sites were
+    /// last cleared.
+    pub fn resolved_formals(&mut self) -> Rc<RefCell<ResolvedFormals>> {
+        let known = self
+            .resolved_formals
+            .iter()
+            .find(|(path, _)| path == &self.path);
+        if let Some((_, formals)) = known {
+            return Rc::clone(formals);
+        }
+        let formals = Rc::default();
+        self.resolved_formals
+            .push((self.path.clone(), Rc::clone(&formals)));
+        formals
     }
 
     fn at(&self, path: &[SyntaxNode]) -> Option<&SkippedSite> {
@@ -496,6 +515,7 @@ impl SkippedReads {
         self.visited_query_args.get_mut().clear();
         self.pending_call_site_selectors.get_mut().clear();
         self.sites.clear();
+        self.resolved_formals.clear();
     }
 
     pub fn is_untaken(&self, path: &[SyntaxNode], arm: &SyntaxNode) -> bool {
@@ -673,6 +693,13 @@ pub struct Evaluator<'a> {
     pub(super) iterator: Option<ArrayIterate<'a>>,
     pub(crate) spendings: Rc<Spendings>,
     pub(super) checked_body_declarations: Rc<RefCell<CheckedBodyDeclarations>>,
+    /// The argument types of the functions called so far. An evaluation
+    /// reads one scope and those around it, where a declaration has one
+    /// meaning, so the declaration alone is the key. A static function of a
+    /// parameterized class would need the specialization in it too, as
+    /// `C#(4)::g` and `C#(8)::g` share a declaration (IEEE 1800-2017 §8.25);
+    /// no scope resolves a function of a class yet.
+    pub(super) resolved_formals: Rc<RefCell<ResolvedFormals>>,
     pub(super) checking_body_declarations: bool,
     /// Shared only while reading a mixed `inside` selector. A new function
     /// frame has its own values and must never reuse these reads.
@@ -715,6 +742,7 @@ impl<'a> Evaluator<'a> {
             iterator: None,
             spendings: Rc::new(Spendings::default()),
             checked_body_declarations: Rc::default(),
+            resolved_formals: Rc::default(),
             checking_body_declarations: false,
             selector_reads: None,
             function_returns: scope
@@ -902,6 +930,7 @@ impl<'a> Evaluator<'a> {
             iterator: None,
             spendings: Rc::clone(&self.spendings),
             checked_body_declarations: Rc::clone(&self.checked_body_declarations),
+            resolved_formals: Rc::clone(&self.resolved_formals),
             checking_body_declarations: self.checking_body_declarations,
             selector_reads: None,
             function_returns: Cow::Borrowed(

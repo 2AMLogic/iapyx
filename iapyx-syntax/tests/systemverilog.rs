@@ -450,6 +450,14 @@ fn the_tokens_ieee_1800_adds() {
         ]
     );
     assert_eq!(kinds("1ns", Language::Verilog2005), vec![INT_NUMBER, IDENT]);
+    // The number of a time literal is an integer or a fixed-point number
+    // (§5.8, A.8.4). One with an exponent takes no unit: the letters after
+    // it are a name.
+    for source in ["1e3ns", "1.5e3ns", "1e-3us", "1E2ps", "1e+3fs", "1e999s"] {
+        assert_eq!(sv_kinds(source), vec![REAL_NUMBER, IDENT], "{source}");
+    }
+    assert_eq!(sv_kinds("1_000ns"), vec![INT_NUMBER, TIME_UNIT]);
+    assert_eq!(sv_kinds("1_0.2_5ns"), vec![REAL_NUMBER, TIME_UNIT]);
     // The maximal munch of `++` and `--` is the language's (§A.8.3).
     assert_eq!(
         sv_kinds("a+++b a---b"),
@@ -467,6 +475,51 @@ fn the_tokens_ieee_1800_adds() {
         kinds("a &&& b a && &b", Language::Verilog2005),
         vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
+}
+
+/// `time_literal` admits an `unsigned_number` or a `fixed_point_number`
+/// before its unit (IEEE 1800-2017 §5.8, A.8.4), so `1e3ns` is the number
+/// `1e3` and the name `ns`: a syntax error where one number is read, and a
+/// delay before an assignment to `ns` where a statement follows.
+#[test]
+fn a_number_with_an_exponent_takes_no_time_unit() {
+    // Each with the token its first diagnostic stands at: the unit, or the
+    // token after it where a name may follow the number.
+    for (item, at) in [
+        ("initial x = 1e3ns;", "ns"),
+        ("initial x = 1e999s;", "s"),
+        ("initial x = 1.5e3ns;", "ns"),
+        ("initial x = 1e-3us;", "us"),
+        ("localparam real P = 1E2ps;", "ps"),
+        ("initial #1e3ns x = 1.0;", "x"),
+        ("assign #1e3ns a = b;", "a"),
+        // The other way round: a unit after an integer is its unit, so no
+        // name is left to assign to.
+        ("initial #1ns = 1;", "="),
+    ] {
+        let source = format!("module top; real x; wire a, b; logic ns; {item} endmodule");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let Some(first) = parsed.diagnostics().first() else {
+            panic!("`{item}` is read without a diagnostic");
+        };
+        let literal = source.find(item).unwrap() + item.find('1').unwrap();
+        let expected = literal + source[literal..].find(at).unwrap();
+        assert_eq!(
+            first.range.as_usize(),
+            (expected, expected + at.len()),
+            "`{item}`\n{}",
+            parsed.render("top.sv")
+        );
+    }
+
+    let parsed = ok("module top; logic ns; initial #1e3ns = 1; endmodule");
+    let delay = node(&parsed, DELAY_CONTROL);
+    assert_eq!(delay.text(), "#1e3");
+    assert!(!ast::Number::cast(node(&parsed, NUMBER))
+        .unwrap()
+        .is_time_literal());
+    assert_eq!(node(&parsed, BLOCKING_ASSIGN).text(), "ns = 1;");
 }
 
 #[test]
