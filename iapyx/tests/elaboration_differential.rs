@@ -235,6 +235,17 @@
 //! program, ignoring the block with `SPECIFYIGN`. Where Icarus Verilog
 //! reads what clause 30 forbids, or refuses what Annex A.7.4 derives,
 //! elaboration follows the standard, and each such reading is pinned.
+//! Another pins a system task called where an expression is read (IEEE
+//! 1364-2005 clause 17; IEEE 1800 clauses 20 and 21): Verilator 5.054
+//! refuses each call with a syntax error, read as 1364-2005 and as 1800-2017,
+//! but ignores the specify block one stands in, warning `SPECIFYIGN`; Icarus
+//! Verilog 13.0 refuses the call in a continuous assignment, where it looks
+//! the name up as a system function, and in the condition of a module path
+//! under `-gspecify`, where it then stops on an assertion of its own, and
+//! reads the call in a procedural statement without a diagnostic. Both read
+//! a system task called as a statement and a system function in an
+//! expression, and elaboration reports each call in an expression once, at
+//! the call.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -2872,6 +2883,124 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A system task is a statement and returns no value (IEEE 1364-2005
+/// clause 17; IEEE 1800 clauses 20 and 21), as a task of the design does:
+/// its call stands where A.6.9 puts a subroutine call statement, and an
+/// expression has nothing to take from it. The references disagree on
+/// where that leaves a call written in an expression, as
+/// `elaboration-coverage.md` records. Verilator 5.054 refuses each with a
+/// syntax error at the call, read as 1364-2005 and as 1800-2017, and
+/// ignores the specify block one stands in, warning `SPECIFYIGN`. Icarus
+/// Verilog 13.0 refuses the call in a continuous assignment, where it looks
+/// the name up as a system function, and in the condition of a module path
+/// under `-gspecify`, where it then stops on an assertion of its own; it
+/// reads the call in a procedural statement without a diagnostic. A system
+/// task called as a statement and a system function in an expression are
+/// read by both. Elaboration reports each call in an expression once, at
+/// the call, in both languages.
+#[test]
+fn a_system_task_called_in_an_expression_is_reported_once_as_the_references_are_pinned() {
+    const TASK: &str = "is a system task and cannot be called in an expression";
+    /// Whether a reference reads the program, and what it prints.
+    type Reading = (bool, &'static str);
+    const READ: Reading = (true, "");
+    const UNDEFINED: Reading = (false, "not defined in system table or SFT file(s).");
+    const IGNORED: Reading = (true, "SPECIFYIGN");
+    let at = |line: usize, column: usize, name: &str| {
+        format!("top.sv:{line}:{column}: error: `{name}` {TASK}")
+    };
+    // The program, what elaboration reports, Icarus Verilog 13.0 and
+    // Verilator 5.054; the third reads its specify block in Icarus Verilog
+    // under `-gspecify` alone.
+    let cases: [(&str, String, Reading, Reading); 5] = [
+        (
+            "module top(input d, output q);\n  assign q = $display(d);\nendmodule\n",
+            at(2, 14, "$display"),
+            UNDEFINED,
+            (false, "syntax error, unexpected $display"),
+        ),
+        (
+            "module top(input d);\n  initial if ($display(d)) ;\nendmodule\n",
+            at(2, 15, "$display"),
+            READ,
+            (false, "syntax error, unexpected $display"),
+        ),
+        (
+            concat!(
+                "module top(input d, clk, output q);\n  specify\n",
+                "    if ($display(d)) (d => q) = 1;\n  endspecify\nendmodule\n",
+            ),
+            at(3, 9, "$display"),
+            (false, "failed assertion"),
+            IGNORED,
+        ),
+        (
+            "module top(output q);\n  assign q = $finish;\nendmodule\n",
+            at(2, 14, "$finish"),
+            UNDEFINED,
+            (false, "syntax error, unexpected $finish"),
+        ),
+        (
+            concat!(
+                "module top(input d, output [63:0] q);\n  initial $display(d);\n",
+                "  assign q = $time;\nendmodule\n",
+            ),
+            String::new(),
+            READ,
+            READ,
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "system-task-call");
+    let mut failures = Vec::new();
+    for (index, (program, error, icarus, verilator)) in cases.iter().enumerate() {
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            match (error.is_empty(), ours(program, language)) {
+                (true, Ok(_)) => {}
+                (true, Err(reported)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx reports: {reported}"
+                )),
+                (false, Err(reported))
+                    if reported.matches(": error: ").count() == 1 && reported.contains(error) => {}
+                (false, Err(reported)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx reports {reported:?}, wanted \
+                     `{error}` alone"
+                )),
+                (false, Ok(lines)) => failures.push(format!(
+                    "case {index} read as {language:?}: iapyx accepted the program: {lines:?}"
+                )),
+            }
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        let model = work.path().join(format!("case{index}.vvp"));
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            for (simulator, _path, version) in &references {
+                let mut flags = reference_flags(simulator, language);
+                if *simulator == "iverilog" && icarus.1 == "failed assertion" {
+                    flags.push("-gspecify");
+                }
+                let (reads, prints) = if *simulator == "iverilog" {
+                    *icarus
+                } else {
+                    *verilator
+                };
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if accepted != reads || !printed.contains(prints) {
+                    failures.push(format!(
+                        "case {index} read as {language:?}: {simulator} {version} reads the \
+                         program otherwise than docs/elaboration-coverage.md records, which \
+                         expects it to {} and to print `{prints}`; make the record again: \
+                         {printed}",
+                        if reads { "read it" } else { "refuse it" },
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A signing cast keeps the state its operand contributes to an enclosing
 /// operator (IEEE 1800-2017 §6.24.1, §11.3.4). iapyx retains its computed
 /// state rule for known literals inside operators, matching Verilator 5.054
@@ -4609,25 +4738,25 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
         // ---- a condition without a value ----
         (
             "$setuphold(posedge clk, d, 1, 1, , @$display(d))",
-            Refuses("the timestamp condition of `$setuphold` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             SYNTAX,
         ),
         (
             "$recrem(posedge clk, d, 1, 1, , , @$display(d))",
-            Refuses("the timecheck condition of `$recrem` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),
         (
             "$setup(d &&& @$display(d), posedge clk, 1)",
-            Refuses("the condition of the data event of `$setup` tests a value"),
+            Refuses("`$display` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),
         (
             "$setup(d &&& @$sync$or$plane(v, v, n), posedge clk, 1)",
-            Refuses("the condition of the data event of `$setup` tests a value"),
+            Refuses("`$sync$or$plane` is a system task and cannot be called in an expression"),
             UNSUPPORTED,
             IGNORED,
         ),

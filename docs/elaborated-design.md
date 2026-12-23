@@ -608,9 +608,24 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   be an lvalue, of a `ref` argument a variable, for a task and for a
   function alike, where Icarus Verilog 13.0 refuses an output, an inout
   or a `ref` argument of a function and Verilator 5.054 reads it. A task
-  and a function declared `void` cannot be called in an expression. A
-  `return` is held in the body it stands in, a function returning the
-  value written and a task and a `void` function none; outside a body, in
+  and a function declared `void` cannot be called in an expression, and
+  neither can a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses
+  20 and 21) nor a system timing check outside a specify block: each is
+  reported once at the call, wherever an expression is read, in
+  Verilog-2005 and in SystemVerilog. Called as a statement, with or
+  without its parentheses, or as the step of a `for` header, a system
+  task is read, and so is a system function in an expression; a system
+  name the standard does not have may be a function of the user's and is
+  held. Where a constant expression reads the call, the constant
+  evaluator reports it. The regression is
+  `tests/elaboration.rs::a_system_task_called_in_an_expression_is_reported_at_the_call`.
+  Icarus Verilog 13.0 refuses the call in a continuous assignment and
+  reads it in a procedural statement without a diagnostic, and Verilator
+  5.054 refuses it with a syntax error, as
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A `return` is held in the body it stands in, a function
+  returning the value written and a task and a `void` function none;
+  outside a body, in
   a fork-join block of one, or with a value the subroutine does not
   return, it is an error at the keyword. Read as Verilog-2005, a function
   cannot be called as a statement (A.6.3), as Icarus Verilog refuses it
@@ -764,7 +779,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
   instance, lowered as any other. That condition and those `$setuphold` and
   `$recrem` take are tested, so none calls a system task, which returns no
-  value, or computes with a named event, which has none. SystemVerilog
+  value and is reported where it is called, as anywhere an expression is
+  read, or computes with a named event, which has none. SystemVerilog
   compares two events and tests one for true or false (IEEE 1800-2017
   §15.5.5.3), so `a == b` and `a` are conditions there and `$clog2(a)` is
   not. The reference event of `$width` and of

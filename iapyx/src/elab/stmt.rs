@@ -769,7 +769,7 @@ impl Elaborator<'_> {
                             let assignments = if clause == 0 { &mut inits } else { &mut steps };
                             assignments.push(self.assignment(ctx, &child, true));
                         } else if clause == 2 && matches!(child.kind(), CALL | MEMBER_EXPR) {
-                            let call = self.lower_expr(ctx, &child);
+                            let call = self.call_statement(ctx, &child);
                             steps.push(self.builder.add_stmt(Stmt {
                                 kind: StmtKind::Call { call },
                                 loc: self.loc(&child),
@@ -1071,7 +1071,7 @@ impl Elaborator<'_> {
             Some(call) => {
                 let system = call.callee().is_some_and(|path| path.is_system());
                 match system {
-                    true => self.lower_expr(ctx, call.syntax()),
+                    true => self.call_statement(ctx, call.syntax()),
                     false => {
                         let name = call
                             .callee()

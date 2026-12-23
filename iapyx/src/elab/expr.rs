@@ -13,11 +13,11 @@ use iapyx_value::{Bit, Sign, Vec4};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
-    Section, Select, Severity, SubroutineKind, TimeUnit, UnaryOp, VectorKind,
+    Section, Select, Severity, SubroutineKind, TimeUnit, TimingCheckKind, UnaryOp, VectorKind,
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
-use crate::typing::system::{dynamic_bit_stream_operand, BitQuery};
+use crate::typing::system::{dynamic_bit_stream_operand, is_system_task, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -95,7 +95,7 @@ impl Elaborator<'_> {
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
-                let kind = self.call(ctx, node);
+                let kind = self.call(ctx, node, false);
                 self.builder.add_expr(Expr { kind, loc })
             }
             MIN_TYP_MAX => {
@@ -274,6 +274,7 @@ impl Elaborator<'_> {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
             }
+            self.system_task_in_an_expression(&name, loc);
             return self.builder.add_expr(Expr {
                 kind: ExprKind::Call {
                     callee: Callee::System(name),
@@ -447,8 +448,9 @@ impl Elaborator<'_> {
 
     /// A call: a system task or function by name, or a task or a function
     /// of the design by the name it is declared under. A call through a
-    /// hierarchy is not read.
-    fn call(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprKind {
+    /// hierarchy is not read. `statement` reads the call where nothing
+    /// takes its value, so a task may stand there.
+    fn call(&mut self, ctx: Ctx, node: &SyntaxNode, statement: bool) -> ExprKind {
         let call = ast::Call::from_syntax(node.clone());
         let loc = self.loc(node);
         let Some(callee) = call.callee() else {
@@ -479,6 +481,9 @@ impl Elaborator<'_> {
             }
             if let Callee::System(name) = &callee {
                 self.check_bit_query_operand(name, &args);
+                if !statement {
+                    self.system_task_in_an_expression(name, loc);
+                }
             }
             return ExprKind::Call {
                 callee,
@@ -496,8 +501,30 @@ impl Elaborator<'_> {
         }
         let verilog_2005 = !node.language().is_systemverilog();
         let list = call.args();
-        let id = self.user_call(ctx, &path, list, loc, false, verilog_2005);
+        let id = self.user_call(ctx, &path, list, loc, statement, verilog_2005);
         self.design().expr(id).kind.clone()
+    }
+
+    /// A call whose value nothing reads: a subroutine called as a statement
+    /// (IEEE 1364-2005 §10.2.2; IEEE 1800 A.6.9) or the step of a `for`
+    /// header (IEEE 1800 A.6.8), where a task stands.
+    pub(super) fn call_statement(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let loc = self.loc(node);
+        let kind = self.call(ctx, node, true);
+        self.builder.add_expr(Expr { kind, loc })
+    }
+
+    /// A call of a system task read where an expression is: one error at
+    /// the call, with the code a task of the design called in an
+    /// expression has, which `user_call` reports there.
+    fn system_task_in_an_expression(&mut self, name: &str, loc: Loc) {
+        if returns_no_value(name) {
+            self.error(
+                Code::Call,
+                loc,
+                format!("`${name}` is a system task and cannot be called in an expression"),
+            );
+        }
     }
 
     fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {
@@ -850,6 +877,15 @@ pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
         && node.child_nodes(PATH_NAME).count() == 1)
         .then(|| node.child_text(PATH_NAME))
         .flatten()
+}
+
+/// Whether a system name, without its `$`, names a call that returns no
+/// value: a system task (IEEE 1364-2005 clause 17; IEEE 1800 clauses 20
+/// and 21), or a system timing check, which a specify block alone holds
+/// (IEEE 1364-2005 clause 15; IEEE 1800 clause 31). Each is a statement.
+/// A name the standard does not have may be a function of the user's.
+pub(super) fn returns_no_value(name: &str) -> bool {
+    is_system_task(name) || TimingCheckKind::from_name(&format!("${name}")).is_some()
 }
 
 /// A unary operator's keyword.

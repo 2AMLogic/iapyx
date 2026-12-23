@@ -10432,7 +10432,7 @@ fn a_timing_check_reads_edge_in_systemverilog_and_a_notifier_declared_after_it()
 /// The errors of the timing checks `checks`, one a line from line 6 of the
 /// module that holds them, as `line:column: message`, and the checks the
 /// module holds. Every error has the code of the timing checks but one that
-/// a name nothing declares.
+/// a name nothing declares and one that calls a system task.
 fn check_errors(checks: &[&str]) -> (Vec<String>, Vec<String>) {
     let program = format!(
         "module top(input d, clk, en, input [3:0] v, input real r, input wire u [1:0],\n\
@@ -10445,7 +10445,10 @@ fn check_errors(checks: &[&str]) -> (Vec<String>, Vec<String>) {
     let found = systemverilog(&program);
     for diagnostic in &found.diagnostics {
         assert!(
-            matches!(diagnostic.code, Code::TimingCheck | Code::Undeclared),
+            matches!(
+                diagnostic.code,
+                Code::TimingCheck | Code::Undeclared | Code::Call
+            ),
             "{}",
             found.render()
         );
@@ -10740,10 +10743,11 @@ fn a_triple_of_a_timing_check_is_written_as_its_place_takes_it() {
 
 /// The condition of an event and the conditions `$setuphold` and `$recrem`
 /// take are tested, so each has a value: a system task (IEEE 1800 clauses 20
-/// and 21) returns none, wherever in the condition it is called, and a named
-/// event has none to compute with. A system function has one, and a system
-/// name the standard does not have may be a function of the user's, one that
-/// starts as the PLA tasks of §20.16 do among them.
+/// and 21) returns none, wherever in the condition it is called, and is
+/// reported once, at the call, as any system task read as an expression is;
+/// a named event has none to compute with. A system function has one, and a
+/// system name the standard does not have may be a function of the user's,
+/// one that starts as the PLA tasks of §20.16 do among them.
 #[test]
 fn a_condition_of_a_timing_check_has_a_value() {
     let (errors, held) = check_errors(&[
@@ -10764,35 +10768,24 @@ fn a_condition_of_a_timing_check_has_a_value() {
     ]);
     let event =
         |event: &str| format!("the condition of the {event} event of `$setup` tests a value");
-    let task = |name: &str| format!("and `{name}` is a system task, which returns none");
+    let task =
+        |name: &str| format!("`{name}` is a system task and cannot be called in an expression");
     assert_eq!(
         errors,
         [
-            format!(
-                "6:36: the timestamp condition of `$setuphold` tests a value, {}",
-                task("$display")
-            ),
-            format!(
-                "7:38: the timecheck condition of `$setuphold` tests a value, {}",
-                task("$display")
-            ),
-            format!(
-                "8:33: the timestamp condition of `$recrem` tests a value, {}",
-                task("$fwriteh")
-            ),
-            format!(
-                "9:35: the timecheck condition of `$recrem` tests a value, {}",
-                task("$finish")
-            ),
-            format!("10:14: {}, {}", event("data"), task("$display")),
-            format!("11:35: {}, {}", event("reference"), task("$display")),
-            format!("12:37: {}, {}", event("reference"), task("$setup")),
-            format!("13:14: {}, {}", event("data"), task("$async$and$array")),
+            format!("6:36: {}", task("$display")),
+            format!("7:38: {}", task("$display")),
+            format!("8:33: {}", task("$fwriteh")),
+            format!("9:35: {}", task("$finish")),
+            format!("10:14: {}", task("$display")),
+            format!("11:35: {}", task("$display")),
+            format!("12:37: {}", task("$setup")),
+            format!("13:14: {}", task("$async$and$array")),
             format!(
                 "14:15: {}, and `e` is a named event, which has none",
                 event("data")
             ),
-            format!("18:14: {}, {}", event("data"), task("$sync$nor$plane")),
+            format!("18:14: {}", task("$sync$nor$plane")),
         ]
     );
     assert_eq!(
@@ -30247,6 +30240,233 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
         found.render()
     );
     assert!(found.design.is_complete());
+}
+
+/// A system task is a statement and returns no value (IEEE 1364-2005
+/// clause 17; IEEE 1800 clauses 20 and 21). Called where an expression is
+/// read, in Verilog-2005 and in SystemVerilog alike, it is one error at
+/// the call, as a task of the design called in an expression is, and the
+/// construct that reads the expression is held by no instance. Called as a
+/// statement, with or without its parentheses, and as the step of a `for`
+/// header (IEEE 1800 A.6.8), it is read; so is a system function in an
+/// expression, and a system name the standard does not have may be a
+/// function of the user's and is held. A system timing check, which clause
+/// 31 gives the specify block alone, is reported the same way where an
+/// expression is read. A condition of a timing check is
+/// `a_condition_of_a_timing_check_has_a_value`.
+#[test]
+fn a_system_task_called_in_an_expression_is_reported_at_the_call() {
+    const TASK: &str = "is a system task and cannot be called in an expression";
+    // The errors of a design as `line:column: message`, without its file.
+    let errors = |found: &Elaborated| -> Vec<String> {
+        problems(found, Severity::Error)
+            .iter()
+            .map(|error| error.split_once(':').unwrap().1.to_owned())
+            .collect()
+    };
+    let both = |program: &str| [plain(program), systemverilog(program)];
+    // The three calls of the issue.
+    let program = concat!(
+        "module top(input clk, input d, output q);\n",
+        "  assign q = $display(d);\n",
+        "  initial if ($display(d)) ;\n",
+        "  specify\n",
+        "    if ($display(d)) (d => q) = 1;\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    for found in both(program) {
+        assert_eq!(
+            errors(&found),
+            [
+                format!("2:14: `$display` {TASK}"),
+                format!("3:15: `$display` {TASK}"),
+                format!("5:9: `$display` {TASK}"),
+            ],
+            "{}",
+            found.render()
+        );
+        assert!(paths(&found, "top").is_empty());
+    }
+    // A name written without its parentheses, and a system timing check.
+    for (program, name) in [
+        (
+            "module top(output q);\n  assign q = $finish;\nendmodule\n",
+            "$finish",
+        ),
+        (
+            "module top(input d, clk, output q);\n  assign q = $setup(d, clk, 1);\nendmodule\n",
+            "$setup",
+        ),
+    ] {
+        for found in both(program) {
+            assert_eq!(
+                errors(&found),
+                [format!("2:14: `{name}` {TASK}")],
+                "{}",
+                found.render()
+            );
+        }
+    }
+    // Read as before: a system task called as a statement, with or without
+    // its parentheses, a system function in an expression, and a system
+    // name the standard does not have.
+    let legal = concat!(
+        "module top(input d, output [63:0] q, output s);\n",
+        "  reg [63:0] r;\n",
+        "  initial $display(d);\n",
+        "  initial $finish;\n",
+        "  initial begin $display; end\n",
+        "  assign q = $time;\n",
+        "  assign s = $vendor_fn(d);\n",
+        "  initial r = $clog2(8);\n",
+        "endmodule\n",
+    );
+    for found in both(legal) {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+    }
+    // The step of a `for` header is a statement (IEEE 1800 A.6.8), for a
+    // task of the design as for a system task.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  integer i;\n",
+        "  task automatic t(input int x); i = x; endtask\n",
+        "  initial for (i = 0; i < 2; $display(i)) ;\n",
+        "  initial for (i = 0; i < 2; $finish) ;\n",
+        "  initial for (i = 0; i < 2; t(i)) ;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for index in 0..3 {
+        let StmtKind::For {
+            step: Some(step), ..
+        } = stmt(&found, procedural(&found, "top", index).1).kind
+        else {
+            panic!("missing for step")
+        };
+        assert!(
+            matches!(stmt(&found, step).kind, StmtKind::Call { .. }),
+            "the step is a call"
+        );
+    }
+    // Wherever else an expression is read, one error at each call.
+    let contexts = [
+        "assign q = d & ~$display(d);",
+        "wire w2 = $display(d);",
+        "initial r = f($display(d));",
+        "initial #($display(1)) r = d;",
+        "initial @($display(1)) r = d;",
+        "initial r = {$display(d), d};",
+        "initial case ($display(d)) default r = 0; endcase",
+        "initial r = v[$display(1)];",
+        "initial repeat ($display(1)) r = d;",
+        "initial while ($display(1)) r = d;",
+        "initial r = $clog2($display(1));",
+        "initial r = $display(d) ? d : 1;",
+        "initial r <= $display(d);",
+        "leaf u($display(d));",
+        "initial for (i = 0; i < $display(1); i = i + 1) ;",
+        "initial r = !$display(d);",
+    ];
+    let body: String = contexts
+        .iter()
+        .map(|context| format!("  {context}\n"))
+        .collect();
+    let program = format!(
+        "module leaf(input a);\nendmodule\nmodule top(input d, output q, output reg r);\n\
+         \x20 reg v;\n  integer i;\n\
+         \x20 function integer f; input integer x; f = x; endfunction\n\
+         {body}endmodule\n"
+    );
+    for found in both(&program) {
+        assert_eq!(
+            errors(&found),
+            contexts
+                .iter()
+                .enumerate()
+                .map(|(index, context)| {
+                    format!(
+                        "{}:{}: `$display` {TASK}",
+                        7 + index,
+                        context.find("$display").unwrap() + 3
+                    )
+                })
+                .collect::<Vec<_>>(),
+            "{}",
+            found.render()
+        );
+    }
+    // Once at each call: an argument of a system task is an operand, and a
+    // module read for two instances and in a generate loop reports the
+    // call of the module once.
+    let found = systemverilog(concat!(
+        "module leaf(input d, output q);\n  assign q = $display(d);\nendmodule\n",
+        "module top(input d, output [2:0] y);\n",
+        "  leaf u(d, y[0]), v(d, y[1]);\n",
+        "  genvar i;\n",
+        "  generate for (i = 2; i < 3; i = i + 1) begin : g\n",
+        "    leaf w(d, y[i]);\n",
+        "  end endgenerate\n",
+        "  initial $display($display(d));\n",
+        "  initial $display(1, $finish);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors(&found),
+        [
+            format!("2:14: `$display` {TASK}"),
+            format!("10:20: `$display` {TASK}"),
+            format!("11:23: `$finish` {TASK}"),
+        ],
+        "{}",
+        found.render()
+    );
+    // A constant expression reads the call through the constant evaluator
+    // alone, which reports it once; so does the body of a constant
+    // function, and the body of a function a process calls is lowered as a
+    // process is. The body of a function nothing calls is not read.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter P = $display(1);\n",
+        "  genvar i;\n",
+        "  generate\n",
+        "    for (i = 0; i < 1; i = i + 1) begin : g\n",
+        "      if ($display(1)) begin : h wire w; end\n",
+        "    end\n",
+        "  endgenerate\n",
+        "  function automatic integer f(input integer x); return x + 1; endfunction\n",
+        "  parameter Q = f($display(2));\n",
+        "  function automatic integer computes; computes = $display(3) + 1; endfunction\n",
+        "  parameter R = computes();\n",
+        "endmodule\n",
+    ));
+    let mut reported = errors(&found);
+    reported.sort();
+    let mut wanted = [
+        "2:17: `$display` is not a constant system function",
+        "6:11: `$display` is not a constant system function",
+        "10:19: `$display` is not a constant system function",
+        "11:51: the system function `$display` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is \
+         not elaborated yet",
+    ]
+    .map(str::to_owned);
+    wanted.sort();
+    assert_eq!(reported, wanted, "{}", found.render());
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  integer r;\n",
+        "  function automatic integer called; return $display(1); endfunction\n",
+        "  function automatic integer uncalled; return $display(1); endfunction\n",
+        "  initial r = called();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        errors(&found),
+        [format!("3:45: `$display` {TASK}")],
+        "{}",
+        found.render()
+    );
 }
 
 /// What each call of a block of statements names, with the text of each
