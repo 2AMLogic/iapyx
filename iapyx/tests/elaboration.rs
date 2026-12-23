@@ -16864,6 +16864,112 @@ fn expression_text_reparses_to_the_same_expression() {
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
 
+/// A delay of one value prints as the grammar reads it (IEEE 1364-2005
+/// A.2.2.3 `delay_value`; IEEE 1800-2017 A.2.2.3, which adds the time
+/// literal): a name, a number and a `min:typ:max` as before, and any other
+/// expression in the parentheses a `delay_control` gives it. Before, the
+/// tree printed `#r + b r = 1;` for `#(r + b) r = 1;`, which both
+/// references refuse (`elaboration_differential.rs`).
+#[test]
+fn a_delay_that_is_an_expression_is_written_in_parentheses() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  reg [3:0] a;\n",
+        "  reg [7:0] m [1:0];\n",
+        "  integer t;\n",
+        "  parameter [7:0] P = 8'd5;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    f = x;\n",
+        "  endfunction\n",
+        "  initial begin\n",
+        "    #(r + b) r = 1;\n",
+        "    #(8'd5) r = 1;\n",
+        "    #(4'b1x) r = 1;\n",
+        "    #(-1) r = 1;\n",
+        "    #(-t) r = 1;\n",
+        "    #(\"a\") r = 1;\n",
+        "    #(a[0]) r = 1;\n",
+        "    #(a[3:0]) r = 1;\n",
+        "    #(m[1]) r = 1;\n",
+        "    #({r, b}) r = 1;\n",
+        "    #(f(2)) r = 1;\n",
+        "    #((r ? 1 : 2)) r = 1;\n",
+        "    #(2147483648) r = 1;\n",
+        "    #P r = 1;\n",
+        "    #5 r = 1;\n",
+        "    #1.5 r = 1;\n",
+        "    #t r = 1;\n",
+        "    #(1:2:3) r = 1;\n",
+        "    #(t + 1:2:3) r = 1;\n",
+        "    #(1, 2) r = 1;\n",
+        "    #(1, 2, 3) r = 1;\n",
+        "    r = #(r + b) b;\n",
+        "    r <= #(r + b) b;\n",
+        "    r = #5 b;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#(r + b) r = 1;",
+            "#(8'd5) r = 1;",
+            "#(4'b001x) r = 1;",
+            "#(-1) r = 1;",
+            "#(-t) r = 1;",
+            "#(\"a\") r = 1;",
+            "#(a[0]) r = 1;",
+            "#(a[3:0]) r = 1;",
+            "#(m[1]) r = 1;",
+            "#({r, b}) r = 1;",
+            "#(f(2)) r = 1;",
+            "#(r ? 1 : 2) r = 1;",
+            "#(32'sd2147483648) r = 1;",
+            "#P r = 1;",
+            "#5 r = 1;",
+            "#1.5 r = 1;",
+            "#t r = 1;",
+            "#(1:2:3) r = 1;",
+            "#(t + 1:2:3) r = 1;",
+            "#(1, 2) r = 1;",
+            "#(1, 2, 3) r = 1;",
+            "r = #(r + b) b;",
+            "r <= #(r + b) b;",
+            "r = #5 b;",
+        ]
+    );
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  reg r, b;\n",
+        "  integer t;\n",
+        "  event e;\n",
+        "  initial begin\n",
+        "    #1ns r = 1;\n",
+        "    #(1.5ns) r = 1;\n",
+        "    #('1) r = 1;\n",
+        "    ->> #(r + b) e;\n",
+        "    ->> #5 e;\n",
+        "    ->> #t e;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        statements(&found, "top"),
+        [
+            "#1ns r = 1;",
+            "#1.5ns r = 1;",
+            "#('1) r = 1;",
+            "->> #(r + b) e;",
+            "->> #5 e;",
+            "->> #t e;",
+        ]
+    );
+}
+
 #[test]
 fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
     let found = preprocessed(
@@ -17215,7 +17321,7 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
         );
     }
     // An index a parameter of one instance puts beyond the range is
-    // reported in that instance alone, at the index.
+    // reported in that instance alone, at the select.
     let found = plain(concat!(
         "module leaf #(parameter I = 1)(bus[I]);\n",
         "  input [3:0] bus;\n",
@@ -17229,7 +17335,10 @@ fn a_select_in_a_port_of_the_header_reads_the_parameters_of_each_instance() {
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:36: index 7 of the port reference `bus` is out of range: 3 to 0".to_owned()],
+        [
+            "top.v:1:35: the port `bus[7]` of the header is out of range: `bus` is declared `3:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("bus[1]".to_owned())]);
@@ -17401,31 +17510,31 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     for (module, message) in [
         (
             "module leaf(u[0:1]); input [3:0] u; endmodule",
-            "the part select `u[0:1]` of the header is reversed: `u` is declared `3:0`",
+            "the port `u[0:1]` of the header is reversed: `u` is declared `3:0` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(u[3:2]); input [0:3] u; endmodule",
-            "the part select `u[3:2]` of the header is reversed: `u` is declared `0:3`",
+            "the port `u[3:2]` of the header is reversed: `u` is declared `0:3` (IEEE 1800 §11.5.1)",
         ),
         (
             "module leaf(a[7]); input [3:0] a; endmodule",
-            "index 7 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[7]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(.SEL(a[-1])); input [3:0] a; endmodule",
-            "index -1 of the port reference `a` is out of range: 3 to 0",
+            "the port `a[-1]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[5:0]); input [3:0] a; endmodule",
-            "the part select `a[5:0]` of the header is out of range: 3 to 0",
+            "the port `a[5:0]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(a[0:4]); input [3:0] a; endmodule",
-            "the part select `a[0:4]` of the header is out of range: 3 to 0",
+            "the port `a[0:4]` of the header is out of range: `a` is declared `3:0`",
         ),
         (
             "module leaf(y[32]); output y; integer y; endmodule",
-            "index 32 of the port reference `y` is out of range: 31 to 0",
+            "the port `y[32]` of the header is out of range: `y` is declared `31:0`",
         ),
         (
             "module leaf(s[0]); input s; endmodule",
@@ -17488,7 +17597,7 @@ fn a_select_in_a_port_of_the_header_is_checked_against_the_range_of_its_object()
     assert_eq!(
         errors,
         [
-            "top.v:1:15: index 7 of the port reference `a` is out of range: 3 to 0".to_owned(),
+            "top.v:1:14: the port `a[7]` of the header is out of range: `a` is declared `3:0`".to_owned(),
             "top.v:1:23: a second select in the port of the header for `m`: a port reference takes one".to_owned(),
         ],
         "{errors:#?}"
@@ -17870,7 +17979,10 @@ fn a_concatenation_in_a_port_of_the_header_reads_the_parameters_of_each_instance
     let errors = problems(&found, Severity::Error);
     assert_eq!(
         errors,
-        ["top.v:1:39: index 7 of the port reference `a` is out of range: 1 to 0".to_owned()],
+        [
+            "top.v:1:38: the port `a[7]` of the header is out of range: `a` is declared `1:0`"
+                .to_owned()
+        ],
         "{errors:#?}"
     );
     assert_eq!(selects(&found, "top.u"), [Some("{a[1], b}".to_owned())]);
@@ -17924,7 +18036,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         ),
         (
             "module leaf(.CX({b[5], c})); input [1:0] b; input c; endmodule",
-            "index 5 of the port reference `b` is out of range: 1 to 0".to_owned(),
+            "the port `b[5]` of the header is out of range: `b` is declared `1:0`".to_owned(),
         ),
         (
             "module leaf({b, m[1]}); input b; input [1:0] m [0:1]; endmodule",
@@ -17978,7 +18090,7 @@ fn a_concatenation_in_a_port_of_the_header_is_checked_against_the_declarations_o
         errors,
         [
             "top.v:1:21: a port reference must be a simple name with an optional bit or part select".to_owned(),
-            "top.v:1:35: index 9 of the port reference `d` is out of range: 1 to 0".to_owned(),
+            "top.v:1:34: the port `d[9]` of the header is out of range: `d` is declared `1:0`".to_owned(),
         ],
         "{errors:#?}"
     );
