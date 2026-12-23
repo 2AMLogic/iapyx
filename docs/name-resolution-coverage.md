@@ -365,6 +365,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
 - a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
 - a first name found in the scopes of the module itself decides the path.
+- A name written in a class body, or in a method of one, is searched the same way: a class is a scope (§23.9) and not a design element (§3.2), so step a) of §23.8 leaves the classes that enclose the name at the design element that declares the outermost one, and the search goes on from each instance of that element.
+- A class of a package or of the compilation unit, which no instance encloses, starts from `$root`.
+- A generic interface port read in a class body has the interface of its connection in each of those instances (§25.3.3).
 - A value found there has the type supplied by that instance (§6.20.3);
 - a simple name does not leave its element
 
@@ -375,6 +378,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `choose`
 - `is_object`
 - `head`
+- `reference_sites`
 
 **Tests**
 
@@ -392,12 +396,19 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
 - `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
 - `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
+- `tests/name_resolution.rs::a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class`
+- `tests/name_resolution.rs::a_class_body_names_its_element_and_its_instance_by_an_upward_name`
+- `tests/name_resolution.rs::a_class_no_instance_encloses_keeps_the_root_as_its_only_start`
+- `tests/name_resolution.rs::a_generic_interface_port_is_read_in_each_instance_of_the_element_that_declares_the_class`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_resolves_wherever_the_class_is_declared`
+- `tests/name_resolution.rs::an_instance_enclosing_a_class_is_read_before_the_builtin_object_method`
+- `tests/name_resolution.rs::a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance`
 
 ### §23.8
 
 **Rules**
 
-- Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration.
+- Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration, and from a class body declared in it.
 - Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each;
 - each goes on past a scope of its own that lacks the rest of the path, from a generate block to the module around it and to a top-level instance, on its own;
 - a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
@@ -405,6 +416,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
 - A reference whose first name is an instance found where the name is written is skipped the same way: in a block that is not elaborated, or in an element instantiated only in such blocks, it is in no instance and nothing of its path is checked, a member that does not exist included; in a block that is elaborated it is read in that instance (§27.5).
 - An instance array and a declaration repeated by a generate loop each have one static site.
+- A class declared in a generate block that is not elaborated is read in no instance, as a name outside a class is: only the selected block of a conditional generate construct is instantiated (§27.5). Verilator 5.054 reads the name, a disagreement recorded with the upward reference probes below.
 - See the upward reference probes below.
 
 **Read by**
@@ -414,12 +426,17 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `follow_each`
 - `choose`
 - `head`
+- `reference_sites`
 
 **Tests**
 
 - `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`
 - `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`
 - `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_may_denote_a_different_declaration_in_each_instance`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_one_instance_cannot_find_is_reported_there`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_no_instance_finds_is_reported_once`
+- `tests/name_resolution.rs::a_class_in_a_generate_block_that_is_not_elaborated_reads_no_instance`
 - `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`
 - `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`
 - `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`
@@ -2327,6 +2344,41 @@ A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
 the `$root` prefix in that position, so this is not a disagreement about the
 rule, and the resolver follows the standard.
+
+The upward references a class body reads were run the same way on
+2026-12-23. A class is a scope (§23.9) and not a design element (§3.2), so
+step a) of §23.8 leaves the classes that enclose the name at the design
+element that declares the outermost one, and steps b) and c) go on from each
+instance of that element. Each program below declares the class in `mid`,
+which `top` instantiates as `m`, unless the probe says otherwise, and reads
+the name in a method of the class.
+`an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does`
+holds Icarus Verilog to the instance it names;
+`an_upward_name_in_a_class_body_agrees_with_verilator` holds Verilator to
+the programs Icarus Verilog 13.0 gives no verdict on, and
+`a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard`
+to the disagreement; the other programs are among those both references
+accept and those both refuse.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `foo.y`, `top` declaring `leaf foo()` with `int y = 5` | Accept. The name is searched from `top.m`, the instance of the element that declares the class (§23.8, §23.9, §3.2). | Accept, prints `y=5` | Accept |
+| `mid.q + m.q`, `mid` declaring `int q = 3` | Accept. The name of the element and the name of the instance are both found by the upward search (§23.8). | Accept, prints `q=6` | Accept |
+| `top` instantiates `mid` under two parents, one with `leaf foo()`, the other with `leaf7 foo()`, whose `y` is 7 | Accept. Each instance of the element that declares the class resolves the name through its own enclosing instances (§23.8). | Accept, prints `5 7` | Accept |
+| The same two parents, the second without `foo` | Reject. The parent that does not find the name is the instance reported (§23.8). | Reject, `Unable to bind foo.y in top.b.m.C.f` | Reject, cannot find `foo` |
+| No instance encloses a `foo` | Reject, once. | Reject, `Unable to bind foo.y in top.m.C.f` | Reject |
+| The class in a package, or in the compilation unit, reads `foo.y` | Reject. No instance encloses the class, so the search starts from `$root` and finds no `foo` there (§23.8). | Reject | Reject |
+| The class in the compilation unit reads `top.foo.y` | Accept. A top-level instance is found from `$root` (§23.8). | Accept, prints `5` | Accept |
+| `foo.t`, `foo` a task of `leaf` | Accept. The first name of the path is searched as that of every hierarchical name is (§23.8). | Accept | Accept |
+| The class declared in an interface `mid` | Accept. An interface is a design element, and one that is instantiated (§3.2). | Accept, prints `5` | Accept |
+| `mid` instantiated in a live generate block of `top` | Accept. The name is read in each instance of the element that declares the class, wherever it is instantiated (§27.5). | Accept, prints `5` | Accept |
+| `get_randstate.len()`, `top` instantiating `leaf get_randstate()` whose `len` returns 3 | Accept. A declaration of the name is read before the method built into every object (§18.13.3). | Accept, prints `3` | Accept |
+| The same, `leaf` declaring no `len` | Reject at `len`: the instance is read, and it has no such member. | Reject, `No function named get_randstate.len` | Reject, cannot find `len` |
+| A simple name `z`, `top` declaring `int z` | Reject. A simple name does not reach an enclosing instance (§23.9). | Reject | Reject |
+| A nested class; a method declared outside its class; a parameterized class; a constraint; a class declared in a live generate block of an element `top` instantiates | Accept. Where the class is declared changes nothing beyond the classes the search leaves (§23.8, §23.9). | No verdict: a syntax error, an unsupported construct, or an assertion failure on a class in a generate block | Accept |
+| A class declared in a generate block that is not elaborated reads `nosuch.y` | Accept. Only the selected block is instantiated (§27.5), so no instance reads the name. | No verdict: an assertion failure | Reject, cannot find `nosuch`; the resolver follows the standard |
+| `ib.x` in a class of `mid(interface ib)`, `top` passing `bus b()` | Accept. The port has the interface of its connection in each instance of the element that declares the class (§25.3.3). | No verdict: a syntax error at the port | Accept |
+| The same, and `mid m2(n)` passing an interface without `x` | Reject at `x`, in `top.m2` alone. | No verdict: a syntax error at the port | Reject, `In instance 'top.m2'` |
 
 ## Names read through an instance in a block that is not elaborated, against the pinned simulators
 
@@ -4449,3 +4501,17 @@ holds the resolver and both references to these verdicts.
   reports a lookup error for both bases. Icarus Verilog 13.0 stops at
   syntax for every pair.
   The other rules rest on the standard and on the probes.
+- The upward references a class body reads are checked three ways. The
+  programs both references give a verdict on are among the accepted and the
+  refused programs the differential test runs, and
+  `an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does`
+  holds Icarus Verilog to the instance it names.
+  `an_upward_name_in_a_class_body_agrees_with_verilator` holds Verilator
+  5.054 to the programs Icarus Verilog 13.0 gives no verdict on: a nested
+  class, a method declared outside its class, a parameterized class, a
+  constraint, a class in a generate block and a generic interface port. A
+  class in a generate block that is not elaborated is the one disagreement,
+  which `a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard`
+  records against §27.5.
+- `tests/name_resolution.rs` asserts what each name resolves to in each
+  instance that reads it, which a verdict of a reference does not say.
