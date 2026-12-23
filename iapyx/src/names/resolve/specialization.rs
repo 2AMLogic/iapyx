@@ -1629,10 +1629,7 @@ impl Builder {
             }
             let reading = receiver.site.map(|site| site.instance);
             let owner = receiver.callee_instance;
-            // A class body has no elaborated sites of its own. A lexical
-            // call from it uses the sites of the scope declaring the class.
-            let caller = self.scope_outside_classes(scope);
-            for &instance in self.reference_sites(caller, &reading) {
+            for &instance in self.reference_sites(scope, &reading) {
                 let mut contexts = self.site_parameter_bindings(
                     plan,
                     declared,
