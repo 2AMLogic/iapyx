@@ -180,7 +180,11 @@
 //! and a `wait` in a function a process calls, and each is an error at the
 //! statement here, whichever reader meets the body. A control inside a
 //! `fork ... join_none` block of a function is read, as the standard gives
-//! (§13.4.4) and as Verilator reads it; Icarus Verilog refuses it.
+//! (§13.4.4) and as Verilator reads it; Icarus Verilog refuses it. A `fork
+//! ... join` or a `fork ... join_any` block of a function a process calls
+//! is an error at the block here, as the standard gives and as Verilator
+//! refuses it; Icarus Verilog reads it, and so is it read here as
+//! Verilog-2005.
 //! Another holds `foreach` (IEEE 1800 §12.7.3): both references
 //! print the same for loops over unpacked and packed dimensions, an empty
 //! slot, a header with no loop variable, an integer atom, a net, loops one
@@ -15913,6 +15917,123 @@ fn a_join_none_block_of_a_function_may_wait_as_verilator_reads_it() {
                 *verilator
             };
             let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
+            let as_recorded = match wanted {
+                None => accepted,
+                Some(wanted) => !accepted && printed.contains(wanted),
+            };
+            if !as_recorded {
+                failures.push(format!(
+                    "case {index}, {simulator} {version}: accepted {accepted}, printed \
+                     {printed:?}, wanted {wanted:?}; make the record in \
+                     docs/elaboration-coverage.md again"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A function shall not contain a `fork ... join` or a `fork ... join_any`
+/// block (IEEE 1800 §13.4): the block holds the process that calls the
+/// function until its branches end, as a delay control holds it. A `fork ...
+/// join_none` block is the exception §13.4.4 gives, and so is a block that
+/// ends with `join` or `join_any` inside one. Verilator 5.054 refuses the
+/// block, once at the outermost one, and Icarus Verilog 13.0 reads it;
+/// elaboration follows the standard, reports each block, and
+/// `docs/elaboration-coverage.md` records the split. Read as Verilog-2005,
+/// where `fork ... join` is the only block of the three, the rule was not
+/// checked: elaboration reports nothing there, as Icarus Verilog reads the
+/// block and Verilator refuses it.
+#[test]
+fn a_fork_join_block_of_a_function_is_refused_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "function-fork-join");
+    const PROCESS: &str = "int r; initial r = f(1);";
+    const JOINED: &str =
+        "a function shall not contain a `fork ... join` or a `fork ... join_any` block";
+    const VERILATOR: &str = "Only fork .. join_none is legal in functions";
+    // The statement of the function, the language its source is read as,
+    // what iapyx reports, or nothing when it reads the program, what Icarus
+    // Verilog reports, and what Verilator does, or nothing when it reads the
+    // program.
+    let cases = [
+        (
+            "fork q = 1; join",
+            Language::SystemVerilog,
+            Some(JOINED),
+            None,
+            Some(VERILATOR),
+        ),
+        (
+            "fork q = 1; join_any",
+            Language::SystemVerilog,
+            Some(JOINED),
+            None,
+            Some(VERILATOR),
+        ),
+        (
+            "fork fork q = 1; join q = 2; join",
+            Language::SystemVerilog,
+            Some(JOINED),
+            None,
+            Some(VERILATOR),
+        ),
+        (
+            "fork fork #1 q = 1; join_none join",
+            Language::SystemVerilog,
+            Some(JOINED),
+            Some("functions cannot have delay statements"),
+            Some(VERILATOR),
+        ),
+        (
+            "fork begin fork q = 1; join fork q = 2; join_any end join_none",
+            Language::SystemVerilog,
+            None,
+            None,
+            None,
+        ),
+        (
+            "fork q = 1; join",
+            Language::Verilog2005,
+            None,
+            None,
+            Some(VERILATOR),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (index, (statement, language, error, icarus, verilator)) in cases.iter().enumerate() {
+        let source = match language {
+            Language::SystemVerilog => format!(
+                "module top;\n  int q;\n  function automatic int f(input int n);\n    \
+                 {statement}\n    return n;\n  endfunction\n  {PROCESS}\nendmodule\n"
+            ),
+            Language::Verilog2005 => format!(
+                "module top;\n  integer q;\n  integer r;\n  function f;\n    input n;\n    \
+                 begin\n      {statement}\n      f = n;\n    end\n  endfunction\n  \
+                 initial r = f(1);\nendmodule\n"
+            ),
+        };
+        match (ours(&source, *language), error) {
+            (Ok(_), None) => {}
+            (Err(reported), Some(error)) if reported.contains(error) => {}
+            (Ok(_), Some(error)) => failures.push(format!(
+                "case {index}: iapyx accepted `{statement}`, wanted `{error}`"
+            )),
+            (Err(reported), _) => failures.push(format!(
+                "case {index}: iapyx reports {reported:?}, wanted {error:?}"
+            )),
+        }
+        let path = work.path().join(format!("case{index}.sv"));
+        let model = work.path().join(format!("case{index}.vvp"));
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let wanted = if *simulator == "iverilog" {
+                *icarus
+            } else {
+                *verilator
+            };
+            let flags = reference_flags(simulator, *language);
             let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
             let as_recorded = match wanted {
                 None => accepted,
