@@ -4689,7 +4689,8 @@ The header of the function reads the names of the scope as a statement of the
 body does. `check_header` in the same file reads the names of the range of
 the type the function returns, of each port of the header and of each port the
 body declares, and of each default, against the names the blocks of the body
-declare, after `declare_block_names` has declared them; the ranges and the
+declare, the index of a select included, after `declare_block_names` has
+declared them; the ranges and the
 defaults are evaluated where a call binds them, so the check reads the names
 alone. Before, a header read of the name gave the value the scope around the
 function declares, with no diagnostic. A type is still read as a type where a
@@ -4702,6 +4703,8 @@ the body is named after is not called through the name, as in the body.
 | `function automatic int f(input logic [W-1:0] n);`, and `function automatic int f; input logic [W-1:0] n;` | refuses: ``Unable to bind parameter `W' in `top.f'`` | refuses as above | refuses at the name, as above |
 | `function automatic logic [W-1:0] f(input int n);` | reads it | refuses as above | refuses at the name, as above |
 | The same header range, the block `W` in a `begin ... end` without a name | refuses | refuses as above | refuses at the name, as above |
+| The name in the index of a select, `V[W]` for `localparam logic [15:0] V`, in a default, in a range of an argument of the header and in a range of a port the body declares | refuses: ``Unable to bind parameter `W' in `top.f'`` | refuses as above | refuses at the name, as above |
+| `V[W]` in the range of the return type | reads it | refuses as above | refuses at the name, as above |
 | `function automatic int f(input int k = G(4));`, for `function automatic int G(input int k); return k; endfunction` in the module | refuses: ``No function named `G' found in this context (top.f).`` | refuses: `Found definition of 'G' as a BEGIN but expected a task/function` | refuses at the name: `` `G` names a declaration that is not a function `` |
 | `function automatic int f(input logic [W-1:0] n, input int k = W);` with `begin : a begin : W r = 1; end end` in the body, called as `f(0)` | reads it: `$bits(n) + k` is `18` | reads it | reads it: `18` |
 | `function automatic T f(input T n);` with `begin : T r = 1; end` in the body for `typedef logic [3:0] T;` in the module | a syntax error | reads it: `f(4'h9)` is `9` | reads it: `9` |
@@ -4713,7 +4716,7 @@ declared for the whole of the scope the block stands in (§3.13 f), §23.9).
 
 `tests/typing_sv.rs::a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does`
 holds the readings,
-`tests/elaboration_differential.rs::a_header_read_of_the_name_of_a_block_of_the_body_names_the_block_whichever_the_caller`
+`tests/elaboration_differential/a_header_read_of_a_block_name.rs::a_header_read_of_the_name_of_a_block_of_the_body_names_the_block_whichever_the_caller`
 compares each with both references, for a constant call and for a call a process
 makes, and
 `tests/typing_sv.rs::a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function`

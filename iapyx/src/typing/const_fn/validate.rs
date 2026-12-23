@@ -967,12 +967,26 @@ fn check_header(node: &SyntaxNode, locals: &[(String, Local)]) -> Result<(), Bod
     while let Some(node) = pending.pop() {
         match node.kind() {
             PATH_EXPR => {
-                let Some(name) = node.child_text(PATH_NAME) else {
-                    continue;
-                };
-                if matches!(local(locals, name), Some(Local::Block { .. })) {
-                    return Err(BodyError::Invalid(node.text_range(), block_read(name)));
+                if let Some(name) = node.child_text(PATH_NAME) {
+                    if matches!(local(locals, name), Some(Local::Block { .. })) {
+                        return Err(BodyError::Invalid(node.text_range(), block_read(name)));
+                    }
                 }
+                // The selects of the path read names of their own.
+                pending.extend(node.children());
+            }
+            ATTRIBUTE => {}
+            // A bare key may name a struct member, as in the body.
+            PATTERN_ITEM => {
+                let item = ast::PatternItem::from_syntax(node);
+                let member = item
+                    .key()
+                    .filter(|key| crate::typing::constructs::member_key(key).is_some());
+                pending.extend(
+                    item.syntax()
+                        .children()
+                        .filter(|child| Some(child) != member.as_ref()),
+                );
             }
             // A function the block is named after is not called through the
             // name, as in the body.

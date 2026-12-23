@@ -19616,9 +19616,35 @@ fn a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_
             "f(1)",
             "W-1:0] n",
         ),
+        // The index of a select is a name the header reads too.
+        (
+            "function automatic int f(input int k = V[W]);",
+            NAMED,
+            "f()",
+            "W])",
+        ),
+        (
+            "function automatic int f(input logic [V[W]:0] n);",
+            NAMED,
+            "f(1)",
+            "W]:0] n",
+        ),
+        (
+            "function automatic int f; input logic [V[W]:0] n;",
+            NAMED,
+            "f(1)",
+            "W]:0] n",
+        ),
+        (
+            "function automatic logic [V[W]:0] f(input int n);",
+            NAMED,
+            "f(1)",
+            "W]:0] f",
+        ),
     ] {
         let (_, diagnostics, source) = scope_reporting(&format!(
-            "localparam int W = 9; {header} int r; {body} return 0; \
+            "localparam int W = 9; localparam logic [15:0] V = 16'h1234; \
+             {header} int r; {body} return 0; \
              endfunction localparam int R = {call};"
         ));
         let [error] = diagnostics.errors() else {
@@ -19658,6 +19684,13 @@ fn a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_
          begin : a begin : W r = 1; end end return n; endfunction",
     );
     assert_eq!(eval_sv(&scope, "$bits(f(1))").to_i128(), Some(9));
+    // A bare key of a pattern that names a struct member reads no block.
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] W; } S; \
+         function automatic int f(input S s = '{W: 4'd5}); int r; \
+         begin : W r = 1; end return s.W; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(5));
     // The name of a type is read as a type where a block of the body has it.
     let scope = scope_of_sv(
         "typedef logic [3:0] T; function automatic T f(input T n); int r; \
