@@ -25018,7 +25018,7 @@ fn a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument() {
             "$display(arr[1].x, pick().y);",
             20,
             "pick().y",
-            "`pick()` returns `bus`, which has no member `y` (pick().y)",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `pick()` names (pick().y)",
         ),
     ] {
         assert!(program.contains(read), "{read}");

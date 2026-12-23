@@ -12073,7 +12073,13 @@ fn virtual_interfaces_agree_with_verilator() {
             "a_function_result_outside_the_modport",
             &result("f().y"),
             &[&format!("Member 'y' {outside}")],
-            &["`f()` returns `bus`, which has no member `y` (f().y)"],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `f()` names (f().y)"],
+        ),
+        (
+            "a_function_result_member_the_interface_lacks",
+            &result("f().zz"),
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `f()` is a virtual interface (f().zz)"],
         ),
         (
             "a_typedef_without_a_modport",
