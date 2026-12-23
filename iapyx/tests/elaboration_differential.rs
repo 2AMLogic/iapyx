@@ -232,7 +232,7 @@ use std::process::Command;
 use iapyx::design::{
     Code, Dim, Direction, Element, Found, InstanceId, ObjKind, ProcessKind, Severity, StmtKind,
 };
-use iapyx::elab::{elaborate, probe, SourceFile};
+use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
 mod differential_common;
@@ -8941,10 +8941,56 @@ endmodule"#;
     }
 }
 
+/// The default of an input port is read where it is declared and must be
+/// a constant expression (IEEE 1800-2017 §23.2.2.4), connected or not. A
+/// `.*` connection that finds no name of a defaulted input in the
+/// instantiating scope leaves the port to its default (§23.3.2.4): Icarus
+/// Verilog 13.0 reads it so and prints the default, and Verilator 5.054
+/// refuses the missing name. A port with no default is reported by
+/// elaboration as by both references, and so is an implicit `.name` whose
+/// name is missing, the default written or not.
 #[test]
 fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "port-default-binding");
+    let program_of = |inputs: &str, actuals: &str| {
+        format!(
+            "module leaf({inputs}, output wire y); assign y = a; endmodule\n\
+             module top; wire y; leaf u({actuals}); initial #1 $display(\"%b\", y); endmodule"
+        )
+    };
+    let elaborate_program = |program: &str| {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        elaborate(vec![SourceFile::new("top.sv", parsed)], None)
+    };
+    let drives_a = |found: &Elaborated| {
+        let Some(Found::Instance(child)) = found.design.find("top.u") else {
+            panic!("missing instance top.u");
+        };
+        found.design.processes_of(child).any(|process| {
+            matches!(&found.design.process(process).kind, ProcessKind::Continuous { assigns, .. }
+                if assigns.iter().any(|assign| found.design.expr_text(assign.lhs) == "a"))
+        })
+    };
+    // What each reference reads in `program`.
+    let read = |program: &str, icarus: Reading, verilator: Reading| {
+        let source = work.path().join("top.sv");
+        fs::write(&source, program).expect("the source");
+        for (simulator, _, version) in &references {
+            let (expected, result) = if *simulator == "iverilog" {
+                (icarus, run_iverilog(&source, work.path(), 0))
+            } else {
+                (verilator, run_verilator(&source, work.path(), 0))
+            };
+            let agrees = match (expected, &result) {
+                (Reading::Prints(wanted), Ok(output)) => lines(output) == wanted,
+                (Reading::Refuses(message), Err(error)) => error.contains(message),
+                _ => false,
+            };
+            assert!(agrees, "{simulator} {version}: {program} gave {result:?}");
+        }
+    };
     for (inputs, actuals, error, icarus, verilator) in [
         (
             "input logic a = MISSING",
@@ -8961,50 +9007,66 @@ fn input_port_defaults_validate_names_and_report_unmatched_wildcards() {
             Reading::Prints(&["1"]),
         ),
         (
-            "input logic a = 1'b1",
+            "input logic a",
             ".*",
             "nothing declares `a`",
-            Reading::Prints(&["1"]),
+            Reading::Refuses("did not find a matching identifier for port 1 (a)"),
             Reading::Refuses("Can't find definition of variable: 'a'"),
         ),
     ] {
-        let program = format!(
-            "module leaf({inputs}, output wire y); assign y = a; endmodule\n\
-             module top; wire y; leaf u({actuals}); initial #1 $display(\"%b\", y); endmodule"
-        );
-        let parsed = Language::SystemVerilog.parse(&program);
-        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
-        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let program = program_of(inputs, actuals);
+        let found = elaborate_program(&program);
         let [diagnostic] = found.diagnostics.as_slice() else {
             panic!("unexpected diagnostics for {program}: {}", found.render());
         };
         assert_eq!(diagnostic.severity, Severity::Error);
         assert_eq!(diagnostic.message, error);
-        let Some(Found::Instance(child)) = found.design.find("top.u") else {
-            panic!("missing instance top.u");
-        };
-        let drives_a = found.design.processes_of(child).any(|process| {
-            matches!(&found.design.process(process).kind, ProcessKind::Continuous { assigns, .. }
-                if assigns.iter().any(|assign| found.design.expr_text(assign.lhs) == "a"))
-        });
-        assert_eq!(drives_a, actuals == ".*", "{program}");
-
-        let source = work.path().join("top.sv");
-        fs::write(&source, &program).expect("the source");
-        for (simulator, _, version) in &references {
-            let (expected, result) = if *simulator == "iverilog" {
-                (icarus, run_iverilog(&source, work.path(), 0))
-            } else {
-                (verilator, run_verilator(&source, work.path(), 0))
-            };
-            let agrees = match (expected, &result) {
-                (Reading::Prints(wanted), Ok(output)) => lines(output) == wanted,
-                (Reading::Refuses(message), Err(error)) => error.contains(message),
-                _ => false,
-            };
-            assert!(agrees, "{simulator} {version}: {program} gave {result:?}");
-        }
+        assert!(!drives_a(&found), "{program}");
+        read(&program, icarus, verilator);
     }
+
+    // An implicit `.name` reads its name; the default does not stand in.
+    let program = program_of("input logic a = 1'b1", ".y(y), .a");
+    let found = elaborate_program(&program);
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("unexpected diagnostics for {program}: {}", found.render());
+    };
+    assert_eq!(
+        (diagnostic.severity, diagnostic.message.as_str()),
+        (Severity::Error, "nothing declares `a`")
+    );
+    read(
+        &program,
+        Reading::Refuses("Unable to bind wire/reg/memory `a' in `top'"),
+        Reading::Refuses("Can't find definition of variable: 'a'"),
+    );
+
+    let program = program_of("input logic a = 1'b1", ".*");
+    let found = elaborate_program(&program);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    let Some(Found::Instance(child)) = found.design.find("top.u") else {
+        panic!("missing instance top.u");
+    };
+    let connected: Vec<Option<String>> = found
+        .design
+        .instance(child)
+        .connections
+        .iter()
+        .map(|connection| connection.expr.map(|expr| found.design.expr_text(expr)))
+        .collect();
+    assert_eq!(
+        connected,
+        [None, Some("y".to_owned())],
+        "{}",
+        found.render()
+    );
+    assert!(drives_a(&found), "{}", found.render());
+    read(
+        &program,
+        Reading::Prints(&["1"]),
+        Reading::Refuses("Can't find definition of variable: 'a'"),
+    );
 }
 
 /// What Icarus Verilog does with a program.

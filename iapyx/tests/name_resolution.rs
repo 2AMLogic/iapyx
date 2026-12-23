@@ -12310,6 +12310,57 @@ fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
     clean(&design);
 }
 
+/// A `.*` connection is an implicit `.name` connection for every port the
+/// instantiation does not name, with one exception (IEEE 1800 §23.3.2.4):
+/// where the name does not exist in the instantiating scope, an input with
+/// a default takes the default and nothing is reported. Without the default
+/// the name is reported, and an explicit `.name` reports it with the default.
+#[test]
+fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name() {
+    let child = "module child(input logic x, input logic y = 1'b0); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 1, "{}", design.render());
+    let x = design.symbols_of(body(&design, "top"))["x"];
+    assert!(design.references().iter().any(|reference| {
+        reference.node.text() == ".*" && reference.target == Some(Target::Symbol(x))
+    }));
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let design = resolve(
+        "module child(input logic x, input logic y); endmodule module top; logic x; child u(.*); endmodule",
+    );
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.x, .y); endmodule"
+    ));
+    one_error(&design, &["`y` is not declared"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); logic y; endmodule"
+    ));
+    one_error(&design, &["`y` is used before its declaration"]);
+    // A non-ANSI port declaration takes no initializer (A.2.1.2), so one
+    // written in the body is no default and the missing name is reported,
+    // with a data type on the declaration and without one.
+    for declaration in ["input logic y = 1'b0", "input y = 1'b0"] {
+        let design = resolve(&format!(
+            "module child(x, y); input logic x; {declaration}; endmodule \
+             module top; logic x; child u(.*); endmodule"
+        ));
+        one_error(&design, &["`.*` finds no `y` in scope"]);
+    }
+}
+
 #[test]
 fn a_named_port_connection_the_element_does_not_declare_is_reported() {
     let design = resolve(
@@ -19186,6 +19237,24 @@ fn a_base_named_by_a_class_header_type_parameter_is_reported_where_given_no_clas
 }
 
 #[test]
+fn a_header_type_parameter_given_an_interface_class_cannot_be_extended() {
+    for case in array_base::interface_base_cases() {
+        assert_eq!(
+            rendered(&resolve(&case.interface)),
+            [format!("t.sv:{}: error: `T` is given interface class `IC`, which a class or virtual class cannot extend (§8.26.2)", case.at)],
+            "{}: {}", case.name, case.interface
+        );
+        clean(&resolve(&case.ordinary));
+    }
+
+    for declaration in ["interface class", "class"] {
+        clean(&resolve(&format!(
+            "{declaration} IC; endclass\nclass D #(type T = IC) extends T; endclass\nmodule top; endmodule\n"
+        )));
+    }
+}
+
+#[test]
 fn a_base_named_by_a_class_header_type_parameter_is_read_where_the_specialization_is_used() {
     let given =
         |what: &str| format!("`T` is given {what}, which is not a class and cannot be extended");
@@ -24949,7 +25018,7 @@ fn a_virtual_interface_is_read_as_a_class_property_and_a_subprogram_argument() {
             "$display(arr[1].x, pick().y);",
             20,
             "pick().y",
-            "`pick()` returns `bus`, which has no member `y` (pick().y)",
+            "`y` is not declared in modport `m` of interface `bus`, the type of `pick()` names (pick().y)",
         ),
     ] {
         assert!(program.contains(read), "{read}");

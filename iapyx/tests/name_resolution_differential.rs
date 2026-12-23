@@ -1607,6 +1607,71 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
     }
 }
 
+/// "When using .*, however, the default value shall be used if the name does
+/// not exist in the instantiating scope" (§23.3.2.4). Icarus Verilog 13.0
+/// reads it so and accepts the program; Verilator 5.054 refuses the missing
+/// name, as it does for a port with no default, which both references and
+/// the resolver report.
+#[test]
+fn a_wildcard_over_a_defaulted_input_matches_icarus_and_the_standard() {
+    let work = Scratch::new("iapyx-names", "wildcard-default");
+    for (index, (program, clean)) in [
+        (
+            concat!(
+                "module leaf(input logic a, input logic b = 1'b0); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            true,
+        ),
+        (
+            concat!(
+                "module leaf(input logic a, input logic b); endmodule\n",
+                "module top; logic a; leaf u(.*); endmodule\n",
+            ),
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ours = ours(program).unwrap();
+        if clean {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        } else {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`.*` finds no `b` in scope"),
+                "case {index}: {ours:?}"
+            );
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if clean {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the defaulted input under `.*`: {error}")
+                    });
+                } else {
+                    let error = read.expect_err("Icarus Verilog refuses the unnamed port");
+                    assert!(
+                        error.contains("did not find a matching identifier"),
+                        "{version}: {error}"
+                    );
+                }
+            } else {
+                let error = verilator(&source)
+                    .expect_err("Verilator refuses the name the wildcard does not find");
+                assert!(
+                    error.contains("Can't find definition of variable: 'b'"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// `$unit::` does not reach a name the compilation unit defines later
 /// (§3.12.1). Both references accept the program, against the clause: Icarus
 /// Verilog reads `$unit::` over the whole compilation unit, and Verilator
@@ -4214,12 +4279,6 @@ fn a_method_named_through_its_package_follows_the_standard() {
 /// that rule alone.
 #[test]
 fn parameterized_classes_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class D; int m; endclass\n",
         "class E; int n; endclass\n",
@@ -4471,25 +4530,13 @@ fn parameterized_classes_agree_with_verilator() {
             &["a type parameter override requires a type"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "parameterized-classes");
-    let mut failures = Vec::new();
-    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
-        let program = format!("{classes}{body}");
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        let ours = ours(&program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "parameterized-classes",
+        programs
+            .iter()
+            .map(|&(name, body, errors, ours)| (name, format!("{classes}{body}"), errors, ours)),
+        verilator,
+    );
 }
 
 /// A parameterized base that declares no constructor has an implicit one
@@ -4732,12 +4779,6 @@ fn super_new_placement_disagreements_follow_the_standard() {
 /// instance (§6.20.3); the wording of its refusal is Verilator's own.
 #[test]
 fn aggregates_given_to_type_parameters_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class D; int m; endclass\n",
         "class C #(type T = int); T x; T y; endclass\n",
@@ -4966,40 +5007,13 @@ fn aggregates_given_to_type_parameters_agree_with_verilator() {
             ],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "aggregate-type-parameters");
-    let mut failures = Vec::new();
-    for (index, &(name, body, errors, ours_expected)) in programs.iter().enumerate() {
-        let program = format!("{classes}{body}");
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, &program).expect("the source");
-        let ours = ours(&program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match &ours {
-            Ok(diagnostics) => {
-                diagnostics.len() == ours_expected.len()
-                    && ours_expected
-                        .iter()
-                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)))
-            }
-            Err(_) => false,
-        };
-        if !as_expected {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        let as_expected = match &verdict {
-            Ok(()) => errors.is_empty(),
-            Err(diagnostics) => {
-                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
-            }
-        };
-        if !as_expected {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "aggregate-type-parameters",
+        programs
+            .iter()
+            .map(|&(name, body, errors, ours)| (name, format!("{classes}{body}"), errors, ours)),
+        verilator,
+    );
 }
 
 /// A struct, a union or an enum that a typedef of a specialization gives a
@@ -5147,12 +5161,6 @@ fn parameterized_external_method_return_types_agree_with_verilator() {
 /// to its own verdict.
 #[test]
 fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let classes = concat!(
         "class C #(int p = 1); int a = C::p; extern function int h(); endclass\n",
         "function int C::h(); return C::p; endfunction\n",
@@ -5361,24 +5369,13 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
             &["`x` is a property of the class `D` that is not static"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "scope-operator");
-    let mut failures = Vec::new();
-    for (index, (name, program, verilator_expected, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator_strict(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "scope-operator",
+        programs
+            .iter()
+            .map(|(name, program, errors, ours)| (*name, program, *errors, *ours)),
+        verilator_strict,
+    );
 }
 
 /// Where a class member is read (IEEE 1800 §8.10, §8.18). Verilator 5.054
@@ -5400,12 +5397,6 @@ fn the_scope_operator_after_a_class_name_agrees_with_verilator() {
 /// `constructors_declared_local_or_protected_agree_with_verilator`.
 #[test]
 fn class_member_access_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let hidden = |member: &str, qualifier: &str| {
         format!("'{member}' is hidden as '{qualifier}' within this context")
     };
@@ -6191,25 +6182,15 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
         };
         programs.push((label, program, verdict));
     }
-    let work = Scratch::new("iapyx-names", "member-access");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "member-access",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// A constructor declared `local` is called in its class alone, and one
@@ -6236,12 +6217,6 @@ module top; C#(bit) c = new; initial $display(c.f()); endmodule"
 /// fifty-eight programs.
 #[test]
 fn constructors_declared_local_or_protected_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let hidden = |qualifier: &str| format!("'new' is hidden as '{qualifier}' within this context");
     let ours_hidden =
         |qualifier: &str, owner: &str| format!("`new` is `{qualifier}` in the class `{owner}`");
@@ -6714,25 +6689,15 @@ fn constructors_declared_local_or_protected_agree_with_verilator() {
             if allowed { accepted.clone() } else { refused(hidden("protected"), ours_hidden("protected", "B")) },
         ));
     }
-    let work = Scratch::new("iapyx-names", "constructors");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "constructors",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// Annex A of IEEE 1800-2017 requires expressions in return statements and
@@ -6850,12 +6815,6 @@ fn a_new_as_a_return_value_or_an_argument_is_refused_at_syntax_by_the_references
 /// type it names; the same test holds that program to its own verdict.
 #[test]
 fn members_after_a_type_or_a_class_name_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     type Verdicts = (Vec<String>, Vec<String>);
     let refused = |verilator: &str, ours: String| (vec![verilator.to_owned()], vec![ours]);
     let accepted: Verdicts = (Vec::new(), Vec::new());
@@ -7058,25 +7017,15 @@ fn members_after_a_type_or_a_class_name_agree_with_verilator() {
             accepted.clone(),
         ),
     ];
-    let work = Scratch::new("iapyx-names", "type-dots");
-    let mut failures = Vec::new();
-    for (index, (name, program, (verilator_expected, ours_expected))) in programs.iter().enumerate()
-    {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, verilator_expected) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "type-dots",
+        programs
+            .iter()
+            .map(|(name, program, (verilator_expected, ours_expected))| {
+                (*name, program, verilator_expected, ours_expected)
+            }),
+        verilator,
+    );
 }
 
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
@@ -9128,12 +9077,6 @@ fn configuration_disagreements_with_the_references_follow_the_standard() {
 /// chain of base classes that is no cycle, both accept.
 #[test]
 fn a_class_that_extends_itself_agrees_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let itself = "Attempting to extend class 'A' from itself";
     let reported = "`A` extends itself: a class cannot be its own base class";
     let at_class = format!("top.sv:1:17: error: {reported}");
@@ -9162,24 +9105,7 @@ fn a_class_that_extends_itself_agrees_with_verilator() {
             &[],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "self-extending-class");
-    let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator("self-extending-class", programs);
 }
 
 /// An `extends` and an `implements` clause take a class type (IEEE 1800
@@ -9333,6 +9259,50 @@ fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references(
     check_typed("type-parameter-base", &programs);
 }
 
+/// Verilator 5.054 locates an interface-class base at the parameter in
+/// `extends T` (§8.26.2). For a package-qualified default it instead
+/// fails lookup for either kind of class. Icarus Verilog 13.0 stops at
+/// syntax for every program in these pairs.
+#[test]
+fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
+    for case in array_base::interface_base_cases() {
+        let (refused, control) = if case.name == "qualified" {
+            (
+                ".sv:2:35: Class for 'extends' not found: 'T'".to_owned(),
+                ".sv:2:34: Class for 'extends' not found: 'T'",
+            )
+        } else {
+            (
+                format!(".sv:{}: Attempting to extend from interface class", case.at),
+                "",
+            )
+        };
+        let reported = format!(
+            "top.sv:{}: error: `T` is given interface class `IC`",
+            case.at
+        );
+        check_typed(
+            &format!("interface-base-{}", case.name),
+            &[
+                Typed {
+                    name: "interface class",
+                    program: &case.interface,
+                    verilator: &refused,
+                    iverilog: "syntax error",
+                    ours: &[&reported],
+                },
+                Typed {
+                    name: "ordinary class",
+                    program: &case.ordinary,
+                    verilator: control,
+                    iverilog: "syntax error",
+                    ours: &[],
+                },
+            ],
+        );
+    }
+}
+
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call
 /// at syntax, `make().x` included, so Verilator 5.054 is the one reference
 /// for it (IEEE 1800 A.8.1). The result of a function has the type its
@@ -9347,12 +9317,6 @@ fn a_base_that_is_a_header_type_parameter_given_no_class_matches_the_references(
 /// holds both to.
 #[test]
 fn members_after_a_call_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
             "a_property_of_a_class_returned",
@@ -9995,24 +9959,7 @@ fn members_after_a_call_agree_with_verilator() {
             &[],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "member-after-call");
-    let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator("member-after-call", programs);
 }
 
 /// A range select of a packed value selects bits of it, which have no
@@ -10691,12 +10638,24 @@ fn members_after_a_signing_cast_are_refused_as_the_references_refuse_the_form() 
     check_typed("member-after-signing-cast", &programs);
 }
 
-/// Runs each program through name resolution and Verilator and collects
-/// what is not as expected of them: name resolution reports one diagnostic
-/// per fragment expected of it, and Verilator elaborates a program nothing
-/// is expected of or refuses one with every fragment expected in its
-/// diagnostics. Without Verilator on `PATH` nothing is compared.
-fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) {
+/// Runs each program through name resolution and Verilator, the latter by
+/// `lint`, and collects what is not as expected of them: name resolution
+/// reports one diagnostic per fragment expected of it, and Verilator
+/// elaborates a program nothing is expected of or refuses one with every
+/// fragment expected in its diagnostics. The program and the fragments may
+/// be borrowed or owned. Without Verilator on `PATH` nothing is compared.
+fn check_with_verilator_by<'a, I, P, V, E, O, F>(
+    tag: &str,
+    programs: I,
+    lint: fn(&Path) -> Result<(), String>,
+) where
+    I: IntoIterator<Item = (&'a str, P, V, O)>,
+    P: AsRef<str>,
+    V: AsRef<[E]>,
+    E: AsRef<str>,
+    O: AsRef<[F]>,
+    F: AsRef<str>,
+{
     let Some((_, _, version)) = references()
         .into_iter()
         .find(|(name, _, _)| *name == "verilator")
@@ -10705,22 +10664,26 @@ fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) 
     };
     let work = Scratch::new("iapyx-names", tag);
     let mut failures = Vec::new();
-    for (index, &(name, program, errors, ours_expected)) in programs.iter().enumerate() {
+    for (index, (name, program, errors, ours_expected)) in programs.into_iter().enumerate() {
         let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
+        fs::write(&source, program.as_ref()).expect("the source");
+        let ours = ours(program.as_ref());
         eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
+        if !ours_as_expected(&ours, ours_expected.as_ref()) {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
+        let verdict = lint(&source);
+        if !verdict_as_expected(&verdict, errors.as_ref()) {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
             ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn check_with_verilator(tag: &str, programs: &[(&str, &str, &[&str], &[&str])]) {
+    check_with_verilator_by(tag, programs.iter().copied(), verilator);
 }
 
 /// A program a hierarchical name reads through an instance of, beside the
@@ -11013,12 +10976,6 @@ fn members_through_instances_with_type_arguments_match_the_references() {
 /// index. The resolver diagnoses both accesses (§8.18, §8.25).
 #[test]
 fn members_through_instances_of_classes_agree_with_verilator() {
-    let Some((_, _, version)) = references()
-        .into_iter()
-        .find(|(name, _, _)| *name == "verilator")
-    else {
-        return;
-    };
     const UNSUPPORTED: &str = "Unsupported: Member call on object";
     const HIDDEN: &str = "is hidden as 'local' within this context";
     let handle = |declarations: &str, instances: &str, reads: &str| {
@@ -11206,24 +11163,13 @@ fn members_through_instances_of_classes_agree_with_verilator() {
             &["`v` is a variable and has no member `a` (p.v.a)"],
         ),
     ];
-    let work = Scratch::new("iapyx-names", "instance-type-arguments-classes");
-    let mut failures = Vec::new();
-    for (index, (name, program, errors, ours_expected)) in programs.iter().enumerate() {
-        let source = work.path().join(format!("case{index}.sv"));
-        fs::write(&source, program).expect("the source");
-        let ours = ours(program);
-        eprintln!("case {index} ({name}): {ours:?}");
-        if !ours_as_expected(&ours, ours_expected) {
-            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
-        }
-        let verdict = verilator(&source);
-        if !verdict_as_expected(&verdict, errors) {
-            failures.push(format!(
-                "case {index} ({name}): Verilator {version} {verdict:?}"
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    check_with_verilator_by(
+        "instance-type-arguments-classes",
+        programs
+            .iter()
+            .map(|(name, program, errors, ours)| (*name, program, *errors, *ours)),
+        verilator,
+    );
 }
 
 /// A type parameter may be given any data type (IEEE 1800 §6.20.3), and a
@@ -12127,7 +12073,13 @@ fn virtual_interfaces_agree_with_verilator() {
             "a_function_result_outside_the_modport",
             &result("f().y"),
             &[&format!("Member 'y' {outside}")],
-            &["`f()` returns `bus`, which has no member `y` (f().y)"],
+            &["`y` is not declared in modport `m` of interface `bus`, the type of `f()` names (f().y)"],
+        ),
+        (
+            "a_function_result_member_the_interface_lacks",
+            &result("f().zz"),
+            &["Member 'zz' not found in interface 'bus'"],
+            &["`zz` is not declared in interface `bus`, of which `f()` is a virtual interface (f().zz)"],
         ),
         (
             "a_typedef_without_a_modport",
