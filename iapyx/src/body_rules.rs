@@ -76,6 +76,10 @@ pub(crate) enum Rule {
     /// assignment or an event trigger of a function (IEEE 1800 §13.4),
     /// outside a `fork ... join_none` block (IEEE 1800 §13.4.4).
     TimingWithinStatement(Timing),
+    /// A `fork ... join` or a `fork ... join_any` block that is a statement
+    /// of a function (IEEE 1800 §13.4), outside a `fork ... join_none`
+    /// block, which may hold any statement a task may (§13.4.4).
+    JoinedFork,
     /// A loop variable of a `foreach` with the name of its array (IEEE
     /// 1800 §12.7.3).
     LoopVariableOfArray,
@@ -352,6 +356,13 @@ impl Reader<'_> {
             }
             StmtKind::Par(block) => {
                 let fork = site.within_fork(block);
+                // The block holds the process that called the function
+                // until its branches end, unless a `fork ... join_none`
+                // block encloses it, whose branches run in a process of
+                // their own (IEEE 1800 §13.4, §13.4.4).
+                if matches!(self.body, Body::Function { .. }) && !fork.in_background {
+                    self.refuse(block.syntax().text_range(), Rule::JoinedFork);
+                }
                 for statement in block.statements() {
                     self.statement(&statement, fork);
                 }
@@ -476,7 +487,9 @@ mod tests {
 
     #[test]
     fn a_jump_is_refused_outside_a_loop_and_across_a_fork_join_block() {
-        use Rule::{Jump, JumpAcrossFork};
+        use Rule::{JoinedFork, Jump, JumpAcrossFork};
+        // A `fork ... join` block of a function is refused itself (IEEE 1800
+        // §13.4), so each case that holds one reports the block as well.
         let cases: [(&str, Refused); 12] = [
             ("break;", vec![("break;".into(), Jump { keyword: "break" })]),
             (
@@ -496,17 +509,35 @@ mod tests {
             ),
             (
                 "do begin fork break; join end while (n);",
-                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+                vec![
+                    ("fork break; join".into(), JoinedFork),
+                    ("break;".into(), JumpAcrossFork { keyword: "break" }),
+                ],
             ),
-            ("fork for (int i = 0; i < 3; i++) break; join", vec![]),
-            ("fork begin while (n) break; end join", vec![]),
+            (
+                "fork for (int i = 0; i < 3; i++) break; join",
+                vec![(
+                    "fork for (int i = 0; i < 3; i++) break; join".into(),
+                    JoinedFork,
+                )],
+            ),
+            (
+                "fork begin while (n) break; end join",
+                vec![("fork begin while (n) break; end join".into(), JoinedFork)],
+            ),
             (
                 "fork break; join",
-                vec![("break;".into(), Jump { keyword: "break" })],
+                vec![
+                    ("fork break; join".into(), JoinedFork),
+                    ("break;".into(), Jump { keyword: "break" }),
+                ],
             ),
             (
                 "while (n) begin fork break; join end",
-                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+                vec![
+                    ("fork break; join".into(), JoinedFork),
+                    ("break;".into(), JumpAcrossFork { keyword: "break" }),
+                ],
             ),
             (
                 "for (int i = 0; i < 3; i++) fork begin continue; end join_none",
@@ -519,7 +550,10 @@ mod tests {
             ),
             (
                 "foreach (a[i]) begin fork break; join end",
-                vec![("break;".into(), JumpAcrossFork { keyword: "break" })],
+                vec![
+                    ("fork break; join".into(), JoinedFork),
+                    ("break;".into(), JumpAcrossFork { keyword: "break" }),
+                ],
             ),
         ];
         for (statements, expected) in cases {
@@ -599,7 +633,7 @@ mod tests {
 
     #[test]
     fn a_function_holds_no_timing_control_outside_join_none_and_a_task_holds_any() {
-        use Rule::{Timing as Waits, TimingWithinStatement};
+        use Rule::{JoinedFork, Timing as Waits, TimingWithinStatement};
         use Timing::{Delay, Event, Wait, WaitOrder};
         for (kind, statements, expected) in [
             (FUNCTION, "#1 n = 1;", vec![("#1".into(), Waits(Delay))]),
@@ -637,7 +671,8 @@ mod tests {
             (VOID, "#1 n = 1;", vec![("#1".into(), Waits(Delay))]),
             // What a `fork ... join_none` block of a function holds may wait
             // (IEEE 1800 §13.4.4), a `fork ... join` inside it too; the other
-            // two joins, and what follows the block, may not.
+            // two joins, and what follows the block, may not, and a block
+            // that ends with one of them is refused itself (§13.4).
             (FUNCTION, "fork forever @(clk) n = 1; join_none", vec![]),
             (
                 FUNCTION,
@@ -650,17 +685,29 @@ mod tests {
             (
                 FUNCTION,
                 "fork #1 n = 1; join",
-                vec![("#1".into(), Waits(Delay))],
+                vec![
+                    ("fork #1 n = 1; join".into(), JoinedFork),
+                    ("#1".into(), Waits(Delay)),
+                ],
             ),
             (
                 FUNCTION,
                 "fork #1 n = 1; join_any",
-                vec![("#1".into(), Waits(Delay))],
+                vec![
+                    ("fork #1 n = 1; join_any".into(), JoinedFork),
+                    ("#1".into(), Waits(Delay)),
+                ],
             ),
             (
                 FUNCTION,
                 "fork begin fork #1 n = 1; join_none @(clk) n = 2; end join",
-                vec![("@(clk)".into(), Waits(Event))],
+                vec![
+                    (
+                        "fork begin fork #1 n = 1; join_none @(clk) n = 2; end join".into(),
+                        JoinedFork,
+                    ),
+                    ("@(clk)".into(), Waits(Event)),
+                ],
             ),
             (
                 FUNCTION,
@@ -676,6 +723,82 @@ mod tests {
             );
             assert_eq!(body(&source, kind), expected, "{statements}");
         }
+    }
+
+    #[test]
+    fn a_function_holds_no_fork_join_block_outside_join_none_and_a_task_holds_any() {
+        use Rule::JoinedFork;
+        for (kind, statements, expected) in [
+            (
+                FUNCTION,
+                "fork n = 1; join",
+                vec![("fork n = 1; join".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "fork n = 1; join_any",
+                vec![("fork n = 1; join_any".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "fork join",
+                vec![("fork join".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "if (n) fork n = 1; join",
+                vec![("fork n = 1; join".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "for (int i = 0; i < 2; i++) fork n = 1; join_any",
+                vec![("fork n = 1; join_any".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "b : fork n = 1; join : b",
+                vec![("fork n = 1; join : b".into(), JoinedFork)],
+            ),
+            (
+                VOID,
+                "fork n = 1; join",
+                vec![("fork n = 1; join".into(), JoinedFork)],
+            ),
+            // What a `fork ... join_none` block holds runs in a process of
+            // its own (IEEE 1800 §13.4.4): a `fork ... join` block inside it
+            // is read, and the control in one too. The block that encloses
+            // it is refused where it stands, and so is each of two nested
+            // ones.
+            (
+                FUNCTION,
+                "fork begin fork n = 1; join fork n = 2; join_any end join_none",
+                vec![],
+            ),
+            (FUNCTION, "fork fork n = 1; join join_none", vec![]),
+            (FUNCTION, "fork n = 1; join_none", vec![]),
+            (
+                FUNCTION,
+                "fork fork #1 n = 1; join_none join",
+                vec![("fork fork #1 n = 1; join_none join".into(), JoinedFork)],
+            ),
+            (
+                FUNCTION,
+                "fork fork n = 1; join n = 2; join",
+                vec![
+                    ("fork fork n = 1; join n = 2; join".into(), JoinedFork),
+                    ("fork n = 1; join".into(), JoinedFork),
+                ],
+            ),
+            (TASK, "fork n = 1; join", vec![]),
+            (TASK, "fork n = 1; join_any", vec![]),
+        ] {
+            let source = format!(
+                "module top; int n; function int f(); int n; {statements} endfunction endmodule"
+            );
+            assert_eq!(body(&source, kind), expected, "{statements}");
+        }
+        let in_a_process = "module top; int n; initial fork n = 1; join endmodule";
+        assert!(process(in_a_process).is_empty(), "{in_a_process}");
     }
 
     #[test]

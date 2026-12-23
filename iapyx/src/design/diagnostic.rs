@@ -54,7 +54,8 @@ pub enum Code {
     /// has dimensions, or a loop variable with the name of its array.
     Loop,
     /// A delay control, an event control, a cycle delay, a `wait` or a
-    /// `wait_order` that is a statement of the body of a function.
+    /// `wait_order` that is a statement of the body of a function, or a
+    /// `fork ... join` or a `fork ... join_any` block of one.
     Timing,
     /// A call that does not match the task or the function it names: a
     /// wrong number of arguments, an argument it does not have, an actual

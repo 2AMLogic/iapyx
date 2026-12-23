@@ -113,6 +113,11 @@ fn is_type_query(callee: &ast::PathExpr) -> bool {
 /// Each disable statement and the enclosing block it exits.
 pub(super) type DisableTargets = HashMap<TextRange, TextRange>;
 
+/// What a fork-join block of a constant function is refused as, met as a
+/// statement or as a rule the statements refuse: a constant function may
+/// hold none, whatever keyword ends the block.
+const PARALLEL_BLOCK: &str = "a parallel block in a constant function";
+
 pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
@@ -489,7 +494,7 @@ fn walk(
         }
         let message = match node.kind() {
             NONBLOCKING_ASSIGN => Some("a nonblocking assignment in a constant function"),
-            PAR_BLOCK => Some("a parallel block in a constant function"),
+            PAR_BLOCK => Some(PARALLEL_BLOCK),
             EVENT_TRIGGER => Some("an event trigger in a constant function"),
             PROCD_ASSIGN => Some("a procedural continuous assignment in a constant function"),
             _ => None,
@@ -834,6 +839,9 @@ fn refused(refusal: &Refusal, node: &SyntaxNode) -> BodyError {
         Rule::Timing(_) | Rule::TimingWithinStatement(_) => {
             "a timing control in a constant function".to_owned()
         }
+        // The rule of a function is met first, and says what a constant
+        // function refuses the block as.
+        Rule::JoinedFork => PARALLEL_BLOCK.to_owned(),
         Rule::LoopVariableOfArray => format!(
             "`{}` is a loop variable that hides the array name in this `foreach`",
             name()
