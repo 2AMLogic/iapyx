@@ -3925,12 +3925,15 @@ fn module_paths(source: &str, language: Language) -> Result<Vec<String>, String>
 /// Verilog prints `sorry` (§30.4.4.4); a parallel connection with a list
 /// of sources or of destinations (§30.4.5); a data source that reads a
 /// name nothing declares, which Icarus Verilog does not bind; and a
-/// source that is a variable (§30.4.1). Icarus Verilog applies a path
-/// with a bit or part select in a terminal to the whole vector, with a
-/// warning, so it reads a select outside the range of the port, a part
-/// select written against that range, a select of a scalar and an indexed
-/// part select of no width, each an error here (§11.5.1, §30.4.1), and
-/// elaboration holds the selects it reads. Icarus Verilog refuses, and
+/// source that is a variable (§30.4.1). Icarus Verilog refuses a delay
+/// that calls a function, whatever the function holds; elaboration runs
+/// it at each corner of the delay, and refuses an enum of the function
+/// whose names have one value at a corner (§6.19). Icarus Verilog applies
+/// a path with a bit or part select in a terminal to the whole vector,
+/// with a warning, so it reads a select outside the range of the port, a
+/// part select written against that range, a select of a scalar and an
+/// indexed part select of no width, each an error here (§11.5.1, §30.4.1),
+/// and elaboration holds the selects it reads. Icarus Verilog refuses, and
 /// elaboration reads: a list of delays without parentheses and a delay
 /// that is an expression without them, `-1` (A.7.4 `path_delay_value`),
 /// and `edge` as the edge of a path read as IEEE 1800 (A.7.4
@@ -4170,6 +4173,25 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
             Language::SystemVerilog,
             Ours::Refuses(SOURCE),
             READS,
+        ),
+        // ---- an enum the function of a delay declares, at a corner of the delay ----
+        (
+            "module top(input a, output y);\n  \
+             function automatic int f(input int x);\n    \
+             typedef enum int {B = 0, @A = (0:1:2)} e;\n    f = x;\n  endfunction\n  \
+             specify (a => y) = (f(1)); endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Refuses("enum name `A` has a duplicate value"),
+            REFUSES("Path delay value must be constant (top.f(32'sd1))."),
+        ),
+        (
+            "module top(input a, output y);\n  \
+             function automatic int f(input int x);\n    localparam int V = (0:1:2);\n    \
+             typedef enum int {B = 0, @A = V} e;\n    f = x;\n  endfunction\n  \
+             specify (a => y) = (f(1)); endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Refuses("enum name `A` has a duplicate value"),
+            REFUSES("Path delay value must be constant (top.f(32'sd1))."),
         ),
         // ---- the selects, which Icarus Verilog applies to the whole vector ----
         (

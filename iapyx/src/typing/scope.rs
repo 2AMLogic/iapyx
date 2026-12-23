@@ -183,6 +183,15 @@ pub trait Resolver {
     /// same binding before lookup continues in the parent.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
+    /// The scope this one adds names above, such as the scope around a
+    /// constant function's locals. A method below that depends on no name is
+    /// answered by that scope, unless this one answers it itself. A method
+    /// that takes a name is not passed on: this scope may hide the name, so
+    /// it has to look among its own names first.
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        None
+    }
+
     /// Reports a reference that is invalid at this use, such as a cyclic or out-of-order read.
     fn reference_error(&self, _name: &str, _at: TextRange) -> Option<String> {
         None
@@ -223,25 +232,31 @@ pub trait Resolver {
     /// The function types owned by this declaring scope. Without persistent
     /// storage, an evaluator keeps the types for the duration of its calls.
     fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
-        None
+        self.enclosing()?.function_return_types()
     }
 
     /// Records a function whose body is being checked for a constant call, or rejects a function
     /// the scope disallows in a constant expression.
-    fn enter_constant_function(&self, _function: &FunctionDecl) -> Result<(), &'static str> {
-        Ok(())
+    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+        self.enclosing()
+            .map_or(Ok(()), |outer| outer.enter_constant_function(function))
     }
 
     /// Records a function named in the operand of a type query. The query
     /// reads the type the function returns and runs nothing (IEEE 1800-2017
     /// §20.6.2), so the function is not called as a constant function and the
     /// scope asks none of the rules of one.
-    fn enter_queried_function(&self, _function: &FunctionDecl) {}
+    fn enter_queried_function(&self, function: &FunctionDecl) {
+        if let Some(outer) = self.enclosing() {
+            outer.enter_queried_function(function);
+        }
+    }
 
     /// Whether this is the scope of a constant function's body, where a
     /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
     fn is_constant_function(&self) -> bool {
-        false
+        self.enclosing()
+            .is_some_and(|outer| outer.is_constant_function())
     }
 
     /// Whether the local variable is declared const.
@@ -257,26 +272,30 @@ pub trait Resolver {
 
     /// The timing corner used when evaluating expressions in this scope.
     fn delay_corner(&self) -> DelayCorner {
-        DelayCorner::Typ
+        self.enclosing()
+            .map_or(DelayCorner::Typ, |outer| outer.delay_corner())
     }
 
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
-        TimeScale::DEFAULT
+        self.enclosing()
+            .map_or(TimeScale::DEFAULT, |outer| outer.time_scale())
     }
 
     /// Declarations visible at this function when the module is still being
     /// built (for example, during evaluation of a port header).
-    fn bindings_at_function(&self, _function: &FunctionDecl) -> Option<Rc<MapScope>> {
-        None
+    fn bindings_at_function(&self, function: &FunctionDecl) -> Option<Rc<MapScope>> {
+        self.enclosing()?.bindings_at_function(function)
     }
 
-    /// The scope a function called from here was declared in, when this is
-    /// the body of a constant function: a callee reads its free names there,
-    /// never among the caller's locals (IEEE 1800-2017 §13.4.1). `None` for a
-    /// scope that is itself a declaring scope.
+    /// The scope a function called from here was declared in, when this
+    /// scope adds names above another, as the body of a constant function
+    /// does: a callee reads its free names there, never among the names
+    /// added here (IEEE 1800-2017 §13.4.1). `None` for a scope that is
+    /// itself a declaring scope.
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        None
+        let outer = self.enclosing()?;
+        Some(outer.declaring_scope().unwrap_or(outer))
     }
 
     /// The scope `function` was declared in, where its signature and its
@@ -285,78 +304,11 @@ pub trait Resolver {
     /// answers with the scope of the declaration, as a function a generate
     /// block declares reads the parameters of the block (IEEE 1800-2017
     /// §27.2). `None` for a scope that is itself where it was declared.
-    fn declaring_scope_of(&self, _function: &FunctionDecl) -> Option<&dyn Resolver> {
-        self.declaring_scope()
-    }
-}
-
-impl Resolver for &dyn Resolver {
-    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        (**self).reference_error(name, at)
-    }
-
-    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
-        (*self).lookup_type(path)
-    }
-
-    fn constant_name(&self, name: &str) -> ConstantName {
-        (**self).constant_name(name)
-    }
-
-    fn is_hierarchical_receiver(&self, name: &str) -> bool {
-        (**self).is_hierarchical_receiver(name)
-    }
-
-    fn is_constant_function(&self) -> bool {
-        (**self).is_constant_function()
-    }
-
-    fn is_const_variable(&self, name: &str) -> bool {
-        (**self).is_const_variable(name)
-    }
-
-    fn is_net(&self, name: &str) -> bool {
-        (**self).is_net(name)
-    }
-
-    fn lookup(&self, path: &[&str]) -> Option<Binding> {
-        (**self).lookup(path)
-    }
-
-    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
-        (**self).function(path)
-    }
-
-    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
-        (**self).function_return_types()
-    }
-
-    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
-        (**self).enter_constant_function(function)
-    }
-
-    fn enter_queried_function(&self, function: &FunctionDecl) {
-        (**self).enter_queried_function(function);
-    }
-
-    fn bindings_at_function(&self, function: &FunctionDecl) -> Option<Rc<MapScope>> {
-        (**self).bindings_at_function(function)
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        (**self).declaring_scope()
-    }
-
     fn declaring_scope_of(&self, function: &FunctionDecl) -> Option<&dyn Resolver> {
-        (**self).declaring_scope_of(function)
-    }
-
-    fn delay_corner(&self) -> DelayCorner {
-        (**self).delay_corner()
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        (**self).time_scale()
+        match self.enclosing() {
+            Some(outer) => Some(outer.declaring_scope_of(function).unwrap_or(outer)),
+            None => self.declaring_scope(),
+        }
     }
 }
 
