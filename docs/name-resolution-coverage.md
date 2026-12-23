@@ -486,6 +486,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The resolver accepts it, and the standard's rule on it is not yet settled here.
 - A `.*` that finds no name of a defaulted input takes the default (§23.3.2.4): Icarus Verilog 13.0 accepts the program and Verilator 5.054 rejects the missing name.
 - The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
+- Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
 - A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
 - A header name with no port declaration in the body is not a port.
 

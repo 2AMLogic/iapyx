@@ -12349,6 +12349,16 @@ fn a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_nam
         "{child}module top; logic x; child u(.*); logic y; endmodule"
     ));
     one_error(&design, &["`y` is used before its declaration"]);
+    // A non-ANSI port declaration takes no initializer (A.2.1.2), so one
+    // written in the body is no default and the missing name is reported,
+    // with a data type on the declaration and without one.
+    for declaration in ["input logic y = 1'b0", "input y = 1'b0"] {
+        let design = resolve(&format!(
+            "module child(x, y); input logic x; {declaration}; endmodule \
+             module top; logic x; child u(.*); endmodule"
+        ));
+        one_error(&design, &["`.*` finds no `y` in scope"]);
+    }
 }
 
 #[test]
