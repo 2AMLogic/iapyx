@@ -501,8 +501,8 @@ impl Elaborator<'_> {
                 }
                 match arg.expr() {
                     Some(written) => {
-                        let first = args.is_empty();
-                        args.push(self.call_argument(ctx, &callee, &written, first));
+                        let position = args.len();
+                        args.push(self.call_argument(ctx, &callee, &written, position));
                     }
                     None => {
                         self.unsupported(Section::SvExpressions, arg_loc, "an argument");
@@ -573,34 +573,21 @@ impl Elaborator<'_> {
         })
     }
 
-    /// An argument of a system task or function; `first` says it is the
-    /// first of the call.
+    /// An argument of a system task or function; `position` is its place
+    /// in the call, from 0.
     fn call_argument(
         &mut self,
         ctx: Ctx,
         callee: &Callee,
         written: &Written,
-        first: bool,
+        position: usize,
     ) -> ExprId {
-        // System tasks can take an instance scope directly, as in `$dumpvars(0, u)`.
-        if let (Callee::System(_), Some(name)) = (callee, written.node().and_then(simple_name)) {
-            let loc = self.range(written.text_range());
-            if matches!(
-                self.visible_declaration(ctx, name, loc).0,
-                Some(super::LexicalDeclaration::NonValue(
-                    super::NonValueName::Instance
-                ))
-            ) {
-                self.unsupported(Section::Names, loc, "a reference to a module scope");
-                return self.unread_expr(loc);
-            }
-        }
         let ctx = match callee {
             // A data query reads the type of its operand and no value, so
             // the operand of a constant one can be any name (IEEE 1800
             // §20.6, §20.7).
             Callee::System(name)
-                if first
+                if position == 0
                     && (matches!(name.as_str(), "bits" | "typename") || is_array_query(name))
                     && matches!(ctx.names, HierarchicalNames::Refused(_)) =>
             {
@@ -608,9 +595,51 @@ impl Elaborator<'_> {
             }
             _ => ctx,
         };
-        let expr = self.written(ctx, written);
-        self.pass_reference(expr);
-        expr
+        // Some system tasks take a scope of the design as an argument, as
+        // `$dumpvars(0, top.u)` does, which a name nowhere else can stand
+        // for.
+        if let (Callee::System(name), Some(node)) = (callee, written.node()) {
+            if takes_a_scope(name, position) && node.kind() == PATH_EXPR {
+                let expr = self.argument_name(ctx, node);
+                self.pass_reference(expr);
+                return expr;
+            }
+        }
+        self.written(ctx, written)
+    }
+
+    /// The name an argument that can name a scope is. A name of several
+    /// parts is a hierarchical name, and one that stands for a scope of the
+    /// design is held for the resolution as one is, as `$dumpvars(0, top)`,
+    /// `$dumpvars(0, u)`, `$dumpvars(0, blk)` and `$dumpvars(0, tk)` are
+    /// (IEEE 1364-2005 §17.1.1.2, §12.5; IEEE 1800 §21.7.1.2, §23.6). Any
+    /// other name is read as a name of an expression is.
+    fn argument_name(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let path = ast::PathExpr::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let segments: Vec<String> = path.segments().collect();
+        let a_scope = match segments.as_slice() {
+            _ if segments.len() > 1 => true,
+            [name] if !path.is_system() => match self.visible_declaration(ctx, name, loc) {
+                (Some(super::LexicalDeclaration::NonValue(kind)), _) => match kind {
+                    super::NonValueName::Instance
+                    | super::NonValueName::Block(_)
+                    | super::NonValueName::GenerateBlock => true,
+                    super::NonValueName::Subroutine(id) => {
+                        self.design().subroutine(id).kind == SubroutineKind::Task
+                    }
+                    super::NonValueName::Genvar => false,
+                },
+                (None, None) => self.is_module_scope(ctx, name),
+                _ => false,
+            },
+            _ => false,
+        };
+        if a_scope {
+            self.scope_name(ctx, node, loc)
+        } else {
+            self.lower_expr(ctx, node)
+        }
     }
 
     /// A string or array of strings is a dynamically sized bit-stream
@@ -983,6 +1012,22 @@ pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
 /// A name the standard does not have may be a function of the user's.
 pub(super) fn returns_no_value(name: &str) -> bool {
     is_system_task(name) || TimingCheckKind::from_name(&format!("${name}")).is_some()
+}
+
+/// Whether the argument of a system task at `position` can name a scope of
+/// the design, where the syntax of the task gives it a module (IEEE 1800
+/// §20.4.1, §21.7.1.2, §21.7.3.1, §32.9): `$printtimescale` in its one
+/// place, `$dumpvars` after its levels, `$dumpports` before its file, and
+/// `$sdf_annotate` in the place of the module instance. The arguments of
+/// every other system task are expressions (A.2.2.2), and a scope is no
+/// value.
+pub(super) fn takes_a_scope(name: &str, position: usize) -> bool {
+    match name {
+        "printtimescale" | "dumpports" => true,
+        "dumpvars" => position > 0,
+        "sdf_annotate" => position == 1,
+        _ => false,
+    }
 }
 
 /// A unary operator's keyword.
