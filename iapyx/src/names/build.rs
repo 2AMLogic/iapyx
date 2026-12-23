@@ -498,6 +498,11 @@ pub(crate) struct Builder {
     pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
     /// Non-ANSI ports whose net or variable declaration may appear separately.
     split_ports: BTreeSet<SymbolId>,
+    /// The input ports whose header declaration gives them a default value,
+    /// `input logic a = 1'b0` (IEEE 1800 §23.2.2.4). A `.*` that finds no
+    /// name of such a port in the instantiating scope reports nothing and
+    /// the port takes its default (§23.3.2.4).
+    pub(super) defaulted_ports: BTreeSet<SymbolId>,
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
@@ -668,6 +673,7 @@ impl Builder {
             static_property_ranges: BTreeMap::new(),
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
+            defaulted_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
@@ -1382,6 +1388,19 @@ impl Builder {
             if let Some(ty) = &data_type {
                 self.symbols[symbol].members = *members
                     .get_or_insert_with(|| self.inline_members(scope, file, Some(symbol), ty));
+            }
+            // Only a header declaration gives a default: a non-ANSI
+            // declaration in the body takes no initializer (A.2.1.2).
+            if item.value().is_some()
+                && !body_declaration
+                && matches!(
+                    kind,
+                    SymbolKind::Port {
+                        direction: Direction::Input
+                    }
+                )
+            {
+                self.defaulted_ports.insert(symbol);
             }
             symbols.push(symbol);
         }

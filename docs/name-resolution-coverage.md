@@ -471,7 +471,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - the first connection written in the other form is reported.
 - `.*` is written at most once in the connections of an instance (§23.3.2.4; Annex A, footnote 29): each one after the first is reported where it is written, and the first binds the ports.
 - The connections of an instantiation are matched to the ports of its header once, by `matched`, which name resolution shares with elaboration.
-- For each remaining named port, `.*` looks up its external name in the caller.
+- For each remaining named port, `.*` looks up its external name in the caller, where an input with a default keeps its default if the caller has no name of it (§23.3.2.4).
 - Named parameter overrides bind to the declared parameter.
 - A named override of a type parameter checks the type name and resolves its dimension expressions in the caller.
 - A non-ANSI header name backed by a variable with an ordinary named type requires a direction declaration.
@@ -482,9 +482,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A port left unconnected is not reported, and the compatibility of a connected expression with a data port is not checked;
 - the expression connected to an interface port is, by position as by name (the §25.3 rows).
 - A `.*` reference is recorded at the `.*` token.
-- Two probes differ between the references: a `.*` that finds no match for a defaulted input and a repeated named parameter override are accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
-- The resolver rejects the first and accepts the second;
-- the standard's rules on them are not yet settled here.
+- One probe differs between the references: a repeated named parameter override is accepted by Icarus Verilog 13.0 and rejected by Verilator 5.054.
+- The resolver accepts it, and the standard's rule on it is not yet settled here.
+- A `.*` that finds no name of a defaulted input takes the default (§23.3.2.4): Icarus Verilog 13.0 accepts the program and Verilator 5.054 rejects the missing name.
+- The resolver follows the standard and reports nothing, where it reports a port with no default and a `.name` connection whose name is missing, the default written or not.
+- Only a declaration in the port list gives a default: an initializer on a non-ANSI port declaration in the body is not one (A.2.1.2), and the `.*` miss on that port is reported.
 - A third that differs, a repeated `.*`, is settled by the standard and recorded with the wildcard connection probes below.
 - A header name with no port declaration in the body is not a port.
 
@@ -501,6 +503,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **Tests**
 
 - `tests/name_resolution.rs::a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope`
+- `tests/name_resolution.rs::a_wildcard_leaves_a_defaulted_input_to_its_default_where_the_scope_has_no_name`
 - `tests/name_resolution.rs::a_named_port_connection_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::a_named_parameter_override_the_element_does_not_declare_is_reported`
 - `tests/name_resolution.rs::an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope`
