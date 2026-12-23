@@ -13,7 +13,8 @@ use super::path;
 pub(super) const PACKAGE: &str = "std";
 /// The class that no class extends (§9.7).
 pub(super) const PROCESS: &str = "process";
-/// The function of the package that is not read yet (§18.12, §G.5).
+/// The scope randomize function of the package (§18.12, §G.5), which is
+/// read where it is called and not from a declaration.
 pub(super) const RANDOMIZE: &str = "randomize";
 /// The names a design reaches the package by: its own and its classes'.
 const NAMES: [&str; 4] = [PACKAGE, PROCESS, "mailbox", "semaphore"];

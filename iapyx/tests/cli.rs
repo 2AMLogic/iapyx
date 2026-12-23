@@ -221,6 +221,61 @@ fn an_unread_construct_is_unsupported_whatever_error_follows_from_it() {
     assert_eq!(lines[1], "top.sv:7:13: error: nothing declares `cb`");
 }
 
+/// A `case` generate construct whose selector or one of its items no
+/// comparison reads breaks a rule of the language (IEEE 1800-2017 §12.5): it
+/// is a rejected design, not a construct iapyx does not read yet, and the
+/// report names the rule in the words the same `case` of a constant function
+/// is reported in.
+#[test]
+fn a_generate_case_no_comparison_reads_is_rejected_and_not_unsupported() {
+    let sources = Sources::new("generate-case");
+    for (name, declarations, selector, items, reported) in [
+        (
+            "string_real.sv",
+            "localparam string S = \"AB\";",
+            "S",
+            ["\"AB\"", "1.5"],
+            "string_real.sv:5:5: error: an arm of a `case` beside a string shall be a string or an integral value, and this is a real\n",
+        ),
+        (
+            "array.sv",
+            "localparam int L[2] = '{1, 2};",
+            "L",
+            ["1", "2"],
+            "array.sv:3:9: error: the selector of a `case` shall be integral, a real or a string, and this is a int $ [0:1]\n",
+        ),
+        (
+            "void.sv",
+            "function automatic void v(); endfunction",
+            "v()",
+            ["1", "2"],
+            "void.sv:3:9: error: the selector of a `case` shall be integral, a real or a string, and this is a void\n",
+        ),
+        (
+            "type.sv",
+            "parameter type T = int;",
+            "T",
+            ["1", "2"],
+            "type.sv:3:9: error: `int` is a type, not a value\n",
+        ),
+    ] {
+        sources.write(
+            name,
+            &format!(
+                "module top;\n  {declarations}\n  case ({selector})\n    {}: begin : hit initial $display(\"hit\"); end\n    {}: begin : miss initial $display(\"miss\"); end\n  endcase\nendmodule\n",
+                items[0], items[1]
+            ),
+        );
+        let run = sources.iapyx(&[name]);
+        assert_eq!(
+            (run.status, run.stderr.as_str()),
+            (REJECTED, reported),
+            "{name}"
+        );
+        assert_eq!(run.stdout, "", "{name}");
+    }
+}
+
 #[test]
 fn an_include_directory_and_a_define_reach_the_preprocessor() {
     let sources = Sources::new("options");

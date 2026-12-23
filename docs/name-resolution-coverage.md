@@ -41,7 +41,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 | §23.7, §6.20.5 | not started |
 | §26.3–§26.6 | done |
 | §3.13, §23.7.1, §8.23 | done |
-| §26.7, §9.7, §15.3, §15.4 | partial |
+| §26.7, §9.7, §15.3, §15.4 | done |
 | §23.8 | done |
 | §23.8 | done |
 | §23.6 | done |
@@ -328,11 +328,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A call of `new` for a process and a class that extends `process` are errors (§9.7).
 - A `bind` directive does not see what is imported into `$unit` (§23.11), so it reads a class of `std` after `std::` alone.
 - A file read as Verilog-2005 has no package `std`.
+- `std::randomize` is the scope randomize function, which is read where it is called by the rules of §18.12.
 - See the pinned simulator results below.
-
-**What is not resolved**
-
-- `std::randomize` (§18.12) is reported as not supported yet.
 
 **Read by**
 
@@ -365,6 +362,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - The search goes on through the enclosing scopes until every name of the path is matched: a scope that has the first name and not the rest of the path does not end it, nor does a net or a variable of the name, nor an index of an instance array that selects no element of the nearest one;
 - a path that reaches a structure, a union, a class or a covergroup after its first name takes no further upward step, and a path that no enclosing scope completes is reported where the nearest scope fails;
 - a first name found in the scopes of the module itself decides the path.
+- A name written in a class body, or in a method of one, is searched the same way: a class is a scope (§23.9) and not a design element (§3.2), so step a) of §23.8 leaves the classes that enclose the name at the design element that declares the outermost one, and the search goes on from each instance of that element.
+- A class of a package or of the compilation unit, which no instance encloses, starts from `$root`.
+- A generic interface port read in a class body has the interface of its connection in each of those instances (§25.3.3).
 - A value found there has the type supplied by that instance (§6.20.3);
 - a simple name does not leave its element
 
@@ -375,6 +375,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `choose`
 - `is_object`
 - `head`
+- `reference_sites`
 
 **Tests**
 
@@ -392,18 +393,27 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_path_that_reaches_a_structure_after_its_first_name_goes_no_further_up`
 - `tests/name_resolution.rs::a_path_no_enclosing_scope_completes_is_reported_where_the_nearest_scope_fails`
 - `tests/name_resolution.rs::a_first_name_of_the_module_itself_decides_the_path`
+- `tests/name_resolution.rs::a_hierarchical_name_in_a_class_body_is_searched_from_the_instances_of_the_element_that_declares_the_class`
+- `tests/name_resolution.rs::a_class_body_names_its_element_and_its_instance_by_an_upward_name`
+- `tests/name_resolution.rs::a_class_no_instance_encloses_keeps_the_root_as_its_only_start`
+- `tests/name_resolution.rs::a_generic_interface_port_is_read_in_each_instance_of_the_element_that_declares_the_class`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_resolves_wherever_the_class_is_declared`
+- `tests/name_resolution.rs::an_instance_enclosing_a_class_is_read_before_the_builtin_object_method`
+- `tests/name_resolution.rs::a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance`
 
 ### §23.8
 
 **Rules**
 
-- Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration.
+- Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration, and from a class body declared in it.
 - Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each;
 - each goes on past a scope of its own that lacks the rest of the path, from a generate block to the module around it and to a top-level instance, on its own;
 - a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once.
 - When those instances give different types to the same declaration, each reader selects the member in its enclosing instance’s type, including a type forwarded through another instantiation (§6.20.3).
 - Lookup uses the active generate branches and nonempty loops in each instantiation, and skips references whose enclosing scope has no sites.
+- A reference whose first name is an instance found where the name is written is skipped the same way: in a block that is not elaborated, or in an element instantiated only in such blocks, it is in no instance and nothing of its path is checked, a member that does not exist included; in a block that is elaborated it is read in that instance (§27.5).
 - An instance array and a declaration repeated by a generate loop each have one static site.
+- A class declared in a generate block that is not elaborated is read in no instance, as a name outside a class is: only the selected block of a conditional generate construct is instantiated (§27.5). Verilator 5.054 reads the name, a disagreement recorded with the upward reference probes below.
 - See the upward reference probes below.
 
 **Read by**
@@ -412,12 +422,18 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `search_upward`
 - `follow_each`
 - `choose`
+- `head`
+- `reference_sites`
 
 **Tests**
 
 - `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`
 - `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`
 - `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_may_denote_a_different_declaration_in_each_instance`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_one_instance_cannot_find_is_reported_there`
+- `tests/name_resolution.rs::an_upward_name_in_a_class_body_no_instance_finds_is_reported_once`
+- `tests/name_resolution.rs::a_class_in_a_generate_block_that_is_not_elaborated_reads_no_instance`
 - `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`
 - `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`
 - `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`
@@ -436,6 +452,11 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::an_upward_value_uses_the_type_forwarded_to_the_declaring_instance`
 - `tests/name_resolution.rs::each_instance_goes_on_through_its_own_enclosing_instances`
 - `tests/name_resolution.rs::the_upward_search_goes_on_from_a_generate_block_and_to_a_top_level_instance`
+- `tests/name_resolution.rs::a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance`
+- `tests/name_resolution.rs::the_same_name_is_read_in_each_instance_whose_block_is_elaborated`
+- `tests/name_resolution.rs::an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance`
+- `tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
+- `tests/name_resolution.rs::a_select_of_a_name_through_an_instance_in_an_inactive_block_is_read_where_it_is_written`
 
 ### §23.6
 
@@ -496,6 +517,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Conditional alternatives may share a label, including directly nested conditional branches.
 - Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`.
 - A string-literal condition is true unless every byte is zero, so it selects an arm as a vector condition does (§5.9, §11.4.7, §27.5).
+- A block that is not elaborated is in no instance, so a hierarchical name written in it is read in none and nothing of its path is checked; the same holds in an element instantiated only in such blocks (§23.8, §27.5).
 
 **What is not resolved**
 
@@ -532,6 +554,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides`
 - `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`
 - `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension`
+- `tests/name_resolution.rs::a_name_through_a_local_instance_in_an_inactive_block_is_read_in_no_instance`
+- `tests/name_resolution.rs::an_element_instantiated_only_in_an_inactive_block_reads_its_names_in_no_instance`
+- `tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
 
 ### §23.3.2, §23.10
 
@@ -1288,6 +1313,10 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - a name that is assigned, triggered, disabled, iterated over by a `foreach` or written as the key of an assignment pattern is no call and is reported as declared nowhere.
 - A constraint, an inline one included, does not call `rand_mode` or `constraint_mode` on the object, as a function in a constraint does not change the constraints (§18.5.12): both are reported at the name.
 - By name, a top-level instance of the name is read before the built-in method (§23.8), and one without the rest of the path, as in `get_randstate.len()`, is reported at the first name it lacks, as both references do.
+- The `foreach` of a constraint declares its loop variables for its body, one for each dimension it names (§18.5.8.1), in a constraint block and in an inline constraint, as the statement does: they hide a property of the class of the same name, are not visible after the loop, and one written twice is reported as declared twice, once, also where a wildcard import has the names read a second time.
+- Each argument of the `randomize` built into every object names a variable of the object, so it is read in the class of the object and not where the call is written (§18.11): a property the class inherits included, through a handle, an element of an array of handles, a member, an interface instance, the result of a function and a handle in parentheses; a property of the class is bound before a variable of the caller and an argument of the method of the same name, and in a generic class each specialization the design uses reads them in the class its type parameter gives.
+- A name the class declares no variable as, a member that is not a variable and an argument that is no name are reported once, at the argument; a property that is `local` or `protected` is reported as hidden (§8.18); `null` names none, and a member after `this` is read where it is written.
+- The scope randomize function (§18.12) is read where it is called, after `std::` and, outside a class, without it (§26.7): a name it lists is read as any other is, `null` and an expression are reported (Syntax 18-11), and so is a list of variables after `with`; a declaration of the user named `randomize` comes first, and a package `std` of the user is what `std::` reads.
 - A method the class or its base declares under the name is the one that is read, after `this`, after `super` and by name;
 - after `::` the name is reported as one the class does not declare, and a name no class encloses is reported as declared nowhere.
 - The names of an inline constraint of `randomize()`, `obj.randomize() with { ... }`, are searched in the class of the object being randomized first, then where the call is written (§18.7): on a handle, on an element of an array, in parentheses, after a call, as a statement, on a handle that is a member, after `this`, after `super` and by name in a method of a class that is not static;
@@ -1340,6 +1369,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - Neither reference reads a method declared outside its class named through `$unit`, so that form has no agreeing reference and the standard decides.
 - A method built into every object is not read after the name of the class, `C::randomize()` written in a method of `C`, which Verilator 5.054 accepts and Icarus Verilog 13.0 refuses at syntax;
 - whether the standard reads it is not checked.
+- The other names of an inline constraint on a handle, `q.randomize() with { x > 0; }` for a property `x` of the class of `q`, are still read where the call is written; only its loop variables are.
+- A `foreach` whose header writes a bracket per dimension, `foreach (v[j][k])`, declares the name in the last bracket alone, as the statement does; the name in the bracket of the array is reported.
 - §8.11 lists neither the initializer of a property nor the arguments the header gives the base class among the places for `this`, and the resolver reads it in both, as the object exists by then (§8.7) and its constructor passes the arguments on (§8.17).
 - In the initializer, both references accept `int y = this.x;`, and Verilator 5.054 accepts `int y = this.randomize();`.
 - In the arguments, both references accept `extends B(this.x)` and `extends B(super.bx)`, and Verilator 5.054 accepts `extends B(this.get_randstate())` and stops on an internal fault at `extends B(this.randomize())`, which is no refusal of `this`.
@@ -1386,6 +1417,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `resolve_base`
 - `scope_member`
 - `scope_declared`
+- `constraint_loop`
+- `object_randomize_arguments`
+- `scope_randomize_arguments`
 - `implicit_new`
 - `object_method`
 - `is_value_read`
@@ -1643,11 +1677,15 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_constraint_does_not_call_rand_mode_or_constraint_mode`
 - `tests/name_resolution.rs::builtin_object_methods_are_called_by_name_without_parentheses`
 - `tests/name_resolution.rs::a_method_declared_under_the_name_of_a_builtin_object_method_resolves_to_it`
+- `tests/name_resolution.rs::a_foreach_in_a_constraint_declares_its_loop_variables`
+- `tests/name_resolution.rs::the_arguments_of_randomize_name_variables_of_the_object`
+- `tests/name_resolution.rs::the_scope_randomize_function_is_read_where_it_is_called`
 - `tests/name_resolution.rs::an_inline_constraint_searches_the_class_of_the_object_being_randomized`
 - `tests/name_resolution.rs::a_name_the_class_and_the_caller_declare_binds_to_the_member_and_local_to_the_caller`
 - `tests/name_resolution.rs::an_identifier_list_limits_the_names_searched_in_the_class`
 - `tests/name_resolution.rs::local_is_allowed_in_an_inline_constraint_only_and_skips_the_class`
 - `tests/name_resolution.rs::this_and_super_in_an_inline_constraint_name_the_object_being_randomized`
+- `tests/name_resolution.rs::super_in_an_inline_constraint_of_a_class_with_no_base_is_reported_once`
 - `tests/name_resolution.rs::a_member_hidden_in_the_class_is_reported_from_an_inline_constraint_outside_it`
 - `tests/name_resolution.rs::an_inline_constraint_through_a_type_parameter_is_read_in_each_specialization`
 - `tests/name_resolution.rs::a_mode_method_is_not_called_in_an_inline_constraint_on_a_handle`
@@ -1986,7 +2024,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 
 ## Totals
 
-31 rows: 15 done, 15 partial, 1 not started.
+31 rows: 16 done, 14 partial, 1 not started.
 
 ## Package probes against the pinned simulators
 
@@ -2316,6 +2354,85 @@ A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
 Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
 the `$root` prefix in that position, so this is not a disagreement about the
 rule, and the resolver follows the standard.
+
+The upward references a class body reads were run the same way on
+2026-12-23. A class is a scope (§23.9) and not a design element (§3.2), so
+step a) of §23.8 leaves the classes that enclose the name at the design
+element that declares the outermost one, and steps b) and c) go on from each
+instance of that element. Each program below declares the class in `mid`,
+which `top` instantiates as `m`, unless the probe says otherwise, and reads
+the name in a method of the class.
+`an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does`
+holds Icarus Verilog to the instance it names;
+`an_upward_name_in_a_class_body_agrees_with_verilator` holds Verilator to
+the programs Icarus Verilog 13.0 gives no verdict on, and
+`a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard`
+to the disagreement; the other programs are among those both references
+accept and those both refuse.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| `foo.y`, `top` declaring `leaf foo()` with `int y = 5` | Accept. The name is searched from `top.m`, the instance of the element that declares the class (§23.8, §23.9, §3.2). | Accept, prints `y=5` | Accept |
+| `mid.q + m.q`, `mid` declaring `int q = 3` | Accept. The name of the element and the name of the instance are both found by the upward search (§23.8). | Accept, prints `q=6` | Accept |
+| `top` instantiates `mid` under two parents, one with `leaf foo()`, the other with `leaf7 foo()`, whose `y` is 7 | Accept. Each instance of the element that declares the class resolves the name through its own enclosing instances (§23.8). | Accept, prints `5 7` | Accept |
+| The same two parents, the second without `foo` | Reject. The parent that does not find the name is the instance reported (§23.8). | Reject, `Unable to bind foo.y in top.b.m.C.f` | Reject, cannot find `foo` |
+| No instance encloses a `foo` | Reject, once. | Reject, `Unable to bind foo.y in top.m.C.f` | Reject |
+| The class in a package, or in the compilation unit, reads `foo.y` | Reject. No instance encloses the class, so the search starts from `$root` and finds no `foo` there (§23.8). | Reject | Reject |
+| The class in the compilation unit reads `top.foo.y` | Accept. A top-level instance is found from `$root` (§23.8). | Accept, prints `5` | Accept |
+| `foo.t`, `foo` a task of `leaf` | Accept. The first name of the path is searched as that of every hierarchical name is (§23.8). | Accept | Accept |
+| The class declared in an interface `mid` | Accept. An interface is a design element, and one that is instantiated (§3.2). | Accept, prints `5` | Accept |
+| `mid` instantiated in a live generate block of `top` | Accept. The name is read in each instance of the element that declares the class, wherever it is instantiated (§27.5). | Accept, prints `5` | Accept |
+| `get_randstate.len()`, `top` instantiating `leaf get_randstate()` whose `len` returns 3 | Accept. A declaration of the name is read before the method built into every object (§18.13.3). | Accept, prints `3` | Accept |
+| The same, `leaf` declaring no `len` | Reject at `len`: the instance is read, and it has no such member. | Reject, `No function named get_randstate.len` | Reject, cannot find `len` |
+| A simple name `z`, `top` declaring `int z` | Reject. A simple name does not reach an enclosing instance (§23.9). | Reject | Reject |
+| A nested class; a method declared outside its class; a parameterized class; a constraint; a class declared in a live generate block of an element `top` instantiates | Accept. Where the class is declared changes nothing beyond the classes the search leaves (§23.8, §23.9). | No verdict: a syntax error, an unsupported construct, or an assertion failure on a class in a generate block | Accept |
+| A class declared in a generate block that is not elaborated reads `nosuch.y` | Accept. Only the selected block is instantiated (§27.5), so no instance reads the name. | No verdict: an assertion failure | Reject, cannot find `nosuch`; the resolver follows the standard |
+| `ib.x` in a class of `mid(interface ib)`, `top` passing `bus b()` | Accept. The port has the interface of its connection in each instance of the element that declares the class (§25.3.3). | No verdict: a syntax error at the port | Accept |
+| The same, and `mid m2(n)` passing an interface without `x` | Reject at `x`, in `top.m2` alone. | No verdict: a syntax error at the port | Reject, `In instance 'top.m2'` |
+
+## Names read through an instance in a block that is not elaborated, against the pinned simulators
+
+A conditional generate construct selects at most one generate block of a
+set of alternatives by a constant expression and instantiates it (IEEE
+1800-2017 §27.5), and a loop generate construct instantiates a block for
+each iteration (§27.4). A hierarchical name is read in an instance (§23.8),
+and a block that is not instantiated is in none: the resolver reads nothing
+of the path written there. The row "A child occurs only in an inactive
+branch" above records it for a first name an upward search finds, and the
+same holds for an instance the lexical scopes find. The path is not read
+at all, so a member that does not exist is not reported either; checking it
+against the declaration of the instantiated module would make a lexical
+first name stricter than an upward one.
+
+Each probe below has the one top `top`; `leaf` declares `int y`, and `foo`
+is an instance of it. Icarus Verilog 13.0 ran with `-g2012 -s top`. Verilator
+ran with `--lint-only --timing -Wno-fatal --top-module top` as Verilator
+5.054 for the first four programs when the gap was filed, and as the
+unpinned local 5.050 in place of the pinned release for every program on
+2026-12-23. `iapyx/tests/name_resolution_differential.rs` has the first
+seven programs in `ACCEPTED`, the rule tests of
+`iapyx/tests/name_resolution.rs` hold the eighth, and
+`a_member_through_an_instance_in_an_inactive_block_follows_icarus` holds each
+reference to its own verdict on the four programs of the last three rows.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator |
+|---|---|---|---|
+| `foo` in `top`, the read `foo.y` in `if (0) begin : g` | Accept. The read is in no instance; nothing of its path is checked (§23.8, §27.5). | Accept | Accept |
+| `foo` and the read both in the block | Accept, by the same rule. | Accept | Accept |
+| `for (genvar i = 0; i < 0; i++) begin : g`: a loop of no iteration | Accept, by the same rule (§27.4, §27.5). | Accept | Accept |
+| `if (P) begin : g` in `mid #(int P = 0)`, instantiated with its default | Accept, by the same rule. | Accept | Accept |
+| `child`, which reads `foo.y`, instantiated only in a block that is not elaborated | Accept. The element is in no instance. | Accept | Accept |
+| An array of instances, `foo[0].y` | Accept, by the same rule. | Accept | Accept |
+| An instance of an interface, `b.y` | Accept, by the same rule. | Accept | Accept |
+| `mid #(1)` and `mid #(0)` both instantiated | The read is in `top.a` alone, the one instance whose block is elaborated. | Accept | Accept |
+| `foo.nosuch` in the block, `foo` in the block or in `top` | Accept. Nothing of the path is checked, as for an upward first name (§23.8, §27.5). | Accept | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+| `foo.nosuch` in `mid`, which `top` instantiates in the block | Accept, by the same rule: an upward first name in no instance. | Accept | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+| `foo.nosuch` in an `if (1)` block | Reject. The read is in `top.g`, which has no such member. | Reject, ``Unable to bind wire/reg/memory `foo.nosuch' in `top.g'`` | Reject, `Can't find definition of 'nosuch' in dotted variable/method` |
+
+The member of a named block is read where the block is declared, in an
+elaborated block or not: `h.nosuch` in a block that is not elaborated is
+reported as it is in one that is, and `iapyx/tests/name_resolution.rs::a_member_through_an_instance_in_an_inactive_block_is_not_checked`
+holds both.
 
 ## Generate condition probes against the pinned simulators
 
@@ -2906,6 +3023,51 @@ known dimension of `p[2][pk::N]` and `p[pk::N][2]`.
 The resolver and Verilator 5.054 accept ANSI and non-ANSI `bus.m p`
 ports when a wildcard import offers a same-named package variable. The
 port names the interface, so a later local declaration of `bus` is legal.
+
+## Randomize probes against the pinned simulators
+
+Each probe has the one top `top` and was run with Verilator 5.054
+(`--lint-only --timing -Wno-fatal --top-module top`). Icarus Verilog 13.0
+has no constraint declaration and no `randomize`, and refuses `std::randomize`
+at syntax, so it is no reference here. The clauses are those of IEEE
+1800-2017. Before, the resolver declared no loop variable of the `foreach`
+of a constraint, read the arguments of `randomize` where the call is
+written, and reported `std` and `randomize` as declared nowhere.
+
+Verilator agrees with the resolver on these probes:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `constraint k { foreach (v[j]) v[j] > j; }`, with `int j;` a property the loop variable hides, `constraint D::k { foreach (v[j]) v[j] == j; }` declared outside the class, and in an inline constraint, in a method and in an initializer | The `foreach` of a constraint declares its loop variables for its body (§18.5.8.1). | Accept |
+| `foreach (v[j]) v[j] == 0; w == j;` | The loop variable is not visible after the loop. | Refuse, `Can't find definition of variable: 'w'` and `'j'` |
+| `foreach (v[j,j])`, with and without `import p::*;` | A loop variable written twice is reported as declared twice, once. | Refuse, `Duplicate declaration of variable: 'j'` |
+| `q.randomize(d)` for a property `d`, several arguments, as a statement and in an expression, `(q).randomize(d)`, `randomize(b)` for an inherited property, `q.randomize(null)` and `randomize(this.d)` | Each argument names a variable of the object (§18.11); `null` names none. | Accept |
+| `Box #(...) b;` with `T u;` and `u.randomize(z)` in `Box`, for a property `z` of the class given to `T` | Each specialization reads the arguments in the class its type parameter gives (§8.25). | Accept |
+| `q.randomize(d)` with `int d;` in the caller | The argument binds to the property of the class, not to the variable of the caller. | Accept |
+| `q.randomize(lim)`, `lim` the caller's alone; `q.randomize(m)`, `m` a method | A name the class declares no variable as is reported at the argument. | Refuse, `'randomize()' argument must be a variable contained in 'q'` |
+| `q.randomize(v[0])`, `q.randomize(d + 1)`, `q.randomize(.d(lim))`, and the first two by name in a method of the class | An argument that is no name is reported at the argument. | Refuse, the same diagnostic |
+| `q.randomize(d)` for `d` declared `local`, and for `d` declared `protected` | The property is reported as hidden (§8.18). | Refuse, `'d' is hidden as 'local' within this context` and as `protected` |
+| `std::randomize(a)`, `randomize(a)`, `randomize(a) with { a > 1; }` and `std::randomize(s.f, v[1])` | The scope randomize function reads its arguments where it is called (§18.12); a struct member and an element are read and no rule is added. | Accept |
+| `std::randomize(a, nope)` and `randomize(nope)` | A name the scope does not declare is reported once. | Refuse, `Can't find definition of variable: 'nope'` |
+| `std::nosuch(a)` | A name the package does not export is reported once, at the name. | Refuse, `Can't find definition of task/function: 'nosuch'` |
+| `std::randomize(a + 1)` and `std::randomize(null)` | The arguments are variables (Syntax 18-11). | Refuse, `Non-variable arguments for 'std::randomize()'` and `'std::randomize()' does not accept 'null' as arguments` |
+
+Verilator disagrees on these, and the resolver follows the standard:
+
+| Probe | Resolver rule (IEEE 1800-2017) | Verilator 5.054 |
+|---|---|---|
+| `randomize(d)` in a method of `D` that has an argument `d` | The argument binds to the property of the object (§18.11), not to the argument of the method. | Refuse, `'randomize()' argument must be a variable contained in 'D'` |
+| `q.randomize(h.e)`, a property of another object | The argument names no variable of the object. | Accept |
+| `q[0].randomize(d)`, `h.q.randomize(d)`, `b.q.randomize(d)` through an interface instance, `s.req.randomize(addr)` where `req` is inherited from `seq #(txn)` | The arguments name variables of the object, whatever names the receiver. | Internal error, `Expected simple randomize target` |
+| `q.make().randomize(d)` | As above, for the result of a function. | Refuse, `Unsupported: Inline random variable control with 'randomize()' called on complex expressions` |
+| `q.randomize(P)`, `P` a `localparam` of the class | A constant is no variable. | Accept |
+| `std::randomize(a) with (a) { a > 1; }` | The scope randomize function takes no list of variables after `with` (§18.12, Syntax 18-11). | Accept |
+| `function int randomize(int x);` in the module and `randomize(a)` | A declaration of the user named `randomize` comes first (§26.7). | Internal error, `Classless rand-thing should have failed in V3LinkDot` |
+
+`randomize_names_agree_with_verilator` holds Verilator 5.054 and the
+resolver to the verdicts of the first thirteen rows, and
+`randomize_disagreements_with_verilator_follow_the_standard` holds each to
+its own verdict on the next seven.
 
 ## Class probes against the pinned simulators
 
@@ -4311,6 +4473,7 @@ holds the resolver and both references to these verdicts.
   index type, and a lookup of `reverse` in the fixed array's element class.
   `array_methods_of_struct_arrays_follow_the_standard_where_icarus_disagrees`
   checks each packed-struct spelling against both simulators.
+- The randomize probes are checked against Verilator alone, as Icarus Verilog 13.0 reads no constraint and no `randomize`: `randomize_names_agree_with_verilator` on the verdicts both share and `randomize_disagreements_with_verilator_follow_the_standard` on the rest.
 - `iapyx/tests/name_resolution_differential.rs` runs programs the pinned
   references accept, and programs they refuse, through name resolution and
   through both simulators in the `pinned-oracles` job of
@@ -4394,3 +4557,17 @@ holds the resolver and both references to these verdicts.
   reports a lookup error for both bases. Icarus Verilog 13.0 stops at
   syntax for every pair.
   The other rules rest on the standard and on the probes.
+- The upward references a class body reads are checked three ways. The
+  programs both references give a verdict on are among the accepted and the
+  refused programs the differential test runs, and
+  `an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does`
+  holds Icarus Verilog to the instance it names.
+  `an_upward_name_in_a_class_body_agrees_with_verilator` holds Verilator
+  5.054 to the programs Icarus Verilog 13.0 gives no verdict on: a nested
+  class, a method declared outside its class, a parameterized class, a
+  constraint, a class in a generate block and a generic interface port. A
+  class in a generate block that is not elaborated is the one disagreement,
+  which `a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard`
+  records against §27.5.
+- `tests/name_resolution.rs` asserts what each name resolves to in each
+  instance that reads it, which a verdict of a reference does not say.

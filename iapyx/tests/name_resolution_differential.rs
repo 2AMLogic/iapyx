@@ -561,6 +561,22 @@
 //! holds each to its own on the rest, among them a mailbox with no type
 //! argument and a user package that exports a class `mailbox`.
 //!
+//! The programs with a hierarchical name whose first name is an instance
+//! found where the name is written (IEEE 1800 §23.8, §27.5) read it in a
+//! block that is elaborated and in one that is not: through a condition, a
+//! loop of no iteration, a condition no instantiation makes true, an
+//! element instantiated only in such blocks, an instance array and an
+//! instance of an interface. The seven are among `ACCEPTED`, both
+//! references elaborating them. In a block that is not elaborated the name
+//! is in no instance and nothing of its path is checked, as it is for the
+//! upward reference of the same block. A member that does not exist,
+//! `foo.nosuch`, is where the references part: Icarus Verilog 13.0 accepts
+//! it there and Verilator 5.054 refuses it, reading the member against the
+//! module; in a block that is elaborated both refuse it.
+//! `a_member_through_an_instance_in_an_inactive_block_follows_icarus` holds
+//! each reference to its own verdict on each program, and the resolver
+//! reads as Icarus Verilog does.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -651,6 +667,62 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module leaf; wire q; endmodule\n",
             "module child; wire z = l.q; endmodule\n",
             "module top; if (0) begin : gone leaf l(); child c(); end endmodule\n",
+        ),
+    ),
+    // A hierarchical name whose first name is an instance found where the
+    // name is written is read in the instance of the block that is
+    // elaborated. In a block that is not elaborated, or in an element
+    // instantiated only in such blocks, it is in no instance and nothing
+    // of its path is checked (IEEE 1800 §23.8, §27.5).
+    (
+        "instance_in_the_module_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); if (0) begin : g int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (0) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "instance_and_read_in_a_loop_of_no_iteration",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; for (genvar i = 0; i < 0; i++) begin : g leaf foo(); int w = foo.y; end endmodule\n",
+        ),
+    ),
+    (
+        "read_in_a_branch_no_instantiation_selects",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid #(int P = 0); if (P) begin : g leaf foo(); assign foo.y = 1; end endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+    ),
+    (
+        "module_instantiated_only_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module child; leaf foo(); int w = foo.y; endmodule\n",
+            "module top; if (0) begin : g child c(); end endmodule\n",
+        ),
+    ),
+    (
+        "instance_array_read_in_an_inactive_block",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo[2](); if (0) begin : g int w = foo[0].y; end endmodule\n",
+        ),
+    ),
+    (
+        "interface_instance_read_in_an_inactive_block",
+        concat!(
+            "interface bus; int y = 5; endinterface\n",
+            "module top; bus b(); if (0) begin : g int w = b.y; end endmodule\n",
         ),
     ),
     (
@@ -1000,6 +1072,90 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; int q[$]; int d[]; int r;\n",
             "  initial begin q.push_back(1); d = new[1]; r = q.size + q.size() + d.size + d.size(); end\n",
             "endmodule\n",
+        ),
+    ),
+    // An upward name written in a class body is searched from each instance
+    // of the element that declares the class (IEEE 1800 §23.8, §23.9): a
+    // class is a scope and not a design element (§3.2), so the search
+    // leaves it in step a). Through the two parents that instantiate the
+    // element the name denotes a different declaration in each.
+    (
+        "an_upward_name_in_a_class_body",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid;\n",
+            "  class C; function int f(); return foo.y; endfunction endclass\n",
+            "  C c = new;\n",
+            "  initial #1 $display(\"y=%0d\", c.f());\n",
+            "endmodule\n",
+            "module top; mid m(); leaf foo(); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_body_names_its_element_and_its_instance_upward",
+        concat!(
+            "module mid;\n",
+            "  int q = 3;\n",
+            "  class C; function int f(); return mid.q + m.q; endfunction endclass\n",
+            "  C c = new;\n",
+            "  initial #1 $display(\"q=%0d\", c.f());\n",
+            "endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+    ),
+    (
+        "an_upward_name_in_a_class_body_through_each_instance",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module leaf7; int y = 7; endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module pa; mid m(); leaf foo(); endmodule\n",
+            "module pb; mid m(); leaf7 foo(); endmodule\n",
+            "module top; pa a(); pb b(); initial $display(\"%0d %0d\", a.m.c.f(), b.m.c.f()); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_of_an_interface_searches_upward",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "interface mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endinterface\n",
+            "module top; mid m(); leaf foo(); initial $display(\"%0d\", m.c.f()); endmodule\n",
+        ),
+    ),
+    (
+        "a_class_of_an_element_instantiated_in_a_live_generate_block_searches_upward",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module top; if (1) begin : g mid m(); leaf foo(); initial $display(\"%0d\", m.c.f()); end endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        ),
+    ),
+    (
+        "a_task_called_upward_from_a_class_body",
+        concat!(
+            "module leaf; task t(); $display(\"t\"); endtask endmodule\n",
+            "module mid; class C; task f(); foo.t(); endtask endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf foo(); initial m.c.f(); endmodule\n",
+        ),
+    ),
+    // A name of a top-level instance is found from `$root` from a class of
+    // the compilation unit, which no instance encloses (§23.8).
+    (
+        "a_top_instance_named_from_a_class_of_the_compilation_unit",
+        concat!(
+            "class C; function int f(); return top.foo.y; endfunction endclass\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+    ),
+    // A declaration of the name is read before the method built into
+    // every object (§18.13.3), an enclosing instance of it included (§23.8).
+    (
+        "an_instance_enclosing_a_class_is_read_before_the_builtin_object_method",
+        concat!(
+            "module leaf; function int len(); return 3; endfunction endmodule\n",
+            "module mid; class C; function int f(); return get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf get_randstate(); initial $display(\"%0d\", m.c.f()); endmodule\n",
         ),
     ),
 ];
@@ -1571,6 +1727,67 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
         ),
         &["`pg` is not declared", "(pg.x)"],
     ),
+    // An upward name in a class body that no instance of the declaring
+    // element finds is reported once, and one that only some of them find
+    // in each that does not (IEEE 1800 §23.8). A class in a package or in
+    // the compilation unit no instance encloses has `$root` alone to start
+    // from. A simple name in a class does not reach an enclosing instance
+    // (§23.9), and an enclosing instance the name of a built-in object
+    // method (§18.13.3) resolves to is read without the method.
+    (
+        "an_upward_name_in_a_class_body_one_instance_cannot_find",
+        concat!(
+            "module leaf; int y = 5; endmodule\n",
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module pa; mid m(); leaf foo(); endmodule\n",
+            "module pb; mid m(); endmodule\n",
+            "module top; pa a(); pb b(); endmodule\n",
+        ),
+        &["`foo` is not declared in the instance `top.b.m`: "],
+    ),
+    (
+        "an_upward_name_in_a_class_body_no_instance_finds",
+        concat!(
+            "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_upward_name_in_a_class_of_a_package",
+        concat!(
+            "package pk; class C; function int f(); return foo.y; endfunction endclass endpackage\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; import pk::*; leaf foo(); pk::C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_upward_name_in_a_class_of_the_compilation_unit",
+        concat!(
+            "class C; function int f(); return foo.y; endfunction endclass\n",
+            "module leaf; int y = 5; endmodule\n",
+            "module top; leaf foo(); C c = new; initial $display(\"%0d\", c.f()); endmodule\n",
+        ),
+        &["`foo` is not declared: "],
+    ),
+    (
+        "an_instance_enclosing_a_class_without_the_builtin_object_method",
+        concat!(
+            "module leaf; endmodule\n",
+            "module mid; class C; function int f(); return get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+            "module top; mid m(); leaf get_randstate(); endmodule\n",
+        ),
+        &["`len` is not declared in `get_randstate` (get_randstate.len)"],
+    ),
+    (
+        "a_simple_name_in_a_class_body_does_not_reach_an_enclosing_instance",
+        concat!(
+            "module mid; class C; function int f(); return z; endfunction endclass C c = new; endmodule\n",
+            "module top; int z; mid m(); endmodule\n",
+        ),
+        &["`z` is not declared: "],
+    ),
 ];
 
 /// Compiles the program, which is where Icarus Verilog elaborates it and
@@ -1770,6 +1987,79 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
     }
 }
 
+/// A hierarchical name whose first name is an instance is read in the
+/// instance of the block it is written in (IEEE 1800 §27.5). In a block
+/// that is not elaborated it is in no instance and nothing of its path is
+/// checked, as for the upward reference of the same block. Icarus Verilog
+/// 13.0 reads it so and accepts `foo.nosuch` there, through an instance
+/// the lexical scopes find and through one an upward search finds; Verilator
+/// 5.054 reads the member against the module and refuses it. In a block
+/// that is elaborated both refuse it.
+#[test]
+fn a_member_through_an_instance_in_an_inactive_block_follows_icarus() {
+    let in_the_block = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module top; if (0) begin : g leaf foo(); int w = foo.nosuch; end endmodule\n",
+    );
+    let elaborated = in_the_block.replace("if (0)", "if (1)");
+    let programs = [
+        (in_the_block, false),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g int w = foo.nosuch; end endmodule\n",
+            ),
+            false,
+        ),
+        (
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module mid; int w = foo.nosuch; endmodule\n",
+                "module top; leaf foo(); if (0) begin : g mid m(); end endmodule\n",
+            ),
+            false,
+        ),
+        (elaborated.as_str(), true),
+    ];
+    let work = Scratch::new("iapyx-names", "inactive-block-member");
+    for (index, (program, elaborated)) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        if *elaborated {
+            assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+            assert!(
+                ours[0].contains("`nosuch` is not declared in `foo`"),
+                "case {index}: {ours:?}"
+            );
+        } else {
+            assert!(ours.is_empty(), "case {index}: {ours:?}");
+        }
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let read = iverilog(&source, work.path(), index);
+                if *elaborated {
+                    let error = read.expect_err(
+                        "Icarus Verilog refuses the member in a block that is elaborated",
+                    );
+                    assert!(error.contains("Unable to bind"), "{version}: {error}");
+                } else {
+                    read.unwrap_or_else(|error| {
+                        panic!("Icarus Verilog {version} refuses the name in a block that is not elaborated: {error}")
+                    });
+                }
+            } else {
+                let error =
+                    verilator(&source).expect_err("Verilator reads the member against the module");
+                assert!(
+                    error.contains("Can't find definition of 'nosuch' in dotted variable/method"),
+                    "{version}: {error}"
+                );
+            }
+        }
+    }
+}
+
 /// "Within the generate block of a loop generate construct, there is an
 /// implicit localparam declaration" of the name of the loop index variable,
 /// and "It can be referenced with a hierarchical name" (§27.4). Icarus
@@ -1948,6 +2238,159 @@ fn an_upward_value_with_a_struct_type_follows_the_standard() {
             assert!(error.contains("scope/variable: 'x'"), "{version}: {error}");
         }
     }
+}
+
+/// A class declared in an element two parents instantiate searches an
+/// upward name in each of them (IEEE 1800 §23.8). The parent that lacks the
+/// name is the instance Icarus Verilog reports, as it does outside a class.
+#[test]
+fn an_upward_name_in_a_class_body_one_instance_cannot_find_names_it_as_icarus_does() {
+    let program = concat!(
+        "module leaf; int y = 5; endmodule\n",
+        "module mid; class C; function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+        "module pa; mid m(); leaf foo(); endmodule\n",
+        "module pb; mid m(); endmodule\n",
+        "module top; pa a(); pb b(); endmodule\n",
+    );
+    let said = ours(program).unwrap();
+    assert!(
+        said.len() == 1 && said[0].contains("`foo` is not declared in the instance `top.b.m`: "),
+        "{said:?}"
+    );
+    let work = Scratch::new("iapyx-names", "class-upward-instance");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "iverilog")
+    else {
+        return;
+    };
+    let error = iverilog(&source, work.path(), 0).expect_err("Icarus Verilog refuses the name");
+    assert!(
+        error.contains("Unable to bind wire/reg/memory `foo.y' in `top.b.m.C.f'"),
+        "{version}: {error}"
+    );
+}
+
+/// Icarus Verilog 13.0 reads no nested class, no method declared outside
+/// its class, no parameterized class and no constraint, and it stops with
+/// an assertion failure on a class declared in a generate block, so Verilator
+/// 5.054 is the one reference for an upward name (IEEE 1800 §23.8) read
+/// from a class declared in each of those places. It reads no interface
+/// port either: a generic interface port read in a class body has the
+/// interface of its connection in each instance of the element that
+/// declares the class (§25.3.3), and a member the interface of one
+/// connection lacks is reported in that instance.
+#[test]
+fn an_upward_name_in_a_class_body_agrees_with_verilator() {
+    let programs: &[(&str, &str, &[&str], &[&str])] = &[
+        (
+            "nested_class",
+            concat!(
+                "module mid; class C; class D; function int f(); return foo.y; endfunction endclass endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "method_declared_outside_the_class",
+            concat!(
+                "module mid; class C; extern function int f(); endclass\n",
+                "  function int C::f(); return foo.y; endfunction C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "parameterized_class",
+            concat!(
+                "module mid; class C #(int W = 1); function int f(); return foo.y; endfunction endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "constraint",
+            concat!(
+                "module mid; class C; rand int x; constraint k { x > foo.y; } endclass C c = new; endmodule\n",
+                "module top; mid m(); leaf foo(); endmodule\n",
+                "module leaf; int y = 5; endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "class_declared_in_a_live_generate_block",
+            concat!(
+                "module leaf; int y = 5; endmodule\n",
+                "module sub; if (1) begin : g class C; function int f(); return foo.y; endfunction endclass end endmodule\n",
+                "module top; sub s(); leaf foo(); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "generic_interface_port_connected",
+            concat!(
+                "interface bus; int x = 8; endinterface\n",
+                "module mid(interface ib); class C; function int f(); return ib.x; endfunction endclass C c = new; endmodule\n",
+                "module top; bus b(); mid m(b); endmodule\n",
+            ),
+            &[],
+            &[],
+        ),
+        (
+            "generic_interface_port_connected_to_an_interface_without_the_member",
+            concat!(
+                "interface bus; int x = 8; endinterface interface bare; int w; endinterface\n",
+                "module mid(interface ib); class C; function int f(); return ib.x; endfunction endclass C c = new; endmodule\n",
+                "module top; bus b(); mid m(b); bare n(); mid m2(n); endmodule\n",
+            ),
+            &[
+                "Can't find definition of 'x' in dotted variable/method: 'ib.x'",
+                "In instance 'top.m2'",
+            ],
+            &["`x` is not declared in interface `bare` (ib.x in the instance `top.m2`)"],
+        ),
+    ];
+    check_with_verilator("class-upward", programs);
+}
+
+/// A class declared in a generate block that is not elaborated is read in
+/// no instance: only the selected block of a conditional generate construct
+/// is instantiated (IEEE 1800 §27.5), so the name written there is searched
+/// nowhere and reported in none, as the resolver does outside a class.
+/// Verilator 5.054 reads the name and refuses it. Icarus Verilog 13.0 stops
+/// with an assertion failure on the program and gives no verdict.
+#[test]
+fn a_class_in_a_generate_block_that_is_not_elaborated_follows_the_standard() {
+    let program = concat!(
+        "module top;\n",
+        "  if (0) begin : dead class C; function int f(); return nosuch.y; endfunction endclass end\n",
+        "endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let work = Scratch::new("iapyx-names", "class-upward-dead-block");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let error = verilator(&source).expect_err("Verilator refuses the name");
+    assert!(
+        error.contains("Can't find definition of scope/variable: 'nosuch'"),
+        "{version}: {error}"
+    );
 }
 
 /// An upward name and what each reference says of it: the fragments of its
@@ -17668,4 +18111,286 @@ fn a_typedef_of_an_array_of_a_class_before_the_scope_operator_follows_the_standa
             "Verilator {version}: {said}"
         );
     }
+}
+
+/// The `foreach` of a constraint declares its loop variables (IEEE 1800
+/// §18.5.8.1), and the arguments of `randomize` name variables of the
+/// object (§18.11) or of the scope (§18.12). Verilator 5.054 and the
+/// resolver agree on these programs, each of the one top `top`: the
+/// programs the clauses allow, and those they refuse, where each refuses.
+/// Icarus Verilog 13.0 reads no constraint and no `randomize`, so it is no
+/// reference here.
+#[test]
+fn randomize_names_agree_with_verilator() {
+    check_with_verilator(
+        "randomize-names",
+        &[
+            (
+                "the foreach of a constraint",
+                "class D; rand int v[4]; constraint k { foreach (v[j]) v[j] > j; } endclass\nmodule top; D q = new; endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "the foreach of a constraint block declared outside the class",
+                "class D; rand int v[4]; int j; constraint k; endclass\nconstraint D::k { foreach (v[j]) v[j] == j; }\nmodule top; D q = new; endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "the loop variable hides a property",
+                "class D; rand int v[4]; int j; constraint k { foreach (v[j]) v[j] == j; } endclass\nmodule top; D q = new; endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "the foreach of an inline constraint, in a method and in an initializer",
+                concat!(
+                    "class D; rand int v[4]; function void f(); int ok; ok = randomize() with { foreach (v[j]) v[j] == j; }; endfunction endclass\n",
+                    "module top; int v[4]; D q = new; int ok; initial ok = std::randomize(v) with { foreach (v[j]) v[j] == j; }; endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "the foreach of the inline constraint of a call on a handle",
+                "class D; rand int v[4]; endclass\nmodule top; int v[4]; D q = new; int ok;\n  initial ok = q.randomize() with { foreach (v[j]) v[j] == j; };\nendmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a loop variable after the loop",
+                "class D; rand int v[4]; constraint k { foreach (v[j]) v[j] == 0; w == j; } endclass\nmodule top; D q = new; endmodule\n",
+                &["Can't find definition of variable: 'w'", "Can't find definition of variable: 'j'"],
+                &["`w` is not declared", "`j` is not declared"],
+            ),
+            (
+                "a loop variable written twice",
+                "class D; rand int v[4]; constraint k { foreach (v[j,j]) v[j] == 0; } endclass\nmodule top; D q = new; endmodule\n",
+                &["Duplicate declaration of variable: 'j'"],
+                &["`j` is already declared in this scope as a variable"],
+            ),
+            (
+                "a loop variable written twice under a wildcard import",
+                "package p; int x; endpackage\nimport p::*;\nclass D; rand int v[4]; constraint k { foreach (v[j,j]) v[j] == 0; } endclass\nmodule top; D q = new; endmodule\n",
+                &["Duplicate declaration of variable: 'j'"],
+                &["`j` is already declared in this scope as a variable"],
+            ),
+            (
+                "a property of the object",
+                "class D; rand int d; endclass\nmodule top; D q = new; initial void'(q.randomize(d)); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "several arguments, a statement and an expression",
+                "class D; rand int d; rand int v[2]; endclass\nmodule top; D q = new; initial begin void'(q.randomize(d, v)); q.randomize(d); end endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a handle in parentheses",
+                "class D; rand int d; endclass\nmodule top; D q = new; int ok; initial ok = (q).randomize(d); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "an inherited property, by name in a method",
+                "class B; rand int b; endclass\nclass D extends B; function void f(); void'(randomize(b)); endfunction endclass\nmodule top; D q = new; initial q.f(); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "the object a type parameter gives, in each specialization",
+                "class Item; rand int z; endclass\nclass Box #(type T = Item); T u; function void f(); void'(u.randomize(z)); endfunction endclass\nmodule top; Box b = new; initial b.f(); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "`null`, and a member after `this`",
+                concat!(
+                    "class D; rand int d; endclass\n",
+                    "module top; D q = new; initial void'(q.randomize(null)); endmodule\n",
+                ),
+                &[],
+                &[],
+            ),
+            (
+                "a member after `this`, in a method",
+                "class D; rand int d; function void f(); void'(randomize(this.d)); endfunction endclass\nmodule top; D q = new; initial q.f(); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a property and a variable of the caller of the same name",
+                "class D; rand int d; endclass\nmodule top; D q = new; int d; initial void'(q.randomize(d)); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a name the class does not declare a variable as",
+                "class D; rand int d; endclass\nmodule top; D q = new; int lim; initial void'(q.randomize(lim)); endmodule\n",
+                &["'randomize()' argument must be a variable contained in 'q'"],
+                &["`lim` is not a variable of the class `D`"],
+            ),
+            (
+                "a method of the class",
+                "class D; rand int d; function void m(); endfunction endclass\nmodule top; D q = new; initial void'(q.randomize(m)); endmodule\n",
+                &["'randomize()' argument must be a variable contained in 'q'"],
+                &["`m` is a function of the class `D`, not a variable"],
+            ),
+            (
+                "an element, an expression and a named argument",
+                "class D; rand int d; rand int v[2]; endclass\nmodule top; D q = new; int lim; initial begin void'(q.randomize(v[0])); void'(q.randomize(d + 1)); void'(q.randomize(.d(lim))); end endmodule\n",
+                &[
+                    "'randomize()' argument must be a variable contained in 'q'",
+                ],
+                &["`v[0]` is no name", "`d+1` is no name", "`.d(lim)` is no name"],
+            ),
+            (
+                "an element and an expression on the object of the class",
+                "class D; rand int d; rand int v[2]; function void f(); begin void'(randomize(v[0])); void'(randomize(d + 1)); end endfunction endclass\nmodule top; D q = new; initial q.f(); endmodule\n",
+                &["'randomize()' argument must be a variable contained in 'D'"],
+                &["`v[0]` is no name", "`d+1` is no name"],
+            ),
+            (
+                "a `local` property read from outside",
+                "class D; local rand int d; endclass\nmodule top; D q = new; initial void'(q.randomize(d)); endmodule\n",
+                &["'d' is hidden as 'local' within this context"],
+                &["`d` is `local` in the class `D`"],
+            ),
+            (
+                "a `protected` property read from outside",
+                "class D; protected rand int d; endclass\nmodule top; D q = new; initial void'(q.randomize(d)); endmodule\n",
+                &["'d' is hidden as 'protected' within this context"],
+                &["`d` is `protected` in the class `D`"],
+            ),
+            (
+                "the scope randomize function after `std::`",
+                "module top; int a; initial void'(std::randomize(a)); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "the scope randomize function without `std::`, with an inline constraint",
+                "module top; int a; int ok; initial begin void'(randomize(a)); ok = randomize(a) with { a > 1; }; end endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a struct member and an element as arguments of the scope randomize function",
+                "module top; typedef struct { int f; } s_t; s_t s; int v[2]; int ok; initial ok = std::randomize(s.f, v[1]); endmodule\n",
+                &[],
+                &[],
+            ),
+            (
+                "a name the scope does not declare, after `std::`",
+                "module top; int a; initial void'(std::randomize(a, nope)); endmodule\n",
+                &["Can't find definition of variable: 'nope'"],
+                &["`nope` is not declared"],
+            ),
+            (
+                "a name the scope does not declare, without `std::`",
+                "module top; initial void'(randomize(nope)); endmodule\n",
+                &["Can't find definition of variable: 'nope'"],
+                &["`nope` is not declared"],
+            ),
+            (
+                "a name the package does not export",
+                "module top; int a; initial void'(std::nosuch(a)); endmodule\n",
+                &["Can't find definition of task/function: 'nosuch'"],
+                &["`nosuch` is not exported by package `std`"],
+            ),
+            (
+                "an expression and `null` as arguments of the scope randomize function",
+                "module top; int a; initial begin void'(std::randomize(a + 1)); void'(std::randomize(null)); end endmodule\n",
+                &[
+                    "Non-variable arguments for 'std::randomize()'",
+                    "'std::randomize()' does not accept 'null' as arguments",
+                ],
+                &["`a+1` is not a variable", "`null` is not a variable"],
+            ),
+        ],
+    );
+}
+
+/// Where Verilator 5.054 and the resolver differ on the arguments of
+/// `randomize`, the resolver follows IEEE 1800-2017: §18.11 reads each
+/// argument in the class of the object, whatever names the receiver, and
+/// binds it to a property of the class before an argument of the method or
+/// a property of another object; §18.12 lets no list of variables follow
+/// `with`. Verilator reads `randomize(d)` in a method as the argument `d` of
+/// the method, accepts a property of another object, gives an internal
+/// error for a receiver reached through an index, a member, an interface
+/// instance or a parameterized base, refuses a receiver that is the result
+/// of a function as unsupported, accepts a constant of the class and a
+/// `with` clause that lists variables, and gives an internal error for a
+/// function of the user named `randomize`. Each is held to its own verdict.
+#[test]
+fn randomize_disagreements_with_verilator_follow_the_standard() {
+    check_with_verilator(
+        "randomize-disagreements",
+        &[
+            (
+                "a property of the class before an argument of the method",
+                "class D; rand int d; function void f(int d); void'(randomize(d)); endfunction endclass\nmodule top; D q = new; initial q.f(1); endmodule\n",
+                &["'randomize()' argument must be a variable contained in 'D'"],
+                &[],
+            ),
+            (
+                "a property of another object",
+                "class H; rand int e; endclass\nclass D; rand int d; H h = new; endclass\nmodule top; D q = new; initial void'(q.randomize(h.e)); endmodule\n",
+                &[],
+                &["`h.e` is no name of a variable of the object"],
+            ),
+            (
+                "an element of an array of handles",
+                "class D; rand int d; endclass\nmodule top; D q[2]; int ok; initial ok = q[0].randomize(d); endmodule\n",
+                &["Internal Error"],
+                &[],
+            ),
+            (
+                "a member of a handle",
+                "class D; rand int d; endclass\nclass H; D q; endclass\nmodule top; H h = new; initial void'(h.q.randomize(d)); endmodule\n",
+                &["Internal Error"],
+                &[],
+            ),
+            (
+                "a member through an interface instance",
+                "class D; rand int d; endclass\ninterface ifc; D q = new; endinterface\nmodule top; ifc b(); int ok; initial ok = b.q.randomize(d); endmodule\n",
+                &["Internal Error"],
+                &[],
+            ),
+            (
+                "a handle a parameterized base declares",
+                "class txn; rand int addr; endclass\nclass seq #(type T = txn); T req; endclass\nmodule top; seq s = new; initial void'(s.req.randomize(addr)); endmodule\n",
+                &["Internal Error"],
+                &[],
+            ),
+            (
+                "the result of a function",
+                "class D; rand int d; function D make(); D r; r = new; return r; endfunction endclass\nmodule top; D q = new; int ok; initial ok = q.make().randomize(d); endmodule\n",
+                &["Unsupported: Inline random variable control with 'randomize()' called on complex expressions"],
+                &[],
+            ),
+            (
+                "a constant of the class",
+                "class D; localparam int P = 1; rand int d; endclass\nmodule top; D q = new; initial void'(q.randomize(P)); endmodule\n",
+                &[],
+                &["`P` is a local parameter of the class `D`, not a variable"],
+            ),
+            (
+                "a list of variables after `with`",
+                "module top; int a; int ok; initial ok = std::randomize(a) with (a) { a > 1; }; endmodule\n",
+                &[],
+                &["takes no list of variables after `with`"],
+            ),
+            (
+                "a function of the user named `randomize`",
+                "module top; int a; function int randomize(int x); return 1; endfunction int ok; initial ok = randomize(a); endmodule\n",
+                &["Internal Error"],
+                &[],
+            ),
+        ],
+    );
 }

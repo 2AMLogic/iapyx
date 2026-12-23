@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::text::TextRange;
+use iapyx_syntax::text::{TextRange, TextSize};
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign};
 
@@ -75,6 +75,7 @@ enum Flow {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameMode {
+    Signature,
     Execute,
     CheckConstant,
     CheckSkipped,
@@ -160,7 +161,7 @@ struct Frame<'a> {
     /// during execution.
     parameters: ResolvedParameters,
     disable_targets: validate::DisableTargets,
-    constant_function: bool,
+    mode: FrameMode,
     /// Names whose initial values could change before a predicate. Populated
     /// when a skipped call needs to fold its predicates.
     modified_locals: Option<HashSet<String>>,
@@ -325,7 +326,7 @@ struct ArgumentValues<'a> {
 }
 
 impl ArgumentValues<'_> {
-    fn value(&self, name: &str, ty: &DataType, scope: &BoundArguments<'_>) -> Option<Value> {
+    fn value(&self, name: &str, ty: &DataType, scope: &SignatureScope<'_>) -> Option<Value> {
         let (index, value) = self.by_name.get(name)?;
         value
             .get_or_init(|| {
@@ -338,7 +339,7 @@ impl ArgumentValues<'_> {
                 });
                 // A supplied expression belongs to the caller. An earlier
                 // omitted default can see only the formals preceding it.
-                let earlier = BoundArguments {
+                let earlier = SignatureScope {
                     values: Some(ArgumentValues {
                         before: *index,
                         spendings: &spendings,
@@ -390,12 +391,13 @@ impl ArgumentValues<'_> {
 /// an argument selects stays unknown. A call in a skipped operand reads the
 /// default with the values it would bind.
 ///
-/// The type of a port is read in the same scope (`port_types`), above the
-/// arguments declared before it and with their types alone, whatever the
-/// call, so a port type and a default value agree on what a name is.
-struct BoundArguments<'a> {
+/// ANSI port types use the same lookup with only the earlier argument
+/// types. A non-ANSI port sees the parameters and variable types declared
+/// before it in the body. In both cases free names in a port range are
+/// resolved in the declaring scope (§6.9.1, §11.2.1).
+struct SignatureScope<'a> {
     parent: &'a dyn Resolver,
-    bound: &'a BTreeMap<String, Binding>,
+    names: SignatureNames<'a>,
     values: Option<ArgumentValues<'a>>,
     /// The call is read for its value, as a constant function call.
     constant_call: bool,
@@ -406,12 +408,45 @@ struct BoundArguments<'a> {
     default: Option<(&'a [ast::TfPort], usize)>,
 }
 
-impl BoundArguments<'_> {
-    /// The argument `name` is, when one declared before the default has the
-    /// name.
-    fn argument(&self, name: &str) -> Option<&Binding> {
+/// The declarations of the function a signature reads by name.
+#[derive(Clone, Copy)]
+enum SignatureNames<'a> {
+    /// The arguments bound so far, for a default value or an ANSI port.
+    Arguments(&'a BTreeMap<String, Binding>),
+    /// What the body declares, for a port the body declares.
+    Body {
+        locals: &'a BTreeMap<String, Local>,
+        /// Where the body declares each name, and the port being read: a
+        /// name declared below the port is not one it reads.
+        above: Option<(&'a BTreeMap<String, TextSize>, TextSize)>,
+        /// Where to note a name read while its declaration waits ([`unread`]).
+        unread: Option<&'a RefCell<Vec<String>>>,
+    },
+}
+
+impl SignatureScope<'_> {
+    /// What the function declares as `name` before the default or the port
+    /// being read, when it declares the name there.
+    fn local(&self, name: &str) -> Option<&Binding> {
         let key = identifier_key(name);
-        let binding = self.bound.get(key)?;
+        let binding = match self.names {
+            SignatureNames::Arguments(bound) => bound.get(key)?,
+            SignatureNames::Body {
+                above: Some((declared, port)),
+                ..
+            } if declared.get(key).is_none_or(|at| *at >= port) => return None,
+            SignatureNames::Body {
+                locals,
+                unread: log,
+                ..
+            } => {
+                let local = locals.get(key)?;
+                if let Some(log) = log.filter(|_| unread(local)) {
+                    log.borrow_mut().push(key.to_owned());
+                }
+                local.binding()
+            }
+        };
         if let Some(values) = self.values {
             let (index, _) = values.by_name.get(key)?;
             return (*index < values.before).then_some(binding);
@@ -439,13 +474,13 @@ impl BoundArguments<'_> {
     }
 }
 
-impl Resolver for BoundArguments<'_> {
+impl Resolver for SignatureScope<'_> {
     fn enclosing(&self) -> Option<&dyn Resolver> {
         Some(self.parent)
     }
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        if self.argument(name).is_some() {
+        if self.local(name).is_some() {
             return None;
         }
         if let Some(error) = self.parent.reference_error(name, at) {
@@ -458,7 +493,7 @@ impl Resolver for BoundArguments<'_> {
     }
 
     fn non_value_error(&self, name: &str) -> Option<String> {
-        self.argument(name)
+        self.local(name)
             .is_none()
             .then(|| self.parent.non_value_error(name))
             .flatten()
@@ -466,7 +501,7 @@ impl Resolver for BoundArguments<'_> {
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let (name, rest) = path.split_first()?;
-        match self.argument(name) {
+        match self.local(name) {
             Some(_) if !rest.is_empty() => None,
             Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
             Some(Binding::Value { ty, value: None }) => Some(Binding::Value {
@@ -482,7 +517,7 @@ impl Resolver for BoundArguments<'_> {
 
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         let (name, rest) = path.split_first()?;
-        match self.argument(name) {
+        match self.local(name) {
             Some(_) if !rest.is_empty() => None,
             Some(binding) if self.constant_call => binding.ty().cloned().map(Binding::variable),
             Some(binding) => Some(binding.clone()),
@@ -491,7 +526,7 @@ impl Resolver for BoundArguments<'_> {
     }
 
     fn constant_name(&self, name: &str) -> ConstantName {
-        match self.argument(name) {
+        match self.local(name) {
             Some(Binding::Value { .. }) if self.constant_call => ConstantName::Variable,
             Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
             Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
@@ -501,24 +536,24 @@ impl Resolver for BoundArguments<'_> {
     }
 
     fn is_hierarchical_receiver(&self, name: &str) -> bool {
-        self.argument(name).is_none() && self.parent.is_hierarchical_receiver(name)
+        self.local(name).is_none() && self.parent.is_hierarchical_receiver(name)
     }
 
     /// An argument hides a function of its name, so a call of the name in a
     /// default calls nothing.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
-        match path.first().and_then(|name| self.argument(name)) {
+        match path.first().and_then(|name| self.local(name)) {
             Some(_) => None,
             None => self.parent.function(path),
         }
     }
 
     fn is_const_variable(&self, name: &str) -> bool {
-        self.argument(name).is_none() && self.parent.is_const_variable(name)
+        self.local(name).is_none() && self.parent.is_const_variable(name)
     }
 
     fn is_unvalued_local(&self, name: &str) -> bool {
-        self.argument(name).is_some()
+        self.local(name).is_some()
             && matches!(
                 self.lookup(&[name]),
                 Some(Binding::Value { value: None, .. })
@@ -526,7 +561,7 @@ impl Resolver for BoundArguments<'_> {
     }
 
     fn is_net(&self, name: &str) -> bool {
-        self.argument(name).is_none() && self.parent.is_net(name)
+        self.local(name).is_none() && self.parent.is_net(name)
     }
 }
 
@@ -769,9 +804,9 @@ impl<'a> Evaluator<'a> {
                     continue;
                 };
                 if let Some(default) = port.default_value() {
-                    let bound = BoundArguments {
+                    let bound = SignatureScope {
                         parent: scope,
-                        bound: &arguments,
+                        names: SignatureNames::Arguments(&arguments),
                         values: None,
                         constant_call: true,
                         default: Some((&ports, position)),
@@ -1431,9 +1466,9 @@ impl<'a> Evaluator<'a> {
             // The default of a port is read among the arguments bound before
             // it, and outside them where the function was declared, a
             // pattern at its top in the type of the port (§10.9).
-            let default_scope = BoundArguments {
+            let default_scope = SignatureScope {
                 parent: declaring_scope,
-                bound: &variables,
+                names: SignatureNames::Arguments(&variables),
                 values: by_name.as_ref().map(|by_name| ArgumentValues {
                     caller: self.scope,
                     options: self.options,
@@ -1500,7 +1535,7 @@ impl<'a> Evaluator<'a> {
             // whatever the call is probed for.
             if want && supplied.is_some() && !self.folding_value {
                 if let Some(default) = port.default_value() {
-                    let unused_scope = BoundArguments {
+                    let unused_scope = SignatureScope {
                         values: None,
                         constant_call: true,
                         ..default_scope
@@ -1698,6 +1733,25 @@ impl<'a> Evaluator<'a> {
         Some(types)
     }
 
+    /// Read a declaration of a body no call has entered yet. A range or a
+    /// parameter initializer in it may call a constant function, the one
+    /// that declares it included, so the reading is one call deep.
+    fn one_call_deep<T>(
+        &mut self,
+        range: TextRange,
+        read: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let depth = self.spendings.calls.get();
+        if depth >= self.options.max_call_depth {
+            let _ = self.call_too_deep(range);
+            return None;
+        }
+        self.spendings.calls.set(depth + 1);
+        let read = read(self);
+        self.spendings.calls.set(depth);
+        read
+    }
+
     /// Initialize the locals and the implicit result after the arguments bind.
     fn frame(
         &mut self,
@@ -1725,7 +1779,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        let mut frame = Frame::declarations(self.scope, function);
+        let mut frame = Frame::declarations(self.scope, function, mode);
         frame.bindings = RefCell::new(
             variables
                 .into_iter()
@@ -1734,7 +1788,6 @@ impl<'a> Evaluator<'a> {
         );
         frame.parameters = parameters;
         frame.disable_targets = disable_targets;
-        frame.constant_function = mode != FrameMode::CheckRuntime;
         frame.modified_locals = modified_locals;
         frame.bind(
             name,
@@ -1863,7 +1916,7 @@ impl<'a> Frame<'a> {
     /// an argument, and the result has no type. A name the body has not
     /// declared yet is read where the function was declared, as a scope
     /// outside the body reads it.
-    fn declarations(site: &'a dyn Resolver, function: &ast::FunctionDecl) -> Self {
+    fn declarations(site: &'a dyn Resolver, function: &ast::FunctionDecl, mode: FrameMode) -> Self {
         Self {
             declaring_scope: FunctionScope::new(site, function),
             name: function.name().unwrap_or_default().to_owned(),
@@ -1871,7 +1924,7 @@ impl<'a> Frame<'a> {
             shadowed: Vec::new(),
             parameters: ResolvedParameters::default(),
             disable_targets: validate::DisableTargets::new(),
-            constant_function: false,
+            mode,
             modified_locals: None,
             recording: Cell::new(false),
             unread: RefCell::new(Vec::new()),
@@ -2092,7 +2145,7 @@ impl Frame<'_> {
             parent: self.declaring_scope.resolver(),
             bindings: &self.bindings,
             read_values: true,
-            constant_function: self.constant_function,
+            constant_function: self.mode != FrameMode::CheckRuntime,
             recording: &self.recording,
             unread: &self.unread,
         };
@@ -2141,6 +2194,21 @@ impl Frame<'_> {
         evaluator: &mut Evaluator<'_>,
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
+        if self.mode == FrameMode::Signature {
+            let bindings = self.bindings.borrow();
+            let scope = SignatureScope {
+                parent: self.declaring_scope.resolver(),
+                names: SignatureNames::Body {
+                    locals: &bindings,
+                    above: None,
+                    unread: self.recording.get().then_some(&self.unread),
+                },
+                values: None,
+                constant_call: false,
+                default: None,
+            };
+            return body(&mut evaluator.in_scope(&scope));
+        }
         self.read(evaluator, |inner| {
             // The inner scope keeps the two writes of the frame: a pop and
             // a key written into its argument are checked where no value
@@ -3042,7 +3110,7 @@ impl Frame<'_> {
                 );
             }
             // These limitations apply to constant evaluation of the loop.
-            if !self.constant_function {
+            if self.mode == FrameMode::CheckRuntime {
                 continue;
             }
             let unsupported = match dimension {
@@ -3474,19 +3542,13 @@ impl Frame<'_> {
         let comparison = match CaseComparison::of(&types) {
             Ok(comparison) => comparison,
             Err(index) => {
-                let rule = match (index, types.contains(&DataType::String)) {
-                    (0, true) => "the selector of a `case` shall be integral or a string where an arm is a string",
-                    (0, false) => "the selector of a `case` shall be integral, a real or a string",
-                    (_, true) => "an arm of a `case` beside a string shall be a string or an integral value",
-                    (_, false) => "an arm of a `case` shall be integral, a real or a string",
-                };
                 let at = index
                     .checked_sub(1)
                     .map_or(&selector, |item| &items[item].0);
                 return fail(
                     evaluator,
                     at.text_range(),
-                    format!("{rule}, and this is a {}", types[index]),
+                    CaseComparison::refused(&types, index),
                 );
             }
         };
