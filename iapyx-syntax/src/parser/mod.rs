@@ -2219,8 +2219,14 @@ impl<'s> Parser<'s> {
     /// rather than the parameter values of a module one: a drive strength
     /// was read, so the name is a primitive's; the `#` is not followed by
     /// `(` and so is a `delay_value`, which no list of parameter values
-    /// is; or the `#( ... )` holds a `min:typ:max`, which a parameter value
-    /// cannot.
+    /// is; or the `#( ... )` holds a `min:typ:max`.
+    ///
+    /// The last is a choice for IEEE 1800, not a rule of the grammar: its
+    /// ordered parameter value is a `param_expression`, which may be a
+    /// `mintypmax_expression` (A.4.1.1, A.10), so `#(1:2:3)` is also the
+    /// text of a module's override. It is read as a delay, and elaboration
+    /// reports it when the name is not a primitive's. IEEE 1364-2005 gives
+    /// an ordered parameter value an `expression`, which holds none.
     fn at_instance_delay(&self, strength: bool) -> bool {
         strength || self.nth(1) != LPAREN || self.parentheses_hold_a_mintypmax()
     }

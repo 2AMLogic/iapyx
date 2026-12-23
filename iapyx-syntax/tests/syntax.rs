@@ -5735,8 +5735,10 @@ fn a_delay_that_is_an_expression_requires_parentheses() {
 /// `min:typ:max`. The parser does not know that the name is a primitive's,
 /// so a `#( ... )` that is also the text of a module's ordered parameter
 /// values is read as those. Only a drive strength before it, which a module
-/// instance cannot have, or a `min:typ:max` inside it, which a parameter
-/// value cannot hold, makes it a delay. `Instantiation::drive_strength`,
+/// instance cannot have, or a `min:typ:max` inside it makes it a delay. The
+/// second is ambiguous with an IEEE 1800 ordered parameter value, which may
+/// be a `min:typ:max`; the parser resolves it to a delay, and elaboration
+/// reports it on an instance of a module. `Instantiation::drive_strength`,
 /// `::delay` and `::params` give each.
 #[test]
 fn a_primitive_instance_reads_its_drive_strength_and_its_delay() {

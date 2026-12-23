@@ -85,9 +85,10 @@ use oracle_strip_comments::strip_comments;
 /// that shows the misreading; this parser rejects every one of them, as the
 /// grammar of IEEE 1364-2005 requires. An assertion written `assert #0
 /// (...)` it reads the same way, as an instance of a primitive `assert`
-/// with a bare delay, and there the grammar is with it: this parser reads
-/// those files as instantiations of an unknown type, so they are among the
-/// files required to parse.
+/// with a bare delay. This parser now reads that too, so those files are
+/// among the files required to parse. The grammar does not derive them: a
+/// `udp_instance` has at least two terminals, which this parser does not
+/// count (#1013).
 const MISREAD: [(&str, &str); 7] = [
     (
         "chapter-7/arrays/associative/integral.sv",

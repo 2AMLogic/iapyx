@@ -120,8 +120,9 @@ shrinking the set required to parse.
   after the substitution, and two carry their only content under an
   `ifdef` that is false. Three of the 69 write `assert #0 (...)`, an
   assertion the oracle reads as an instance of a primitive `assert` with a
-  bare delay, which the grammar of IEEE 1364-2005 derives and this parser
-  reads the same way. The other seven of the 76 are SystemVerilog that
+  bare delay. This parser reads it the same way, though the grammar of IEEE
+  1364-2005 does not derive it: a `udp_instance` has at least two terminals,
+  which the parser does not count yet (#1013). The other seven of the 76 are SystemVerilog that
   Icarus Verilog reads as Verilog-2005, a declaration `bit [7:0] a;` as an
   instance of a module type `bit`; the test lists them with the oracle's
   line that shows the misreading, and this parser rejects each of them.

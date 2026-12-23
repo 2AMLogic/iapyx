@@ -249,8 +249,14 @@ the file still parses.
   the text of a module's ordered parameter values, `#(1)` and `#(1, 2)`, is
   read as those, a `PARAM_VALUE_ASSIGNMENT`, since the parser does not know
   that the name is a primitive's; only a drive strength before it, which a
-  module instance cannot have, or a `min:typ:max` inside it, which a
-  parameter value cannot hold, makes it a `DELAY`.
+  module instance cannot have, or a `min:typ:max` inside it makes it a
+  `DELAY`. The second is ambiguous in IEEE 1800, where an ordered parameter
+  value may be a `min:typ:max` (A.4.1.1 `ordered_parameter_assignment`, A.10
+  `param_expression`), so `sub #(1:2:3) u1 (a);` is also a module's override;
+  IEEE 1364-2005 has no such reading, since it gives the value an
+  `expression`. Both references refuse the override. A `DELAY` or a drive
+  strength on an instance of a module, interface or program, `sub #5 u1 (a);`
+  too, is reported by elaboration rather than dropped (#1016).
   `Instantiation::drive_strength` and `Instantiation::delay` give them. The
   references disagree with each other and with the grammar here, in both
   languages: Icarus Verilog 13.0 reads `ud #1 (o, x, y);`, an instance
