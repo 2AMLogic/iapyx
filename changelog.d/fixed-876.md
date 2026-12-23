@@ -1,10 +1,11 @@
-- A method built into a string or into an enum value, such as `compare`,
-  `len`, `next` or `size`, called on a class object, on a class whose base
-  classes lack it too, on a struct, on a union or on an enum value is now
-  reported at the method, as each reference reports it, and a string has no
-  `strlen` or `puts` method (IEEE 1800-2017 §6.16, §6.19.5). Name resolution
-  reads the names of these methods from the typing layer, which lists them
+- A method built into a string, an enum value or an array is now reported at
+  the method when it is called on a value whose members lack it, as each
+  reference reports it: the string methods `compare` and `len`, the enum
+  method `next` and the array method `size` on a class object, also when its
+  base classes lack the method too, and a string or an array method on a
+  struct, a union or an enum value (IEEE 1800-2017 §6.16, §6.19.5, §7.12). A
+  string has no `strlen` or `puts` method. Name resolution reads the names
+  of the string and enum methods from the typing layer, which lists them
   once. `srandom` on a class object, the string methods on a string, the six
-  enum methods on an enum value, and a string or enum method called on a
-  receiver whose members are not all known, a class whose base is a type
-  parameter included, resolve as before (§18.13.3, §8.25).
+  enum methods on an enum value, and a call on a receiver whose type or base
+  class is not known resolve as before (§18.13.3, §6.23, §8.25).

@@ -896,7 +896,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A typedef names a type and no object (§6.18), so a member is not read through `.` after the name of a type, of a struct, of a union or of an enum, at `$unit`, through an import, in a method of a class, after a chain of typedefs or after a scope qualifier that names the type;
 - a value of the type reads its members.
 - The resolver recognizes the built-in methods of a string and of an enum value by the names the typing layer reads them by, and diagnoses unrecognized array methods.
-- A built-in method is recognized by its name alone only on a receiver whose members are not all known; on a value whose members lack it, a class object, a class whose base classes lack it too, a struct, a union, an enum value, a covergroup, a coverpoint or a virtual interface, it is reported at the method as a member the value does not have is, `strlen` and `puts` on a string included, which are methods of nothing (§6.16).
+- A built-in method is recognized by its name alone only on a receiver whose members are not all known; on a value whose members lack it, a class object, a class whose base classes lack it too, a struct, a union, an enum value, a covergroup, a coverpoint or a virtual interface, it is reported at the method as a member the value does not have is. `strlen` and `puts` are methods of no built-in type (§6.16) that a class can declare, so a call of either is reported on a value known to be of a built-in type, whose keyword its declaration, a typedef or a local type parameter writes.
 - All six enum methods resolve on an enum value with or without parentheses, even when a literal has the same name (§6.19.5).
 - A member, a method or a select may follow the argument list of a call (A.8.1), and the result of a function has the type its header declares (§13.4.1): `make().x`, `u.f(1).g()` and `make().x.y` read the member in that type as the member of a value is read, each member of a chain in the type of the one before it.
 - A member the type lacks is reported naming what the call returns;
@@ -962,8 +962,8 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 **What is not resolved**
 
 - Expression-derived types other than the type a function's header declares for the result of a call, the type of a name and the type a cast names are not computed: a member of a parenthesized operator expression, `(v + w).a`, of a modport alias expression, of the result of a call that names no function of the design, and of a result of an interface type.
-- For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name.
-- Lookup does not follow a class base that is a type parameter (§8.25). On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
+- For a receiver with no known member scope, type analysis must decide which built-ins apply. This includes values of built-in types, values whose type comes from a type parameter and has no known members, and results of calls that name no function of the design. For example, `s.first()` and `s.srandom(1)` on a string and `x.len()` on an `int` resolve by name. So do `x.strlen()` and `x.puts("x")` on a value whose type is not known: one written `type(v)` (§6.23), a type parameter that can be given another type, an unresolved name, an untyped formal argument of a `let`, a property, a sequence or a checker, an index variable of a `foreach`, and a net, an event, a genvar or a parameter written with no type keyword.
+- Lookup does not follow a class base that is a type parameter (§8.25), and an `extends` clause that names a type parameter of a scope around the class, or no class, is reported there. A call of a built-in method name on a class with a base bound to no class, itself or through an ancestor, adds no diagnostic. On `class D #(type T = A) extends T`, the resolver accepts calls such as `d.len()` even when `A` lacks the method. The call fallback also preserves `d.strlen()` and `d.puts("x")`, which can name user-defined methods of the base. Bare reads such as `d.len` and `d.size` still require a declared member.
 - Enum literal ranges report that expansion requires constant evaluation.
 
 **Read by**
@@ -995,6 +995,9 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::a_call_of_a_builtin_method_is_not_a_name`
 - `tests/name_resolution.rs::builtin_methods_are_reported_on_a_value_whose_members_lack_them`
 - `tests/name_resolution.rs::builtin_methods_a_receiver_does_have_still_resolve`
+- `tests/name_resolution.rs::strlen_and_puts_calls_resolve_on_a_value_whose_type_is_not_known`
+- `tests/name_resolution.rs::strlen_and_puts_calls_are_reported_on_a_string_however_it_is_declared`
+- `tests/name_resolution.rs::a_base_bound_to_no_class_adds_no_error_for_a_builtin_method_call`
 - `tests/name_resolution.rs::qualified_types_and_alias_chains_keep_the_original_members`
 - `tests/name_resolution.rs::nested_aggregate_members_keep_their_declared_types`
 - `tests/name_resolution.rs::package_enum_literals_are_importable_with_their_declaration_identity`
@@ -1984,7 +1987,10 @@ in `builtin_methods_a_receiver_does_have_match_the_references`.
 | `string s; s.strlen()` and `s.puts("x")` | Reject, `Unknown built-in string method 'strlen'`, and the same for `puts` | Reject, `Method strlen is not a string method.` for the first, and `Enable of unknown task` for `s.puts` | Reject at the method |
 | `C c = new; c.srandom(1)` | Accept | Reject, `Can't find task srandom in class C` | Accept: every class has `srandom()` (§18.13.3), which Icarus Verilog 13.0 does not read |
 | `class D #(type T = A) extends T`, `d.compare(a)` | Accept | Syntax error: it reads no parameterized class | Accept: lookup does not follow the base (§8.25), so the members of the object are not all known |
-| The same class, `d.len()`, `A` declaring no `len` | Reject, `Class method 'len' not found in class 'D#(class A)'` | Syntax error | Accept, by the gap above |
+| `module top #(parameter type T = C); class D extends T; endclass`, `d.len()`, `C` declaring `len` | Accept | Accept | Reject at `extends T`, by the gap above; the call adds no diagnostic |
+| `C v; type(v) x;`, `x.strlen()` and `x.puts("x")`, `C` declaring both, and the same through `typedef type(v) T` and `localparam type T = type(v)` | Accept | Syntax error at `type(v)` | Accept: the type `type(v)` writes is not computed (§6.23) |
+| `localparam type T = string; T s;`, `s.strlen()` and `s.puts("x")` | Reject, `Unknown built-in string method 'strlen'`, and the same for `puts` | Reject, `Method strlen is not a string method.` for the first, and `Enable of unknown task` for `s.puts` | Reject at the method |
+| The class `D #(type T = A) extends T`, `d.len()`, `A` declaring no `len` | Reject, `Class method 'len' not found in class 'D#(class A)'` | Syntax error | Accept, by the gap above |
 
 ## Upward reference probes against the pinned simulators
 

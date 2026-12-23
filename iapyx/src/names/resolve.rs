@@ -468,6 +468,11 @@ struct ValueMembers {
     /// one: its members are the components of its interface that the
     /// modport its type selects reaches (§25.5).
     virtual_interface: Option<VirtualInterface>,
+    /// The named or parameterized type the value is written with, read
+    /// through its typedefs and what the type parameters are given, when
+    /// `scope` holds no members for it. A type parameter given nothing here
+    /// stays one, as its default need not be the type a design gives it.
+    written: Option<TypeRef>,
 }
 
 /// Whether the modport `declaration` lets a name reach the interface member
@@ -497,6 +502,24 @@ impl ValueMembers {
             .iter()
             .any(|&before| before >= self.unpacked_rank + self.packed_rank)
     }
+}
+
+/// Whether the type `node` writes before a name is the keyword of a built-in
+/// type. `None` when it writes nothing before the name.
+fn writes_built_in_type(node: &SyntaxNode) -> Option<bool> {
+    let mut written = None;
+    for child in node.children_with_tokens() {
+        match child {
+            child if child.is_trivia() || child.kind() == ATTRIBUTE => {}
+            child if child.kind().is_data_type_keyword() => return Some(true),
+            SyntaxElement::Node(ty) if ty.kind() == DATA_TYPE => {
+                return Some(writes_built_in_type(&ty) == Some(true));
+            }
+            child if matches!(child.kind(), DECL_ITEM | PARAM_ASSIGN | NAME) => break,
+            _ => written = Some(false),
+        }
+    }
+    written
 }
 
 fn result_target(cursor: &Cursor) -> Option<Target> {
@@ -8376,6 +8399,7 @@ impl Builder {
         }
         let (scope, bindings) = self.denoted(ty, enclosing).unzip();
         ValueMembers {
+            written: self.written_type(scope, ty, enclosing),
             declaration: ty.symbol(),
             virtual_interface: ty
                 .symbol()
@@ -16242,12 +16266,13 @@ impl Builder {
                 .extend(self.declared_dimensions(handle, bindings, 0));
             return self.index_members(shape.unpacked, dimension, bindings);
         }
-        let (scope, bindings) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
+        let (scope, denoted) = reference.and_then(|ty| self.denoted(ty, bindings)).unzip();
         ValueMembers {
+            written: reference.and_then(|ty| self.written_type(scope, ty, bindings)),
             declaration: Some(handle),
             virtual_interface: self.virtual_interface_of(handle).cloned(),
             scope,
-            bindings: bindings.unwrap_or_default(),
+            bindings: denoted.unwrap_or_default(),
             unpacked_rank: shape.unpacked.len() + self.hierarchy_rank(handle),
             packed_rank: shape.packed.len(),
         }
@@ -16318,17 +16343,24 @@ impl Builder {
         dimension: usize,
         bindings: &[(SymbolId, ClassArgument)],
     ) -> ValueMembers {
-        let Some(build::UnpackedDimension::IndexType(key)) =
-            dimensions.into_iter().rev().nth(dimension)
-        else {
-            return ValueMembers::default();
+        let key = match dimensions.into_iter().rev().nth(dimension) {
+            Some(build::UnpackedDimension::IndexType(key)) => key,
+            Some(build::UnpackedDimension::Evaluated(_)) => return ValueMembers::default(),
+            // The type of the index is not known, so nor are its members.
+            Some(build::UnpackedDimension::Unknown) | None => {
+                return ValueMembers {
+                    written: Some(TypeRef::unknown()),
+                    ..ValueMembers::default()
+                };
+            }
         };
-        let (scope, bindings) = self.denoted(&key, bindings).unzip();
+        let (scope, denoted) = self.denoted(&key, bindings).unzip();
         ValueMembers {
+            written: self.written_type(scope, &key, bindings),
             declaration: None,
             virtual_interface: None,
             scope,
-            bindings: bindings.unwrap_or_default(),
+            bindings: denoted.unwrap_or_default(),
             unpacked_rank: key.shape.unpacked.len(),
             packed_rank: key.shape.packed.len(),
         }
@@ -16430,54 +16462,130 @@ impl Builder {
             return Ok(Cursor::Builtin);
         }
         let builtin_call = array_call || (call && (method.is_some() || name == "srandom"));
+        // No built-in type has a `strlen` or a `puts` method (§6.16), but a
+        // class can declare one.
+        let class_method = call && matches!(name, "strlen" | "puts");
         let recognized = match members {
             None => {
                 let bare_string_method =
                     matches!(method, Some(method @ Method::String(_)) if !method.takes_arguments());
-                builtin_call || array_method || bare_string_method
+                builtin_call
+                    || array_method
+                    || bare_string_method
+                    || (class_method && !self.built_in_type(ty))
             }
-            // Lookup cannot follow a type-parameter base (§8.25). Keep the
-            // existing call fallback, including the user method names
-            // `strlen` and `puts`. Bare names still require a declared member.
-            Some(scope) => {
-                (builtin_call || (call && matches!(name, "strlen" | "puts")))
-                    && self.unread_base(scope)
-            }
+            // Bare names still require a declared member.
+            Some(scope) => (builtin_call || class_method) && self.unread_base(scope),
         };
         recognized.then_some(Cursor::Builtin).ok_or(members)
     }
 
     /// Whether the class whose members the scope `scope` holds has a base
-    /// whose members are not read: an `extends` clause naming a type
-    /// parameter of its header, in the class itself or in an ancestor of it
-    /// (IEEE 1800 §8.25), which member lookup does not follow.
+    /// whose members are not read, in the class itself or in an ancestor of
+    /// it: a type the `extends` clause writes that is bound to no class. A
+    /// type parameter, of the header of the class or of a scope around it,
+    /// can denote a different base in each specialization (IEEE 1800
+    /// §8.25), and a name that resolves to no class is reported there.
     fn unread_base(&self, scope: ScopeId) -> bool {
-        if self.scopes[scope].kind != ScopeKind::Class || self.dependent_bases.is_empty() {
+        if self.scopes[scope].kind != ScopeKind::Class {
             return false;
         }
         let mut seen = BTreeSet::new();
-        let mut pending = vec![scope];
-        while let Some(scope) = pending.pop() {
-            let Some(class) = self.scopes[scope].element else {
-                continue;
-            };
+        let mut pending: Vec<ElementId> = self.scopes[scope].element.into_iter().collect();
+        while let Some(class) = pending.pop() {
             if !seen.insert(class) {
                 continue;
             }
-            if self
-                .dependent_bases
-                .iter()
-                .any(|base| base.element == class)
-            {
+            let element = &self.elements[class];
+            let unbound = ClassDecl::cast(element.node.clone())
+                .and_then(|declared| declared.extends().nth(element.bases().count()));
+            if unbound.is_some() {
                 return true;
             }
-            pending.extend(
-                self.elements[class]
-                    .bases()
-                    .map(|base| self.elements[base].scope),
-            );
+            pending.extend(element.bases());
         }
         false
+    }
+
+    /// `reference` as `ValueMembers::written` holds it, when its members
+    /// `scope` are not known.
+    fn written_type(
+        &self,
+        scope: Option<ScopeId>,
+        reference: &TypeRef,
+        enclosing: &[(SymbolId, ClassArgument)],
+    ) -> Option<TypeRef> {
+        scope
+            .is_none()
+            .then(|| self.substitute_type(reference, enclosing, 0, Substitution::Forwarding))
+    }
+
+    /// Whether a value with no known members is known to be of a built-in
+    /// type: its keyword is written in the declaration of the value, or in
+    /// that of the type it names. The type is not known when it is `type ( )`
+    /// of an expression (IEEE 1800 §6.23), a type parameter nothing here
+    /// gives a type or a name that resolves to none, or when none is
+    /// written, as for a formal argument of a `let` (§11.12).
+    fn built_in_type(&self, ty: &ValueMembers) -> bool {
+        let Some(mut written) = ty.written.as_ref() else {
+            // The index of an array with no key type is an integer, and a
+            // cast that names no type gives a value of a built-in one.
+            return ty
+                .declaration
+                .is_none_or(|declared| self.declares_built_in_type(declared));
+        };
+        for _ in 0..=32 {
+            match &written.name {
+                TypeName::Inline { node, .. } => return writes_built_in_type(node) == Some(true),
+                // No design gives a local type parameter another type
+                // (§6.20.4).
+                TypeName::Symbol(symbol)
+                    if self.symbols[*symbol].kind == (SymbolKind::TypeParam { local: true }) =>
+                {
+                    let Some(value) = self.named_types.get(symbol) else {
+                        return false;
+                    };
+                    written = value;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether the declaration of `symbol` writes the keyword of a built-in
+    /// type. A formal argument, a port or a parameter that writes its name
+    /// alone has the type of the one before it in its list (IEEE 1800
+    /// §6.20.1, §13.3, §23.2.2.3).
+    fn declares_built_in_type(&self, symbol: SymbolId) -> bool {
+        let declared = &self.symbols[symbol];
+        let start = declared.node.text_range().start;
+        let named = matches!(declared.node.kind(), DECL_ITEM | PARAM_ASSIGN);
+        let mut list = self.files[declared.file].parse.syntax().clone();
+        // The type is written beside a declarator, in the node that holds
+        // it, and a node does not know the one it is in.
+        let entry = loop {
+            let Some(child) = list
+                .children()
+                .find(|child| child.text_range().contains(start))
+            else {
+                return false;
+            };
+            let found = if named {
+                child.children().any(|item| item == declared.node)
+            } else {
+                child == declared.node
+            };
+            if found {
+                break child;
+            }
+            list = child;
+        };
+        let entries: Vec<SyntaxNode> = list
+            .child_nodes(entry.kind())
+            .take_while(|other| other.text_range().start <= entry.text_range().start)
+            .collect();
+        entries.iter().rev().find_map(writes_built_in_type) == Some(true)
     }
 
     /// The cursor of a member every value at a coverage `level` has, when

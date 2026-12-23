@@ -203,9 +203,11 @@
 //!
 //! The programs with a method built into a string or into an enum value
 //! called on a value whose members lack it (IEEE 1800 §6.16, §6.19.5) are
-//! among `REJECTED`: a class object, a class whose base classes lack the
-//! method too, a packed struct and an enum value have no `compare`, `len`,
-//! `next` or `size` method, and a string has no `strlen` or `puts` method.
+//! among `REJECTED`: the string method `compare`, the enum method `next` and
+//! the array method `size` on a class object, `compare` on a class whose
+//! base classes lack it too and on a packed struct, the string method `len`
+//! on an enum value, and `strlen` and `puts`, methods of no built-in type,
+//! on a string, whose type a local type parameter also names.
 //! Both references refuse each call, Icarus Verilog 13.0 with
 //! `is not a method of class C`, `has no method` or
 //! `is not a string method`, and Verilator 5.054 with
@@ -219,7 +221,11 @@
 //! header has members lookup does not follow (§8.25), so a string method
 //! called on an object of it is still read by name, which Verilator accepts
 //! and Icarus Verilog 13.0 refuses at syntax, reading no parameterized
-//! class.
+//! class. The same test holds the calls of `strlen` and `puts` a class
+//! declares on a value whose type `type(v)` writes (§6.23), which Verilator
+//! accepts and Icarus Verilog 13.0 refuses at syntax, and a call through a
+//! base that is a type parameter of the module around the class, which both
+//! accept: the resolver reports the base alone.
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -1230,6 +1236,11 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
     (
         "puts_on_a_string",
         "module top; string s; initial s.puts(\"x\"); endmodule\n",
+        &["`s` is a variable and has no member `puts` (s.puts)"],
+    ),
+    (
+        "puts_on_a_string_a_local_type_parameter_names",
+        "module top; localparam type T = string; T s; initial s.puts(\"x\"); endmodule\n",
         &["`s` is a variable and has no member `puts` (s.puts)"],
     ),
     // A `super.new()` call is the first statement executed in a
@@ -9395,7 +9406,12 @@ fn a_header_type_parameter_given_an_interface_class_matches_the_references() {
 /// so a string method called on an object of it is still read by name:
 /// Verilator accepts the call in the default, in a written specialization
 /// and in a class derived from it, and Icarus Verilog 13.0 reads no
-/// parameterized class and stops at syntax;
+/// parameterized class and stops at syntax. A base that is a type parameter
+/// of the module is reported at the `extends` clause, where both references
+/// accept it, and the call adds nothing. `strlen` and `puts` are methods a
+/// class can declare, so they are read on a value whose type `type(v)`
+/// writes (§6.23), which Verilator accepts and Icarus Verilog 13.0 does not
+/// parse;
 /// `builtin_methods_a_receiver_does_have_match_the_references` holds each
 /// to its own verdict.
 #[test]
@@ -9442,6 +9458,41 @@ fn builtin_methods_a_receiver_does_have_match_the_references() {
                     "class D #(type T = A) extends T; endclass\n",
                     "class E extends D; endclass\n",
                     "module top; E e = new; A a; initial $display(e.compare(a)); endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "a string method through a type parameter of the module as the base",
+                program: concat!(
+                    "class C; function int len(); return 1; endfunction endclass\n",
+                    "module top #(parameter type T = C); class D extends T; endclass\n",
+                    "  D d; initial begin d = new; $display(d.len()); end endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "",
+                ours: &["`T` is not a class and cannot be extended"],
+            },
+            Typed {
+                name: "strlen and puts of a class on a variable of type(v)",
+                program: concat!(
+                    "class C; function int strlen(); return 1; endfunction\n",
+                    "  function void puts(string s); endfunction endclass\n",
+                    "module top; C v; type(v) x;\n",
+                    "  initial begin x = new; $display(x.strlen()); x.puts(\"x\"); end endmodule\n",
+                ),
+                verilator: "",
+                iverilog: "syntax error",
+                ours: &[],
+            },
+            Typed {
+                name: "strlen and puts of a class on a variable of a typedef of type(v)",
+                program: concat!(
+                    "class C; function int strlen(); return 1; endfunction\n",
+                    "  function void puts(string s); endfunction endclass\n",
+                    "module top; C v; typedef type(v) T; T x;\n",
+                    "  initial begin x = new; $display(x.strlen()); x.puts(\"x\"); end endmodule\n",
                 ),
                 verilator: "",
                 iverilog: "syntax error",
