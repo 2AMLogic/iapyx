@@ -33984,6 +33984,154 @@ fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name
     }
 }
 
+/// Read as Verilog-2005, a default value of an argument and a variable
+/// declaration assignment in a task, a function or a named block are syntax
+/// errors of the text, so where the declaration stands decides nothing: each
+/// is reported once in a branch of a generate construct the design takes or
+/// not, in a module no instance reaches, in one two instances share, and
+/// whether or not a call reaches the subroutine. Icarus Verilog 13.0 refuses
+/// each. IEEE 1800 reads every one of them.
+#[test]
+fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written() {
+    const DEFAULT: &str = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                           A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
+    const BODY: &str = "a variable declaration assignment inside a task or a function requires \
+                        SystemVerilog (IEEE 1364-2005 A.2.4)";
+    const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (line, written) in program.lines().enumerate() {
+            for (index, part) in written.split('@').enumerate() {
+                if index > 0 {
+                    let column = text.len() - text.rfind('\n').map_or(0, |at| at + 1) + 1;
+                    marks.push(format!("{}:{column}", line + 1));
+                }
+                text.push_str(part);
+            }
+            text.push('\n');
+        }
+        (text, marks)
+    }
+    // Items with an `@` where each error stands, and the messages in order.
+    let forms: [(&str, &[&str]); 9] = [
+        (
+            "function f(input a, input b = @1); f = a; endfunction",
+            &[DEFAULT],
+        ),
+        (
+            "task t(input a = @1, input b = @0); ; endtask",
+            &[DEFAULT, DEFAULT],
+        ),
+        ("task t; input a = @1; ; endtask", &[DEFAULT]),
+        (
+            "task t; input a; integer c @= 1, d @= 2; ; endtask",
+            &[BODY, BODY],
+        ),
+        (
+            "function f; input a; reg c @= 0; f = a; endfunction",
+            &[BODY],
+        ),
+        // A block of a body nothing calls, and of one a process calls.
+        (
+            "task t; input a; begin : k integer c @= 1, d @= 2; c = d; end endtask",
+            &[BLOCK, BLOCK],
+        ),
+        (
+            "task t; input a; begin : k integer c @= 0; c = 1; end endtask initial t(1);",
+            &[BLOCK],
+        ),
+        // The blocks of a process, one inside the other.
+        (
+            "initial begin : k integer c @= 0; if (c) fork : m integer d @= 0; d = 1; join end",
+            &[BLOCK, BLOCK],
+        ),
+        // One declaration of each kind.
+        (
+            "task t; input a = @1; reg c @= 0; begin : k reg d @= 0; d = c; end endtask",
+            &[DEFAULT, BODY, BLOCK],
+        ),
+    ];
+    let places = [
+        ("a module", "module top;\nFORM\nendmodule\n"),
+        (
+            "a branch not taken",
+            "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "a branch taken",
+            "module top;\ngenerate if (1) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "two iterations of a loop",
+            "module top;\ngenvar i;\ngenerate for (i = 0; i < 2; i = i + 1) begin : g\nFORM\n\
+             end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module no instance reaches",
+            "module leaf;\nFORM\nendmodule\nmodule top;\n\
+             generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module of two instances",
+            "module leaf;\nFORM\nendmodule\nmodule top;\nleaf u();\nleaf v();\nendmodule\n",
+        ),
+    ];
+    for (form, messages) in forms {
+        for (place, around) in places {
+            let (program, at) = unmark(&around.replace("FORM", form));
+            assert_eq!(at.len(), messages.len(), "{program}");
+            let found = plain(&program);
+            let wanted: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .map(|(at, message)| format!("top.v:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .all(|diagnostic| diagnostic.code == Code::Syntax),
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            // Nothing of the assignment is lowered.
+            for subroutine in found.design.subroutines() {
+                assert!(subroutine.initializers.is_empty(), "{place}\n{program}");
+            }
+            let found = systemverilog(&program);
+            assert!(
+                !found.has_errors(),
+                "{place}, read as IEEE 1800\n{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered. It
+    // stands in the module: one in a generate block is no constant function
+    // (IEEE 1800 §13.4.3).
+    let (program, at) = unmark(
+        "module top;\nfunction f; input a; begin : k integer c @= 0; f = a; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+    );
+    let found = plain(&program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:{}: {BLOCK}", at[0])],
+        "{program}\n{}",
+        found.render()
+    );
+}
+
 #[test]
 fn subroutine_initializers_bind_forward_and_recursive_calls() {
     let found = systemverilog(concat!(
