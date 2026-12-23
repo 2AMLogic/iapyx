@@ -549,14 +549,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   default is made", read here as placing the names the subroutine does
   not declare where it is declared and not where it is called, as the
   example of that clause shows. Lowering binds the default of `b` to
-  `top.f.P`, so the run-time call `f(7)` passes 7 for `b`. A constant
+  `top.f.P`, so the run-time call `f(7)` passes 7 for `b`. An evaluated constant
   call reports a variable read at `P` in the default (§13.4.3, §11.2.1).
   A default of `$bits(P)` reads only the formal's type and gives 32.
   A call read only for its type, in a type query or an untaken arm, binds
   no values, so a dimension an argument selects there decides nothing. A
   call in a skipped operand, as in `0 && f(1)`, binds its arguments to
   find which reads its defaults would make, and a call a function body
-  makes is checked as the same call written in the operand is.
+  makes is checked as the same call written in the operand is. In a constant
+  initializer, iapyx accepts `$bits(f(7))`, `1 ? 9 : f(7)` and `0 && f(7)`.
+  Both pinned references diagnose the variable read at `P` in all three.
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records how the pinned references handle each call.
   A default on an `output`, an `inout` or a `ref` argument is not read. A

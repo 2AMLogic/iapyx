@@ -14099,6 +14099,53 @@ fn a_default_names_an_argument_declared_before_it_where_the_module_declares_the_
     }
 }
 
+/// Both references check an omitted default even when the localparam
+/// initializer never evaluates the call. iapyx currently accepts it (#826).
+#[test]
+fn an_unevaluated_call_with_a_nonconstant_default_is_refused_by_both_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "unevaluated-default");
+    let path = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    for (declaration, default) in [("", "a"), ("localparam int a = 6;", "a"), ("", "3")] {
+        for expression in ["$bits(k())", "1 ? 9 : k()", "0 && k()"] {
+            let source = format!(
+                "module top;
+                   {declaration}
+                   function automatic int k(input int a = 2, input int b = {default});
+                     return b;
+                   endfunction
+                   localparam int Q = {expression};
+                   initial $display(\"q=%0d\", Q);
+                 endmodule"
+            );
+            let parsed = Language::SystemVerilog.parse(&source);
+            assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+            let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+            assert!(found.diagnostics.is_empty(), "{source}\n{}", found.render());
+
+            fs::write(&path, &source).expect("the source");
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) = reference_stderr(simulator, &flags, &path, &model);
+                if default == "3" {
+                    assert!(accepted, "{simulator} {version}: {source}\n{stderr}");
+                } else {
+                    let refusal = if *simulator == "iverilog" {
+                        "A reference to a net or variable (`a') is not allowed in a constant expression"
+                    } else {
+                        "variable isn't const: 'a'"
+                    };
+                    assert!(
+                        !accepted && stderr.contains(refusal),
+                        "{simulator} {version}: {source}\n{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The declaration that completes a non-ANSI argument is read where the
 /// body declares it (IEEE 1364-2005 §10.3.1; IEEE 1800-2017 §13.3): its
 /// range names a local parameter of the function and reads that one, not a
