@@ -9986,6 +9986,162 @@ fn ref_ports_can_follow_local_declarations() {
     assert_eq!(ports[1].direction(), Some("ref"));
 }
 
+/// A `const ref` port declared in the body of a task or a function (IEEE
+/// 1800-2017 A.2.7: `tf_port_direction ::= port_direction | const ref`) is a
+/// `TF_PORT` that is `const` and whose direction is `ref`, with and without
+/// an attribute instance before it, and the declarations after it are read
+/// with it. Read as a variable declaration instead, `ref` was reported in
+/// place of a data type and the declarations after it were lost. Icarus
+/// Verilog 13.0 (`-g2012`) reports a syntax error at each form below and
+/// Verilator 5.054 reads each, so the grammar decides.
+#[test]
+fn a_const_ref_port_in_the_body_of_a_task_or_a_function_is_read_with_what_follows_it() {
+    // Each program, the declarations of the body as they are read, and the
+    // statements after them.
+    let programs: [(&str, &[&str], &[&str]); 4] = [
+        (
+            concat!(
+                "module m;\n",
+                "  task automatic t;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "endmodule\n",
+            ),
+            &["const ref int r;", "int x;", "output int y;"],
+            &["x = r;", "y = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  task automatic t;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "endmodule\n",
+            ),
+            &["(* keep *) const ref int r;", "int x;", "output int y;"],
+            &["x = r;", "y = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  function automatic int f;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "endmodule\n",
+            ),
+            &["const ref int r;", "int x;", "input int a;"],
+            &["x = r + a;", "f = x;"],
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  function automatic int f;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "endmodule\n",
+            ),
+            &["(* keep *) const ref int r;", "int x;", "input int a;"],
+            &["x = r + a;", "f = x;"],
+        ),
+    ];
+    for (source, declarations, statements) in programs {
+        let parsed = ok(source);
+        let ports: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TfPort::cast)
+            .collect();
+        assert_eq!(ports.len(), 2, "{source}");
+        assert!(ports[0].is_const(), "{source}");
+        assert_eq!(ports[0].direction(), Some("ref"), "{source}");
+        assert_eq!(ports[0].name(), Some("r"), "{source}");
+        assert!(!ports[1].is_const(), "{source}");
+        let read: Vec<String> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == BLOCK_ITEM)
+            .map(|node| node.text().to_owned())
+            .collect();
+        assert_eq!(read, declarations, "{source}");
+        let block = ast::SeqBlock::cast(node(&parsed, SEQ_BLOCK)).unwrap();
+        let read: Vec<String> = block
+            .statements()
+            .map(|stmt| stmt.text().to_owned())
+            .collect();
+        assert_eq!(read, statements, "{source}");
+    }
+}
+
+/// A `begin`/`end` block declares no port: its declarations are the
+/// `block_item_declaration`s (IEEE 1800-2017 A.2.8), and a
+/// `tf_port_declaration` stands in the body of a task or a function alone
+/// (A.2.7). So `const ref int r;` is still an error there, `expected a data
+/// type` at the `ref`, and no `TF_PORT` is read. Both references refuse each
+/// form below with a syntax error.
+#[test]
+fn a_const_ref_port_in_a_begin_and_end_block_is_still_an_error() {
+    for source in [
+        concat!(
+            "module m;\n",
+            "  initial begin\n",
+            "    const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module m;\n",
+            "  initial begin : b\n",
+            "    const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module m;\n",
+            "  initial begin : b\n",
+            "    (* keep *) const ref int r;\n",
+            "    int x;\n",
+            "    x = r;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ] {
+        let parsed = round_trip(source);
+        let (line, column) = position(source, "ref int r;");
+        let (next_line, next_column) = position(source, "int x;");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:{line}:{column}: error: expected a data type\n\
+                 test.sv:{next_line}:{next_column}: error: expected a statement, found `int`\n"
+            ),
+            "{source}"
+        );
+        assert!(
+            parsed
+                .syntax()
+                .descendants()
+                .all(|node| node.kind() != TF_PORT),
+            "{source}"
+        );
+    }
+}
+
 /// The delays of a tree, of nets, assignments, gates, statements and
 /// clocking skews.
 fn delays(parsed: &iapyx_syntax::Parse) -> Vec<String> {

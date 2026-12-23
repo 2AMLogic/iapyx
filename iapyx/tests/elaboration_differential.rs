@@ -102,6 +102,12 @@
 //! elaboration follows the standard and Verilator in both languages; an
 //! instance before the first statement of a body, which both read, stays
 //! with the statement.
+//! Another pins a `const ref` port declared in the body of an automatic
+//! task or function, with and without an attribute instance before it
+//! (IEEE 1800-2017 A.2.7): Icarus Verilog 13.0 refuses each with a syntax
+//! error under `-g2012`, Verilator 5.054 reads each, and elaboration reads
+//! each as the standard does. The subroutine is not called. In a
+//! `begin`/`end` block, which declares no port, all three refuse the line.
 //! Another pins a port the body of a task or a function declares when
 //! the header lists its ports in parentheses: Icarus Verilog 13.0 refuses
 //! it with a syntax error, Verilator 5.054 adds it to the listed ports,
@@ -10340,6 +10346,146 @@ fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_rea
                 );
             }
         }
+    }
+}
+
+/// A `const ref` port declared in the body of an automatic task or
+/// function, with and without an attribute instance before it (IEEE
+/// 1800-2017 A.2.7: `tf_port_direction ::= port_direction | const ref`, and
+/// a `tf_port_declaration` takes its attribute instances): Icarus Verilog
+/// 13.0 reports a syntax error at the declaration under `-g2012`, and
+/// Verilator 5.054 reads each program (`--lint-only --timing`). The standard
+/// is with Verilator, so each form is parsed and elaborated here without a
+/// diagnostic, and the design prints its top. The subroutine is not called:
+/// a `const ref` actual is not elaborated yet. In a `begin`/`end` block,
+/// which declares no port, all three refuse the line.
+#[test]
+fn a_const_ref_port_in_the_body_of_a_subroutine_is_read_as_verilator_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "const-ref-ports");
+    let programs: [(&str, &str); 4] = [
+        (
+            "the body of a task",
+            concat!(
+                "module top;\n",
+                "  task automatic t;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "  initial $display(\"%m\");\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "the body of a task, after an attribute instance",
+            concat!(
+                "module top;\n",
+                "  task automatic t;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    output int y;\n",
+                "    begin x = r; y = x; end\n",
+                "  endtask\n",
+                "  initial $display(\"%m\");\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "the body of a function",
+            concat!(
+                "module top;\n",
+                "  function automatic int f;\n",
+                "    const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "  initial $display(\"%m\");\n",
+                "endmodule\n",
+            ),
+        ),
+        (
+            "the body of a function, after an attribute instance",
+            concat!(
+                "module top;\n",
+                "  function automatic int f;\n",
+                "    (* keep *) const ref int r;\n",
+                "    int x;\n",
+                "    input int a;\n",
+                "    begin x = r + a; f = x; end\n",
+                "  endfunction\n",
+                "  initial $display(\"%m\");\n",
+                "endmodule\n",
+            ),
+        ),
+    ];
+    for (index, (name, program)) in programs.iter().enumerate() {
+        let parsed = Language::SystemVerilog.parse(program);
+        assert!(
+            parsed.is_ok(),
+            "{name}: iapyx, the parser reports: {}",
+            parsed.render("top.sv")
+        );
+        let files = vec![SourceFile::new("top.sv", parsed)];
+        let found = elaborate(files.clone(), None);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{name}: iapyx, elaboration reports: {}",
+            found.render()
+        );
+        let mut ours = probe::lines(files, None)
+            .unwrap_or_else(|error| panic!("{name}: iapyx, the probe lines: {error}"));
+        ours.sort();
+        assert_eq!(ours, ["top"], "{name}: iapyx");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            let model = work.path().join(format!("case{index}.vvp"));
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+            if *simulator == "iverilog" {
+                assert!(
+                    !accepted && printed.contains("syntax error"),
+                    "Icarus Verilog {version} reads a `const ref` port in {name}, which \
+                     `docs/syntax.md` records it refuses: {printed}"
+                );
+            } else {
+                assert!(
+                    accepted,
+                    "Verilator {version} refuses a `const ref` port in {name}, which \
+                     `docs/syntax.md` records it reads: {printed}"
+                );
+            }
+        }
+    }
+    // A `begin`/`end` block declares no port (A.2.8, A.6.3), so there the
+    // line is a syntax error here and in both references.
+    let block = concat!(
+        "module top;\n",
+        "  initial begin : b\n",
+        "    const ref int r;\n",
+        "    int x;\n",
+        "    x = r;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    assert_eq!(
+        Language::SystemVerilog.parse(block).render("top.sv"),
+        "top.sv:3:11: error: expected a data type\n\
+         top.sv:4:5: error: expected a statement, found `int`\n"
+    );
+    let source = work.path().join("block.sv");
+    fs::write(&source, block).expect("the source");
+    for (simulator, _path, version) in &references {
+        let model = work.path().join("block.vvp");
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+        assert!(
+            !accepted,
+            "{simulator} {version} reads a `const ref` port in a `begin`/`end` block: {printed}"
+        );
     }
 }
 
