@@ -283,6 +283,7 @@ impl ArgumentValues<'_> {
                 let mut probe = Evaluator::with_options(scope, &mut diagnostics, self.options);
                 probe.spendings = Rc::clone(&spendings);
                 probe.value_probe = Some(ValueProbe::SkippedOperand);
+                probe.folding_value = true;
                 let value = match supplied {
                     Some(arg) => probe.argument_typed(arg, ty, true).value,
                     None => probe.evaluate(&self.ports[*index].default_value()?, Some(ty)),
@@ -432,9 +433,49 @@ pub(super) struct SkippedCallProbe {
     functions: RefCell<Vec<(ast::FunctionDecl, Vec<Binding>)>>,
     statements: RefCell<HashSet<TextRange>>,
     returned: Cell<bool>,
+    /// The calls that this probe, the probes it runs inside and those they
+    /// ran have followed, with what each found.
+    probed: Rc<RefCell<Vec<ProbedCall>>>,
+    /// How many probes this one runs inside.
+    depth: usize,
     /// A reached array query rejected its dimension during the probe.
     pub(super) invalid_dimension: Cell<bool>,
 }
+
+/// A call a probe followed: the function and the values of its arguments.
+struct ProbedCall {
+    function: ast::FunctionDecl,
+    arguments: Vec<Binding>,
+    found: Probed,
+}
+
+/// What a probe of a skipped call found.
+#[derive(Clone)]
+enum Probed {
+    /// The call ran to its end, and each read it reached is legal. A call
+    /// met again while it is still followed has this too: what it reaches
+    /// is what the probe in progress checks.
+    Checked,
+    /// The call reached an invalid read of a value.
+    Invalid(Diagnostics),
+    /// The call returned a value the probe could not read, and never
+    /// reached these statements.
+    Returned(Vec<SyntaxNode>),
+    /// The probe stopped at a limit or at another error. Every statement
+    /// is held to the static checks.
+    Unknown,
+}
+
+/// How deep a skipped operand of a call that a probe follows may lead to
+/// another. It ends a recursion that never does. A level takes more stack
+/// than a call that runs, so this is less than
+/// [`Options::max_call_depth`](crate::typing::Options::max_call_depth).
+const MAX_PROBE_DEPTH: usize = 32;
+
+/// How many calls the probes inside one skipped call may follow. It ends a
+/// recursion that calls itself more than once at each level, with other
+/// arguments each time.
+const MAX_PROBED_CALLS: usize = 1024;
 
 /// Reports and fails.
 fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
@@ -471,24 +512,55 @@ impl<'a> Evaluator<'a> {
 
     /// Type a skipped logical operand, then check the reads its value would
     /// require. A string expression under `$bits` needs a value even though
-    /// the query and any referenced functions are never run.
+    /// the query and any referenced functions are never run. An operand in
+    /// the body of a constant function that runs is held to the same rule:
+    /// the functions it calls are constant functions too (§13.4.3).
     pub(super) fn skipped_logical_operand(&mut self, operand: &SyntaxElement) -> Evaluated {
-        if self.value_probe.is_some() || self.scope.is_constant_function() {
-            return self.eval_element(operand, SELF, false);
-        }
         let SyntaxElement::Node(node) = operand else {
             return self.eval_element(operand, SELF, false);
         };
+        let in_body = self.scope.is_constant_function();
+        if self.value_probe.is_some()
+            || in_body
+                && (self.folding_value
+                    || self.checked_operands.borrow().contains(node)
+                    || !std::iter::once(node.clone())
+                        .chain(node.descendants())
+                        .any(|node| node.kind() == SyntaxKind::CALL))
+        {
+            return self.eval_element(operand, SELF, false);
+        }
+        self.skipped_expression(node, None, &mut Vec::new())
+    }
+
+    fn skipped_expression(
+        &mut self,
+        node: &SyntaxNode,
+        target: Option<&DataType>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
+    ) -> Evaluated {
         let reads = std::rc::Rc::default();
         let outer_reads = self.skipped_reads.replace(std::rc::Rc::clone(&reads));
         let result = loop {
-            let typed = self.eval(node, SELF, false);
+            let typed = match target {
+                Some(target) => self.port_default(node, target, false),
+                None => self.eval(node, SELF, false),
+            };
             if typed.ty == DataType::Error {
                 break Self::poison();
             }
-            match self.check_skipped_reads(node, &reads) {
+            // A void call cannot supply a port default, regardless of its body.
+            if target.is_some() && typed.ty == DataType::Void {
+                break typed;
+            }
+            match self.check_skipped_reads(node, &reads, active_defaults) {
                 Ok(true) => {
                     if !reads.borrow_mut().fold_deferred_dimensions() {
+                        // A loop reads an operand of a body many times. One
+                        // that passed on types alone passes on any values.
+                        if self.scope.is_constant_function() && !reads.borrow().used_values() {
+                            self.checked_operands.borrow_mut().push(node.clone());
+                        }
                         break typed;
                     }
                 }
@@ -510,15 +582,33 @@ impl<'a> Evaluator<'a> {
         &mut self,
         node: &SyntaxNode,
         reads: &RefCell<super::evaluator::SkippedReads>,
+        active_defaults: &mut Vec<ast::FunctionDecl>,
     ) -> Result<bool, validate::BodyError> {
-        let bodies = validate::skipped_operand(node, self.scope, &reads.borrow())?;
-        if !reads.borrow().fold_predicates {
-            // Type each declaration once before trying any call-specific
-            // predicates. This also keeps skipped recursion unevaluated.
+        let fold_predicates = reads.borrow().fold_predicates;
+        if !fold_predicates {
+            // Type the bodies first. A nested call can be in an untaken arm,
+            // and typing records the predicates needed to decide which
+            // defaults need constant values. Skipped recursion stays unevaluated.
+            let bodies = validate::skipped_operand(node, self.scope, &reads.borrow(), None)?;
             if !self.check_call_bodies(Ok(bodies)) {
                 return Ok(false);
             }
-            validate::skipped_operand(node, self.scope, &reads.borrow())?;
+        }
+        // This walk adds the defaults of the calls and the indexes the
+        // bodies compute. Both matter only where a body reaches them.
+        let bodies = validate::skipped_operand(
+            node,
+            self.scope,
+            &reads.borrow(),
+            Some(&mut |function, scope| {
+                self.check_skipped_defaults(function, scope, active_defaults)
+            }),
+        );
+        if bodies.is_err() {
+            reads.borrow_mut().probe_reachability();
+        }
+        let bodies = bodies?;
+        if !fold_predicates {
             return Ok(true);
         }
         // Recursive references and type-only calls can have no call-specific
@@ -527,6 +617,81 @@ impl<'a> Evaluator<'a> {
         let valid = self.check_call_bodies(Ok(bodies));
         self.skipped_reads = saved;
         Ok(valid)
+    }
+
+    /// Check defaults as skipped constant expressions in their declared port
+    /// types (§13.4.3). A recursive call can refer back to a declaration that
+    /// is already being checked. Its defaults do not depend on the actuals.
+    fn check_skipped_defaults(
+        &mut self,
+        function: &ast::FunctionDecl,
+        scope: &dyn Resolver,
+        active: &mut Vec<ast::FunctionDecl>,
+    ) -> Result<(), validate::BodyError> {
+        if active.contains(function) || !function.ports().any(|port| port.default_value().is_some())
+        {
+            return Ok(());
+        }
+        if active.len() >= self.options.max_call_depth as usize {
+            return Err(validate::BodyError::Invalid(
+                function.syntax().text_range(),
+                format!(
+                    "constant functions call one another deeper than {} levels",
+                    self.options.max_call_depth
+                ),
+            ));
+        }
+        // A surrounding conditional can still discard this read on a retry.
+        let mut diagnostics = Diagnostics::new();
+        let lowered_formals = self.lowered_formals;
+        let mut inner = self.in_scope(scope);
+        inner.lowered_formals = lowered_formals;
+        inner.diags = &mut diagnostics;
+        inner.spendings = inner.spendings.for_default_check();
+        inner.skipped_reads = None;
+        let ports: Vec<_> = function.ports().collect();
+        active.push(function.clone());
+        let range = function.syntax().text_range();
+        if let Some(types) = inner.port_types(function, &ports, scope, range) {
+            let mut arguments = BTreeMap::new();
+            for (port, ty) in ports.iter().zip(types) {
+                let (Some(name), Some(ty)) = (port.name(), ty) else {
+                    continue;
+                };
+                if let Some(default) = port.default_value() {
+                    let bound = BoundArguments {
+                        parent: scope,
+                        bound: &arguments,
+                        values: None,
+                        constant_call: true,
+                    };
+                    let typed =
+                        inner
+                            .in_scope(&bound)
+                            .skipped_expression(&default, Some(&ty), active);
+                    if typed.ty == DataType::Void {
+                        inner.nonconstant_default(
+                            default.text_range(),
+                            function.name().unwrap_or_default(),
+                            name,
+                        );
+                    }
+                    if inner.diags.has_errors() {
+                        break;
+                    }
+                }
+                arguments.insert(identifier_key(name).to_owned(), Binding::variable(ty));
+            }
+        }
+        active.pop();
+        if let Some(error) = diagnostics.all().first() {
+            return Err(if diagnostics.failed_constant_probe() {
+                validate::BodyError::Invalid(error.range, error.message.clone())
+            } else {
+                validate::BodyError::VariableRead(error.range, error.message.clone())
+            });
+        }
+        Ok(())
     }
 
     /// Fold a value needed to decide which reads a skipped call requires.
@@ -538,6 +703,7 @@ impl<'a> Evaluator<'a> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
         probe.value_probe = Some(ValueProbe::SkippedOperand);
+        probe.folding_value = true;
         let value = read(&mut probe);
         if diagnostics.is_empty() {
             value
@@ -904,7 +1070,7 @@ impl<'a> Evaluator<'a> {
             )
             .is_some_and(|mut frame| frame.check_statement_types(self, function, mode).is_ok());
         let valid = valid && self.diags.error_count() == errors;
-        if valid && reads.borrow().has_body_queries() {
+        if valid && reads.borrow().needs_reachability() {
             self.check_body_reachability(call, function, variables, return_type, &reads);
         }
         let mut reads = reads.borrow_mut();
@@ -914,7 +1080,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Use the ordinary statement interpreter in a private frame when typing
-    /// found a value-dependent query. Keep the static checks for every arm.
+    /// found a value-dependent query, or when a call the body may not reach
+    /// has a default that is no constant expression. Keep the static checks
+    /// for every arm.
     fn check_body_reachability(
         &self,
         call: &SyntaxNode,
@@ -929,18 +1097,66 @@ impl<'a> Evaluator<'a> {
         {
             return;
         }
-        let probe = SkippedCallProbe::default();
+        let (probed, depth) = self
+            .skipped_call_probe
+            .map(|outer| (Rc::clone(&outer.probed), outer.depth + 1))
+            .unwrap_or_default();
+        let known = probed
+            .borrow()
+            .iter()
+            .find(|call| call.function == *function && call.arguments.iter().eq(variables.values()))
+            .map(|call| call.found.clone());
+        let found = known.unwrap_or_else(|| {
+            let index = probed.borrow().len();
+            if index >= MAX_PROBED_CALLS || depth >= MAX_PROBE_DEPTH {
+                return Probed::Unknown;
+            }
+            probed.borrow_mut().push(ProbedCall {
+                function: function.clone(),
+                arguments: variables.values().cloned().collect(),
+                found: Probed::Checked,
+            });
+            let probe = SkippedCallProbe {
+                probed: Rc::clone(&probed),
+                depth,
+                ..SkippedCallProbe::default()
+            };
+            let found = self.probe_call(&probe, call, function, variables, return_type);
+            probed.borrow_mut()[index].found = found.clone();
+            found
+        });
+        let mut reads = reads.borrow_mut();
+        let site = reads.site();
+        match found {
+            Probed::Checked => site.checked_body_reads = true,
+            Probed::Invalid(diagnostics) => site.probe_diagnostics = Some(diagnostics),
+            Probed::Returned(unreached) => site.untaken_arms.extend(unreached),
+            Probed::Unknown => {}
+        }
+    }
+
+    /// Run a skipped call in a private frame. A probe inside another shares
+    /// its allowance of statements and of nested calls.
+    fn probe_call(
+        &self,
+        probe: &SkippedCallProbe,
+        call: &SyntaxNode,
+        function: &ast::FunctionDecl,
+        variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> Probed {
         let mut diagnostics = Diagnostics::new();
         let mut evaluator = Evaluator::with_options(self.scope, &mut diagnostics, self.options);
-        evaluator.skipped_call_probe = Some(&probe);
+        evaluator.skipped_call_probe = Some(probe);
+        if self.skipped_call_probe.is_some() {
+            evaluator.spendings = Rc::clone(&self.spendings);
+        }
         let result = evaluator.call_constant_body(
             call.text_range(),
             function,
             variables,
             return_type.clone(),
         );
-        let mut reads = reads.borrow_mut();
-        let site = reads.site();
         // Keep value-read errors from the bound call, including those from
         // recursive helpers without their own declaration-walk frame. The
         // caller's reachability check decides whether this call is taken.
@@ -949,17 +1165,19 @@ impl<'a> Evaluator<'a> {
         if diagnostics.has_errors()
             && (!diagnostics.failed_constant_probe() || probe.invalid_dimension.get())
         {
-            site.probe_diagnostics = Some(diagnostics);
+            Probed::Invalid(diagnostics)
         } else if result.value.is_some() && diagnostics.is_empty() {
-            site.checked_body_reads = true;
+            Probed::Checked
         } else if probe.returned.get() {
             // Even when a reached return's value cannot be read, control
             // reaches no subsequent statement in this invocation.
             let statements = probe.statements.borrow();
-            site.untaken_arms
-                .extend(function.syntax().descendants().filter(|node| {
-                    node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
-                }));
+            let unreached = function.syntax().descendants().filter(|node| {
+                node.kind() == SyntaxKind::STMT && !statements.contains(&node.text_range())
+            });
+            Probed::Returned(unreached.collect())
+        } else {
+            Probed::Unknown
         }
     }
 
@@ -1008,6 +1226,8 @@ impl<'a> Evaluator<'a> {
     /// Match positional and named actuals to their ports before reading any
     /// values. Omitted arguments use their declaration-scope defaults (§13.5).
     /// A comma that ends the list `args` is an argument the call leaves out.
+    /// A call read for its value checks a default the call does not use as
+    /// well (§13.4.3).
     fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
@@ -1050,7 +1270,6 @@ impl<'a> Evaluator<'a> {
                 continue;
             };
             let key = identifier_key(port_name);
-            let ctx = Context::of_target(&port_type);
             let supplied = supplied.as_ref();
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             // The default of a port is read among the arguments bound before
@@ -1069,21 +1288,12 @@ impl<'a> Evaluator<'a> {
                     by_name,
                 }),
                 // A skipped operand may need the run-time result to determine
-                // which arm it would read, and a skipped call runs its body in
-                // a private frame for the same reason. Neither probe supplies
-                // a constant expression value.
-                constant_call: want
-                    && self.value_probe != Some(ValueProbe::SkippedOperand)
-                    && self.skipped_call_probe.is_none(),
+                // which arm it would read. That fold supplies no value of a
+                // constant expression. The private frame of a skipped call
+                // refuses what the call itself would.
+                constant_call: want && self.value_probe != Some(ValueProbe::SkippedOperand),
             };
-            let read_default = |evaluator: &mut Self, default: &SyntaxNode| -> Evaluated {
-                let value_probe = evaluator.value_probe;
-                let mut default_in = evaluator.in_scope(&default_scope);
-                default_in.value_probe = value_probe;
-                default_in
-                    .assignment_pattern(default, Some(&port_type), want)
-                    .unwrap_or_else(|| default_in.value_of_node(default, ctx, want))
-            };
+            let value_probe = self.value_probe;
             let evaluated = match supplied {
                 Some(argument) => self.argument_typed(argument, &port_type, want),
                 None => {
@@ -1096,7 +1306,9 @@ impl<'a> Evaluator<'a> {
                         .skipped_reads
                         .as_ref()
                         .map(|reads| reads.borrow_mut().enter_default(&default, node));
-                    let evaluated = read_default(self, &default);
+                    let mut default_in = self.in_scope(&default_scope);
+                    default_in.value_probe = value_probe;
+                    let evaluated = default_in.port_default(&default, &port_type, want);
                     if let (Some(reads), Some(outer)) = (&self.skipped_reads, outer) {
                         reads.borrow_mut().path = outer;
                     }
@@ -1123,6 +1335,24 @@ impl<'a> Evaluator<'a> {
                 );
                 return None;
             }
+            // A default the call does not use is a default of the constant
+            // function still (§13.4.3). The skipped-expression walk checks
+            // those defaults itself. Its private predicate folds only need
+            // the supplied value, including in a default that calls itself.
+            // No call reads this default, so an argument in it is a variable
+            // whatever the call is probed for.
+            if want && supplied.is_some() && !self.folding_value {
+                if let Some(default) = port.default_value() {
+                    let unused_scope = BoundArguments {
+                        values: None,
+                        constant_call: true,
+                        ..default_scope
+                    };
+                    let mut inner = self.in_scope(&unused_scope);
+                    inner.value_probe = value_probe;
+                    inner.check_unused_default(name, port_name, default, &port_type)?;
+                }
+            }
             let value = if fold {
                 default_scope
                     .values
@@ -1144,6 +1374,67 @@ impl<'a> Evaluator<'a> {
             );
         }
         Some(variables)
+    }
+
+    /// A default the call does not use shall be a constant expression as
+    /// well: a constant function may have default argument values, but any
+    /// of them shall be one (IEEE 1800-2017 §13.4.3), and the argument the
+    /// call supplies decides the value passed and nothing more. The default
+    /// is checked as a skipped expression in the declaration scope. The
+    /// caller needs its constant reads checked, but never needs its value.
+    fn check_unused_default(
+        &mut self,
+        name: &str,
+        port_name: &str,
+        default: SyntaxNode,
+        port_type: &DataType,
+    ) -> Option<()> {
+        let key = (default, self.value_probe.is_some());
+        if self.checked_unused_defaults.borrow().contains(&key) {
+            return Some(());
+        }
+        let errors = self.diags.error_count();
+        self.spendings = self.spendings.for_default_check();
+        let evaluated = self.skipped_expression(&key.0, Some(port_type), &mut Vec::new());
+        if evaluated.ty == DataType::Error {
+            return None;
+        }
+        if evaluated.ty == DataType::Void {
+            self.nonconstant_default(key.0.text_range(), name, port_name);
+            return None;
+        }
+        if self.diags.error_count() == errors {
+            self.checked_unused_defaults.borrow_mut().push(key);
+        }
+        Some(())
+    }
+
+    fn nonconstant_default(&mut self, at: TextRange, name: &str, port_name: &str) {
+        self.diags.error(
+            at,
+            format!(
+                "the default value of the argument `{port_name}` of `{name}` is not a constant"
+            ),
+        );
+    }
+
+    fn port_default(&mut self, node: &SyntaxNode, ty: &DataType, want: bool) -> Evaluated {
+        let evaluated = self
+            .assignment_pattern(node, Some(ty), want)
+            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want));
+        // A pattern can produce a value without reading every entry (§10.9).
+        // Its unused entries must still satisfy the constant-expression rules
+        // for a port default (§13.4.3), just as they do in a skipped call.
+        // A speculative fold inside that check only supplies operand values.
+        if want
+            && evaluated.value.is_some()
+            && self.value_probe.is_none()
+            && node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+            && self.skipped_expression(node, Some(ty), &mut Vec::new()).ty == DataType::Error
+        {
+            return Self::poison();
+        }
+        evaluated
     }
 
     fn folding_skipped_predicates(&self) -> bool {
