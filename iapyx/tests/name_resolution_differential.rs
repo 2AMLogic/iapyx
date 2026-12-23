@@ -238,6 +238,10 @@
 //! holds each reference to its own verdict. A static method has no object
 //! (§8.10), and a call after the name of the class or outside a class
 //! names none: both references refuse those and the resolver reports them.
+//! `builtin_methods_in_the_body_of_a_class_match_the_references` does the
+//! same for the other places in a class, an initializer, a constraint, a
+//! covergroup and a dimension (§8.7, §8.11, §18.5.12), and for the calls
+//! without parentheses (§13.5.5).
 //!
 //! The programs with a base class a typedef names (IEEE 1800 §6.18, §8.26)
 //! are among `ACCEPTED` and `REJECTED`: a typedef of a class type is
@@ -9674,7 +9678,9 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
                 ),
                 verilator: "Cannot call non-static member function 'randomize' without object",
                 iverilog: "Enable of unknown task ``randomize''",
-                ours: &["`randomize` is not declared"],
+                ours: &[
+                    "`randomize` is a method of an object of the class `C`, so the static method `f` does not call it without an object (randomize)",
+                ],
             },
             Typed {
                 name: "after this in a static method",
@@ -9713,6 +9719,271 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
             },
         ],
     );
+}
+
+/// Where else in a class the methods built into every object are read, and
+/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §13.5.5,
+/// §18.5.12), each program with the verdict of each reference. Icarus
+/// Verilog 13.0 has none of the methods and reads neither a constraint nor
+/// a covergroup, so it refuses every program. Verilator 5.054 agrees with
+/// the resolver on the initializer of a property, a constraint and a
+/// covergroup, except that it reads `get_randstate()` in the initializer
+/// of a static property, which has no object (§8.9). After it reports a
+/// mode method in a constraint it stops on an internal fault. It reads a
+/// method without parentheses as a statement only, and `randomize` on a
+/// handle too, where §13.5.5 makes them optional in any call.
+#[test]
+fn builtin_methods_in_the_body_of_a_class_match_the_references() {
+    struct Row {
+        name: String,
+        item: String,
+        verilator: &'static str,
+        iverilog: &'static str,
+        ours: Option<String>,
+    }
+    let mut rows = Vec::new();
+    let mut row = |name: &str, item: String, verilator, iverilog, ours: Option<String>| {
+        rows.push(Row {
+            name: name.to_owned(),
+            item,
+            verilator,
+            iverilog,
+            ours,
+        });
+    };
+    let method = |statement: String| format!("function void f(); {statement}; endfunction");
+    let no_object = |method: &str, owner: &str, place: &str, written: &str| {
+        Some(format!(
+            "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+        ))
+    };
+    let without_object = "Cannot call non-static member function 'randomize' without object";
+    let no_constraint = "sorry: Constraint declarations not supported";
+    let property = "the initializer of the static property `y`";
+    for (prefix, owner) in [("this.", "C"), ("", "C"), ("super.", "B")] {
+        let written = format!("{prefix}randomize");
+        row(
+            "the initializer of a property",
+            format!("int y = {prefix}randomize();"),
+            "",
+            match prefix {
+                "this." => "randomize is not a method of class C",
+                "super." => "randomize is not a method of class B",
+                _ => "No function named `randomize'",
+            },
+            None,
+        );
+        row(
+            "the initializer of a static property",
+            format!("static int y = {prefix}randomize();"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, property, &written),
+        );
+        row(
+            "a dimension",
+            format!("int a[{prefix}randomize()];"),
+            without_object,
+            "No function named",
+            no_object("randomize", owner, "a constant expression", &written),
+        );
+        row(
+            "a constraint",
+            format!("constraint k {{ x > {prefix}randomize(); }}"),
+            "",
+            no_constraint,
+            None,
+        );
+        for (mode, refused) in [
+            (
+                "rand_mode",
+                "'rand_mode()' with arguments cannot be called as a function",
+            ),
+            (
+                "constraint_mode",
+                "'constraint_mode()' with arguments cannot be called as a function",
+            ),
+        ] {
+            row(
+                "a mode method in a constraint",
+                format!("constraint k {{ {prefix}{mode}(0) > 0; }}"),
+                refused,
+                no_constraint,
+                Some(format!(
+                    "`{mode}` changes how an object is randomized, so a constraint does not call it ({prefix}{mode})"
+                )),
+            );
+        }
+        row(
+            "a mode method in an inline constraint",
+            method(format!(
+                "void'(randomize() with {{ x > {prefix}rand_mode(0); }})"
+            )),
+            "'rand_mode()' with arguments cannot be called as a function",
+            "syntax error",
+            Some(format!(
+                "`rand_mode` changes how an object is randomized, so a constraint does not call it ({prefix}rand_mode)"
+            )),
+        );
+        row(
+            "a covergroup",
+            format!(
+                "covergroup g; coverpoint {prefix}randomize(); endgroup function new(); g = new; endfunction"
+            ),
+            if prefix == "super." {
+                "'super' used on non-extended class"
+            } else {
+                ""
+            },
+            "syntax error",
+            None,
+        );
+        for statement in [
+            format!("{prefix}randomize"),
+            format!("void'({prefix}randomize)"),
+        ] {
+            row(
+                "a statement without parentheses",
+                method(statement),
+                "",
+                "Enable of unknown task",
+                None,
+            );
+        }
+        for (value, verilator) in [
+            (
+                format!("s = {prefix}get_randstate"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}randomize"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("if (!{prefix}randomize) x = 1"),
+                "Can't find definition of variable",
+            ),
+            (
+                format!("x = {prefix}get_randstate.len()"),
+                "Can't find definition of scope/variable",
+            ),
+        ] {
+            row(
+                "a value without parentheses",
+                method(value),
+                verilator,
+                "Unable to elaborate",
+                None,
+            );
+        }
+        row(
+            "a method that needs an argument, without parentheses",
+            method(format!("x = {prefix}srandom")),
+            "Can't find definition of variable",
+            "Unable to elaborate",
+            Some("`srandom` is not declared".to_owned()),
+        );
+    }
+    for (value, verilator) in [
+        ("x = h.randomize", ""),
+        (
+            "s = h.get_randstate",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+        (
+            "x = h.get_randstate.len()",
+            "Member 'get_randstate' not found in class 'C'",
+        ),
+    ] {
+        row(
+            "a value without parentheses on a handle",
+            format!("C h; {}", method(value.to_owned())),
+            verilator,
+            "Unable to elaborate",
+            None,
+        );
+    }
+    row(
+        "get_randstate() in the initializer of a static property",
+        "static string y = this.get_randstate();".to_owned(),
+        "",
+        "No function named",
+        no_object("get_randstate", "C", property, "this.get_randstate"),
+    );
+    row(
+        "a value without parentheses in a static method",
+        "static string t; static function void f(); t = get_randstate; endfunction".to_owned(),
+        "Can't find definition of variable",
+        "Unable to elaborate",
+        no_object(
+            "get_randstate",
+            "C",
+            "the static method `f`",
+            "get_randstate",
+        ),
+    );
+    row(
+        "a static property of a nested class",
+        "class Inner; static int y = this.randomize(); endclass".to_owned(),
+        without_object,
+        "syntax error",
+        no_object("randomize", "Inner", property, "this.randomize"),
+    );
+    row(
+        "a declaration of the name",
+        "string get_randstate; function void f(); s = get_randstate; x = get_randstate.len(); endfunction"
+            .to_owned(),
+        "",
+        "sorry: Method name nesting is not supported yet",
+        None,
+    );
+    let programs: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| {
+            (
+                format!("{}: {}", row.name, row.item),
+                format!(
+                    "class B; endclass\nclass C extends B;\n  rand int x;\n  string s;\n  {}\nendclass\nmodule top; C c = new; endmodule\n",
+                    row.item
+                ),
+            )
+        })
+        .collect();
+    let ours: Vec<Vec<&str>> = rows
+        .iter()
+        .map(|row| row.ours.as_deref().into_iter().collect())
+        .collect();
+    let mut typed: Vec<Typed<'_>> = rows
+        .iter()
+        .zip(&programs)
+        .zip(&ours)
+        .map(|((row, (name, program)), ours)| Typed {
+            name,
+            program,
+            verilator: row.verilator,
+            iverilog: row.iverilog,
+            ours,
+        })
+        .collect();
+    typed.push(Typed {
+        name: "a value without parentheses outside a class",
+        program: "module top; string s; initial s = get_randstate; endmodule\n",
+        verilator: "Can't find definition of variable",
+        iverilog: "Unable to bind wire/reg/memory `get_randstate' in `top'",
+        ours: &["`get_randstate` is not declared"],
+    });
+    typed.push(Typed {
+        name: "the arguments the header gives the base class",
+        program: concat!(
+            "class B; function new(int a); endfunction endclass\n",
+            "class C extends B(randomize()); endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        verilator: "",
+        iverilog: "No function named `randomize'",
+        ours: &[],
+    });
+    check_typed("builtin-methods-in-the-body-of-a-class", &typed);
 }
 
 /// Icarus Verilog 13.0 refuses a member after the argument list of a call

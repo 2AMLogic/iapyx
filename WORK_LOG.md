@@ -12,6 +12,55 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #939**: fix(syntax): read a generate construct outside a region in Verilog-2005
+- **PR #918**: fix(elab): report a system task called where an expression is read
+- **PR #842**: fix: check a default a constant call does not use
+- **PR #931**: fix(names): read the built-in object methods a class calls on itself
+- **PR #903**: test(typing): hold completing declarations to the order of the body
+- **PR #913**: fix: report a body port beside a task or function port list
+- **PR #924**: fix(syntax): report a generate region nested in a region or a block
+- **PR #923**: refactor(elab): check every constant select of a vector in one place
+- **PR #922**: fix(elab): print a delay that is an expression in parentheses
+- **PR #907**: fix: bind later function arguments before resolving port completions
+- **PR #919**: fix(elab): read every kind of expression as a delay value
+- **PR #908**: feat(elab): read pulse limits and pulse styles into the design
+- **PR #912**: fix(syntax): read the lifetime of a package declaration
+- **PR #917**: fix: print system calls without arguments by their name alone
+- **PR #892**: fix: report built-in methods on a class or struct that lacks them
+- **PR #905**: fix(elab): refuse a fork-join block in the body of a function
+- **PR #891**: fix(elab): let a port type read the body's parameters ahead of it
+- **PR #900**: fix(syntax): parse extern design-unit headers without defining empty bodies
+- **PR #906**: fix(elab): walk long binary expressions without overflowing the stack
+- **PR #819**: fix(typing): read an earlier argument in a default before a name of the declaring scope
+- **PR #899**: fix(syntax): preserve top-level declarations after unclosed module items
+- **PR #860**: feat(elab): read system timing checks into the design
+- **PR #890**: fix(syntax): report a modport's missing port list once
+- **PR #897**: fix(elab): lower a long binary chain without overflowing the stack
+- **PR #886**: fix(elab): cite the governing clauses in return diagnostics
+- **Issue #928** (closed): syntax: a generate construct outside a `generate` region is refused when read as Verilog-2005
+- **Issue #873** (closed): Elaboration: report a system task called in an expression, assign q = $display(d);
+- **Issue #826** (closed): A constant call accepts a default argument value it does not use, where the default is no constant expression
+- **Issue #920** (closed): Name resolution reports randomize, srandom and get_randstate as undeclared when a class calls them on itself
+- **Issue #888** (closed): A second completed function argument loses the body items before it
+- **Issue #909** (closed): A body port declaration on an ANSI-header task or function is dropped without a diagnostic
+- **Issue #921** (closed): elaboration: a generate region nested in a generate region is accepted, and its items are never declared
+- **Issue #911** (closed): Check a constant select of a declared vector in one place: the elaborator's port_select and signal_select repeat the same rule
+- **Issue #914** (closed): Print a delay that is an expression in the parentheses it needs
+- **Issue #901** (closed): A body parameter that reads a later argument is refused when the body completes an earlier one
+- **Issue #916** (closed): A conditional in a delay is dropped from a list of values without a diagnostic
+- **Issue #904** (closed): syntax: a package declared with a lifetime is refused (`package automatic p;`)
+- **Issue #902** (closed): Print zero-argument system functions in a form Verilog-2005 accepts
+- **Issue #876** (closed): Take string and enum method names from the typing layer in name resolution, and stop accepting them on a class or struct that lacks them
+- **Issue #884** (closed): Elaboration accepts a fork-join and a fork-join_any block in a function
+- **Issue #875** (closed): A port type cannot read an argument completed by a declaration that reads a name of the body
+- **Issue #895** (closed): syntax: an unclosed list in a module or interface body reports more per following extern program or config than before #870
+- **Issue #880** (closed): syntax: `extern module` and `extern interface` headers are refused, and so is `extern program` inside a module or an interface
+- **Issue #896** (closed): elab: a long chain of binary operators still overflows the stack outside expression lowering
+- **Issue #791** (closed): A default argument that names an earlier argument reads a module name of the same spelling instead
+- **Issue #869** (closed): syntax: a module item that lacks its closer runs through the packages, primitives and configurations after it
+- **Issue #889** (closed): syntax: a modport declaration missing its port list reports the token twice
+- **Issue #893** (closed): elab: a long binary chain overflows the stack in expression lowering
+- **Issue #883** (closed): Diagnostics of a return cite IEEE 1800 §9.2.3 and §13.5.1 where §9.3.2 and §12.8 hold the rule
 - **Issue #862** (closed): A constant call refuses an argument whose body declaration reads a localparam of the function
 - **PR #881**: fix: read a completed function argument in the scope of its body
 - **Issue #864** (closed): syntax: a class, package, interface or program item that lacks its closer runs to the end of the file

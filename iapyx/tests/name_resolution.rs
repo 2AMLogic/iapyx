@@ -3667,24 +3667,271 @@ fn a_static_method_does_not_call_a_builtin_object_method_without_an_object() {
     );
     let tail = "  endfunction\nendclass\nmodule top; C c = new; initial c.f(c); endmodule\n";
     for (call, method) in BUILTIN_OBJECT_METHODS {
-        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "")] {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
             let written = format!("{prefix}{call}");
             let program = format!("{head}    {written};\n{tail}");
-            if prefix.is_empty() {
-                one_error(
-                    &resolve(&program),
-                    &[&format!("`{method}` is not declared")],
+            one_error(
+                &resolve(&program),
+                &[&format!(
+                    "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                )],
+            );
+        }
+        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+    }
+}
+
+/// A class `C` derived from `B`, with `item` as an item of its body.
+fn class_with(item: &str) -> String {
+    format!(
+        concat!(
+            "class B; rand int b; endclass\n",
+            "class C extends B;\n",
+            "  rand int x;\n",
+            "  constraint k {{ x > 0; }}\n",
+            "  string s;\n",
+            "  {item}\n",
+            "endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+        item = item
+    )
+}
+
+/// The initializer of a property, a constraint and a covergroup of a class
+/// have the object they are part of (IEEE 1800 §8.7, §8.11), so the methods
+/// built into every object are read there after `this`, after `super` and
+/// by name. So are the arguments the header gives the base class, which its
+/// constructor passes on (§8.17).
+#[test]
+fn builtin_object_methods_resolve_where_a_class_has_an_object() {
+    for item in [
+        "int y = CALL;",
+        "int z = 1, y = CALL;",
+        "const int y = CALL;",
+        "int y[2] = '{0, CALL};",
+        "constraint c { x > CALL; }",
+        "constraint c { if (x > 1) { x > CALL; } else { x < 9; } }",
+        "static constraint c { soft x > CALL; }",
+        "covergroup g; coverpoint CALL; endgroup function new(); g = new; endfunction",
+        "covergroup g; coverpoint x iff (CALL); endgroup function new(); g = new; endfunction",
+    ] {
+        for (call, method) in [
+            ("randomize()", "randomize"),
+            ("randomize", "randomize"),
+            ("get_randstate()", "get_randstate"),
+            ("get_randstate", "get_randstate"),
+        ] {
+            for prefix in ["this.", "super.", ""] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                let design = resolve(&program);
+                clean(&design);
+                assert_eq!(
+                    target(&design, &format!("{prefix}{method}")),
+                    Target::Builtin,
+                    "{program}"
                 );
-            } else {
+            }
+        }
+    }
+    for call in ["randomize()", "this.randomize()", "randomize"] {
+        clean(&resolve(&format!(
+            "class B; function new(int a); endfunction endclass\nclass C extends B({call}); endclass\nmodule top; C c = new; endmodule\n"
+        )));
+    }
+}
+
+/// A static property is part of no object (§8.9), and neither is a constant
+/// expression in the body of a class, so the methods built into every
+/// object are reported there (§8.11), after `this`, after `super` and by
+/// name, once and at the name. The diagnostic of an initializer names the
+/// property.
+#[test]
+fn a_static_initializer_and_a_constant_of_a_class_have_no_object() {
+    let refused = |program: &str, written: &str, method: &str, owner: &str, place: &str| {
+        one_error(
+            &resolve(program),
+            &[&format!(
+                "`{method}` is a method of an object of the class `{owner}`, so {place} does not call it without an object ({written})"
+            )],
+        );
+    };
+    let property = "the initializer of the static property `y`";
+    for (call, method) in BUILTIN_OBJECT_METHODS {
+        for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+            let written = format!("{prefix}{method}");
+            for item in [
+                "static int y = CALL;",
+                "static int z = 1, y = CALL;",
+                "local static const int y = CALL;",
+            ] {
+                let program = class_with(&item.replace("CALL", &format!("{prefix}{call}")));
+                refused(&program, &written, method, owner, property);
+            }
+        }
+    }
+    for (prefix, owner) in [("this.", "C"), ("super.", "B"), ("", "C")] {
+        let written = format!("{prefix}randomize");
+        for call in ["randomize()", "randomize"] {
+            let nested = format!(
+                "class Outer;\n  class B; endclass\n  class C extends B; static int y = {prefix}{call}; endclass\nendclass\nmodule top; Outer o = new; endmodule\n"
+            );
+            refused(&nested, &written, "randomize", owner, property);
+        }
+        for item in [
+            "int a[CALL];",
+            "static int a[CALL];",
+            "localparam int L = CALL;",
+            "typedef bit [CALL:0] t;",
+            "enum { A1 = CALL } e;",
+            "struct { int a = CALL; } t;",
+        ] {
+            let program = class_with(&item.replace("CALL", &format!("{prefix}randomize()")));
+            refused(
+                &program,
+                &written,
+                "randomize",
+                owner,
+                "a constant expression",
+            );
+        }
+    }
+    // A handle in the initializer names an object, and the inline constraint
+    // of its call has that object (§18.7.1).
+    clean(&resolve(concat!(
+        "class D; rand int d; endclass\n",
+        "class C;\n",
+        "  static D h = new;\n",
+        "  static int y = h.randomize();\n",
+        "  static int z = h.randomize() with { 1 > this.randomize(); };\n",
+        "endclass\n",
+        "module top; C c = new; endmodule\n",
+    )));
+}
+
+/// A function in a constraint does not change the constraints, as
+/// `rand_mode()` and `constraint_mode()` do (§18.5.12), so a constraint and
+/// an inline constraint report both, after `this`, after `super` and by
+/// name. A function the class declares under the name is called.
+#[test]
+fn a_constraint_does_not_call_rand_mode_or_constraint_mode() {
+    for method in ["rand_mode", "constraint_mode"] {
+        for prefix in ["this.", "super.", ""] {
+            let call = format!("{prefix}{method}(0)");
+            for item in [
+                "constraint c { CALL > 0; }",
+                "constraint c { x > CALL; }",
+                "constraint c { if (x > 1) { x > CALL; } }",
+                "static constraint c { x > CALL; }",
+                "function void f(); void'(randomize() with { x > CALL; }); endfunction",
+            ] {
                 one_error(
-                    &resolve(&program),
+                    &resolve(&class_with(&item.replace("CALL", &call))),
                     &[&format!(
-                        "`{method}` is a method of an object of the class `{owner}`, so the static method `f` does not call it without an object ({prefix}{method})"
+                        "`{method}` changes how an object is randomized, so a constraint does not call it ({prefix}{method})"
                     )],
                 );
             }
         }
-        clean(&resolve(&format!("{head}    c.{call};\n{tail}")));
+        clean(&resolve(&format!(
+            "class C; rand int x; function int {method}(int a); return a; endfunction\n  constraint c {{ x > {method}(0); x > this.{method}(0); }} endclass\nmodule top; C c = new; endmodule\n"
+        )));
+    }
+}
+
+/// `randomize` and `get_randstate` take no argument, so a method of a class
+/// calls them without parentheses too (§13.5.5): as a statement, as a value
+/// and with a member of the result after them. The others need an argument.
+/// A name that is written to, triggered or iterated over is not a call.
+#[test]
+fn builtin_object_methods_are_called_by_name_without_parentheses() {
+    let method = |statement: &str| class_with(&format!("task f(); {statement}; endtask"));
+    for (statement, name) in [
+        ("randomize", "randomize"),
+        ("void'(randomize)", "randomize"),
+        ("x = randomize", "randomize"),
+        ("x = randomize + 1", "randomize"),
+        ("if (!randomize) x = 1", "randomize"),
+        ("s = get_randstate", "get_randstate"),
+        ("s = {get_randstate, s}", "get_randstate"),
+        ("x = get_randstate.len()", "get_randstate.len"),
+        (
+            "begin : b x = get_randstate.len(); end",
+            "get_randstate.len",
+        ),
+        ("s[randomize] = 1", "randomize"),
+    ] {
+        let program = method(statement);
+        let design = resolve(&program);
+        clean(&design);
+        assert_eq!(target(&design, name), Target::Builtin, "{program}");
+    }
+    // The body of a method declared outside the class, and each instance of
+    // the module that declares the class.
+    clean(&resolve(concat!(
+        "class C;\n",
+        "  int x; string s;\n",
+        "  extern function void f();\n",
+        "endclass\n",
+        "function void C::f(); s = get_randstate; x = get_randstate.len(); endfunction\n",
+        "module sub;\n",
+        "  class D; int x; function void f(); x = get_randstate.len(); endfunction endclass\n",
+        "  D d = new;\n",
+        "endmodule\n",
+        "module top; C c = new; sub a(); sub b(); endmodule\n",
+    )));
+    for (statement, name) in [
+        ("randomize = 1", "randomize"),
+        ("randomize += 1", "randomize"),
+        ("randomize++", "randomize"),
+        ("x = ++randomize", "randomize"),
+        ("{randomize, x} = 1", "randomize"),
+        ("-> randomize", "randomize"),
+        ("disable randomize", "randomize"),
+        ("foreach (get_randstate[i]) x = i", "get_randstate"),
+        ("x = '{randomize: 1}", "randomize"),
+        ("x = srandom", "srandom"),
+        ("set_randstate", "set_randstate"),
+        ("x = rand_mode", "rand_mode"),
+        ("x = constraint_mode", "constraint_mode"),
+    ] {
+        one_error(
+            &resolve(&method(statement)),
+            &[&format!("`{name}` is not declared")],
+        );
+    }
+    for (value, name) in [
+        ("get_randstate", "get_randstate"),
+        ("get_randstate.len()", "get_randstate.len"),
+        ("randomize", "randomize"),
+    ] {
+        one_error(
+            &resolve(&class_with(&format!(
+                "static function void f(); $display({value}); endfunction"
+            ))),
+            &[&format!(
+                "is a method of an object of the class `C`, so the static method `f` does not call it without an object ({name})"
+            )],
+        );
+        one_error(
+            &resolve(&format!(
+                "module top; initial $display({value}); endmodule\n"
+            )),
+            &[" is not declared"],
+        );
+    }
+    // A declaration of the name is read before the built-in.
+    for program in [
+        "module top; class C; string s; int x; string get_randstate;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+        "module top; string get_randstate; class C; string s; int x;\n  function void f(); s = get_randstate; x = get_randstate.len(); endfunction endclass C c = new; endmodule\n",
+    ] {
+        let design = resolve(program);
+        clean(&design);
+        assert!(
+            matches!(target(&design, "get_randstate"), Target::Symbol(_)),
+            "{program}"
+        );
+        assert_eq!(target(&design, "get_randstate.len"), Target::Builtin);
     }
 }
 

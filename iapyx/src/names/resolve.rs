@@ -213,6 +213,45 @@ fn object_method(name: &str, call: bool) -> bool {
             ))
 }
 
+/// Whether a path written without parentheses is read as a value, which can
+/// be a call of a class method that takes no argument (IEEE 1800 §13.5.5);
+/// `around` is the nodes around its first name, the outermost first. The
+/// target of an assignment, the array of a `foreach`, a variable a `solve`
+/// orders, the event a trigger names, what `disable` names, the type of a
+/// cast and the key of an assignment pattern are not read.
+fn is_value_read(around: &[SyntaxNode]) -> bool {
+    let Some(path) = around.iter().rposition(|node| node.kind() == PATH_EXPR) else {
+        return false;
+    };
+    let outside = &around[..path];
+    let steps = |operation: &SyntaxNode| {
+        operation
+            .children_with_tokens()
+            .any(|part| matches!(part.kind(), PLUS2 | DASH2))
+    };
+    let other_use = outside.last().is_some_and(|parent| match parent.kind() {
+        FOREACH_STMT | PROPERTY_IF | EVENT_TRIGGER | DISABLE_STMT | WAIT_ORDER_STMT | CAST_EXPR => {
+            true
+        }
+        UNARY_EXPR | POSTFIX_EXPR => steps(parent),
+        _ => false,
+    });
+    let ends = around[path].text_range().end;
+    // An index or an argument written inside a target is read.
+    !other_use
+        && !outside
+            .iter()
+            .rev()
+            .take_while(|node| !matches!(node.kind(), SELECT | ARG_LIST))
+            .any(|node| match node.kind() {
+                LVALUE => true,
+                PATTERN_ITEM => node
+                    .children_with_tokens()
+                    .any(|part| part.kind() == COLON && part.text_range().start >= ends),
+                _ => false,
+            })
+}
+
 /// A path supplied as an operand or connection, possibly in parentheses.
 fn expression_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     let mut value = expr.clone();
@@ -11399,13 +11438,13 @@ impl Builder {
                         resolved
                     }
                     Err(miss) => {
-                        // A method built into every object, called by name
-                        // in a method of a class, is called on the object of
-                        // the class (§8.10, §18.13.3).
-                        if matches!(miss, Miss::NotFound)
-                            && self.called_object_method(scope, &first.text, usage)
-                        {
-                            return Resolved::single(Some(Target::Builtin), None);
+                        let call = matches!(usage, PathUse::Call | PathUse::ArrayMethod);
+                        if matches!(miss, Miss::NotFound) {
+                            if let Some(found) =
+                                self.called_object_method(scope, first, file, &first.text, call)
+                            {
+                                return Resolved::single(found.map(|_| Target::Builtin), None);
+                            }
                         }
                         let class = self.std_class(file, &first.text, &miss).filter(|_| {
                             usage == PathUse::TypeQuery || self.is_written_as_type(file, node)
@@ -14207,11 +14246,23 @@ impl Builder {
         site: Option<InstanceId>,
     ) -> SiteStarts {
         let name = first.text.as_str();
-        let sites = self.reference_sites(scope, &site);
-        let found: SiteStarts = sites
+        let sites = self.reference_sites(scope, &site).to_vec();
+        let mut found: SiteStarts = sites
             .iter()
             .map(|&site| self.search_upward(site, name, self.used(file, &first.node)))
             .collect();
+        // `get_randstate.len()` in a class reads the result of the method
+        // built into its object where nothing else declares the name.
+        if matches!(miss, Miss::NotFound) && found.iter().any(|(_, found)| found.is_none()) {
+            if let Some(method) = self.called_object_method(scope, first, file, text, false) {
+                for (_, start) in &mut found {
+                    if start.is_none() {
+                        start.clone_from(&method);
+                    }
+                }
+                return found;
+            }
+        }
         let missing: Vec<InstanceId> = found
             .iter()
             .filter(|(_, found)| found.is_none())
@@ -14960,17 +15011,122 @@ impl Builder {
         Some((method, self.scopes[self.symbols[method].scope].element?))
     }
 
-    /// Whether a name called by name at `scope` is a method built into
-    /// every object, which a method of a class that is not static calls on
-    /// the object of its class as `this.name()` does (IEEE 1800 §8.10,
-    /// §18.13.3): not outside a class, and not in a static method, which
-    /// has no object. A declaration of the name is read first.
-    fn called_object_method(&self, scope: ScopeId, name: &str, usage: PathUse) -> bool {
-        usage == PathUse::Call
-            && object_method(name, true)
-            && self
-                .method_of_class(scope)
-                .is_some_and(|method| !self.is_static_member(method))
+    /// The nodes around `name`, written at `scope` in a class or in a
+    /// subroutine, the outermost first: from the declaration of the
+    /// subroutine or of the class, or from the body of a method declared
+    /// outside its class (§8.24), down to the node that holds `name`.
+    fn nodes_around(&self, scope: ScopeId, file: FileId, name: &SyntaxNode) -> Vec<SyntaxNode> {
+        let at = name.text_range().start;
+        let holds = |node: &SyntaxNode| node.text_range().contains(at);
+        let mut within = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .filter(|&id| {
+                matches!(
+                    self.scopes[id].kind,
+                    ScopeKind::Class | ScopeKind::Function | ScopeKind::Task
+                )
+            })
+            .find_map(|id| {
+                let current = &self.scopes[id];
+                let declared = current.node.as_ref().filter(|_| current.file == file);
+                let body = self
+                    .out_of_block_bodies
+                    .get(&id)
+                    .filter(|(_, defined, _)| *defined == file)
+                    .map(|(body, ..)| body);
+                declared.into_iter().chain(body).find(|node| holds(node))
+            })
+            .cloned();
+        let mut around = Vec::new();
+        while let Some(node) = within.filter(|node| node != name) {
+            within = node.children().find(holds);
+            around.push(node);
+        }
+        around
+    }
+
+    /// Whether the place in a class where a name is written has an object
+    /// of the class, on which the methods built into every object are
+    /// called: `Err` says what has none, for a diagnostic. `around` is the
+    /// nodes around the name, which is written at `scope`.
+    ///
+    /// A method has the object it is called on, unless it is static (IEEE
+    /// 1800 §8.10). A constraint and a covergroup of a class have the
+    /// object they are part of (§8.11), and an inline constraint has the
+    /// one its call randomizes (§18.7.1). The initializer of a property and
+    /// the arguments the header gives the base class are read while the
+    /// object is constructed (§8.7, §8.17): §8.11 lists neither as a place
+    /// for `this`, which both references read in the initializer. A static
+    /// property is part of no object (§8.9), and any other expression in
+    /// the body of a class, a dimension or the value of a parameter, is a
+    /// constant.
+    fn object_of_class(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        around: &[SyntaxNode],
+    ) -> Result<(), String> {
+        if let Some(method) = self.method_of_class(scope) {
+            if self.is_static_member(method) {
+                return Err(format!("the static method `{}`", self.symbols[method].name));
+            }
+            return Ok(());
+        }
+        for (index, node) in around.iter().enumerate().rev() {
+            let held = around.get(index + 1);
+            match node.kind() {
+                CONSTRAINT_BLOCK | COVERGROUP_DECL => return Ok(()),
+                CLASS_DECL if held.is_some_and(|held| held.kind() == ARG_LIST) => return Ok(()),
+                CLASS_DECL => break,
+                VAR_DECL => {
+                    let Some(property) = held.filter(|held| {
+                        held.kind() == DECL_ITEM
+                            && around
+                                .get(index + 2)
+                                .is_some_and(|part| part.kind() != UNPACKED_DIMENSION)
+                    }) else {
+                        break;
+                    };
+                    let start = node.text_range().start;
+                    if !self.static_property_ranges.contains_key(&(file, start)) {
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "the initializer of the static property `{}`",
+                        ast::DeclItem::from_syntax(property.clone())
+                            .name()
+                            .unwrap_or_default()
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("a constant expression".to_owned())
+    }
+
+    /// Reads by name a method built into every object, on the object of the
+    /// class the name is written in, as `this.name()` does (IEEE 1800 §8.10,
+    /// §18.13.3); `call` is whether parentheses follow the name and `text`
+    /// is the path that starts with it. `None` where the name is no such
+    /// method: outside a class, and where it is neither called nor read as
+    /// a value. `Some(None)` is a method reported there. A declaration of
+    /// the name is read first.
+    fn called_object_method(
+        &mut self,
+        scope: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        call: bool,
+    ) -> Option<Option<Cursor>> {
+        if !object_method(&segment.text, call) {
+            return None;
+        }
+        let class = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+            .find(|&id| self.scopes[id].kind == ScopeKind::Class)?;
+        if !call && !is_value_read(&self.nodes_around(scope, file, &segment.node)) {
+            return None;
+        }
+        Some(self.own_object_method(class, segment, file, text, scope))
     }
 
     /// A static method has no object of its class, so a property or a
@@ -15134,11 +15290,13 @@ impl Builder {
     }
 
     /// A method built into every object, read after `this` or `super`
-    /// (§8.11, §8.15) in the class whose scope is `scope`, which declares
-    /// none of that name (IEEE 1800 §18.8, §18.9, §18.13.3): it is a method
-    /// of the object of the class, which a static method has none of
-    /// (§8.10), so in one it is reported at the name. Elsewhere it is a
-    /// built-in.
+    /// (§8.11, §8.15) or by name in the class whose scope is `scope`, which
+    /// declares none of that name (IEEE 1800 §18.8, §18.9, §18.13.3): it is
+    /// a method of the object of the class, so it is reported at the name
+    /// where there is none, as [`Self::object_of_class`] says. A function in
+    /// a constraint, an inline one included, does not change the
+    /// constraints, so `rand_mode` and `constraint_mode` are reported there
+    /// too (§18.5.12). Elsewhere it is a built-in.
     fn own_object_method(
         &mut self,
         scope: ScopeId,
@@ -15147,22 +15305,29 @@ impl Builder {
         text: &str,
         written_in: ScopeId,
     ) -> Option<Cursor> {
-        let Some((method, _)) = self.static_method(written_in) else {
-            return Some(Cursor::Builtin);
+        let name = &segment.text;
+        let around = self.nodes_around(written_in, file, &segment.node);
+        let message = match self.object_of_class(written_in, file, &around) {
+            Err(place) => {
+                let owner = self.scopes[scope].element.map_or_else(
+                    || "a class".to_owned(),
+                    |class| format!("the class `{}`", self.elements[class].name),
+                );
+                format!(
+                    "`{name}` is a method of an object of {owner}, so {place} does not call it without an object ({text})"
+                )
+            }
+            Ok(())
+                if matches!(name.as_str(), "rand_mode" | "constraint_mode")
+                    && around.iter().any(|node| node.kind() == CONSTRAINT_BLOCK) =>
+            {
+                format!(
+                    "`{name}` changes how an object is randomized, so a constraint does not call it ({text})"
+                )
+            }
+            Ok(()) => return Some(Cursor::Builtin),
         };
-        let owner = self.scopes[scope].element.map_or_else(
-            || "a class".to_owned(),
-            |class| format!("the class `{}`", self.elements[class].name),
-        );
-        let method = &self.symbols[method].name;
-        self.error(
-            file,
-            segment.node.text_range(),
-            format!(
-                "`{}` is a method of an object of {owner}, so the static method `{method}` does not call it without an object ({text})",
-                segment.text
-            ),
-        );
+        self.error(file, segment.node.text_range(), message);
         None
     }
 
