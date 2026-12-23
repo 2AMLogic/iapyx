@@ -2954,9 +2954,9 @@ where the pattern stands: `int L[4] = '{n{1}};` with `n` a function input or
 a local is `Expecting expression to be constant`, as a key is, where this
 crate reads the value `n` has at the call. A count with an `x` aborts it
 (`Internal Error: ... toUInt with 4-state`). These are checked against the
-standard in `tests/typing_sv.rs` alone. A replication in an instance's
-array parameter override is still reported as unsupported by the
-elaborator's own reader of patterns in `iapyx/src/elab/plan/param.rs`.
+standard in `tests/typing_sv.rs` alone. The typing evaluator also reads a replicated pattern in an
+instance's array parameter override, in the declared type of the parameter
+and the scope of the parent instance.
 
 ### A pattern for a packed value
 

@@ -2006,6 +2006,29 @@ fn lint(name: &str, source: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The flags either reference reads a program of `language` with, its top module
+/// named `top`. A test writes out a list of its own only where the list differs
+/// for a reason: another top module, or an option the test is about.
+fn reference_flags(simulator: &str, language: Language) -> Vec<&'static str> {
+    let (icarus, verilator) = match language {
+        Language::Verilog2005 => ("-g2005", "1364-2005"),
+        Language::SystemVerilog => ("-g2012", "1800-2017"),
+    };
+    if simulator == "iverilog" {
+        vec![icarus, "-s", "top"]
+    } else {
+        vec![
+            "--lint-only",
+            "--timing",
+            "--default-language",
+            verilator,
+            "-Wno-fatal",
+            "--top-module",
+            "top",
+        ]
+    }
+}
+
 fn reference_stderr(
     simulator: &str,
     flags: &[&str],
@@ -2134,6 +2157,36 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Each element matches the `int` key (IEEE 1800-2017 §10.9.2). Neither
+/// pinned reference reads an array assignment pattern with a type key.
+#[test]
+fn a_type_key_initializes_an_array_parameter_where_the_references_refuse_it() {
+    let program = r#"module top;
+  localparam int A[1:0] = '{int: 7};
+  initial $display("%m %0d %0d", A[1], A[0]);
+endmodule"#;
+    assert_eq!(ours(program, Language::SystemVerilog).unwrap(), ["top 7 7"]);
+    let work = Scratch::new("iapyx-elab", "array-parameter-type-key");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _, version) in references() {
+        let (flags, reason): (&[&str], _) = if simulator == "iverilog" {
+            (&["-g2012"], "syntax error")
+        } else {
+            (
+                &["--lint-only"],
+                "Data-type key in array assignment pattern",
+            )
+        };
+        let (accepted, printed) =
+            reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+        assert!(
+            !accepted && printed.contains(reason),
+            "{simulator} {version}: {printed}"
+        );
+    }
+}
+
 /// An ANSI-style header may write a port as `direction .name(expr)`, which
 /// names the port apart from the object it binds (IEEE 1800 §23.2.2.1/2).
 /// Icarus Verilog 13.0 refuses the form with a syntax error in the port
@@ -2223,30 +2276,19 @@ fn positional_and_named_connections_mixed_are_refused_as_the_references_refuse_t
         "iapyx {changed}"
     );
     for (simulator, _path, version) in &references {
-        let (flags, expected): (&[&str], &[&str]) = if *simulator == "iverilog" {
-            (
-                &["-g2012"],
-                &[
-                    "case0.sv:5: syntax error",
-                    "error: Syntax error in instance port expression(s).",
-                ],
-            )
+        let expected: &[&str] = if *simulator == "iverilog" {
+            &[
+                "case0.sv:5: syntax error",
+                "error: Syntax error in instance port expression(s).",
+            ]
         } else {
-            (
-                &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-                &[
-                    "case0.sv:5:",
-                    "Mixing positional and .*/named instantiation connection",
-                ],
-            )
+            &[
+                "case0.sv:5:",
+                "Mixing positional and .*/named instantiation connection",
+            ]
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             !accepted && expected.iter().all(|text| printed.contains(text)),
             "{simulator} {version} {changed}: {printed}"
@@ -2304,18 +2346,8 @@ fn a_repeated_wildcard_connection_is_refused_as_verilator_refuses_it_where_icaru
             "`{written}`: iapyx {changed}"
         );
         for (simulator, _path, version) in &references {
-            let flags: &[&str] = if *simulator == "iverilog" {
-                &["-g2012"]
-            } else {
-                &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-            };
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             let as_recorded = if *simulator == "iverilog" || refused.is_empty() {
                 accepted
             } else {
@@ -2569,18 +2601,8 @@ fn a_decimal_number_with_a_second_x_or_z_digit_is_refused_as_icarus_refuses_it()
                 ));
             }
             for (simulator, _path, version) in &references {
-                let flags: &[&str] = if *simulator == "iverilog" {
-                    &["-g2012"]
-                } else {
-                    &[
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                };
-                let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
                 // Icarus Verilog alone refuses the second digit.
                 let recorded = if refused && *simulator == "iverilog" {
                     !accepted && printed.contains("syntax error")
@@ -2680,24 +2702,12 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         for (simulator, _path, version) in &references {
             // What each reference prints for the program, so that a moved pin
             // which changes either reading makes the record be written again.
-            let (flags, expected): (&[&str], &str) = match *simulator {
-                "iverilog" => (
-                    ["-g2012", "-s", "top"].as_slice(),
-                    "is being used in a constant expression",
-                ),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    "Expecting expression to be constant",
-                ),
+            let expected = match *simulator {
+                "iverilog" => "is being used in a constant expression",
+                _ => "Expecting expression to be constant",
             };
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             assert!(
                 accepted == (*simulator == "iverilog") && printed.contains(expected),
                 "{simulator} {version} reads the program otherwise than \
@@ -2739,28 +2749,17 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     for (simulator, _path, version) in &references {
         // What each reference does with the program, so that a moved pin
         // which changes either reading makes the record be written again.
-        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
-            "iverilog" => (
-                ["-g2012", "-s", "top"].as_slice(),
-                false,
-                "Unable to evaluate parameter n value",
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (false, "Unable to evaluate parameter n value"),
             _ => (
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
                 true,
                 // The operand has one one and seven zeros, so `N=7` shows
                 // that the converted real selects the zeros.
                 "N=7",
             ),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
@@ -2837,32 +2836,20 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
                 // What each reference prints for the program, so that a moved
                 // pin which changes either reading makes the record be
                 // written again.
-                let (flags, expected): (&[&str], String) = if *simulator == "iverilog" {
-                    (
-                        ["-g2012", "-s", "top"].as_slice(),
-                        if in_function {
-                            format!(
-                                "{written} is not a built-in function, so cannot be used in \
-                                 a constant function"
-                            )
-                        } else {
-                            "Unable to evaluate parameter n value".to_owned()
-                        },
-                    )
+                let expected = if *simulator == "iverilog" {
+                    if in_function {
+                        format!(
+                            "{written} is not a built-in function, so cannot be used in a \
+                             constant function"
+                        )
+                    } else {
+                        "Unable to evaluate parameter n value".to_owned()
+                    }
                 } else {
-                    (
-                        [
-                            "--lint-only",
-                            "--timing",
-                            "-Wno-fatal",
-                            "--top-module",
-                            "top",
-                        ]
-                        .as_slice(),
-                        format!("Unsupported or unknown PLI call: '{written}'"),
-                    )
+                    format!("Unsupported or unknown PLI call: '{written}'")
                 };
-                let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
                 if accepted || !printed.contains(&expected) {
                     failures.push(format!(
                         "{call} in {form} against {simulator} {version}: expected a rejection \
@@ -3141,22 +3128,12 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         // Whether each reference accepts the program, and the text a
         // rejection prints, so that a moved pin which changes either reading
         // makes the record be written again.
-        let (flags, accepts, expected): (&[&str], bool, Option<&str>) = match *simulator {
-            "iverilog" => (["-g2012", "-s", "top"].as_slice(), true, None),
-            _ => (
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-                false,
-                Some("Width of bit extract must be positive"),
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (true, None),
+            _ => (false, Some("Width of bit extract must be positive")),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && expected.is_none_or(|text| printed.contains(text)),
             "{simulator} {version} reads the program otherwise than \
@@ -3301,25 +3278,13 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
         for (simulator, _path, version) in &references {
             // What each reference prints for the program, so that a moved pin
             // which changes either reading makes the record be written again.
-            let (flags, expected): (&[&str], &str) = match *simulator {
-                "iverilog" => (
-                    ["-g2012", "-s", "top"].as_slice(),
-                    "specparam declaration is not allowed in generate block.",
-                ),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    "syntax error, unexpected specparam",
-                ),
+            let expected = match *simulator {
+                "iverilog" => "specparam declaration is not allowed in generate block.",
+                _ => "syntax error, unexpected specparam",
             };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains(expected) {
                 failures.push(format!(
                     "generate-block specparam case {index}: {simulator} {version} reads the program \
@@ -3458,22 +3423,13 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
             // What each reference prints for the program, so that a moved pin
             // which changes either reading makes the record be written again:
             // `None` when the reference reads it.
-            let (flags, expected): (&[&str], Option<&str>) = match *simulator {
-                "iverilog" => (["-g2012", "-s", "top"].as_slice(), icarus),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    Some("syntax error, unexpected specparam"),
-                ),
+            let expected = match *simulator {
+                "iverilog" => icarus,
+                _ => Some("syntax error, unexpected specparam"),
             };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted == expected.is_some() || !printed.contains(expected.unwrap_or("")) {
                 failures.push(format!(
                     "interface or program specparam case {index}: {simulator} {version} reads the program \
@@ -3909,20 +3865,9 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
             } else {
                 verilator
             };
-            let flags: &[&str] = if *simulator == "iverilog" {
-                ["-g2012", "-s", "top"].as_slice()
-            } else {
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice()
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted == expected.refuses || !printed.contains(expected.prints) {
                 failures.push(format!(
                     "specify block case {index}: {simulator} {version} reads the program otherwise \
@@ -3987,12 +3932,15 @@ fn module_paths(source: &str, language: Language) -> Result<Vec<String>, String>
 /// Verilog prints `sorry` (§30.4.4.4); a parallel connection with a list
 /// of sources or of destinations (§30.4.5); a data source that reads a
 /// name nothing declares, which Icarus Verilog does not bind; and a
-/// source that is a variable (§30.4.1). Icarus Verilog applies a path
-/// with a bit or part select in a terminal to the whole vector, with a
-/// warning, so it reads a select outside the range of the port, a part
-/// select written against that range, a select of a scalar and an indexed
-/// part select of no width, each an error here (§11.5.1, §30.4.1), and
-/// elaboration holds the selects it reads. Icarus Verilog refuses, and
+/// source that is a variable (§30.4.1). Icarus Verilog refuses a delay
+/// that calls a function, whatever the function holds; elaboration runs
+/// it at each corner of the delay, and refuses an enum of the function
+/// whose names have one value at a corner (§6.19). Icarus Verilog applies
+/// a path with a bit or part select in a terminal to the whole vector,
+/// with a warning, so it reads a select outside the range of the port, a
+/// part select written against that range, a select of a scalar and an
+/// indexed part select of no width, each an error here (§11.5.1, §30.4.1),
+/// and elaboration holds the selects it reads. Icarus Verilog refuses, and
 /// elaboration reads: a list of delays without parentheses and a delay
 /// that is an expression without them, `-1` (A.7.4 `path_delay_value`),
 /// and `edge` as the edge of a path read as IEEE 1800 (A.7.4
@@ -4232,6 +4180,25 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
             Language::SystemVerilog,
             Ours::Refuses(SOURCE),
             READS,
+        ),
+        // ---- an enum the function of a delay declares, at a corner of the delay ----
+        (
+            "module top(input a, output y);\n  \
+             function automatic int f(input int x);\n    \
+             typedef enum int {B = 0, @A = (0:1:2)} e;\n    f = x;\n  endfunction\n  \
+             specify (a => y) = (f(1)); endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Refuses("enum name `A` has a duplicate value"),
+            REFUSES("Path delay value must be constant (top.f(32'sd1))."),
+        ),
+        (
+            "module top(input a, output y);\n  \
+             function automatic int f(input int x);\n    localparam int V = (0:1:2);\n    \
+             typedef enum int {B = 0, @A = V} e;\n    f = x;\n  endfunction\n  \
+             specify (a => y) = (f(1)); endspecify\nendmodule\n",
+            Language::SystemVerilog,
+            Ours::Refuses("enum name `A` has a duplicate value"),
+            REFUSES("Path delay value must be constant (top.f(32'sd1))."),
         ),
         // ---- the selects, which Icarus Verilog applies to the whole vector ----
         (
@@ -4706,7 +4673,7 @@ fn an_edge_control_specifier_in_a_timing_check_is_read_as_the_references_read_it
                     verilator
                 };
                 let model = work.path().join(format!("case{index}.vvp"));
-                let flags = generate_syntax_flags(simulator, language);
+                let flags = reference_flags(simulator, language);
                 let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
                 if accepted == expected.refuses || !printed.contains(expected.prints) {
                     failures.push(format!(
@@ -4860,8 +4827,8 @@ fn a_select_of_a_vectored_net_is_rejected_where_the_references_read_it() {
         for (simulator, _path, version) in &references {
             if *simulator == "iverilog" && index == 2 {
                 let model = work.path().join("case2.vvp");
-                let (accepted, printed) =
-                    reference_stderr(simulator, &["-g2012", "-s", "top"], &path, &model);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
                 assert!(
                     !accepted && printed.contains("syntax error"),
                     "{simulator} {version} reads a `vectored` net with no range otherwise than \
@@ -4917,26 +4884,12 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
         // Whether each reference reads the program, and what it prints, so
         // that a moved pin which changes either reading makes the record be
         // written again.
-        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
-            "iverilog" => (
-                ["-g2012", "-s", "top"].as_slice(),
-                false,
-                "Cast base expression must be a vector type.",
-            ),
-            _ => (
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-                true,
-                "A=2 B=3 C=-3",
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (false, "Cast base expression must be a vector type."),
+            _ => (true, "A=2 B=3 C=-3"),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
@@ -4975,21 +4928,12 @@ fn a_real_to_string_cast_is_rejected_as_icarus_rejects_it() {
         "{error}"
     );
     for (simulator, _, version) in &references {
-        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
-            "iverilog" => (&["-g2012", "-s", "top"], false, "cast"),
-            _ => (
-                &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-                true,
-                "L=2 B0=64 B1=4 B2=0",
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (false, "cast"),
+            _ => (true, "L=2 B0=64 B1=4 B2=0"),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
@@ -5033,26 +4977,12 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
         // Whether each reference reads the program, and what it prints, so
         // that a moved pin which changes either reading makes the record be
         // written again.
-        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
-            "iverilog" => (
-                ["-g2012", "-s", "top"].as_slice(),
-                false,
-                "The argument to $signed must be a vector type.",
-            ),
-            _ => (
-                [
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-                true,
-                "X=0",
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (false, "The argument to $signed must be a vector type."),
+            _ => (true, "X=0"),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
@@ -5602,23 +5532,12 @@ fn an_operator_assignment_requires_systemverilog() {
     let model = work.path().join("case0.vvp");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
-        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
-            "iverilog" => (["-g2005", "-s", "top"].as_slice(), true, ""),
-            _ => (
-                [
-                    "--lint-only",
-                    "--default-language",
-                    "1364-2005",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-                false,
-                "syntax error, unexpected '='",
-            ),
+        let (accepts, expected) = match *simulator {
+            "iverilog" => (true, ""),
+            _ => (false, "syntax error, unexpected '='"),
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             accepted == accepts && printed.contains(expected),
             "{simulator} {version} reads `x += 1` as Verilog-2005 otherwise than \
@@ -5814,19 +5733,8 @@ fn a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition() {
     let model = work.path().join("case0.vvp");
     fs::write(&source, verilog).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
-            _ => [
-                "--lint-only",
-                "--default-language",
-                "1364-2005",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ]
-            .as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             !accepted && printed.contains("syntax error"),
             "{simulator} {version} reads a `do` loop as Verilog-2005 otherwise than \
@@ -5857,11 +5765,8 @@ fn a_do_loop_requires_systemverilog_and_declares_no_name_in_its_condition() {
     let source = work.path().join("case1.sv");
     fs::write(&source, systemverilog).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2012", "-s", "top"].as_slice(),
-            _ => ["--lint-only", "-Wno-fatal", "--top-module", "top"].as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         let refused = match *simulator {
             "iverilog" => "Unable to bind wire/reg/memory `k' in `top'",
             _ => "Can't find definition of variable: 'k'",
@@ -6199,8 +6104,8 @@ fn a_violated_qualifier_stops_verilator_and_warns_in_icarus_verilog() {
         for (simulator, _path, version) in &references {
             if *simulator == "iverilog" {
                 let model = work.path().join(format!("case{index}.vvp"));
-                let (accepted, printed) =
-                    reference_stderr(simulator, &["-g2012", "-s", "top"], &source, &model);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
                 if !case {
                     assert!(
                         !accepted && printed.contains("syntax error"),
@@ -6273,19 +6178,8 @@ fn a_qualified_statement_requires_systemverilog() {
     let model = work.path().join("case0.vvp");
     fs::write(&source, verilog).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
-            _ => [
-                "--lint-only",
-                "--default-language",
-                "1364-2005",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ]
-            .as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         assert!(
             !accepted && printed.contains("syntax error"),
             "{simulator} {version} reads a qualified statement as Verilog-2005 otherwise than \
@@ -6367,7 +6261,7 @@ fn edge_controls_agree_with_the_references_on_real_expressions() {
         assert_eq!(result.is_ok(), valid, "@({event}): {result:?}");
         fs::write(&source, program).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) = reference_stderr(simulator, &flags, &source, &model);
             assert_eq!(
                 accepted, valid,
@@ -6593,7 +6487,7 @@ fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_t
                 verilator
             };
             let model = work.path().join(format!("case{index}.vvp"));
-            let flags = generate_syntax_flags(simulator, language);
+            let flags = reference_flags(simulator, language);
             let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains(expected) {
                 failures.push(format!(
@@ -6635,8 +6529,8 @@ fn edge_and_iff_require_systemverilog_and_their_misplaced_forms_are_refused_as_t
     for (simulator, _path, version) in &references {
         if *simulator == "iverilog" {
             let model = work.path().join("edge.vvp");
-            let (accepted, printed) =
-                reference_stderr(simulator, &["-g2005", "-s", "top"], &source, &model);
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains("Edge event requires SystemVerilog.") {
                 failures.push(format!(
                     "`@(edge clk)` read as Verilog-2005: Icarus Verilog {version} reads it \
@@ -6867,7 +6761,7 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
                     format!("syntax error, unexpected {operator}")
                 };
                 let model = work.path().join(format!("case{index}.vvp"));
-                let flags = generate_syntax_flags(simulator, language);
+                let flags = reference_flags(simulator, language);
                 let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
                 if accepted || !printed.contains(&expected) {
                     failures.push(format!(
@@ -6893,7 +6787,7 @@ fn a_for_initialization_with_an_operator_assignment_is_a_syntax_error_as_the_ref
         }
         for (simulator, _path, version) in &references {
             let model = work.path().join("control.vvp");
-            let flags = generate_syntax_flags(simulator, language);
+            let flags = reference_flags(simulator, language);
             let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if !accepted {
                 failures.push(format!(
@@ -7038,28 +6932,6 @@ fn real_generate_cases_with_unknown_bits_in_a_literal_or_localparam() {
     }
 }
 
-/// The flags either reference reads a generate syntax fixture with in its
-/// declared language.
-fn generate_syntax_flags(simulator: &str, language: Language) -> Vec<&'static str> {
-    let (icarus, verilator) = match language {
-        Language::Verilog2005 => ("-g2005", "1364-2005"),
-        Language::SystemVerilog => ("-g2012", "1800-2017"),
-    };
-    if simulator == "iverilog" {
-        vec![icarus, "-s", "top"]
-    } else {
-        vec![
-            "--language",
-            verilator,
-            "--lint-only",
-            "--timing",
-            "-Wno-fatal",
-            "--top-module",
-            "top",
-        ]
-    }
-}
-
 /// A loop generate construct takes one assignment in its initialization
 /// and one in its step (IEEE 1364-2005 §12.4.1 and A.4.2
 /// `genvar_assignment`; IEEE 1800 §27.4 and A.4.2 `genvar_initialization`,
@@ -7179,7 +7051,7 @@ fn a_second_assignment_in_a_loop_generate_header_is_a_syntax_error_as_the_refere
                 "syntax error, unexpected ',', expecting"
             };
             let model = work.path().join(format!("case{index}.vvp"));
-            let flags = generate_syntax_flags(simulator, language);
+            let flags = reference_flags(simulator, language);
             let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains(expected) {
                 failures.push(format!(
@@ -7276,7 +7148,7 @@ fn a_casez_of_a_generate_case_is_a_syntax_error_as_the_references_refuse_it() {
                 &format!("syntax error, unexpected {keyword}")
             };
             let model = work.path().join(format!("case{index}.vvp"));
-            let flags = generate_syntax_flags(simulator, language);
+            let flags = reference_flags(simulator, language);
             let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains(expected) {
                 failures.push(format!(
@@ -7792,28 +7664,16 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
             let model = work.path().join(format!("verilog{index}.vvp"));
+            let flags = reference_flags(simulator, Language::Verilog2005);
             if *simulator == "iverilog" {
-                let (accepted, printed) =
-                    reference_stderr("iverilog", &["-g2005", "-s", "top"], &source, &model);
+                let (accepted, printed) = reference_stderr("iverilog", &flags, &source, &model);
                 assert!(
                     !accepted && printed.contains(refusal),
                     "Icarus Verilog {version} reads a form of IEEE 1800 as Verilog-2005 \
                      otherwise: {printed}"
                 );
             } else {
-                let (accepted, printed) = reference_stderr(
-                    "verilator",
-                    &[
-                        "--lint-only",
-                        "--default-language",
-                        "1364-2005",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ],
-                    &source,
-                    &model,
-                );
+                let (accepted, printed) = reference_stderr("verilator", &flags, &source, &model);
                 assert!(
                     accepted,
                     "Verilator {version} refuses a form as 1364-2005 that \
@@ -7934,19 +7794,8 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
             );
         } else {
             let model = work.path().join("unnamed.vvp");
-            let (accepted, printed) = reference_stderr(
-                "verilator",
-                &[
-                    "--lint-only",
-                    "--default-language",
-                    "1364-2005",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-                &source,
-                &model,
-            );
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr("verilator", &flags, &source, &model);
             assert!(
                 accepted,
                 "Verilator {version} refuses a localparam in a block without a name as \
@@ -8628,25 +8477,13 @@ fn a_hierarchical_name_in_a_parameter_value_is_rejected_as_the_references_reject
         for (simulator, _path, version) in &references {
             // What each reference prints for the program, so that a moved pin
             // which changes either reading makes the record be written again.
-            let (flags, expected): (&[&str], &str) = match *simulator {
-                "iverilog" => (
-                    ["-g2012", "-s", "top"].as_slice(),
-                    "is not allowed in a constant expression",
-                ),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    "Parameter values cannot use hierarchical values",
-                ),
+            let expected = match *simulator {
+                "iverilog" => "is not allowed in a constant expression",
+                _ => "Parameter values cannot use hierarchical values",
             };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if accepted || !printed.contains(expected) {
                 failures.push(format!(
                     "hierarchical constant case {index}: {simulator} {version} reads the program \
@@ -9242,18 +9079,9 @@ fn an_initializer_of_a_non_ansi_port_is_rejected_as_icarus_rejects_it() {
                         );
                     }
                     Verilator::Refuses(text) => {
-                        let (accepted, printed) = reference_stderr(
-                            simulator,
-                            &[
-                                "--lint-only",
-                                "--timing",
-                                "-Wno-fatal",
-                                "--top-module",
-                                "top",
-                            ],
-                            &source,
-                            &model,
-                        );
+                        let flags = reference_flags(simulator, Language::SystemVerilog);
+                        let (accepted, printed) =
+                            reference_stderr(simulator, &flags, &source, &model);
                         assert!(!accepted && printed.contains(text), "{changed}: {printed}");
                     }
                 }
@@ -9718,22 +9546,13 @@ fn a_select_in_a_port_of_the_header_the_references_refuse_is_refused() {
             )),
         }
         for (simulator, _, version) in &references {
-            let (flags, expected): (&[&str], Option<&str>) = match *simulator {
-                "iverilog" => (["-g2012", "-s", "top"].as_slice(), Some(icarus)),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    (select == "d[1+:2]").then_some("syntax error, unexpected +:"),
-                ),
+            let expected = match *simulator {
+                "iverilog" => Some(icarus),
+                _ => (select == "d[1+:2]").then_some("syntax error, unexpected +:"),
             };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             let refused = !accepted && printed.contains(expected.unwrap_or(""));
             if refused != expected.is_some() {
                 failures.push(format!(
@@ -9955,27 +9774,13 @@ fn a_concatenation_port_the_references_refuse_is_refused_and_one_icarus_reads_is
         for (simulator, _, version) in &references {
             // Icarus Verilog reads the module when `icarus` is `None` and
             // refuses it with that text otherwise; Verilator refuses each.
-            let (flags, read, wanted): (&[&str], bool, &str) = match *simulator {
-                "iverilog" => (
-                    ["-g2012", "-s", "top"].as_slice(),
-                    icarus.is_none(),
-                    icarus.unwrap_or(""),
-                ),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    false,
-                    verilator,
-                ),
+            let (read, wanted) = match *simulator {
+                "iverilog" => (icarus.is_none(), icarus.unwrap_or("")),
+                _ => (false, verilator),
             };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             let refused = !accepted && printed.contains(wanted);
             if accepted != read || (!read && !refused) {
                 failures.push(format!(
@@ -10297,19 +10102,9 @@ fn instance_array_width_errors_match_the_recorded_reference_outcomes() {
         let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
-            let flags: &[&str] = if *simulator == "iverilog" {
-                &["-g2012", "-s", "top"]
-            } else {
-                &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let model = work.path().join(format!("case{index}.vvp"));
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             let (expected_acceptance, message) = if *simulator == "iverilog" {
                 icarus
             } else {
@@ -10349,9 +10144,9 @@ fn instance_array_input_selectors_must_be_integral() {
         );
         let source = work.path().join("top.v");
         fs::write(&source, &program).expect("the source");
-        for (language, iv, vl) in [
-            (Language::Verilog2005, "-g2005", "1364-2005"),
-            (Language::SystemVerilog, "-g2012", "1800-2012"),
+        for (language, vl) in [
+            (Language::Verilog2005, "1364-2005"),
+            (Language::SystemVerilog, "1800-2017"),
         ] {
             let parsed = language.parse(&program);
             assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
@@ -10378,20 +10173,9 @@ fn instance_array_input_selectors_must_be_integral() {
             }
 
             for (simulator, _, version) in &references {
-                let flags: &[&str] = if *simulator == "iverilog" {
-                    &[iv, "-s", "top"]
-                } else {
-                    &[
-                        "--lint-only",
-                        "--language",
-                        vl,
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                };
+                let flags = reference_flags(simulator, language);
                 let (ok, log) =
-                    reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+                    reference_stderr(simulator, &flags, &source, &work.path().join("top.vvp"));
                 assert_eq!(
                     ok,
                     operand.is_none(),
@@ -10439,7 +10223,7 @@ fn instance_array_specparam_operands_follow_the_recorded_references() {
         fs::write(&source, &program).expect("the source");
         for (language, iv, vl) in [
             (Language::Verilog2005, "-g2005", "1364-2005"),
-            (Language::SystemVerilog, "-g2012", "1800-2012"),
+            (Language::SystemVerilog, "-g2012", "1800-2017"),
         ] {
             let parsed = language.parse(&program);
             assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
@@ -10453,15 +10237,7 @@ fn instance_array_specparam_operands_follow_the_recorded_references() {
                         });
                     assert_eq!(lines(&printed), [bits], "{iv} {connection}");
                 } else {
-                    let flags = [
-                        "--lint-only",
-                        "--timing",
-                        "--language",
-                        vl,
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ];
+                    let flags = reference_flags(simulator, language);
                     let (ok, log) = reference_stderr(simulator, &flags, &source, &model);
                     assert_eq!(ok, verilator_error.is_none(), "{vl} {connection}: {log}");
                     if let Some(message) = verilator_error {
@@ -10510,9 +10286,9 @@ fn instance_array_driven_net_selects_follow_icarus() {
         );
         let source = work.path().join("top.v");
         fs::write(&source, &program).expect("the source");
-        for (language, iv, vl) in [
-            (Language::Verilog2005, "-g2005", "1364-2005"),
-            (Language::SystemVerilog, "-g2012", "1800-2012"),
+        for (language, vl) in [
+            (Language::Verilog2005, "1364-2005"),
+            (Language::SystemVerilog, "1800-2017"),
         ] {
             let parsed = language.parse(&program);
             assert!(parsed.is_ok(), "{}", parsed.render("top.v"));
@@ -10529,20 +10305,9 @@ fn instance_array_driven_net_selects_follow_icarus() {
 
             for (simulator, _, version) in &references {
                 let icarus = *simulator == "iverilog";
-                let flags: &[&str] = if icarus {
-                    &[iv, "-s", "top"]
-                } else {
-                    &[
-                        "--lint-only",
-                        "--language",
-                        vl,
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                };
+                let flags = reference_flags(simulator, language);
                 let (ok, log) =
-                    reference_stderr(simulator, flags, &source, &work.path().join("top.vvp"));
+                    reference_stderr(simulator, &flags, &source, &work.path().join("top.vvp"));
                 if let Some((_, message)) = expected_error.filter(|_| icarus) {
                     assert!(
                         !ok && log.contains(message),
@@ -10706,20 +10471,8 @@ fn disable_fork_and_wait_fork_run_as_the_references_run_them() {
         fs::write(&source, &program).expect("the source");
         for (simulator, _path, version) in &references {
             let model = work.path().join(format!("verilog{index}.vvp"));
-            let flags: &[&str] = match *simulator {
-                "iverilog" => ["-g2005", "-s", "top"].as_slice(),
-                _ => [
-                    "--lint-only",
-                    "--language",
-                    "1364-2005",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ]
-                .as_slice(),
-            };
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let flags = reference_flags(simulator, Language::Verilog2005);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             if *simulator == "iverilog" {
                 if accepted || !printed.contains("requires SystemVerilog.") {
                     failures.push(format!(
@@ -10858,7 +10611,7 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
     fs::write(&source, repeated).expect("the source");
     for (simulator, _path, version) in &references {
         let model = work.path().join("repeated.vvp");
-        let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
         let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         let expected = if *simulator == "iverilog" {
             "->> with repeat event control is not currently supported."
@@ -10962,7 +10715,7 @@ fn nonblocking_event_triggers_are_held_where_icarus_refuses_them() {
         fs::write(&source, &program).expect("the source");
         for (simulator, _path, version) in &references {
             let model = work.path().join(format!("verilog{index}.vvp"));
-            let flags = generate_syntax_flags(simulator, Language::Verilog2005);
+            let flags = reference_flags(simulator, Language::Verilog2005);
             let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             // Icarus Verilog 13.0 stops with a fault of the tool on `->>`
             // read as 1364-2005, with its `sorry` for a control or with
@@ -11514,18 +11267,8 @@ fn a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_th
     let model = work.path().join("case0.vvp");
     fs::write(&source, outside).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2012", "-s", "top"].as_slice(),
-            _ => [
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ]
-            .as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         let refused: &[&str] = match *simulator {
             "iverilog" => &["'break' not in a loop?!"],
             _ => &[
@@ -11583,19 +11326,8 @@ fn a_break_and_a_continue_outside_a_loop_are_refused_as_the_references_refuse_th
     let model = work.path().join("verilog0.vvp");
     fs::write(&source, verilog).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
-            _ => [
-                "--lint-only",
-                "--default-language",
-                "1364-2005",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ]
-            .as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         let refused: &[&str] = match *simulator {
             "iverilog" => &[
                 "Enable of unknown task ``break''.",
@@ -12027,8 +11759,8 @@ fn a_foreach_is_a_loop_whose_scope_the_references_name_apart() {
     fs::write(&source, labelled).expect("the source");
     for (simulator, _path, version) in &references {
         let (as_recorded, printed) = if *simulator == "iverilog" {
-            let (accepted, printed) =
-                reference_stderr(simulator, &["-g2012", "-s", "top"], &source, &model);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             (!accepted && printed.contains("syntax error"), printed)
         } else {
             let ran = run_verilator(&source, work.path(), 2);
@@ -12236,21 +11968,12 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
         let model = work.path().join(format!("case{index}.vvp"));
         fs::write(&source, program).expect("the source");
         for (simulator, _path, version) in &references {
-            let (flags, expected): (&[&str], _) = match *simulator {
-                "iverilog" => (["-g2012", "-s", "top"].as_slice(), icarus),
-                _ => (
-                    [
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ]
-                    .as_slice(),
-                    verilator,
-                ),
+            let expected = match *simulator {
+                "iverilog" => icarus,
+                _ => verilator,
             };
-            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
             let as_recorded = match expected {
                 Ok(()) => accepted,
                 Err(message) => !accepted && printed.contains(message),
@@ -12319,19 +12042,8 @@ fn a_foreach_header_is_checked_as_the_standard_gives_it() {
     let model = work.path().join("verilog0.vvp");
     fs::write(&source, verilog).expect("the source");
     for (simulator, _path, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => ["-g2005", "-s", "top"].as_slice(),
-            _ => [
-                "--lint-only",
-                "--default-language",
-                "1364-2005",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ]
-            .as_slice(),
-        };
-        let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+        let flags = reference_flags(simulator, Language::Verilog2005);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
         let as_recorded = match *simulator {
             "iverilog" => !accepted && printed.contains("syntax error"),
             _ => accepted,
@@ -12917,21 +12629,13 @@ fn a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_i
         fs::write(&path, &source).expect("the source");
         let model = work.path().join(format!("case{index}.vvp"));
         for (simulator, _, version) in &references {
-            let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
-                (&["-g2012", "-s", "top"], *icarus)
+            let refusal = if *simulator == "iverilog" {
+                *icarus
             } else {
-                (
-                    &[
-                        "--lint-only",
-                        "--timing",
-                        "-Wno-fatal",
-                        "--top-module",
-                        "top",
-                    ],
-                    *verilator,
-                )
+                *verilator
             };
-            let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
+            let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
             assert!(
                 !accepted && printed.contains(refusal),
                 "{simulator} {version}, case {index} reads `{parameter}` otherwise than \
@@ -12962,24 +12666,13 @@ fn a_trailing_comma_in_a_constant_function_call_is_read_as_the_references_read_i
     fs::write(&path, &full).expect("the source");
     let model = work.path().join("named.vvp");
     for (simulator, _, version) in &references {
-        let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
-            (
-                &["-g2012", "-s", "top"],
-                "Too many arguments (4, expecting 3)",
-            )
+        let refusal = if *simulator == "iverilog" {
+            "Too many arguments (4, expecting 3)"
         } else {
-            (
-                &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-                "syntax error, unexpected ')', expecting '.'",
-            )
+            "syntax error, unexpected ')', expecting '.'"
         };
-        let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+        let flags = reference_flags(simulator, Language::SystemVerilog);
+        let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
         assert!(
             !accepted && printed.contains(refusal),
             "{simulator} {version} reads `f(.a(5), .b(6), .c(7),)` otherwise than \
@@ -13408,18 +13101,9 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     let path = work.path().join("uncalled-static.sv");
     fs::write(&path, source).expect("the source");
     for (simulator, _, version) in &references {
-        let flags: &[&str] = match *simulator {
-            "iverilog" => &["-g2012", "-s", "top"],
-            _ => &[
-                "--lint-only",
-                "--timing",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ],
-        };
+        let flags = reference_flags(simulator, Language::SystemVerilog);
         let (accepted, stderr) =
-            reference_stderr(simulator, flags, &path, &work.path().join("case24.vvp"));
+            reference_stderr(simulator, &flags, &path, &work.path().join("case24.vvp"));
         assert!(
             !accepted && stderr.contains("missing"),
             "{simulator} {version}: {stderr}"
@@ -13447,19 +13131,10 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
         let path = work.path().join(format!("invalid-type{index}.sv"));
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags: &[&str] = match *simulator {
-                "iverilog" => &["-g2012", "-s", "top"],
-                _ => &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) = reference_stderr(
                 simulator,
-                flags,
+                &flags,
                 &path,
                 &work.path().join(format!("invalid-type{index}.vvp")),
             );
@@ -13544,7 +13219,7 @@ fn subroutine_initializer_slice_expressions_match_verilator() {
         );
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) =
                 reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
             assert_eq!(
@@ -13597,7 +13272,7 @@ fn a_local_initializer_uses_the_declared_type_of_a_ref_argument() {
                 let output = run_verilator(&path, work.path(), 0).expect("run the array copy");
                 assert_eq!(lines(&output), ["copied=3,7"], "{simulator} {version}");
             } else {
-                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
                 let (accepted, stderr) =
                     reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
                 let reason = if *simulator == "iverilog" {
@@ -13982,7 +13657,7 @@ fn a_local_initializer_call_reads_a_default_that_names_an_argument() {
             } else if icarus_reads {
                 // Icarus Verilog compiles the call; it does not read a
                 // slice of an unpacked array.
-                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let flags = reference_flags(simulator, Language::SystemVerilog);
                 let (accepted, stderr) =
                     reference_stderr(simulator, &flags, &path, &work.path().join("case.vvp"));
                 assert!(accepted, "{simulator} {version}, {declaration}: {stderr}");
@@ -14270,18 +13945,9 @@ fn subroutine_initializer_type_checks_agree_with_references() {
         let path = work.path().join("rejected.sv");
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags: &[&str] = match *simulator {
-                "iverilog" => &["-g2012", "-s", "top"],
-                _ => &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) =
-                reference_stderr(simulator, flags, &path, &work.path().join("rejected.vvp"));
+                reference_stderr(simulator, &flags, &path, &work.path().join("rejected.vvp"));
             assert!(
                 !accepted,
                 "{simulator} {version} accepted {declarations}: {stderr}"
@@ -14308,19 +13974,10 @@ fn subroutine_initializer_type_checks_agree_with_references() {
         let path = work.path().join("disagreement.sv");
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags: &[&str] = match *simulator {
-                "iverilog" => &["-g2012", "-s", "top"],
-                _ => &[
-                    "--lint-only",
-                    "--timing",
-                    "-Wno-fatal",
-                    "--top-module",
-                    "top",
-                ],
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) = reference_stderr(
                 simulator,
-                flags,
+                &flags,
                 &path,
                 &work.path().join("disagreement.vvp"),
             );
@@ -14690,18 +14347,16 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
         "  endtask\n",
     );
     // The task with the module around it, the language the program is read
-    // as, what Verilator reads it as, the generation Icarus Verilog reads it
     // as, and the ending of the file.
-    let programs: [(&str, Language, &str, &str, &str); 2] = [
-        (sv, Language::SystemVerilog, "1800-2017", "-g2012", ".sv"),
-        (verilog, Language::Verilog2005, "1364-2005", "-g2005", ".v"),
+    let programs: [(&str, Language, &str); 2] = [
+        (sv, Language::SystemVerilog, ".sv"),
+        (verilog, Language::Verilog2005, ".v"),
     ];
     // The statement after the task; `called` tells whether it reaches it.
     let statements = [(false, "$display(\"hi\")"), (true, "bad(1)")];
     let changed = "reads a task whose body reads a name nothing declares otherwise than \
                    docs/elaboration-coverage.md records; make the record again";
-    for (program, (task, language, reading, generation, ending)) in programs.into_iter().enumerate()
-    {
+    for (program, (task, language, ending)) in programs.into_iter().enumerate() {
         for (variant, (called, statement)) in statements.into_iter().enumerate() {
             let index = program * statements.len() + variant;
             let source = format!("{task}  initial {statement};\nendmodule\n");
@@ -14736,26 +14391,13 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
             fs::write(&path, &source).expect("the source");
             let model = work.path().join(format!("case{index}.vvp"));
             for (simulator, _path, version) in &references {
-                let (flags, refusal): (&[&str], &str) = if *simulator == "iverilog" {
-                    (
-                        &[generation, "-s", "top"],
-                        "Could not find variable ``undeclared_name'' in ``top.bad''",
-                    )
+                let refusal = if *simulator == "iverilog" {
+                    "Could not find variable ``undeclared_name'' in ``top.bad''"
                 } else {
-                    (
-                        &[
-                            "--lint-only",
-                            "--timing",
-                            "-Wno-fatal",
-                            "--top-module",
-                            "top",
-                            "--default-language",
-                            reading,
-                        ],
-                        "Can't find definition of variable: 'undeclared_name'",
-                    )
+                    "Can't find definition of variable: 'undeclared_name'"
                 };
-                let (accepted, printed) = reference_stderr(simulator, flags, &path, &model);
+                let flags = reference_flags(simulator, language);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &path, &model);
                 assert!(
                     !accepted && printed.contains(refusal),
                     "{simulator} {version}, case {index}, {changed}: {printed}"
@@ -14783,13 +14425,6 @@ fn an_uncalled_task_with_an_undeclared_name_in_its_body_is_read_where_the_refere
 fn assignment_types_agree_with_the_references() {
     let references = references();
     let work = Scratch::new("iapyx-elab", "assignment-types");
-    let lint: &[&str] = &[
-        "--lint-only",
-        "--timing",
-        "-Wno-fatal",
-        "--top-module",
-        "top",
-    ];
     let mut failures = Vec::new();
     // Both references refuse each program, and elaboration reports `code`.
     let mut refused = Vec::new();
@@ -14834,14 +14469,10 @@ fn assignment_types_agree_with_the_references() {
         let path = work.path().join(format!("refused{index}.sv"));
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags: &[&str] = if *simulator == "iverilog" {
-                &["-g2012", "-s", "top"]
-            } else {
-                lint
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) = reference_stderr(
                 simulator,
-                flags,
+                &flags,
                 &path,
                 &work.path().join(format!("refused{index}.vvp")),
             );
@@ -14940,14 +14571,10 @@ fn assignment_types_agree_with_the_references() {
         let path = work.path().join(format!("disagreement{index}.sv"));
         fs::write(&path, source).expect("the source");
         for (simulator, _, version) in &references {
-            let flags: &[&str] = if *simulator == "iverilog" {
-                &["-g2012", "-s", "top"]
-            } else {
-                lint
-            };
+            let flags = reference_flags(simulator, Language::SystemVerilog);
             let (accepted, stderr) = reference_stderr(
                 simulator,
-                flags,
+                &flags,
                 &path,
                 &work.path().join(format!("disagreement{index}.vvp")),
             );

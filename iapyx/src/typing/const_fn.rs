@@ -35,11 +35,7 @@ use crate::typing::methods::{
     ArrayMethod, Method,
 };
 use crate::typing::operators::{strings_equal, Operand};
-use crate::typing::scope::{
-    identifier_key, Binding, ConstantName, DelayCorner, FunctionReturnTypes, FunctionScope,
-    MapScope, Resolver,
-};
-use crate::typing::time::TimeScale;
+use crate::typing::scope::{identifier_key, Binding, ConstantName, FunctionScope, Resolver};
 use crate::typing::value::Value;
 
 /// A call of a method that writes a dynamic array or a queue in a constant
@@ -143,6 +139,10 @@ struct Locals<'a> {
 }
 
 impl Resolver for Locals<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.bindings.borrow().contains_key(identifier_key(name)) {
             None
@@ -165,14 +165,6 @@ impl Resolver for Locals<'_> {
             None if rest.is_empty() || !self.constant_function => self.parent.lookup(path),
             None => None,
         }
-    }
-
-    fn delay_corner(&self) -> DelayCorner {
-        self.parent.delay_corner()
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        self.parent.time_scale()
     }
 
     fn is_constant_function(&self) -> bool {
@@ -202,26 +194,6 @@ impl Resolver for Locals<'_> {
         } else {
             None
         }
-    }
-
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.parent.enter_constant_function(function)
-    }
-
-    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
-        self.parent.enter_queried_function(function);
-    }
-
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.parent.declaring_scope().unwrap_or(self.parent))
-    }
-
-    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        Some(
-            self.parent
-                .declaring_scope_of(function)
-                .unwrap_or(self.parent),
-        )
     }
 }
 
@@ -264,6 +236,10 @@ impl BoundArguments<'_> {
 }
 
 impl Resolver for BoundArguments<'_> {
+    fn enclosing(&self) -> Option<&dyn Resolver> {
+        Some(self.parent)
+    }
+
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
         if self.argument(name).is_some() {
             None
@@ -307,54 +283,12 @@ impl Resolver for BoundArguments<'_> {
         self.parent.function(path)
     }
 
-    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
-        self.parent.function_return_types()
-    }
-
-    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
-        self.parent.enter_constant_function(function)
-    }
-
-    fn enter_queried_function(&self, function: &ast::FunctionDecl) {
-        self.parent.enter_queried_function(function);
-    }
-
-    fn is_constant_function(&self) -> bool {
-        self.parent.is_constant_function()
-    }
-
     fn is_const_variable(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_const_variable(name)
     }
 
     fn is_net(&self, name: &str) -> bool {
         self.argument(name).is_none() && self.parent.is_net(name)
-    }
-
-    fn delay_corner(&self) -> DelayCorner {
-        self.parent.delay_corner()
-    }
-
-    fn time_scale(&self) -> TimeScale {
-        self.parent.time_scale()
-    }
-
-    fn bindings_at_function(&self, function: &ast::FunctionDecl) -> Option<Rc<MapScope>> {
-        self.parent.bindings_at_function(function)
-    }
-
-    /// A function the default calls reads its free names where it was
-    /// declared, never among these arguments (IEEE 1800-2017 §13.4.1).
-    fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        Some(self.parent.declaring_scope().unwrap_or(self.parent))
-    }
-
-    fn declaring_scope_of(&self, function: &ast::FunctionDecl) -> Option<&dyn Resolver> {
-        Some(
-            self.parent
-                .declaring_scope_of(function)
-                .unwrap_or(self.parent),
-        )
     }
 }
 
