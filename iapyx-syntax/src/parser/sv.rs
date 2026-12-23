@@ -16,9 +16,7 @@ use alloc::format;
 use crate::diagnostics::Diagnostic;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{
-    is_compound_assignment, ConcatContext, Event, ExprContext, GenerateContext, Parser, PathStart,
-};
+use super::{is_compound_assignment, ConcatContext, Event, ExprContext, Parser, PathStart};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1248,9 +1246,6 @@ impl<'s> Parser<'s> {
             kind if kind.is_data_type_keyword() => self.var_decl(),
             KW_always_comb | KW_always_ff | KW_always_latch => self.process(),
             KW_final => self.final_process(),
-            KW_if => self.generate_if(GenerateContext::Module),
-            kind if kind.is_case_keyword() => self.generate_case(GenerateContext::Module),
-            KW_for => self.generate_for(GenerateContext::Module),
             KW_class | KW_interface | KW_virtual if self.sv_at_class_decl() => self.class_decl(),
             KW_checker => self.checker_decl(),
             KW_clocking => self.clocking_decl(),
