@@ -1344,6 +1344,24 @@ impl SyntaxKind {
         )
     }
 
+    /// Whether IEEE 1800 lets `: name` follow a keyword that closes a
+    /// construct, as in `endclass : c` (§9.3.4, §A.1.2, §A.1.5, §A.2.6,
+    /// §A.2.7, §A.2.10, §A.2.11, §A.5.1, §A.6.11).
+    pub fn takes_end_label(self) -> bool {
+        self.is_block_end()
+            || self.is_verification_end()
+            || matches!(
+                self,
+                Self::KW_endmodule
+                    | Self::KW_endinterface
+                    | Self::KW_endpackage
+                    | Self::KW_endprimitive
+                    | Self::KW_endconfig
+                    | Self::KW_endfunction
+                    | Self::KW_endtask
+            )
+    }
+
     /// Whether a keyword names a gate type (§7.1) or a switch type (§7.1.5).
     pub fn is_gate_type(self) -> bool {
         matches!(
