@@ -123,6 +123,36 @@ fn cells(line: &str) -> Vec<String> {
         .collect()
 }
 
+/// The cells of a row of a table, where a `\|` is a pipe inside a cell and
+/// separates nothing: the way a pipe is written in a cell of a table of
+/// markdown.
+pub fn escaped_cells(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut escaped = false;
+    for character in line
+        .trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .chars()
+    {
+        if escaped {
+            cell.push('\\');
+            cell.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if character == '|' {
+            cells.push(cell.trim().to_owned());
+            cell.clear();
+        } else {
+            cell.push(character);
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
 fn is_separator(line: &str) -> bool {
     let trimmed = line.trim();
     if !trimmed.starts_with('|') {
