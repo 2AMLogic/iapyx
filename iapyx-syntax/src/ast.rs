@@ -2367,12 +2367,13 @@ impl BinaryExpr {
         unattributed(&self.0).next()
     }
 
-    /// The operator.
+    /// The operator. A string literal is a token of the node as well, and
+    /// an operand of it: the left one stands before the operator.
     pub fn op_token(&self) -> Option<SyntaxToken> {
         self.0
             .children_with_tokens()
             .filter_map(|element| element.into_token())
-            .find(|token| !token.is_trivia())
+            .find(|token| !token.is_trivia() && token.kind() != STRING)
     }
 
     /// The operator's text.

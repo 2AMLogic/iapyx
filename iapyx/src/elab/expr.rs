@@ -59,7 +59,9 @@ impl Elaborator<'_> {
             },
             UNARY_EXPR => {
                 let unary = ast::UnaryExpr::from_syntax(node.clone());
-                let (Some(text), Some(operand)) = (unary.op(), unary.operand()) else {
+                // The operand is a node, or a string literal, which is a
+                // token of the operator's node.
+                let (Some(text), Some(operand)) = (unary.op(), ast::first_expr(node)) else {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
@@ -67,7 +69,7 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
-                let operand = self.lower_expr(ctx, &operand);
+                let operand = self.written(ctx, &operand);
                 self.builder.add_expr(Expr {
                     kind: ExprKind::Unary { op, operand },
                     loc,
