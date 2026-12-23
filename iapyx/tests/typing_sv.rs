@@ -274,7 +274,7 @@ fn a_select_of_a_receiver_of_no_type_names_no_placeholder() {
 /// `type(a) == type(b)` and `type(a) != type(b)` give one `bit` by the
 /// matching rules of IEEE 1800-2017 §6.22.1 (§6.23): `1` when the two types
 /// match as a type key of an assignment pattern matches a slot, and `0`
-/// when they do not.
+/// when they do not. `===` gives what `==` gives, and `!==` what `!=` does.
 #[test]
 fn type_references_compare_by_the_matching_rules() {
     let scope = scope_of_sv(
@@ -291,6 +291,17 @@ fn type_references_compare_by_the_matching_rules() {
          int aa[string]; int ab[string]; int ax[*];",
     );
     let same = |text: &str| eval_sv(&scope, text).to_i128();
+    let compares = |text: &str, matches: i128| {
+        for (operator, expected) in [
+            ("==", matches),
+            ("===", matches),
+            ("!=", 1 - matches),
+            ("!==", 1 - matches),
+        ] {
+            let text = text.replace("==", operator);
+            assert_eq!(same(&text), Some(expected), "`{text}`");
+        }
+    };
     for text in [
         "type(i) == type(int)",
         "type(i) == type(sb)",
@@ -317,7 +328,7 @@ fn type_references_compare_by_the_matching_rules() {
         "type(t) == type(time)",
         "type(logic signed [6:2]) == type(logic signed [6:2])",
     ] {
-        assert_eq!(same(text), Some(1), "`{text}`");
+        compares(text, 1);
     }
     for text in [
         "type(i) == type(n)",
@@ -342,19 +353,20 @@ fn type_references_compare_by_the_matching_rules() {
         "type(ch) == type(i)",
         "type(logic signed [6:2]) == type(logic [5:0])",
     ] {
-        assert_eq!(same(text), Some(0), "`{text}`");
+        compares(text, 0);
     }
-    // `!=` is the other way round, and the result is one `bit`.
-    assert_eq!(same("type(i) != type(n)"), Some(1));
-    assert_eq!(same("type(i) != type(int)"), Some(0));
-    assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
-    assert_eq!(typed_sv(&scope, "type(i) != type(int)"), DataType::bit());
+    // The result is one `bit`.
+    for operator in ["==", "!=", "===", "!=="] {
+        let text = format!("type(i) {operator} type(int)");
+        assert_eq!(typed_sv(&scope, &text), DataType::bit(), "`{text}`");
+    }
     assert_eq!(same("type(type(i) == type(int)) == type(bit)"), Some(1));
     assert_eq!(same("type(type(i) == type(int)) == type(logic)"), Some(0));
     assert_eq!(same("type(type(i) != type(int)) == type(bit)"), Some(1));
     // Grouping parentheses change nothing.
     assert_eq!(same("(type(i)) == (type(int))"), Some(1));
     assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    assert_eq!(same("(type(i)) === (type(int))"), Some(1));
     // A number literal is of a four-state type whatever its digits (§5.7),
     // so a sum with one is four-state where Verilator 5.054 gives `bit`.
     assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
@@ -426,13 +438,17 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
          if (type(k) == type(int)) k += 1; \
          if (type(m) != type(int)) k += 2; \
          return (type(i) == type(int)) ? k + 10 : k + 20; endfunction \
+         function automatic int h(); int k; \
+         return {type(k) === type(int), type(k) !== type(int)}; endfunction \
          localparam A = type(i) == type(j); \
          localparam B = (type(i) != type(byte_t)) ? 5 : 6; \
          localparam C = (type(i) == type(int)) + 3; \
          localparam [7:0] D = type(i) == type(int); \
          localparam E = f(0); \
          localparam F = $bits(type(i) == type(int)); \
-         int V = type(i) == type(int);",
+         localparam G = type(i) !== type(j); \
+         localparam H = h(); \
+         int V = type(i) == type(int); int W = type(i) === type(int);",
     );
     let value = |name: &str| eval_sv(&scope, name).to_i128();
     assert_eq!(value("A"), Some(1));
@@ -441,6 +457,8 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     assert_eq!(value("D"), Some(1));
     assert_eq!(value("E"), Some(13));
     assert_eq!(value("F"), Some(1));
+    assert_eq!(value("G"), Some(0));
+    assert_eq!(value("H"), Some(2));
     // A call in the operand gives its return type and is not made: `reads`
     // would report reading the variable `i`.
     for text in [
@@ -466,20 +484,22 @@ fn a_type_comparison_reads_no_value_and_stands_in_a_constant_expression() {
     }
     assert_eq!(typed_sv(&scope, "type(i) == type(int)"), DataType::bit());
     assert_eq!(*scope.get("V").unwrap().ty().unwrap(), DataType::int());
+    assert_eq!(*scope.get("W").unwrap().ty().unwrap(), DataType::int());
 }
 
-/// A type reference is compared with another by `==` or `!=` (IEEE 1800-2017
-/// §6.23): beside another operator it is an error at the type references,
-/// beside an operand that is not a type reference an error at that operand,
-/// and anywhere else in an expression an error at itself. An operand that
-/// breaks a rule of §6.23 is reported there, once.
+/// A type reference is compared with another by an equality or a case
+/// equality operator (IEEE 1800-2017 §6.23, footnote 40 of A.8.4): beside
+/// another operator it is an error at the type references, beside an operand
+/// that is not a type reference an error at that operand, and anywhere else
+/// in an expression an error at itself. An operand that breaks a rule of
+/// §6.23 is reported there, once.
 #[test]
 fn a_type_reference_is_compared_with_another_by_equality_alone() {
     for (declarations, place, message) in [
         (
             "localparam P = type(i) == 3;",
             "3",
-            "`3` is not a type reference: `type ( expression )` is compared with another by `==` or `!=`",
+            "`3` is not a type reference: `type ( expression )` is compared with another by `==`, `!=`, `===` or `!==`",
         ),
         (
             "localparam P = 3 == type(int);",
@@ -497,14 +517,24 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
             "`(3)` is not a type reference",
         ),
         (
-            "localparam P = type(i) === type(int);",
-            "type(i) === type(int)",
-            "a type reference is compared with another by `==` or `!=`, not with `===`",
+            "localparam P = type(i) === 3;",
+            "3",
+            "`3` is not a type reference",
+        ),
+        (
+            "localparam P = 3 !== type(int);",
+            "3",
+            "`3` is not a type reference",
         ),
         (
             "localparam P = type(i) ==? type(int);",
             "type(i) ==? type(int)",
-            "not with `==?`",
+            "a type reference is compared with another by `==`, `!=`, `===` or `!==`, not with `==?`",
+        ),
+        (
+            "localparam P = type(i) !=? type(int);",
+            "type(i) !=? type(int)",
+            "not with `!=?`",
         ),
         (
             "localparam P = type(i) < type(int);",
@@ -583,9 +613,14 @@ fn a_type_reference_is_compared_with_another_by_equality_alone() {
     // In the body of a constant function the same rules hold.
     for (function, place, message) in [
         (
-            "function automatic int f(); int k; return type(k) === type(int); endfunction",
-            "type(k) === type(int)",
-            "not with `===`",
+            "function automatic int f(); int k; return type(k) ==? type(int); endfunction",
+            "type(k) ==? type(int)",
+            "not with `==?`",
+        ),
+        (
+            "function automatic int f(); int k; return type(k) !== 1; endfunction",
+            "1",
+            "is not a type reference",
         ),
         (
             "function automatic int f(); int k; return type(k) == 1; endfunction",
@@ -19169,6 +19204,165 @@ fn a_constant_function_reports_a_name_declared_twice_in_one_scope() {
             "{declarations}"
         );
     }
+}
+
+/// A label before a statement names a block around it, and a `disable` of
+/// that name ends the statement, whatever its kind: the statement after it
+/// runs next (IEEE 1800-2017 §9.3.5, §9.6.2). A block inside a `begin ...
+/// end` that declares nothing is found by its own name, as the `begin` opens
+/// no scope (§9.3.4). The values are those Verilator 5.054 gives, for a
+/// constant and at run time alike.
+#[test]
+fn a_disable_in_a_constant_function_ends_the_statement_its_label_names() {
+    for (body, argument, value) in [
+        ("r = 1; x: begin if (n == 3) disable x; r = 2; end", 3, 1),
+        (
+            "x: for (int i = 0; i < 5; i++) begin r = i; if (i == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: foreach (a[i]) begin r = i; if (i == n) disable x; end",
+            2,
+            2,
+        ),
+        ("r = 1; x: if (n == 3) begin disable x; r = 2; end", 3, 1),
+        (
+            "r = 1; x: case (n) 3: begin disable x; r = 2; end default: r = 5; endcase",
+            3,
+            1,
+        ),
+        ("x: repeat (5) begin r++; if (r == n) disable x; end", 3, 3),
+        (
+            "x: while (r < 9) begin r++; if (r == n) disable x; end",
+            3,
+            3,
+        ),
+        (
+            "x: do begin r++; if (r == n) disable x; end while (r < 9);",
+            3,
+            3,
+        ),
+        ("x: forever begin r++; if (r == n) disable x; end", 3, 3),
+        ("r = n; x: disable x; r++;", 3, 4),
+        // The label of the inner loop, and that of the outer one.
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable y; end end",
+            2,
+            15,
+        ),
+        (
+            "x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+             r++; if (j == n) disable x; end end",
+            2,
+            3,
+        ),
+        // One pass of a loop, and a block reached through the one around it.
+        (
+            "for (int i = 0; i < 5; i++) x: begin if (i == n) disable x; r += i; end",
+            3,
+            7,
+        ),
+        (
+            "x: begin y: begin r = 1; if (n == 3) disable x.y; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // A `begin` that declares nothing around the block.
+        (
+            "begin begin : W r = 1; if (n == 3) disable W; r = 2; end r += 10; end",
+            3,
+            11,
+        ),
+        // Two loops with a variable of their own each hold one label.
+        (
+            "for (int i = 0; i < 2; i++) x: r += n; for (int i = 0; i < 2; i++) x: r += n;",
+            3,
+            12,
+        ),
+    ] {
+        let declarations = format!(
+            "function automatic int f(input int n); int a[4]; int r; {body} return r; \
+             endfunction localparam int R = f({argument});"
+        );
+        let scope = scope_of_sv(&declarations);
+        assert_eq!(
+            eval_sv(&scope, "R").to_i128(),
+            Some(value),
+            "{declarations}"
+        );
+    }
+}
+
+/// The name of a block is declared in the scope the block stands in, and a
+/// `begin ... end` without a name opens one only where it declares something
+/// (IEEE 1800-2017 §9.3.4): neither it nor a loop without a declaration hides
+/// the name of a block inside it. The name is that of the label before a
+/// statement too (§9.3.5). It hides a name of the scope around the function,
+/// and is declared twice beside another block, a local variable or an
+/// argument of that name.
+#[test]
+fn a_label_in_a_constant_function_declares_its_name_in_the_scope_it_stands_in() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    const TWICE: &str = "`x` is declared twice in this scope";
+    for (body, site, message) in [
+        ("begin begin : W r = 1; end end r = W;", "W; return", BLOCK),
+        (
+            "begin begin begin : W r = 1; end end end r = W;",
+            "W; return",
+            BLOCK,
+        ),
+        ("W: r = 1; r = W;", "W; return", BLOCK),
+        ("if (n == 3) W: r = 1; r = W;", "W; return", BLOCK),
+        (
+            "begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        ("x: r = 1; x: r = 2;", "x: r = 2", TWICE),
+        ("begin x: r = 1; end x: r = 2;", "x: r = 2", TWICE),
+        (
+            "repeat (2) begin begin : x r = 1; end end begin : x r = 2; end",
+            "x r = 2",
+            TWICE,
+        ),
+        (
+            "for (r = 0; r < 2; r++) begin x: ; end x: r = 2;",
+            "x: r = 2",
+            TWICE,
+        ),
+        ("begin int x; x: x = 1; end", "x: x = 1", TWICE),
+        (
+            "begin int x; begin begin : x end end end",
+            "x end end",
+            TWICE,
+        ),
+        ("m: r = 1;", "m: r", "`m` is declared twice in this scope"),
+        (
+            "begin begin : m r = 1; end end",
+            "m r = 1",
+            "`m` is declared twice in this scope",
+        ),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; function automatic int f(input int n, input int m = 0); int r; \
+             {body} return r; endfunction localparam int R = f(3);"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, message, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A block that declares something is a scope, and keeps the name.
+    let scope = scope_of_sv(
+        "localparam int W = 9; function automatic int f(); int r; \
+         begin int z; begin : W r = 1; end end r += W; return r; endfunction \
+         localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(10));
 }
 
 /// A port the body of a function declares when the header lists its ports in

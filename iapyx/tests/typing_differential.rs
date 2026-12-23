@@ -1561,6 +1561,46 @@ fn foreach_loop_cases() -> Vec<Case> {
     .collect()
 }
 
+/// Constant functions with a label before a statement, and a `disable` that
+/// ends the statement it names (IEEE 1800-2017 §9.3.5, §9.6.2). Icarus
+/// Verilog 13.0 does not parse a label there, so only Verilator 5.054 reads
+/// these.
+const STATEMENT_LABELS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int lb_begin(input int n); int r; r = 1; \
+                x: begin if (n == 3) disable x; r = 2; end return r; endfunction \
+                function automatic int lb_for(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin r = i; if (i == n) disable x; end return r; endfunction \
+                function automatic int lb_foreach(input int n); int a[4]; int r; \
+                x: foreach (a[i]) begin r = i; if (i == n) disable x; end return r; endfunction \
+                function automatic int lb_if(input int n); int r; r = 1; \
+                x: if (n == 3) begin disable x; r = 2; end return r; endfunction \
+                function automatic int lb_case(input int n); int r; r = 1; \
+                x: case (n) 3: begin disable x; r = 2; end default: r = 5; endcase return r; endfunction \
+                function automatic int lb_repeat(input int n); int r; \
+                x: repeat (5) begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_while(input int n); int r; \
+                x: while (r < 9) begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_do(input int n); int r; \
+                x: do begin r++; if (r == n) disable x; end while (r < 9); return r; endfunction \
+                function automatic int lb_forever(input int n); int r; \
+                x: forever begin r++; if (r == n) disable x; end return r; endfunction \
+                function automatic int lb_inner(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+                r++; if (j == n) disable y; end end return r; endfunction \
+                function automatic int lb_outer(input int n); int r; \
+                x: for (int i = 0; i < 5; i++) begin y: for (int j = 0; j < 5; j++) begin \
+                r++; if (j == n) disable x; end end return r; endfunction \
+                function automatic int lb_path(input int n); int r; \
+                x: begin y: begin r = 1; if (n == 3) disable x.y; r = 2; end r += 10; end return r; endfunction \
+                function automatic int lb_pass(input int n); int r; \
+                for (int i = 0; i < 5; i++) x: begin if (i == n) disable x; r += i; end return r; endfunction \
+                function automatic int lb_self(input int n); int r; r = n; x: disable x; r++; return r; endfunction \
+                function automatic int lb_twice(input int n); int r; for (int i = 0; i < 2; i++) x: r += n; \
+                for (int i = 0; i < 2; i++) x: r += n; return r; endfunction",
+};
+
 /// Constant functions with a `foreach` over an array of several dimensions,
 /// with an empty loop variable, over an argument, over a constant of the
 /// scope and over an element a path names (IEEE 1800-2017 §12.7.5, §13.4).
@@ -1884,6 +1924,11 @@ const TYPE_COMPARISONS: Fixture = Fixture {
         if (type(m) != type(int)) r += 10; \
         if (type(i) == type(integer)) r += 100; \
         return r; endfunction \
+        function automatic int tc_eq_fn(); int k; logic [7:0] m; int r = 0; \
+        if (type(k) === type(int)) r += 1; \
+        if (type(m) !== type(int)) r += 10; \
+        if (type(i) === type(integer)) r += 100; \
+        return r; endfunction \
         function automatic struct packed { bit b; } fs(); return '0; endfunction \
         function automatic struct packed { bit b; } gs(); return '0; endfunction \
         function automatic union packed { bit b; } fu(); return '0; endfunction \
@@ -1954,6 +1999,17 @@ fn type_reference_comparisons_match_verilator() {
         "type(fe()) == type(fe())",
         "type(fs()) == type(gs())",
         "tc_fn()",
+        "type(i) === type(int)",
+        "type(i) !== type(int)",
+        "type(i) === type(n)",
+        "type(i) !== type(n)",
+        "type(sample) === type(bit signed [2:6])",
+        "type(sample) !== type(bit signed [6:2])",
+        "type(x) === type(z)",
+        "type(x) === type(y)",
+        "(type(i) !== type(n)) ? 5 : 6",
+        "type(type(i) === type(int)) === type(bit)",
+        "tc_eq_fn()",
     ]
     .iter()
     .enumerate()
@@ -7226,6 +7282,49 @@ fn verilator_refuses_a_key_iterator_and_a_foreach_for_the_wildcard_index_type() 
         "{refused} uses of the wildcard index type refused by Verilator and reported as errors here"
     );
     assert_eq!(refused, 5);
+}
+
+/// A `disable` ends the statement its label names in a constant function as
+/// it does where Verilator calls the function at run time, for each kind of
+/// statement, with a call that reaches the `disable` and one that does not.
+#[test]
+fn a_disable_of_a_labelled_statement_matches_verilator_at_runtime() {
+    if !have_reference("verilator", "compare the labels of statements") {
+        return;
+    }
+    let cases = cases_of(&[
+        "lb_begin(3)",
+        "lb_begin(1)",
+        "lb_for(3)",
+        "lb_for(9)",
+        "lb_foreach(2)",
+        "lb_foreach(9)",
+        "lb_if(3)",
+        "lb_if(1)",
+        "lb_case(3)",
+        "lb_case(1)",
+        "lb_repeat(3)",
+        "lb_repeat(9)",
+        "lb_while(3)",
+        "lb_while(0)",
+        "lb_do(3)",
+        "lb_do(0)",
+        "lb_forever(3)",
+        "lb_inner(2)",
+        "lb_outer(2)",
+        "lb_path(3)",
+        "lb_path(1)",
+        "lb_pass(3)",
+        "lb_self(3)",
+        "lb_twice(3)",
+    ]);
+    compare_at_runtime(
+        &["verilator"],
+        "statement-labels",
+        "calls that disable a labelled statement",
+        &STATEMENT_LABELS,
+        &cases,
+    );
 }
 
 /// An assignment pattern as an actual argument of a call takes the type of

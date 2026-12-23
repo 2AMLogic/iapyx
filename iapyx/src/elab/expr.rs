@@ -10,6 +10,7 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
 use iapyx_value::{Bit, Sign, Vec4};
 
+use super::hierarchical::{HierarchicalNames, Typed};
 use super::{plan, Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Diagnostic, Element, Expr, ExprId, ExprKind, Loc, ObjectId,
@@ -17,7 +18,7 @@ use crate::design::{
 };
 use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::literal::{self, LiteralError, MAX_WIDTH};
-use crate::typing::system::{dynamic_bit_stream_operand, is_system_task, BitQuery};
+use crate::typing::system::{dynamic_bit_stream_operand, is_array_query, is_system_task, BitQuery};
 
 impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
@@ -59,7 +60,9 @@ impl Elaborator<'_> {
             },
             UNARY_EXPR => {
                 let unary = ast::UnaryExpr::from_syntax(node.clone());
-                let (Some(text), Some(operand)) = (unary.op(), unary.operand()) else {
+                // The operand is a node, or a string literal, which is a
+                // token of the operator's node.
+                let (Some(text), Some(operand)) = (unary.op(), ast::first_expr(node)) else {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
@@ -67,7 +70,7 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, loc, "a unary operator");
                     return self.unread_expr(loc);
                 };
-                let operand = self.lower_expr(ctx, &operand);
+                let operand = self.written(ctx, &operand);
                 self.builder.add_expr(Expr {
                     kind: ExprKind::Unary { op, operand },
                     loc,
@@ -91,7 +94,7 @@ impl Elaborator<'_> {
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
                 let concat = self.builder.add_expr(Expr { kind, loc });
-                self.selects(ctx, node, concat, loc)
+                self.selects(ctx, node.child_nodes(SELECT), concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
@@ -237,7 +240,10 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
         let (count, operand) = match (replication.count(), replication.operand()) {
-            (Some(count), Some(operand)) => (self.select_or_count_operand(ctx, &count), operand),
+            (Some(count), Some(operand)) => (
+                self.select_or_count_operand(ctx.constant_operand(), &count),
+                operand,
+            ),
             _ => {
                 self.unsupported(Section::Expressions, loc, "a replication");
                 return self.unread_expr(loc);
@@ -255,7 +261,7 @@ impl Elaborator<'_> {
             },
             loc,
         });
-        self.selects(ctx, node, replication, loc)
+        self.selects(ctx, node.child_nodes(SELECT), replication, loc)
     }
 
     // ---- names ----------------------------------------------------------
@@ -266,6 +272,9 @@ impl Elaborator<'_> {
         let path = ast::PathExpr::from_syntax(node.clone());
         let loc = self.loc(node);
         let segments: Vec<String> = path.segments().collect();
+        if segments.len() > 1 {
+            return self.dotted_name(ctx, node, loc);
+        }
         if path.is_system() {
             let name = segments.first().map_or_else(String::new, |name| {
                 name.strip_prefix('$').unwrap_or(name).to_owned()
@@ -283,11 +292,10 @@ impl Elaborator<'_> {
                 loc,
             });
         }
-        if segments.len() != 1 {
-            self.unsupported(Section::Names, loc, "a hierarchical reference");
+        let Some(name) = segments.first() else {
+            self.unsupported(Section::Expressions, loc, "an empty name");
             return self.unread_expr(loc);
-        }
-        let name = segments[0].as_str();
+        };
         let Some(object) = self.expression_object(ctx, name, loc) else {
             return self.unread_expr(loc);
         };
@@ -295,18 +303,24 @@ impl Elaborator<'_> {
             kind: ExprKind::Ref(object),
             loc,
         });
-        self.selects(ctx, node, base, loc)
+        self.selects(ctx, node.child_nodes(SELECT), base, loc)
     }
 
     /// The `[ ... ]` after a name, a concatenation or a replication, each a
     /// select of what precedes it. The operands of a concatenation or of a
     /// replication are one unsigned vector (IEEE 1800-2017 Annex A.8.1,
     /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
-    fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
+    pub(super) fn selects(
+        &mut self,
+        ctx: Ctx,
+        selects: impl Iterator<Item = SyntaxNode>,
+        base: ExprId,
+        loc: Loc,
+    ) -> ExprId {
         let mut id = base;
         let mut refused = false;
         let unpacked = self.unpacked_dimensions(base);
-        for (index, select) in node.child_nodes(SELECT).enumerate() {
+        for (index, select) in selects.enumerate() {
             let select_loc = self.loc(&select);
             // The first select past the unpacked dimensions is a packed
             // select; it is reported once for the name.
@@ -330,7 +344,7 @@ impl Elaborator<'_> {
 
     /// The unpacked dimensions of the object `base` names, 0 for anything
     /// else: a select of a `vectored` net reads a whole word before them.
-    fn unpacked_dimensions(&self, base: ExprId) -> usize {
+    pub(super) fn unpacked_dimensions(&self, base: ExprId) -> usize {
         match self.design().expr(base).kind {
             ExprKind::Ref(object) => {
                 let ty = self.design().object(object).ty;
@@ -344,7 +358,7 @@ impl Elaborator<'_> {
     /// let an implementation restrict it (IEEE 1364-2005 §4.3.2; IEEE
     /// 1800-2023 §6.9.2), and iapyx does. Reports it once and says whether
     /// it did; the expression keeps the select.
-    fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) -> bool {
+    pub(super) fn refuse_select_of_vectored_net(&mut self, base: ExprId, loc: Loc) -> bool {
         let name = match self.design().expr(base).kind {
             ExprKind::Ref(object) if self.is_vectored_net(object) => {
                 self.design().object(object).name.clone()
@@ -404,8 +418,26 @@ impl Elaborator<'_> {
     /// specparam can supply a constant part-select operand or width, or the
     /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId) -> Option<Select> {
-        let bounds: Vec<_> = ast::exprs(node)
-            .map(|bound| {
+        let written: Vec<SyntaxNode> = ast::exprs(node).collect();
+        let token = node
+            .children_with_tokens()
+            .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
+            .map(|token| token.kind());
+        // The bounds of a part-select and the width of an indexed one are
+        // constant expressions; an index and a base are not.
+        let constants_from = match written.len() {
+            2 => usize::from(token.is_some()),
+            _ => written.len(),
+        };
+        let bounds: Vec<_> = written
+            .into_iter()
+            .enumerate()
+            .map(|(position, bound)| {
+                let ctx = if position >= constants_from {
+                    ctx.constant_operand()
+                } else {
+                    ctx
+                };
                 let operand = self.select_or_count_operand(ctx, &bound);
                 (bound, operand)
             })
@@ -413,10 +445,6 @@ impl Elaborator<'_> {
         match bounds.as_slice() {
             [(_, index)] => Some(Select::Bit(*index)),
             [(_, first), (_, second)] => {
-                let token = node
-                    .children_with_tokens()
-                    .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
-                    .map(|token| token.kind());
                 let select = match token {
                     Some(PLUS_COLON) => Select::Up {
                         base: *first,
@@ -472,7 +500,10 @@ impl Elaborator<'_> {
                     self.unsupported(Section::SvExpressions, arg_loc, "a named argument");
                 }
                 match arg.expr() {
-                    Some(written) => args.push(self.call_argument(ctx, &callee, &written)),
+                    Some(written) => {
+                        let first = args.is_empty();
+                        args.push(self.call_argument(ctx, &callee, &written, first));
+                    }
                     None => {
                         self.unsupported(Section::SvExpressions, arg_loc, "an argument");
                         args.push(self.unread_expr(arg_loc));
@@ -480,7 +511,7 @@ impl Elaborator<'_> {
                 }
             }
             if let Callee::System(name) = &callee {
-                self.check_bit_query_operand(name, &args);
+                self.check_bit_query_operand(ctx, name, &args);
                 if !statement {
                     self.system_task_in_an_expression(name, loc);
                 }
@@ -542,7 +573,15 @@ impl Elaborator<'_> {
         })
     }
 
-    fn call_argument(&mut self, ctx: Ctx, callee: &Callee, written: &Written) -> ExprId {
+    /// An argument of a system task or function; `first` says it is the
+    /// first of the call.
+    fn call_argument(
+        &mut self,
+        ctx: Ctx,
+        callee: &Callee,
+        written: &Written,
+        first: bool,
+    ) -> ExprId {
         // System tasks can take an instance scope directly, as in `$dumpvars(0, u)`.
         if let (Callee::System(_), Some(name)) = (callee, written.node().and_then(simple_name)) {
             let loc = self.range(written.text_range());
@@ -556,7 +595,22 @@ impl Elaborator<'_> {
                 return self.unread_expr(loc);
             }
         }
-        self.written(ctx, written)
+        let ctx = match callee {
+            // A data query reads the type of its operand and no value, so
+            // the operand of a constant one can be any name (IEEE 1800
+            // §20.6, §20.7).
+            Callee::System(name)
+                if first
+                    && (matches!(name.as_str(), "bits" | "typename") || is_array_query(name))
+                    && matches!(ctx.names, HierarchicalNames::Refused(_)) =>
+            {
+                ctx.with_names(HierarchicalNames::Read)
+            }
+            _ => ctx,
+        };
+        let expr = self.written(ctx, written);
+        self.pass_reference(expr);
+        expr
     }
 
     /// A string or array of strings is a dynamically sized bit-stream
@@ -564,14 +618,22 @@ impl Elaborator<'_> {
     /// operand in a process expression as unsupported: the lowering reads no
     /// bit-stream of a string, where a constant expression reads it through
     /// the typing layer's evaluator.
-    fn check_bit_query_operand(&mut self, name: &str, args: &[ExprId]) {
+    fn check_bit_query_operand(&mut self, ctx: Ctx, name: &str, args: &[ExprId]) {
         if BitQuery::from_name(name).is_none() && name != "countbits" {
             return;
         }
         let Some(operand) = args.first() else {
             return;
         };
-        let expr = self.design().expr(*operand);
+        if self.is_reference(*operand) {
+            self.check_bit_query_later(ctx, name, *operand);
+        } else {
+            self.check_string_operand(name, *operand);
+        }
+    }
+
+    pub(super) fn check_string_operand(&mut self, name: &str, operand: ExprId) {
+        let expr = self.design().expr(operand);
         let ExprKind::Ref(object) = expr.kind else {
             return;
         };
@@ -803,19 +865,22 @@ impl Elaborator<'_> {
         value: &SyntaxNode,
         rhs: ExprId,
     ) {
-        if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) {
+        if matches!(self.design().expr(rhs).kind, ExprKind::Unsupported) && !self.is_reference(rhs)
+        {
             return;
         }
-        let Some(target) = self.stored_type(lhs) else {
-            return;
+        // The type of a hierarchical name, or of a select of one, is known
+        // when the name is resolved.
+        let target = match self.stored_type(lhs) {
+            Some(DataType::Error) => return,
+            Some(ty) => Typed::Known(ty),
+            None if self.awaits_type(lhs) => Typed::Awaited(lhs),
+            None => return,
         };
-        if target == DataType::Error {
-            return;
-        }
         let loc = self.loc(value);
         // The braces give the elements of an unpacked array (§10.10), which
         // the lowered concatenation of bits does not hold.
-        if matches!(target, DataType::Array(_)) && self.is_concatenation(rhs) {
+        if matches!(target, Typed::Known(DataType::Array(_))) && self.is_concatenation(rhs) {
             self.unsupported(
                 Section::SvAssignments,
                 loc,
@@ -839,7 +904,9 @@ impl Elaborator<'_> {
                     // A call the evaluator reads as a constant function
                     // reports what the callee declares; that is the
                     // callee's, where the callee stands.
-                    if diagnostic.code == Code::Unsupported {
+                    if diagnostic.code == Code::Unsupported
+                        || self.reads_reference_at(diagnostic.loc)
+                    {
                         continue;
                     }
                     if let Some(at) = diagnostic.loc.filter(|at| loc.contains(*at)) {
@@ -863,16 +930,37 @@ impl Elaborator<'_> {
                 _ => self.stored_type(rhs),
             },
         };
-        let Some(source) = source else {
-            return;
+        let source = if self.awaits_type(rhs) {
+            Some(Typed::Awaited(rhs))
+        } else {
+            source.map(Typed::Known)
         };
-        if target.incompatible_assignment_from(&source) {
+        match (target, source) {
+            (Typed::Known(target), Some(Typed::Known(source))) => {
+                self.compare_assignment_types(&target, &source, loc, value.text());
+            }
+            (Typed::Known(_), None) => {}
+            (target, source) => {
+                let braces = self.is_concatenation(rhs);
+                self.check_assignment_later(ctx, target, source, braces, value);
+            }
+        }
+    }
+
+    /// Reports a value that is not assignment-compatible with its target.
+    pub(super) fn compare_assignment_types(
+        &mut self,
+        target: &DataType,
+        source: &DataType,
+        loc: Loc,
+        value: &str,
+    ) {
+        if target.incompatible_assignment_from(source) {
             self.error(
                 Code::Assignment,
                 loc,
                 format!(
-                    "`{}` is a value of type `{source}`, and the target has type `{target}`",
-                    value.text()
+                    "`{value}` is a value of type `{source}`, and the target has type `{target}`"
                 ),
             );
         }
