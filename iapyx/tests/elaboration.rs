@@ -10005,6 +10005,76 @@ fn the_delays_of_a_module_path_are_constants_and_one_two_three_six_or_twelve() {
     );
 }
 
+/// A specparam used in a path delay selects the same corner as the
+/// surrounding expression, including through another specparam.
+#[test]
+fn module_path_delays_read_named_and_inline_triples_at_the_same_corner() {
+    for (triple, delay, valid) in [
+        ("0:1:1", "SELECT ? 1 : a", false),
+        ("1:1:0", "SELECT ? 1 : a", false),
+        ("0:1:1", "(1:0:0) ? (SELECT ? a : 1) : 1", true),
+    ] {
+        let inline = format!("({triple})");
+        for selector in [inline.as_str(), "S", "alias_s"] {
+            let delay = delay.replace("SELECT", selector);
+            let source = format!(
+                "module top(input a, output y); assign y = a; specify
+                   specparam S = {triple};
+                   specparam [1:0] alias_s = S;
+                   (a => y) = ({delay});
+                 endspecify endmodule"
+            );
+            let found = plain(&source);
+            let errors: Vec<_> = found
+                .diagnostics
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert_eq!(
+                errors.len(),
+                usize::from(!valid),
+                "{source}\n{}",
+                found.render()
+            );
+            if let [error] = errors.as_slice() {
+                assert_eq!(error.code, Code::Path);
+                assert!(
+                    error.message.contains("`a` is a variable"),
+                    "{}",
+                    found.render()
+                );
+            }
+            assert_eq!(paths(&found, "top").len(), usize::from(valid), "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_ranged_specparam_in_a_path_delay_converts_each_instances_corner_value() {
+    let found = plain(
+        "module leaf #(parameter P = 4)(input a, output y);
+           assign y = a;
+           specify
+             specparam [1:0] S = P:2:3;
+             (a => y) = (S ? 1 : a);
+           endspecify
+         endmodule
+         module top(input a, output y, z);
+           leaf #(4) zero(a, y);
+           leaf #(5) one(a, z);
+         endmodule",
+    );
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(errors.len(), 1, "{}", found.render());
+    assert!(
+        errors[0].contains("`a` is a variable"),
+        "{}",
+        found.render()
+    );
+    assert!(paths(&found, "top.zero").is_empty());
+    assert_eq!(paths(&found, "top.one").len(), 1);
+}
+
 /// A min:typ:max used as an operand keeps its parentheses when the
 /// design writes out the path, so reparsing it builds the same expression.
 #[test]

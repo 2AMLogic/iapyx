@@ -22,6 +22,9 @@
 //! A method or an index of a string (IEEE 1800-2017 §6.16) is read the
 //! same way, through the typing layer's evaluator over the scope.
 
+mod path_delay;
+
+use path_delay::PathDelay;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 
@@ -308,6 +311,7 @@ impl Plan {
 #[derive(Clone, Copy)]
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
+    path_delay: Option<&'a PathDelay>,
     building: Option<&'a RefCell<&'b mut Builder>>,
     /// Procedural declarations visible at the call site. Declaration
     /// scopes resolve names through the hierarchy alone.
@@ -476,6 +480,18 @@ impl Scopes<'_, '_> {
             binding_of(specparam.resolved.as_ref()?, &ty)
         } else {
             let specparam = &self.plan.scopes[id].specparams[index];
+            if let Some(delay) = self.path_delay {
+                if self.allow_specparam_values
+                    || matches!(specparam.ty, ResolvedType::Inferred { .. })
+                {
+                    let found = delay.specparam(*self, id, index)?;
+                    return if self.allow_specparam_values {
+                        Some(found)
+                    } else {
+                        found.ty().cloned().map(Binding::variable)
+                    };
+                }
+            }
             binding_of(&specparam.value, &specparam.ty)
         }
     }
@@ -483,7 +499,6 @@ impl Scopes<'_, '_> {
 
 #[derive(Default)]
 struct Evaluation<'a> {
-    delay_corner: DelayCorner,
     lowered: Lowered<'a>,
     lookup_site: RefCell<Option<LookupSite>>,
     /// Whether the read met a parameter or a specparam whose value could not
@@ -614,6 +629,7 @@ pub(in crate::elab::plan) fn probe_variable_type(
     let at = std::cell::Cell::new(decl.text_range().start.as_usize());
     let scopes = Scopes {
         plan,
+        path_delay: None,
         building: None,
         site_declaration: &|name| site_declaration(name, at.get()),
         reference: Some(loc(plan.scopes[scope].file, decl.text_range())),
@@ -634,7 +650,9 @@ pub(in crate::elab::plan) fn probe_variable_type(
 
 impl Resolver for ScopeView<'_, '_> {
     fn delay_corner(&self) -> DelayCorner {
-        self.evaluation.delay_corner
+        self.scopes
+            .path_delay
+            .map_or(DelayCorner::Typ, |delay| delay.corner)
     }
 
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
@@ -1047,6 +1065,7 @@ pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateC
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1217,6 +1236,7 @@ pub(super) fn lookup(cx: &mut Context<'_>, name: &str) -> Option<Value> {
     let evaluation = Evaluation::default();
     let value = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1242,6 +1262,7 @@ pub(in crate::elab) fn lookup_resolved(
     let evaluation = Evaluation::default();
     let value = Scopes {
         plan,
+        path_delay: None,
         building: None,
         site_declaration,
         reference,
@@ -1320,6 +1341,7 @@ impl<'a, 'b> Scopes<'a, 'b> {
     fn resolved(plan: &'a Plan, site: &Site<'a>) -> Self {
         Self {
             plan,
+            path_delay: None,
             building: None,
             site_declaration: site.declaration,
             reference: site.reference,
@@ -1340,13 +1362,14 @@ pub(super) fn expression(
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
         allow_specparam_values: cx.in_specparam,
         read_at: None,
     };
-    read(scopes, cx.scope, node, target, DelayCorner::Typ)
+    read(scopes, cx.scope, node, target)
 }
 
 /// [`in_width`] in the scopes being built.
@@ -1358,6 +1381,7 @@ pub(super) fn expression_in_width(
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
+        path_delay: None,
         building: Some(&builder),
         site_declaration: &|_| None,
         reference: None,
@@ -1388,7 +1412,15 @@ pub(in crate::elab) fn expression_at_corner(
     site: Site<'_>,
     corner: DelayCorner,
 ) -> ExpressionResult {
-    read(Scopes::resolved(plan, &site), scope, node, target, corner)
+    let mut scopes = Scopes::resolved(plan, &site);
+    if corner == DelayCorner::Typ {
+        return read(scopes, scope, node, target);
+    }
+    let delay = PathDelay::new(corner);
+    scopes.path_delay = Some(&delay);
+    let mut result = read(scopes, scope, node, target);
+    result.diagnostics.extend(delay.diagnostics.into_inner());
+    result
 }
 
 /// [`in_width`] in a finished plan, where the expression stands in `site`.
@@ -1474,10 +1506,9 @@ fn read(
     id: ScopeId,
     node: &SyntaxNode,
     target: Option<&DataType>,
-    corner: DelayCorner,
 ) -> ExpressionResult {
     dispatch(scopes, id, node, |_| {
-        read_typed(scopes, id, node, target, SELF, corner)
+        read_typed(scopes, id, node, target, SELF)
     })
 }
 
@@ -1561,7 +1592,6 @@ fn in_width(
             &top,
             Some(&DataType::vector(width, Sign::Unsigned)),
             SELF,
-            DelayCorner::Typ,
         ),
         _ => read_typed(
             scopes,
@@ -1573,7 +1603,6 @@ fn in_width(
                 sign: None,
                 ..SELF
             },
-            DelayCorner::Typ,
         ),
     });
     if let Value::Int(bits, sign) = &result.value {
@@ -1593,13 +1622,9 @@ fn read_typed(
     node: &SyntaxNode,
     target: Option<&DataType>,
     context: EvaluationContext,
-    corner: DelayCorner,
 ) -> ExpressionResult {
     let file = scopes.with_scope(id, |scope| scope.file);
-    let evaluation = Evaluation {
-        delay_corner: corner,
-        ..Evaluation::default()
-    };
+    let evaluation = Evaluation::default();
     let evaluate = |diagnostics: &mut Diagnostics| {
         scopes.with_evaluator(id, &evaluation, diagnostics, |evaluator| {
             // A read in the type of the target is a constant expression of
