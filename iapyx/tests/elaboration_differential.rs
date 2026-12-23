@@ -329,6 +329,21 @@
 //! it and Icarus Verilog 13.0 at run time; the rest of what each does with
 //! the argument is pinned beside it.
 //!
+//! A differential test is a module of its own under
+//! `tests/elaboration_differential/` (#1046), a file named in lower snake
+//! case for what it pins and opening with `use super::*;` for the helpers
+//! and the imports of this root. `build.rs` lists the files of that
+//! directory, so a change that adds a test adds a file and writes no line
+//! of this one: while every test was a function of this file, two changes
+//! that each added one met on its last line. A disagreement the test pins is
+//! a row in a file of its own under
+//! `docs/elaboration-coverage/disagreements/`, where two rows added to the
+//! one table met the same way. `cargo fmt` follows `mod` declarations and
+//! reads none from the file `build.rs` writes, so
+//! `every_module_of_the_directory_is_formatted` runs rustfmt on each module
+//! here, and `every_file_of_the_directory_is_a_module_of_the_target` holds
+//! the directory against the list.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -351,6 +366,13 @@ mod nested_function_query;
 
 #[path = "../../tools/oracle/scratch.rs"]
 mod oracle_scratch;
+
+// The modules under `tests/elaboration_differential/` and, in `MODULES`,
+// their names: what `build.rs` writes from the directory.
+include!(concat!(
+    env!("OUT_DIR"),
+    "/elaboration_differential_modules.rs"
+));
 
 use differential_common::references;
 use oracle_scratch::Scratch;
@@ -2302,6 +2324,59 @@ fn reference_stderr(
 /// reference it is not compared with, when the references disagree on it,
 /// with why.
 type Case<'a> = (&'a str, &'a str, Language, Option<(&'a str, &'a str)>);
+
+/// Every `.rs` file of `tests/elaboration_differential/` is a module of
+/// this target and no other is: `build.rs` lists the directory, and a file
+/// it did not take would be a test that never runs.
+#[test]
+fn every_file_of_the_directory_is_a_module_of_the_target() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("elaboration_differential");
+    let mut found: Vec<String> = fs::read_dir(&directory)
+        .expect("the directory of the modules")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .map(|path| {
+            path.file_stem()
+                .expect("a file has a stem")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found, MODULES,
+        "the modules `build.rs` listed and the files of the directory"
+    );
+}
+
+/// `cargo fmt` reads a target from its root and follows its `mod`
+/// declarations, and the ones of the modules under
+/// `tests/elaboration_differential/` stand in the file `build.rs` writes to
+/// `OUT_DIR`, where it does not look: each module is passed to it here.
+#[test]
+fn every_module_of_the_directory_is_formatted() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("elaboration_differential");
+    let output = Command::new("cargo")
+        .args(["fmt", "--check", "--"])
+        .args(
+            MODULES
+                .iter()
+                .map(|module| directory.join(format!("{module}.rs"))),
+        )
+        .output()
+        .expect("run `cargo fmt`, which rust-toolchain.toml pins");
+    assert!(
+        output.status.success(),
+        "a module of {} is not as rustfmt writes it:\n{}",
+        directory.display(),
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
 
 #[test]
 fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters() {
