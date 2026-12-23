@@ -2703,6 +2703,14 @@ impl<'s> Parser<'s> {
             | "$timeskew" | "$fullskew" | "$nochange" => 2,
             _ => 0,
         };
+        // A.7.5.2 gives the threshold and the event-based flag a
+        // `constant_expression`, where three values take parentheses.
+        let single = match self.text() {
+            "$width" => Some((2, "the threshold of `$width`")),
+            "$timeskew" => Some((4, "the event-based flag of `$timeskew`")),
+            "$fullskew" => Some((5, "the event-based flag of `$fullskew`")),
+            _ => None,
+        };
         self.bump();
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
@@ -2748,6 +2756,18 @@ impl<'s> Parser<'s> {
                     self.bump();
                     self.expr();
                     self.complete(condition);
+                }
+            } else if let Some((_, what)) = single.filter(|(place, _)| *place == index) {
+                self.expr();
+                if self.at(COLON) {
+                    self.error(format!(
+                        "{what} is one expression: a `min:typ:max` there takes parentheses, `(1:2:3)`"
+                    ));
+                    let rest = self.start(ERROR);
+                    while self.eat(COLON) {
+                        self.expr();
+                    }
+                    self.complete(rest);
                 }
             } else {
                 // A.7.5.2 gives a condition, an offset and the remain-active

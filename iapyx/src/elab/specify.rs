@@ -812,8 +812,10 @@ impl Elaborator<'_> {
             let errors = self.error_attempts;
             match self.declaration_constant(ctx, written, site(corner)) {
                 Value::Int(bits, sign) => {
+                    // One with an `x` or a `z` has no sign to go by.
                     negative |= sign.is_signed()
                         && bits.width() > 0
+                        && bits.is_two_state()
                         && bits.bit(bits.width() - 1) == Bit::One;
                 }
                 Value::Real(value) => negative |= value < 0.0,

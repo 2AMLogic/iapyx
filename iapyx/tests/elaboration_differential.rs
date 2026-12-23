@@ -4434,7 +4434,11 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
 /// the last argument a check takes, a null threshold of `$width`, an
 /// expression as an event, an edge before a limit, and a name that is no
 /// timing check; of these Verilator refuses the two of `$setuphold`. All
-/// three refuse a delayed signal nothing declares.
+/// three refuse a delayed signal nothing declares. The two refuse three
+/// values without parentheses as a threshold and as an event-based flag, a
+/// `constant_expression` each (A.7.5.2); Icarus Verilog refuses them as a
+/// remain-active flag too, which the syntax gives them. A system task as a
+/// condition Verilator refuses in `$setuphold` and elaboration everywhere.
 ///
 /// Neither reference checks the rest, and elaboration refuses it as clause 31
 /// has it: a name nothing declares, an event that is no port (A.7.3), a
@@ -4557,6 +4561,82 @@ fn timing_checks_are_read_as_clause_31_gives_them_beside_the_references() {
             Holds,
             TYPICAL,
             READ,
+        ),
+        // ---- three values in parentheses, and a limit with an unknown bit ----
+        ("$width(posedge clk, 1, (0:1:1))", Holds, TYPICAL, IGNORED),
+        (
+            "$timeskew(posedge clk, d, 1, , (0:1:1), (1:0:1))",
+            Holds,
+            TYPICAL,
+            IGNORED,
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , (0:1:1), (1:0:1))",
+            Holds,
+            TYPICAL,
+            IGNORED,
+        ),
+        (
+            "$setuphold(posedge clk, d, 1, 1, , (1:0:1), (0:1:1))",
+            Holds,
+            TYPICAL,
+            READ,
+        ),
+        (
+            "$setup(d, posedge clk, 4'sb1xxx)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$width(posedge clk, 1, 4'sb1zz0)",
+            Holds,
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        // ---- three values without them, which A.7.5.2 gives the last alone ----
+        (
+            "$width(posedge clk, 1, 0@:1:1)",
+            Refuses("the threshold of `$width` is one expression"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$timeskew(posedge clk, d, 1, , 0@:1:1, 1)",
+            Refuses("the event-based flag of `$timeskew` is one expression"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , 0@:1:1, 1)",
+            Refuses("the event-based flag of `$fullskew` is one expression"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "$timeskew(posedge clk, d, 1, , 1, 0:1:1)",
+            Writes("$timeskew(posedge clk, d, 1, , 1, (0:1:1))"),
+            SYNTAX,
+            IGNORED,
+        ),
+        // ---- a condition without a value ----
+        (
+            "$setuphold(posedge clk, d, 1, 1, , @$display(d))",
+            Refuses("the timestamp condition of `$setuphold` tests a value"),
+            UNSUPPORTED,
+            SYNTAX,
+        ),
+        (
+            "$recrem(posedge clk, d, 1, 1, , , @$display(d))",
+            Refuses("the timecheck condition of `$recrem` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "$setup(d &&& @$display(d), posedge clk, 1)",
+            Refuses("the condition of the data event of `$setup` tests a value"),
+            UNSUPPORTED,
+            IGNORED,
         ),
         // ---- what the syntax of A.7.5.1 refuses ----
         (

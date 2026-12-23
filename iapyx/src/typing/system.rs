@@ -217,6 +217,44 @@ pub(crate) fn dynamic_bit_stream_operand(name: &str) -> String {
     format!("a dynamically sized bit-stream operand of `${name}`")
 }
 
+/// Whether a system name, without its `$`, is one of the tasks of IEEE 1800
+/// clauses 20 and 21 or `$sdf_annotate`: a call of it is a statement and
+/// returns no value. A name the standard also gives a function, `$cast` or
+/// `$system`, is none of them.
+pub(crate) fn is_system_task(name: &str) -> bool {
+    // The tasks that print take the radix of an argument without a format as
+    // a letter at the end.
+    const PRINTS: [&str; 9] = [
+        "display", "write", "strobe", "monitor", "fdisplay", "fwrite", "fstrobe", "fmonitor",
+        "swrite",
+    ];
+    let family = name.strip_suffix(['b', 'h', 'o']).unwrap_or(name);
+    if PRINTS.contains(&name) || PRINTS.contains(&family) {
+        return true;
+    }
+    matches!(
+        name,
+        // Control of the simulation, the time scale and the severity tasks.
+        "finish" | "stop" | "exit" | "printtimescale" | "timeformat"
+            | "fatal" | "error" | "warning" | "info"
+            // Control of the assertions and of coverage.
+            | "asserton" | "assertoff" | "assertkill" | "assertcontrol"
+            | "assertpasson" | "assertpassoff" | "assertfailon" | "assertfailoff"
+            | "assertnonvacuouson" | "assertvacuousoff"
+            | "set_coverage_db_name" | "load_coverage_db"
+            // The queues of stochastic analysis, of which `$q_full` is a function.
+            | "q_initialize" | "q_add" | "q_remove" | "q_exam"
+            // Output, files and memories.
+            | "monitoron" | "monitoroff" | "sformat" | "fclose" | "fflush"
+            | "readmemb" | "readmemh" | "writememb" | "writememh" | "sdf_annotate"
+            // Value change dump files.
+            | "dumpfile" | "dumpvars" | "dumpoff" | "dumpon" | "dumpall" | "dumplimit"
+            | "dumpflush" | "dumpports" | "dumpportsoff" | "dumpportson" | "dumpportsall"
+            | "dumpportslimit" | "dumpportsflush"
+    ) || name.starts_with("async$")
+        || name.starts_with("sync$")
+}
+
 /// The functions a constant expression may call.
 const FUNCTIONS: [&str; 44] = [
     "signed",

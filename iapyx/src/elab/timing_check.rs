@@ -17,9 +17,11 @@ use super::decl::ConstantSite;
 use super::specify::{End, SpecifyConstant, Written};
 use super::{expr, Ctx, Elaborator};
 use crate::design::{
-    Code, Edge, EdgeTransition, ExprId, Loc, ObjKind, ObjectId, Section, TimingCheck,
-    TimingCheckArgument as Argument, TimingCheckEdge, TimingCheckEvent, TimingCheckKind,
+    Callee, Code, Edge, EdgeTransition, ExprId, ExprKind, Loc, ObjKind, ObjectId, Section,
+    TimingCheck, TimingCheckArgument as Argument, TimingCheckEdge, TimingCheckEvent,
+    TimingCheckKind,
 };
+use crate::typing::system::is_system_task;
 
 /// The arguments of a check as they are read, each by what it is.
 #[derive(Default)]
@@ -60,14 +62,11 @@ impl Elaborator<'_> {
             );
             return;
         };
-        // A list the parser could not close or skipped a part of is the
-        // parser's to report, and what is left of it is not read as a check.
+        // A check without its own parentheses or its `;`, or with an error
+        // inside it, is the parser's to report, and what is left of it is not
+        // read as a check.
         let Some(written) = check.args() else { return };
-        if check
-            .syntax()
-            .descendants()
-            .any(|node| node.kind() == ERROR)
-        {
+        if !check.is_terminated() || self.has_syntax_error(check.syntax()) {
             return;
         }
         // Every error from here on is one of this check.
@@ -222,10 +221,10 @@ impl Elaborator<'_> {
             }
             Argument::Notifier => read.notifier = Some(self.notifier(ctx, &value)?),
             Argument::TimestampCondition => {
-                read.timestamp_condition = Some(self.whole_expr(ctx, &value)?);
+                read.timestamp_condition = Some(self.check_condition(ctx, kind, argument, &value)?);
             }
             Argument::TimecheckCondition => {
-                read.timecheck_condition = Some(self.whole_expr(ctx, &value)?);
+                read.timecheck_condition = Some(self.check_condition(ctx, kind, argument, &value)?);
             }
             Argument::DelayedReference => {
                 read.delayed_reference = Some(self.delayed_signal(ctx, &value)?);
@@ -302,7 +301,7 @@ impl Elaborator<'_> {
         let value = self.argument_value(written)?;
         let signal = self.check_signal(ctx, &value, End::Event)?;
         let condition = match written.condition() {
-            Some(condition) => Some(self.whole_expr(ctx, &condition)?),
+            Some(condition) => Some(self.check_condition(ctx, kind, argument, &condition)?),
             None => None,
         };
         Some(TimingCheckEvent {
@@ -448,11 +447,94 @@ impl Elaborator<'_> {
         None
     }
 
-    /// An expression lowered in the scope of the instance, `None` when a
-    /// part of it was reported.
-    fn whole_expr(&mut self, ctx: Ctx, value: &SyntaxNode) -> Option<ExprId> {
+    /// A condition of a check, the one after the `&&&` of an event or an
+    /// argument of its own: an expression of the instance, whose value the
+    /// check tests. `None` when a part of it is reported, one that has no
+    /// value among them.
+    fn check_condition(
+        &mut self,
+        ctx: Ctx,
+        kind: TimingCheckKind,
+        argument: Argument,
+        value: &SyntaxNode,
+    ) -> Option<ExprId> {
         let lowered = self.lower_expr(ctx, value);
-        self.is_read(lowered).then_some(lowered)
+        if !self.is_read(lowered) {
+            return None;
+        }
+        let Some((loc, found)) = self.without_value(lowered) else {
+            return Some(lowered);
+        };
+        let of = match argument {
+            Argument::Reference | Argument::Data => "the condition of the ",
+            _ => "the ",
+        };
+        self.error(
+            Code::TimingCheck,
+            loc,
+            format!(
+                "{of}{} of `{}` tests a value, and {found}",
+                argument.name(),
+                kind.name()
+            ),
+        );
+        None
+    }
+
+    /// The first part of an expression that has no value, and what it is: a
+    /// call of a system task (IEEE 1800 clauses 20 and 21), or a named event
+    /// that is no argument of a call. A task of the design is reported where
+    /// the call is lowered. A system name the standard does not have may be a
+    /// function of the user's, and is held as any other call of one is.
+    fn without_value(&self, expr: ExprId) -> Option<(Loc, String)> {
+        let design = self.design();
+        let mut pending = vec![(expr, false)];
+        while let Some((expr, is_argument)) = pending.pop() {
+            let expr = design.expr(expr);
+            let mut is_call = false;
+            match &expr.kind {
+                ExprKind::Call { callee, .. } => {
+                    is_call = true;
+                    if let Callee::System(name) = callee {
+                        let task = format!("${name}");
+                        if is_system_task(name) || TimingCheckKind::from_name(&task).is_some() {
+                            let found = format!("`{task}` is a system task, which returns none");
+                            return Some((expr.loc, found));
+                        }
+                    }
+                }
+                ExprKind::Ref(object) if !is_argument => {
+                    let object = design.object(*object);
+                    if matches!(object.kind, ObjKind::Event) {
+                        let found = format!("`{}` is a named event, which has none", object.name);
+                        return Some((expr.loc, found));
+                    }
+                }
+                _ => {}
+            }
+            pending.extend(
+                expr.operands()
+                    .into_iter()
+                    .map(|operand| (operand, is_call)),
+            );
+        }
+        None
+    }
+
+    /// Whether the parser reported an error inside a node. One at its first
+    /// token is about what stands before it, `$setup(d, posedge clk, 1)`
+    /// without its `;` before a `$hold`.
+    fn has_syntax_error(&self, node: &SyntaxNode) -> bool {
+        let range = node.text_range();
+        self.hierarchy.files[self.unit as usize]
+            .parse
+            .diagnostics()
+            .iter()
+            .any(|found| {
+                found.severity == iapyx_syntax::Severity::Error
+                    && range.start < found.range.start
+                    && found.range.start < range.end
+            })
     }
 }
 

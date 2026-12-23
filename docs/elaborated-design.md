@@ -753,17 +753,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (§31.4.4). An event is a transition of an input, an output or an inout
   port of the module, or of a constant select of one, a scalar or a vector
   (A.7.5.3, A.7.3, §31.8), and its condition is an expression of the
-  instance, lowered as any other. The reference event of `$width` and of
+  instance, lowered as any other. That condition and those `$setuphold` and
+  `$recrem` take are tested, so none calls a system task or reads a named
+  event, which have no value. The reference event of `$width` and of
   `$period` names an edge (§31.4.4, §31.4.5), and that of `$nochange` is a
   `posedge` or a `negedge` (§31.4.6). A limit, an offset, a threshold and a
   flag are constant expressions that may read specparams (§31.2), each
   possibly a `min:typ:max`, checked at each corner as a path delay is and
   kept as it is written; a limit and a threshold are not negative, but for
-  the limits of `$setuphold` and `$recrem` (§31.9). The notifier is a
+  the limits of `$setuphold` and `$recrem` (§31.9), and one with an `x` or a
+  `z` is not taken for a negative number. The notifier is a
   variable, named alone (§31.6), and a delayed signal a net or a variable
   or one bit of it (A.7.5.2). Anything else is an error at the argument,
   under the code `timing_check`, and a check that is reported is held by no
-  instance.
+  instance, one the parser reports among them.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

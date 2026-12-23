@@ -2099,12 +2099,18 @@ impl TimingCheck {
         first_text(&self.0)
     }
 
+    /// Whether the parser found the `;` that ends the check.
+    pub fn is_terminated(&self) -> bool {
+        has_direct_token(&self.0, SEMI)
+    }
+
     /// The arguments of the check by position, `None` for one that is null:
     /// nothing before its comma, or nothing after the last comma. `None` for
-    /// a list the parser did not find the end of.
+    /// a list the parser did not find both parentheses of.
     pub fn args(&self) -> Option<Vec<Option<TimingCheckArg>>> {
         let list = self.0.child_node(ARG_LIST)?;
-        if list.last_token()?.kind() != RPAREN {
+        // The list's own, not one of an expression at either end of it.
+        if !has_direct_token(&list, LPAREN) || !has_direct_token(&list, RPAREN) {
             return None;
         }
         let mut args = Vec::new();

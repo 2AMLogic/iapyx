@@ -10045,6 +10045,7 @@ fn the_timing_checks_of_a_specify_block_are_held_by_each_instance() {
         "    $skew(posedge clk, negedge io, 1);\n",
         "    $timeskew(posedge clk, q, 1, , 1, 0);\n",
         "    $fullskew(posedge clk, v[W-1:1], 1, 2, n, , 1:0:1);\n",
+        // A `min:typ:max` stands in parentheses but in a limit and an offset.
         "    $period(edge [01, x1, 0Z] clk, t, n);\n",
         "    $width(negedge clr &&& en, t);\n",
         "    $width(posedge clk, 6, 0, n);\n",
@@ -10069,7 +10070,7 @@ fn the_timing_checks_of_a_specify_block_are_held_by_each_instance() {
             "$recrem(posedge clr, posedge clk, 1, -1, , en, , , dd)".to_owned(),
             "$skew(posedge clk, negedge io, 1)".to_owned(),
             "$timeskew(posedge clk, q, 1, , 1, 0)".to_owned(),
-            format!("$fullskew(posedge clk, {part}, 1, 2, n, , 1:0:1)"),
+            format!("$fullskew(posedge clk, {part}, 1, 2, n, , (1:0:1))"),
             "$period(edge [01, x1, 0z] clk, t, n)".to_owned(),
             "$width(negedge clr &&& en, t)".to_owned(),
             "$width(posedge clk, 6, 0, n)".to_owned(),
@@ -10459,6 +10460,131 @@ fn the_limits_the_notifier_and_the_delayed_signals_of_a_timing_check_are_checked
     );
 }
 
+/// A check is written back as its syntax reads it (IEEE 1800 A.7.5.2): a
+/// `min:typ:max` keeps its parentheses as a threshold and an event-based
+/// flag, which take it in them alone, and has them as a condition and a
+/// remain-active flag, which take it either way. The text reads as itself.
+#[test]
+fn a_triple_of_a_timing_check_is_written_as_its_place_takes_it() {
+    let written = [
+        "$width(posedge clk, 1, (0:1:1))",
+        "$width(posedge clk, 1:2:3, (0:1:1), n)",
+        "$timeskew(posedge clk, d, 1, , (0:1:1), (1:0:1))",
+        "$fullskew(posedge clk, d, 1, 1, , (0:1:1), (1:0:1))",
+        "$setuphold(posedge clk &&& (0:1:1), d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        "$nochange(posedge clk, d, 0:1:2, -1:0:1)",
+    ];
+    let lines: Vec<String> = written.iter().map(|check| format!("{check};")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let (errors, held) = check_errors(&lines);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held, written);
+    let (_, held) = check_errors(&[
+        "$timeskew(posedge clk, d, 1, , 1, 0:1:1);",
+        "$recrem(posedge clk, d, (1:2:3), 1, , 1:0:1, 0:1:1);",
+    ]);
+    assert_eq!(
+        held,
+        [
+            "$timeskew(posedge clk, d, 1, , 1, (0:1:1))",
+            "$recrem(posedge clk, d, 1:2:3, 1, , (1:0:1), (0:1:1))",
+        ]
+    );
+}
+
+/// The condition of an event and the conditions `$setuphold` and `$recrem`
+/// take are tested, so each has a value: a system task (IEEE 1800 clauses 20
+/// and 21) returns none, wherever in the condition it is called, and a named
+/// event has none. A system function has one, and a system name the standard
+/// does not have may be a function of the user's.
+#[test]
+fn a_condition_of_a_timing_check_has_a_value() {
+    let (errors, held) = check_errors(&[
+        "$setuphold(posedge clk, d, 1, 1, , $display(d));",
+        "$setuphold(posedge clk, d, 1, 1, , , $display(d));",
+        "$recrem(posedge clk, d, 1, 1, , $fwriteh(1, d));",
+        "$recrem(posedge clk, d, 1, 1, , , $finish);",
+        "$setup(d &&& $display(d), posedge clk, 1);",
+        "$setup(d, posedge clk &&& (en && !$display(d)), 1);",
+        "$setup(d, posedge clk &&& (en ? 1 : $setup(d, clk, 1)), 1);",
+        "$setup(d &&& $async$and$array(v, v, n), posedge clk, 1);",
+        "$setup(d &&& e, posedge clk, 1);",
+        "$setup(d &&& $time, posedge clk &&& $test$plusargs(\"t\"), 1);",
+        "$setup(d &&& $mine(e), posedge clk, 1);",
+    ]);
+    let event =
+        |event: &str| format!("the condition of the {event} event of `$setup` tests a value");
+    let task = |name: &str| format!("and `{name}` is a system task, which returns none");
+    assert_eq!(
+        errors,
+        [
+            format!(
+                "6:36: the timestamp condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "7:38: the timecheck condition of `$setuphold` tests a value, {}",
+                task("$display")
+            ),
+            format!(
+                "8:33: the timestamp condition of `$recrem` tests a value, {}",
+                task("$fwriteh")
+            ),
+            format!(
+                "9:35: the timecheck condition of `$recrem` tests a value, {}",
+                task("$finish")
+            ),
+            format!("10:14: {}, {}", event("data"), task("$display")),
+            format!("11:35: {}, {}", event("reference"), task("$display")),
+            format!("12:37: {}, {}", event("reference"), task("$setup")),
+            format!("13:14: {}, {}", event("data"), task("$async$and$array")),
+            format!(
+                "14:14: {}, and `e` is a named event, which has none",
+                event("data")
+            ),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d &&& $time(), posedge clk &&& $test$plusargs(\"t\"), 1)",
+            "$setup(d &&& $mine(e), posedge clk, 1)",
+        ]
+    );
+}
+
+/// A limit and a threshold with an `x` or a `z` are held as they are written:
+/// a sign bit that is `1` beside one makes no negative number. A known value
+/// is negative by its sign, in any of the three of a `min:typ:max`.
+#[test]
+fn a_limit_of_a_timing_check_with_an_unknown_bit_is_not_negative() {
+    let (errors, held) = check_errors(&[
+        "$setup(d, posedge clk, 4'sb1xxx);",
+        "$setup(d, posedge clk, 4'sb0xxx);",
+        "$width(posedge clk, 1, 4'sb1zz0);",
+        "$setup(d, posedge clk, 4'sb1000);",
+        "$width(posedge clk, 1, 4'sb1000);",
+        "$setup(d, posedge clk, 1:4'sb1xxx:4'sb1000);",
+    ]);
+    let negative = "the limit of `$setup` must not be negative (IEEE 1800 §31.3.1)";
+    assert_eq!(
+        errors,
+        [
+            format!("9:24: {negative}"),
+            "10:24: the threshold of `$width` must not be negative (IEEE 1800 §31.4.4)".to_owned(),
+            format!("11:24: {negative}"),
+        ]
+    );
+    assert_eq!(
+        held,
+        [
+            "$setup(d, posedge clk, 4'sb1xxx)",
+            "$setup(d, posedge clk, 4'sb0xxx)",
+            "$width(posedge clk, 1, 4'sb1zz0)",
+        ]
+    );
+}
+
 /// The limit of a timing check is read in each instance, so a parameter that
 /// makes it negative in one of two instances is an error of the design, and
 /// the other instance holds its check.
@@ -10500,6 +10626,15 @@ fn a_timing_check_elaboration_cannot_read_is_reported_once() {
         ("$setup d;", 1),
         ("$setup(edge [02] d, posedge clk, 1);", 1),
         ("$setup(u.d, posedge clk, 1);", 1),
+        // The parenthesis that closes the last argument does not close the list.
+        ("$setup(d, posedge clk, (1);", 1),
+        ("$setup d, posedge clk, (1));", 1),
+        ("$setup(d, posedge clk, 1));", 1),
+        ("$setup(d &&& (d, posedge clk, 1);", 1),
+        ("$setup(d &&& clk[0, posedge clk, 1);", 1),
+        ("$setup(d, posedge clk, {1);", 1),
+        ("$setup(d, posedge clk, 1+);", 1),
+        ("$width(posedge clk, 1, 0:1:1);", 1),
     ] {
         let found = systemverilog(&format!(
             "module top(input d, clk);\n  specify\n    {check}\n    $hold(posedge clk, d, 1);\n  \
@@ -10515,6 +10650,16 @@ fn a_timing_check_elaboration_cannot_read_is_reported_once() {
             "{check}"
         );
     }
+    // Without its `;` a check is reported at the one after it, which is held.
+    let found = systemverilog(
+        "module top(input d, clk);\n  specify\n    $setup(d, posedge clk, 1)\n    $hold(posedge clk, \
+         d, 1);\n  endspecify\nendmodule\n",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:5: expected `;`, found `$hold`"]
+    );
+    assert_eq!(timing_checks(&found, "top"), ["$hold(posedge clk, d, 1)"]);
 }
 
 /// A specparam used in a path delay selects the same corner as the

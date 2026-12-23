@@ -3628,6 +3628,101 @@ fn the_arguments_of_a_timing_check_are_read_by_position() {
     assert!(check.args().is_none());
 }
 
+/// The threshold of `$width` and the event-based flag of `$timeskew` and
+/// `$fullskew` are each a `constant_expression` (A.7.5.2), so a `min:typ:max`
+/// there takes parentheses; the remain-active flag takes one without them. A
+/// bare one is one error at its first `:`, and the check after it is read.
+#[test]
+fn a_threshold_and_an_event_based_flag_take_a_triple_in_parentheses_alone() {
+    let program = |check: &str| {
+        format!(
+            "module m(input d, clk);\n  specify\n    {check};\n    $hold(posedge clk, d, 1);\n  \
+             endspecify\nendmodule\n"
+        )
+    };
+    for (check, place, value) in [
+        ("$width(posedge clk, 1, (0:1:1))", 2, "(0:1:1)"),
+        ("$width(posedge clk, 1:2:3, 1 ? 0 : 1)", 2, "1 ? 0 : 1"),
+        ("$timeskew(posedge clk, d, 1, , (0:1:1), 1)", 4, "(0:1:1)"),
+        ("$timeskew(posedge clk, d, 1, , 1, 0:1:1)", 5, "0:1:1"),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , (0:1:1), 1)",
+            5,
+            "(0:1:1)",
+        ),
+        ("$fullskew(posedge clk, d, 1, 1, , 1, 0:1:1)", 6, "0:1:1"),
+    ] {
+        let parsed = ok(&program(check));
+        let found = parsed
+            .syntax()
+            .descendants()
+            .find_map(ast::TimingCheck::cast)
+            .expect("a timing check");
+        let args = found.args().expect("a closed list");
+        let written = args[place].as_ref().expect("an argument").value();
+        assert_eq!(written.expect("a value").text(), value, "{check}");
+    }
+    for (check, what) in [
+        (
+            "$width(posedge clk, 1, 0@:1:1)",
+            "the threshold of `$width`",
+        ),
+        (
+            "$timeskew(posedge clk, d, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$timeskew`",
+        ),
+        (
+            "$fullskew(posedge clk, d, 1, 1, , 0@:1:1, 1)",
+            "the event-based flag of `$fullskew`",
+        ),
+    ] {
+        let source = program(&check.replace('@', ""));
+        let parsed = parse(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        let [error] = parsed.diagnostics() else {
+            panic!("{check}: {:?}", parsed.diagnostics())
+        };
+        let at = source.find("$").unwrap() + check.find('@').unwrap();
+        assert_eq!(error.range.start.as_usize(), at, "{check}");
+        assert_eq!(
+            error.message,
+            format!("{what} is one expression: a `min:typ:max` there takes parentheses, `(1:2:3)`")
+        );
+        let checks = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast);
+        assert_eq!(checks.count(), 2, "{check}");
+    }
+}
+
+/// A timing check has the delimiters of its own: a parenthesis of an
+/// expression at either end of its arguments does not stand for one of the
+/// list, and the `;` is the one after it.
+#[test]
+fn a_timing_check_is_closed_by_its_own_delimiters() {
+    for (check, args, terminated) in [
+        ("$setup((d), posedge clk, (1));", true, true),
+        ("$setup(d, posedge clk, (1);", false, true),
+        ("$setup d, posedge clk, (1));", false, true),
+        ("$setup(d, posedge clk, 1)", true, false),
+    ] {
+        let parsed = parse(&format!(
+            "module m; specify {check} $hold(posedge clk, d, 1); endspecify endmodule"
+        ));
+        assert_eq!(parsed.is_ok(), args && terminated, "{check}");
+        let checks: Vec<ast::TimingCheck> = parsed
+            .syntax()
+            .descendants()
+            .filter_map(ast::TimingCheck::cast)
+            .collect();
+        assert_eq!(checks.len(), 2, "{check}");
+        assert_eq!(checks[0].args().is_some(), args, "{check}");
+        assert_eq!(checks[0].is_terminated(), terminated, "{check}");
+        assert!(checks[1].args().is_some() && checks[1].is_terminated());
+    }
+}
+
 #[test]
 fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
     let source = "module m (input a, output b, output [1:0] c);\n  specify\n    \

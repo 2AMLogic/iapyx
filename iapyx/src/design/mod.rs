@@ -1231,7 +1231,10 @@ impl Design {
     /// The system timing check as Verilog writes it, without its `;`:
     /// `$setup(d, posedge clk &&& en, 1, notifier)`. A null argument before
     /// one that is given is written as nothing between its commas, and the
-    /// null arguments at the end are left out.
+    /// null arguments at the end are left out. A `min:typ:max` is written
+    /// without parentheses as a limit or an offset, and in parentheses
+    /// anywhere else: a threshold and an event-based flag take it in them
+    /// alone (IEEE 1800 A.7.5.2).
     pub fn timing_check_text(&self, id: TimingCheckId) -> String {
         use TimingCheckArgument as Argument;
         let check = self.timing_check(id);
@@ -1268,9 +1271,13 @@ impl Design {
                 Argument::EventBasedFlag => check.event_based,
                 Argument::RemainActiveFlag => check.remain_active,
             };
+            let required = match argument {
+                Argument::Limit | Argument::SignedLimit | Argument::Offset => 0,
+                _ => 1,
+            };
             let mut text = String::new();
             if let Some(value) = value {
-                self.write_expr(&mut text, value, 0);
+                self.write_expr(&mut text, value, required);
             }
             arguments.push(text);
         }
