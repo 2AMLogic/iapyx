@@ -1353,19 +1353,11 @@ impl Elaborator<'_> {
             // A comma that ends the list is an argument left out, as the
             // optional item of the list of arguments makes it; both
             // references read it so.
-            if list.has_trailing_comma() {
-                let comma = list
-                    .syntax()
-                    .children_with_tokens()
-                    .filter(|element| !element.is_trivia())
-                    .take_while(|element| element.kind() != RPAREN)
-                    .last()
-                    .and_then(|element| element.into_token())
-                    .map_or(loc, |token| self.token_loc(&token));
+            if let Some(comma) = list.trailing_comma() {
                 actuals.push(Actual {
                     name: None,
                     expr: None,
-                    loc: comma,
+                    loc: self.token_loc(&comma),
                 });
             }
         }
