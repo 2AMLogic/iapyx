@@ -15761,6 +15761,77 @@ fn subroutine_variable_initializers_run_as_the_references_run_them() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Read as Verilog-2005, a default value of an argument and a variable
+/// declaration assignment in a task, a function or a named block are refused
+/// by Icarus Verilog 13.0 wherever the declaration stands: in the module, in
+/// a branch of a generate construct the design does not take and in a module
+/// only such a branch instantiates, called or not. Verilator reads each. The
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn verilog_2005_defaults_and_initializers_are_refused_wherever_icarus_refuses_them() {
+    const ASSIGNMENT: &str =
+        "Variable declaration assignments are only allowed at the module level";
+    let forms = [
+        (
+            "function f(input a, input b = 1); f = a; endfunction",
+            "a default value of an argument requires SystemVerilog",
+            "Task/function default argument requires SystemVerilog",
+        ),
+        (
+            "task t; input a; integer c = 0; ; endtask",
+            "a variable declaration assignment inside a task or a function requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "task t; input a; begin : k integer c = 0; c = 1; end endtask",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+        (
+            "initial begin : k integer c = 0; c = 1; end",
+            "a variable declaration assignment inside a block requires SystemVerilog",
+            ASSIGNMENT,
+        ),
+    ];
+    let places = [
+        "module top;\nFORM\nendmodule\n",
+        "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        "module leaf;\nFORM\nendmodule\nmodule top;\n\
+         generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "verilog-2005-placement");
+    for (row, (form, message, refusal)) in forms.iter().enumerate() {
+        for (column, around) in places.iter().enumerate() {
+            let program = around.replace("FORM", form);
+            let error = ours(&program, Language::Verilog2005).unwrap_err();
+            assert_eq!(error.matches(message).count(), 1, "{program}\n{error}");
+            let source = work.path().join(format!("case{row}{column}.v"));
+            fs::write(&source, &program).expect("the source");
+            let model = work.path().join(format!("case{row}{column}.vvp"));
+            for (simulator, _, version) in &references {
+                let flags = reference_flags(simulator, Language::Verilog2005);
+                let (accepted, printed) = reference_stderr(simulator, &flags, &source, &model);
+                if *simulator == "iverilog" {
+                    assert!(
+                        !accepted && printed.contains(refusal),
+                        "Icarus Verilog {version} reads this as Verilog-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                } else {
+                    assert!(
+                        accepted,
+                        "Verilator {version} reads this as 1364-2005 otherwise than \
+                         docs/elaboration-coverage.md records; make the record again:\n\
+                         {program}\n{printed}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Fixed unpacked slices in initializer expressions (IEEE 1800 §7.4.6,
 /// §7.6, §13.5). Icarus 13.0 rejects even the compatible array forms.
 #[test]
@@ -17386,6 +17457,103 @@ fn an_unevaluated_call_with_a_nonconstant_default_is_refused_by_both_references(
                     );
                 }
             }
+        }
+    }
+}
+
+/// A default value that names a genvar of the module, `b = gi`, is refused
+/// by both references and here, at the genvar: the call that omits the
+/// argument, one in an operand that is not read and one that supplies the
+/// argument. A default that names an argument declared after it, `a = b`
+/// before `input int b = 2` (IEEE 1800-2017 §6.5), is refused here as a
+/// read before a declaration. Icarus Verilog 13.0 refuses each call and
+/// names the rule. Verilator 5.054 refuses the call that uses the default,
+/// and reads the call that supplies the argument: it binds the name to the
+/// argument. Where the module declares the name, the default reads it
+/// there, as Icarus Verilog reads it, and Verilator refuses it. The
+/// disagreements are recorded in `elaboration-coverage.md`.
+#[test]
+fn a_default_that_names_a_genvar_or_a_later_argument_is_refused_as_the_references_refuse_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "default-argument-genvar-and-later");
+    let path = work.path().join("top.sv");
+    let genvar = "genvar gi;\n  \
+                  function automatic int f(input int a, input int b = gi); return b; endfunction";
+    let later = "function automatic int f(input int a = b, input int b = 2); return a; \
+                 endfunction";
+    let module = "localparam b = 7;\n  \
+                  function automatic int f(input int a = b, input int b = 2); return a; \
+                  endfunction";
+    const GENVAR: &str =
+        "`gi` names a genvar outside its generate loop and cannot be used as a value";
+    const LATER: &str = "`b` is used before its declaration: the default of argument `a` reads \
+                         an argument declared after it (IEEE 1800-2017 §6.5)";
+    // What elaboration reports at the name, `None` where it reports nothing,
+    // and what Icarus Verilog and Verilator print, `None` where they refuse.
+    let programs = [
+        (genvar, "f(4)", Some(GENVAR), None, None),
+        (genvar, "0 && f(4)", Some(GENVAR), None, None),
+        (genvar, "f(4, 9)", Some(GENVAR), None, None),
+        (later, "f()", Some(LATER), None, None),
+        (later, "f(.b(3))", Some(LATER), None, None),
+        (later, "f(1)", Some(LATER), None, Some("q=1")),
+        (later, "f(1, 2)", Some(LATER), None, Some("q=1")),
+        (module, "f()", None, Some("q=7"), None),
+    ];
+    for (index, (functions, call, reported, icarus, verilator)) in programs.into_iter().enumerate()
+    {
+        let source = format!(
+            "module top;\n  {functions}\n  localparam int Q = {call};\n  \
+             initial $display(\"q=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        let rendered = found.render();
+        if let Some(reported) = reported {
+            assert!(
+                found.has_errors() && rendered.contains(reported),
+                "{functions}, {call}: {rendered}"
+            );
+        } else {
+            assert!(
+                found.diagnostics.is_empty(),
+                "{functions}, {call}: {rendered}"
+            );
+        }
+
+        fs::write(&path, source).expect("the source");
+        // What a reference says of a default it refuses: Icarus Verilog
+        // names the genvar, or the declaration after the use, and Verilator
+        // names the genvar, or a value that is not constant.
+        let refusal = |simulator: &str| {
+            if functions.contains("genvar gi") {
+                if simulator == "iverilog" {
+                    "Unable to bind parameter `gi' in `top.f'"
+                } else {
+                    "Genvar 'gi' used outside generate for loop"
+                }
+            } else if simulator == "iverilog" {
+                "Check for declaration after use"
+            } else {
+                "Expecting expression to be constant"
+            }
+        };
+        for (simulator, _, version) in &references {
+            let (outcome, expected) = match *simulator {
+                "iverilog" => (run_iverilog(&path, work.path(), index), icarus),
+                _ => (run_verilator(&path, work.path(), index), verilator),
+            };
+            let as_recorded = match (&outcome, expected) {
+                (Ok(output), Some(expected)) => lines(output) == [expected],
+                (Err(error), None) => error.contains(refusal(simulator)),
+                _ => false,
+            };
+            assert!(
+                as_recorded,
+                "{simulator} {version} reads `{call}` of `{functions}` otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {outcome:?}"
+            );
         }
     }
 }

@@ -81,8 +81,11 @@ pub(in crate::elab) enum Declaration {
         ty: DataType,
         value: Value,
     },
-    /// A named event or a genvar outside its loop iteration.
-    Nonconstant,
+    /// A named event, which names no value a constant expression reads.
+    Event,
+    /// A genvar outside its loop iteration (IEEE 1800-2017 §27.4), which
+    /// names no value either.
+    Genvar,
     /// A name the site declares that is no value to read here: a block, a
     /// generate block, an instance, or a parameter of a block whose value the
     /// lowered design does not hold. The string is the error of reading it.
@@ -136,7 +139,8 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 base: node.clone(),
                 declarator,
             },
-            Item::Event(_) | Item::Genvar(_) => Declaration::Nonconstant,
+            Item::Event(_) => Declaration::Event,
+            Item::Genvar(_) => Declaration::Genvar,
             _ => Declaration::Other,
         });
     }
@@ -668,6 +672,19 @@ impl Resolver for ScopeView<'_, '_> {
         }
     }
 
+    /// A genvar of the scope is no value to read (IEEE 1800-2017 §27.4).
+    /// The constant-function readers refuse it as what it is, where a
+    /// parameter initializer is reported by [`read_name`].
+    fn non_value_error(&self, name: &str) -> Option<String> {
+        let name = simple_name(name);
+        let declared = self
+            .scopes
+            .declaration(self.id, &name)
+            .map(|(_, declared)| declared);
+        matches!(declared, Some(Declaration::Genvar))
+            .then(|| crate::elab::genvar_value_error(&name))
+    }
+
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.scopes.declaration(self.id, &simple_name(name)) {
             Some((
@@ -689,6 +706,15 @@ impl Resolver for ScopeView<'_, '_> {
             )) => ConstantName::Variable,
             _ => ConstantName::Other,
         }
+    }
+
+    /// Whether the site or a scope around it declares `name`, whatever the
+    /// declaration names: a genvar, an event, a block or an instance as well
+    /// as a value, a type or a function.
+    fn declares(&self, name: &str) -> bool {
+        self.scopes
+            .declaration(self.id, &simple_name(name))
+            .is_some()
     }
 
     /// The first name of a path tells a hierarchical name from a member
@@ -750,7 +776,7 @@ impl Resolver for ScopeView<'_, '_> {
             // A declaration outside the value/type namespace has no binding.
             // No diagnostic has been reported for this use yet, so leave the
             // lookup site undiagnosed even when only its type is needed.
-            Declaration::Nonconstant | Declaration::Other => return None,
+            Declaration::Event | Declaration::Genvar | Declaration::Other => return None,
         };
         if binding.is_none() {
             self.evaluation.unnamed_value.set(true);
@@ -1208,7 +1234,7 @@ fn read_name(
             .unwrap_or(Value::Error)
     };
     if matches!(value, Value::Error) && !evaluated.is_type {
-        if let Some((_, Declaration::Nonconstant | Declaration::Other)) = declared {
+        if let Some((_, Declaration::Event | Declaration::Genvar | Declaration::Other)) = declared {
             // An instance, a generate block, an event or a genvar outside
             // its loop is no value to read at all. The resolver leaves it
             // without a binding; report what a read of its value requires.

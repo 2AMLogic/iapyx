@@ -34142,6 +34142,154 @@ fn an_initializer_that_names_nothing_or_a_later_variable_is_reported_at_the_name
     }
 }
 
+/// Read as Verilog-2005, a default value of an argument and a variable
+/// declaration assignment in a task, a function or a named block are syntax
+/// errors of the text, so where the declaration stands decides nothing: each
+/// is reported once in a branch of a generate construct the design takes or
+/// not, in a module no instance reaches, in one two instances share, and
+/// whether or not a call reaches the subroutine. Icarus Verilog 13.0 refuses
+/// each. IEEE 1800 reads every one of them.
+#[test]
+fn verilog_2005_defaults_and_initializers_are_reported_wherever_they_are_written() {
+    const DEFAULT: &str = "a default value of an argument requires SystemVerilog (IEEE 1364-2005 \
+                           A.2.4, A.2.5; IEEE 1800 A.2.4, A.2.5)";
+    const BODY: &str = "a variable declaration assignment inside a task or a function requires \
+                        SystemVerilog (IEEE 1364-2005 A.2.4)";
+    const BLOCK: &str = "a variable declaration assignment inside a block requires SystemVerilog";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood.
+    fn unmark(program: &str) -> (String, Vec<String>) {
+        let mut text = String::new();
+        let mut marks = Vec::new();
+        for (line, written) in program.lines().enumerate() {
+            for (index, part) in written.split('@').enumerate() {
+                if index > 0 {
+                    let column = text.len() - text.rfind('\n').map_or(0, |at| at + 1) + 1;
+                    marks.push(format!("{}:{column}", line + 1));
+                }
+                text.push_str(part);
+            }
+            text.push('\n');
+        }
+        (text, marks)
+    }
+    // Items with an `@` where each error stands, and the messages in order.
+    let forms: [(&str, &[&str]); 9] = [
+        (
+            "function f(input a, input b = @1); f = a; endfunction",
+            &[DEFAULT],
+        ),
+        (
+            "task t(input a = @1, input b = @0); ; endtask",
+            &[DEFAULT, DEFAULT],
+        ),
+        ("task t; input a = @1; ; endtask", &[DEFAULT]),
+        (
+            "task t; input a; integer c @= 1, d @= 2; ; endtask",
+            &[BODY, BODY],
+        ),
+        (
+            "function f; input a; reg c @= 0; f = a; endfunction",
+            &[BODY],
+        ),
+        // A block of a body nothing calls, and of one a process calls.
+        (
+            "task t; input a; begin : k integer c @= 1, d @= 2; c = d; end endtask",
+            &[BLOCK, BLOCK],
+        ),
+        (
+            "task t; input a; begin : k integer c @= 0; c = 1; end endtask initial t(1);",
+            &[BLOCK],
+        ),
+        // The blocks of a process, one inside the other.
+        (
+            "initial begin : k integer c @= 0; if (c) fork : m integer d @= 0; d = 1; join end",
+            &[BLOCK, BLOCK],
+        ),
+        // One declaration of each kind.
+        (
+            "task t; input a = @1; reg c @= 0; begin : k reg d @= 0; d = c; end endtask",
+            &[DEFAULT, BODY, BLOCK],
+        ),
+    ];
+    let places = [
+        ("a module", "module top;\nFORM\nendmodule\n"),
+        (
+            "a branch not taken",
+            "module top;\ngenerate if (0) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "a branch taken",
+            "module top;\ngenerate if (1) begin : g\nFORM\nend endgenerate\nendmodule\n",
+        ),
+        (
+            "two iterations of a loop",
+            "module top;\ngenvar i;\ngenerate for (i = 0; i < 2; i = i + 1) begin : g\nFORM\n\
+             end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module no instance reaches",
+            "module leaf;\nFORM\nendmodule\nmodule top;\n\
+             generate if (0) begin : g leaf u(); end endgenerate\nendmodule\n",
+        ),
+        (
+            "a module of two instances",
+            "module leaf;\nFORM\nendmodule\nmodule top;\nleaf u();\nleaf v();\nendmodule\n",
+        ),
+    ];
+    for (form, messages) in forms {
+        for (place, around) in places {
+            let (program, at) = unmark(&around.replace("FORM", form));
+            assert_eq!(at.len(), messages.len(), "{program}");
+            let found = plain(&program);
+            let wanted: Vec<String> = at
+                .iter()
+                .zip(messages)
+                .map(|(at, message)| format!("top.v:{at}: {message}"))
+                .collect();
+            assert_eq!(
+                problems(&found, Severity::Error),
+                wanted,
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                    .all(|diagnostic| diagnostic.code == Code::Syntax),
+                "{place}\n{program}\n{}",
+                found.render()
+            );
+            // Nothing of the assignment is lowered.
+            for subroutine in found.design.subroutines() {
+                assert!(subroutine.initializers.is_empty(), "{place}\n{program}");
+            }
+            let found = systemverilog(&program);
+            assert!(
+                !found.has_errors(),
+                "{place}, read as IEEE 1800\n{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // A function only a constant expression calls, which is not lowered. It
+    // stands in the module: one in a generate block is no constant function
+    // (IEEE 1800 §13.4.3).
+    let (program, at) = unmark(
+        "module top;\nfunction f; input a; begin : k integer c @= 0; f = a; end endfunction\n\
+         localparam P = f(1);\nendmodule\n",
+    );
+    let found = plain(&program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:{}: {BLOCK}", at[0])],
+        "{program}\n{}",
+        found.render()
+    );
+}
+
 #[test]
 fn subroutine_initializers_bind_forward_and_recursive_calls() {
     let found = systemverilog(concat!(
@@ -35767,6 +35915,177 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
         "{}",
         found.render()
     );
+}
+
+/// A default value that names a genvar of the module is refused at the
+/// genvar as a process that reads it is refused (IEEE 1800-2017 §27.4): the
+/// genvar is outside its generate loop, so it is no value to read. The
+/// words name the genvar, not a name the scope does not know. The call that
+/// omits the argument, one in an operand that is not read and one that
+/// supplies the argument are refused alike (§11.4.7, §13.4.3), and so is a
+/// read of the genvar in the body of a constant function.
+#[test]
+fn a_default_that_names_a_genvar_is_refused_as_a_genvar_outside_its_loop() {
+    const GENVAR: &str =
+        "`gi` names a genvar outside its generate loop and cannot be used as a value";
+    let read = |functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  genvar gi;\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let default = "function automatic int f(input int a, input int b = gi); return b; endfunction";
+    for (call, column) in [
+        ("f(4)", 55),
+        ("f(.a(4))", 55),
+        ("0 && f(4)", 55),
+        ("f(4, 9)", 55),
+        ("f(.a(4), .b(9))", 55),
+    ] {
+        let found = read(default, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {GENVAR}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "Q"), None, "{call}");
+    }
+    // A genvar read in the body of a constant function.
+    let body = "function automatic int f(input int a); return gi + a; endfunction";
+    for (call, column) in [("f(4)", 49), ("0 && f(4)", 49)] {
+        let found = read(body, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {GENVAR}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "Q"), None, "{call}");
+    }
+    // Where the call runs, the default is read only when the call uses it,
+    // and reads the genvar in the same words.
+    let found = systemverilog(&format!(
+        "module top;\n  genvar gi;\n  int r;\n  {default}\n  initial r = f(4);\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:55: `gi` names a genvar outside its generate loop and cannot be used as a \
+          value"
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A default value that names an argument declared after it is refused at
+/// the name as a read before a declaration (IEEE 1800-2017 §6.5): the
+/// argument is not declared yet where the default stands, and the search of
+/// §23.9 finds nothing else. The words say what the default reads, not that
+/// the scope does not know the name. The call that uses the default, one
+/// in an operand that is not read and one that supplies the argument are
+/// refused alike, and a later default is held to it too. A name nothing
+/// declares is still unknown, a name the module declares is still read
+/// there, and a call that supplies the argument in an arm that is not taken
+/// is still read.
+#[test]
+fn a_default_that_names_an_argument_declared_after_it_is_used_before_its_declaration() {
+    const LATER: &str = "`b` is used before its declaration: the default of argument `a` reads \
+                         an argument declared after it (IEEE 1800-2017 §6.5)";
+    let read = |declaration: &str, functions: &str, call: &str| {
+        systemverilog(&format!(
+            "module top;\n  {declaration}\n  {functions}\n  localparam int Q = {call};\n\
+             endmodule\n"
+        ))
+    };
+    let later = "function automatic int f(input int a = b, input int b = 2); return a; \
+                 endfunction";
+    for call in [
+        "f()",
+        "f(.b(3))",
+        "f(1)",
+        "f(1, 2)",
+        "f(.a(1), .b(2))",
+        "0 && f(1)",
+        "$bits(f())",
+    ] {
+        let found = read("", later, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:42: {LATER}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "Q"), None, "{call}");
+    }
+    // A call in an arm that is not taken still resolves the names of a
+    // default it would use.
+    let found = read("localparam int P = 0;", later, "P ? f() : 1");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:3:42: {LATER}")],
+        "{}",
+        found.render()
+    );
+    // A default of a later argument.
+    let third = "function automatic int f(input int a, input int b = c, input int c = 2); \
+                 return b; endfunction";
+    for call in ["f(4)", "f(4, 9)", "0 && f(4, 9)"] {
+        let found = read("", third, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [
+                "top.sv:3:55: `c` is used before its declaration: the default of argument `b` \
+              reads an argument declared after it (IEEE 1800-2017 §6.5)"
+            ],
+            "{call}: {}",
+            found.render()
+        );
+    }
+    // A name nothing declares.
+    let unknown = "function automatic int f(input int a = nope, input int b = 2); return a; \
+                   endfunction";
+    for call in ["f()", "f(1)", "f(1, 2)"] {
+        let found = read("", unknown, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:3:42: `nope` is not a name this scope knows"],
+            "{call}: {}",
+            found.render()
+        );
+    }
+    // The module declares the name: the default reads it there, and no
+    // diagnostic stands.
+    for (declaration, call, value) in [
+        ("localparam b = 7;", "f()", 7),
+        ("localparam b = 7;", "f(1, 2)", 1),
+        ("localparam b = 7;", "0 && f()", 0),
+    ] {
+        let found = read(declaration, later, call);
+        assert!(found.diagnostics.is_empty(), "{call}: {}", found.render());
+        assert_eq!(
+            top_parameter(&found, "Q"),
+            Some(Const::int(value, 32, true))
+        );
+    }
+    // A variable of the module is still refused as a variable.
+    const VARIABLE: &str = "top.sv:3:42: `b` is a variable: a constant expression may only read \
+                            parameters, localparams, specparams, genvars and the members of enums";
+    for call in ["f()", "f(1, 2)"] {
+        let found = read("int b;", later, call);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [VARIABLE],
+            "{call}: {}",
+            found.render()
+        );
+    }
+    // A call that supplies the argument in an arm that is not taken reads no
+    // default.
+    let found = read("localparam int P = 0;", later, "P ? f(1, 2) : 1");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "Q"), Some(Const::int(1, 32, true)));
 }
 
 #[test]
