@@ -1757,6 +1757,22 @@ impl Initial {
     }
 }
 
+/// The ports of a task or a function: those of the list in its header, or
+/// those of the declarations of its body when the header has no list.
+fn subroutine_ports(node: &SyntaxNode) -> impl Iterator<Item = TfPort> + use<> {
+    let header = node.child_node(ARG_LIST);
+    let body = header
+        .is_none()
+        .then(|| node.child_nodes(BLOCK_ITEM))
+        .into_iter()
+        .flatten();
+    header
+        .into_iter()
+        .chain(body)
+        .flat_map(|list| list.child_nodes(TF_PORT))
+        .filter_map(TfPort::cast)
+}
+
 impl FunctionDecl {
     /// The function's name.
     pub fn name(&self) -> Option<&str> {
@@ -1779,9 +1795,12 @@ impl FunctionDecl {
             .map(|token| self.0.text_at(token.text_range()))
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the function: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.6) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
@@ -1806,9 +1825,12 @@ impl TaskDecl {
         has_direct_token(&self.0, KW_automatic)
     }
 
-    /// The ports declared in the header or in the body.
+    /// The ports of the task: the ones its header lists, or the ones its
+    /// body declares when the header has no list. An empty list, `()`, is a
+    /// list. A port the body declares beside a list is illegal (IEEE
+    /// 1800-2017 A.2.7) and is not one of them.
     pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
-        self.0.descendants().filter_map(TfPort::cast)
+        subroutine_ports(&self.0)
     }
 
     /// The declarations at the start of the body.
@@ -1865,12 +1887,28 @@ impl TfPort {
 }
 
 impl GenerateRegion {
-    /// The items of the region.
+    /// The items of the region, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
+}
+
+/// The items a generate region or a generate block holds. A region there is
+/// a syntax error and opens no scope: its items are read where it stands, so
+/// that a name they declare is not reported as undeclared as well.
+fn generate_items(node: &SyntaxNode) -> Vec<GenerateItem> {
+    fn collect(node: &SyntaxNode, items: &mut Vec<GenerateItem>) {
+        for item in node.child_nodes(GENERATE_ITEM) {
+            match item.child_node(GENERATE_REGION) {
+                Some(region) => collect(&region, items),
+                None => items.extend(GenerateItem::cast(item)),
+            }
+        }
+    }
+    let mut items = Vec::new();
+    collect(node, &mut items);
+    items
 }
 
 impl GenerateIf {
@@ -1927,11 +1965,10 @@ impl GenerateBlock {
         name_of(&self.0)
     }
 
-    /// The items of the block.
+    /// The items of the block, with those of a region nested in it, which
+    /// the parser reports, in the place of that region.
     pub fn items(&self) -> impl Iterator<Item = GenerateItem> + use<> {
-        self.0
-            .child_nodes(GENERATE_ITEM)
-            .filter_map(GenerateItem::cast)
+        generate_items(&self.0).into_iter()
     }
 }
 

@@ -1095,7 +1095,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `genvar_initialization`, `genvar_iteration`): a second assignment is a
   syntax error at its comma, which both references make too. A case
   generate construct takes `case` alone, and `casez` or `casex` there is a
-  syntax error at the keyword, which both references make too. In a generate
+  syntax error at the keyword, which both references make too. A generate
+  region is an item of a body: one inside another region or inside a
+  generate block is a syntax error at its `generate` (A.1.4, A.4.2), and its
+  items are read where it stands. The references part on some of these
+  shapes, and a checker may nest regions (A.1.8). In a generate
   case, a real selector or item makes every numeric comparison real. Item
   values are evaluated in source order until the first match. An integral
   operand converts by its own signedness with each X or Z bit read as zero,

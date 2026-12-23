@@ -2499,10 +2499,26 @@ impl<'s> Parser<'s> {
             KW_for => self.generate_for(context),
             _ if self.at_generate_block() => self.generate_block(context),
             _ if context == GenerateContext::Checker => self.checker_body_item(),
+            KW_generate => self.nested_generate_region(context),
             _ => self.item_content(),
         }
         self.leave_nest();
         self.complete(mark);
+    }
+
+    /// A generate region where a `generate_item` belongs: in a region, in a
+    /// generate block or as a branch. A region is an item of a body, and no
+    /// `generate_item` of a module or an interface derives one (A.1.4, A.4.2;
+    /// IEEE 1800 A.1.4, A.1.6, A.4.2), so it is reported at its keyword. The
+    /// grammar has no rule for the items of a program, where both references
+    /// refuse one in a region. It is read whole all the same, so what follows
+    /// is reported as if it stood in a body.
+    fn nested_generate_region(&mut self, context: GenerateContext) {
+        self.error(
+            "a generate region may not stand inside another generate region or a generate block",
+        );
+        self.reset_suppress();
+        self.generate_region(context);
     }
 
     /// `if (expr) generate_item [else generate_item]` (§12.4.3).
