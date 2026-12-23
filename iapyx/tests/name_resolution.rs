@@ -212,6 +212,30 @@ fn a_declaration_is_found_whatever_the_file_it_is_declared_in() {
 }
 
 #[test]
+fn extern_headers_leave_members_to_the_definition() {
+    for (keyword, end) in [
+        ("module", "endmodule"),
+        ("macromodule", "endmodule"),
+        ("interface", "endinterface"),
+        ("program", "endprogram"),
+    ] {
+        let text = format!(
+            "extern {keyword} unit();\n{keyword} unit(); int member; {end}\n\
+             module top; extern {keyword} unit(); unit u(); int x = u.member; endmodule"
+        );
+        let design = resolve(&text);
+        clean(&design);
+        target(&design, "u.member");
+    }
+    let design = resolve("extern module missing(); module top; missing absent(); endmodule");
+    assert!(!design
+        .elements()
+        .iter()
+        .any(|element| element.name == "missing"));
+    one_error(&design, &["unknown module type `missing`"]);
+}
+
+#[test]
 fn a_name_declared_twice_in_a_scope_is_reported() {
     let design = resolve("module top; integer i;\n integer i; endmodule");
     one_error(
