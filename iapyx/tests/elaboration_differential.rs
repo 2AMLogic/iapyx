@@ -3595,10 +3595,10 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
 /// of a module (IEEE 1364-2005 A.1.4; IEEE 1800 A.1.4). Icarus Verilog 13.0
 /// and Verilator 5.054 read a specparam a specify block declares, alone,
 /// with a range, reading a parameter each instance overrides and a specparam
-/// of the body, and elaboration declares it in each instance. With a path
-/// or a timing check beside it the references and elaboration read the block;
-/// with a pulse style declaration or a `PATHPULSE$` specparam beside it the
-/// references read the block, and elaboration reports each item it does not
+/// of the body, and elaboration declares it in each instance. With a path,
+/// a timing check, a pulse style declaration or a `PATHPULSE$` specparam
+/// beside it the references and elaboration read the block; a range before a
+/// `PATHPULSE$` specparam the references read and elaboration reports as not
 /// read. Both references refuse a specparam of a specify block that repeats
 /// the name of a specparam of the body or of a net, a specify block inside a generate
 /// block, and one in an interface, and elaboration refuses each. Three
@@ -3731,11 +3731,12 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
             concat!(
                 "module m (input a, b, output wire y);\n",
                 "  specify\n",
-                "    specparam t = 1, PATHPULSE$a$b = (1, 2);\n",
+                "    specparam t = 1, PATHPULSE$a$y = (1, 2);\n",
                 "    $setup(a, posedge b, t);\n",
                 "    $hold(posedge b, a, t);\n",
                 "    pulsestyle_onevent y;\n",
                 "    showcancelled y;\n",
+                "    (a => y) = 1;\n",
                 "  endspecify\n",
                 "  assign y = a & b;\n",
                 "endmodule\n",
@@ -3744,11 +3745,25 @@ fn specify_blocks_and_their_specparams_are_read_as_the_references_read_them() {
                 "endmodule\n",
             ),
             Language::SystemVerilog,
-            Ours::Unread(&[
-                "a `PATHPULSE$` specparam",
-                "a pulse style declaration",
-                "a pulse style declaration",
-            ]),
+            Ours::Read,
+            READS,
+            READS,
+        ),
+        (
+            concat!(
+                "module m (input a, output wire y);\n",
+                "  specify\n",
+                "    specparam [3:0] PATHPULSE$ = (1, 2);\n",
+                "    (a => y) = 1;\n",
+                "  endspecify\n",
+                "  assign y = a;\n",
+                "endmodule\n",
+                "module top;\n",
+                "  m u(.a(1'b0), .y());\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+            Ours::Unread(&["the range of a `PATHPULSE$` specparam"]),
             READS,
             READS,
         ),
@@ -4532,6 +4547,271 @@ fn module_paths_are_read_as_clause_30_gives_them_beside_the_references() {
                 failures.push(format!(
                     "module path case {index}: {simulator} {version} prints where the record \
                      has it silent: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The pulse control of a specify block (IEEE 1364-2005 §14.6; IEEE 1800
+/// §30.7). Icarus Verilog 13.0 reads a `PATHPULSE$` specparam under
+/// `-gspecify` in silence and warns of a pulse style as of a timing check it
+/// does not support, and Verilator 5.054 ignores the block, warning
+/// `SPECIFYIGN`. Neither gives a pulse limit to a path or applies a style, so
+/// the two are oracles for the syntax alone and clause 30.7 decides the rest.
+///
+/// The three read alike a `PATHPULSE$` specparam of one path and of every
+/// path, with one limit, with two and as a scalar, in the block or in the
+/// body of the module, before the paths or after them, and the four pulse
+/// style and showcancelled declarations. Elaboration reads the three values
+/// of a `min:typ:max` as a limit (A.2.4), as Verilator does and Icarus
+/// Verilog does not. All three read one limit that starts with parentheses,
+/// `(3 + 1) * 2`, and refuse an operator after a list of two. Verilator and
+/// elaboration refuse a `PATHPULSE$` name declared twice, by another
+/// specparam, a net or a task, which Icarus Verilog reads. Icarus Verilog
+/// and elaboration refuse a delay that reads `PATHPULSE$`, and a declaration
+/// without an output, which Verilator reads.
+///
+/// Both references read, and elaboration refuses: an error limit below the
+/// reject limit (§30.7), at one corner of a parameter too; a limit that is
+/// no constant (A.2.4); a name that gives no input and output port (§30.7.1);
+/// an output that is an input port or that nothing declares (A.7.3); and a
+/// pulse style or a showcancelled declaration after a path to its output
+/// (§30.7.4.1, §30.7.4.2). A specparam that names other than the first
+/// terminals of a path is ignored by all three (§30.7.1).
+#[test]
+fn pulse_control_is_read_as_clause_30_7_gives_it_beside_the_references() {
+    enum Ours {
+        /// The paths, each with its pulse limits, and then the pulse styles.
+        Holds(&'static [&'static str]),
+        /// An error that starts with the rule at the `@` of the program.
+        Refuses(&'static str),
+    }
+    /// Whether a reference reads a program, and what it prints.
+    type Reading = (bool, &'static str);
+    const SILENT: Reading = (true, "");
+    const UNSUPPORTED: Reading = (true, "Timing checks are not supported.");
+    const IGNORED: Reading = (true, "SPECIFYIGN");
+    const SYNTAX: Reading = (false, "Syntax error in specify block");
+    let cases: &[(&str, Ours, Reading, Reading)] = &[
+        (
+            "(a => y) = 12; (b => y) = 10; (c, b *> z) = 4;\n\
+             specparam PATHPULSE$a$y = (2, 9), PATHPULSE$c$z = (0), PATHPULSE$ = 3;",
+            Ours::Holds(&[
+                "(a => y) = (12) (2, 9)",
+                "(b => y) = (10) (3)",
+                "(c, b *> z) = (4) (0)",
+            ]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "endspecify specparam PATHPULSE$a$y = (1, 2);\nspecify (a => y) = 5; (b => y) = 6;",
+            Ours::Holds(&["(a => y) = (5) (1, 2)", "(b => y) = (6)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "specparam PATHPULSE$b$y = 1; (a, b *> y) = 5;",
+            Ours::Holds(&["(a, b *> y) = (5)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_ondetect y; showcancelled y, z; (a => y) = 5;\n\
+             pulsestyle_onevent z; noshowcancelled z;",
+            Ours::Holds(&[
+                "(a => y) = (5)",
+                "pulsestyle_ondetect y",
+                "showcancelled y, z",
+                "pulsestyle_onevent z",
+                "noshowcancelled z",
+            ]),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (1:2:3, 4:5:6);",
+            Ours::Holds(&["(a => y) = (5) (1:2:3, 4:5:6)"]),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3 + 1) * 2;",
+            Ours::Holds(&["(a => y) = (10) ((3 + 1) * 2)"]),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 10; specparam PATHPULSE$ = (3, 4) @+ 7;",
+            Ours::Refuses("expected `;`, found `+`"),
+            SYNTAX,
+            (false, "syntax error, unexpected '+', expecting ',' or ';'"),
+        ),
+        (
+            "(a => y) = 5; endspecify parameter P = (1:2:9);\n\
+             specify specparam PATHPULSE$ = (P, @3);",
+            Ours::Refuses("the error limit of `PATHPULSE$` is below its reject limit"),
+            (true, "Choosing typ expression."),
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$ = 1;\n\
+             endspecify wire @\\PATHPULSE$ ; specify",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Duplicate declaration of signal: 'PATHPULSE$'"),
+        ),
+        (
+            "(a => y) = 5; endspecify task \\PATHPULSE$ ; begin end endtask\n\
+             specify specparam @PATHPULSE$ = 1;",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Variable has same name as task: 'PATHPULSE$'"),
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$ = (1, 2); specparam @PATHPULSE$ = 3;",
+            Ours::Refuses("`PATHPULSE$` is declared twice in one scope"),
+            SILENT,
+            (false, "Duplicate declaration of signal: 'PATHPULSE$'"),
+        ),
+        (
+            "specparam PATHPULSE$ = 3; (a => y) = @PATHPULSE$;",
+            Ours::Refuses("`PATHPULSE$` is not a name this scope knows"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_ondetect @; (a => y) = 5;",
+            Ours::Refuses("expected a name"),
+            SYNTAX,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (4, @2);",
+            Ours::Refuses("the error limit of `PATHPULSE$a$y` is below its reject limit"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam PATHPULSE$a$y = (@b, 2);",
+            Ours::Refuses("`b` is a variable: a constant expression may only read"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$a$nope = (1, 2);",
+            Ours::Refuses("nothing declares `nope`"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$a$b = (1, 2);",
+            Ours::Refuses("the destination of a module path is a net or a variable of an output"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; specparam @PATHPULSE$y = (1, 2);",
+            Ours::Refuses("`PATHPULSE$y` names no module path"),
+            SILENT,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; pulsestyle_ondetect @y; (b => y) = 6;",
+            Ours::Refuses("`pulsestyle_ondetect` names the output `y` after a module path"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "(a => y) = 5; showcancelled z, @y; (b => y) = 6;",
+            Ours::Refuses("`showcancelled` names the output `y` after a module path"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "pulsestyle_onevent @a; (a => y) = 5;",
+            Ours::Refuses("an output of a pulse style or a showcancelled declaration is a net"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+        (
+            "noshowcancelled @nope; (a => y) = 5;",
+            Ours::Refuses("nothing declares `nope`"),
+            UNSUPPORTED,
+            IGNORED,
+        ),
+    ];
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "pulse-control");
+    let mut failures = Vec::new();
+    for (index, (items, mine, icarus, verilator)) in cases.iter().enumerate() {
+        let marked = format!(
+            "module top(input a, b, c, output y, z);\nspecify\n{items}\nendspecify\nendmodule\n"
+        );
+        let at = marked.find('@').map(|at| {
+            let before = &marked[..at];
+            let line = before.rfind('\n').map_or(0, |newline| newline + 1);
+            format!("{}:{}", before.matches('\n').count() + 1, at - line + 1)
+        });
+        let program = marked.replacen('@', "", 1);
+        for language in [Language::Verilog2005, Language::SystemVerilog] {
+            let result = specified(&program, language, |design, top| {
+                let paths = design.paths_of(top).map(|path| {
+                    let limits = design
+                        .pulse_limits_text(path)
+                        .map_or_else(String::new, |limits| format!(" {limits}"));
+                    format!("{}{limits}", design.path_text(path))
+                });
+                let styles = design
+                    .pulse_styles_of(top)
+                    .map(|style| design.pulse_style_text(style));
+                paths.chain(styles).collect()
+            });
+            let agrees = match (mine, &result, &at) {
+                (Ours::Holds(held), Ok(found), None) => found == held,
+                (Ours::Refuses(rule), Err(error), Some(at)) => {
+                    error.contains(&format!("top.sv:{at}: error: {rule}"))
+                        && error.matches(": error: ").count() == 1
+                }
+                _ => false,
+            };
+            if !agrees {
+                failures.push(format!(
+                    "pulse control case {index}: iapyx reads the program as {language:?} \
+                     otherwise than the record has it: {result:?}\n{program}"
+                ));
+            }
+        }
+        let source = work.path().join(format!("case{index}.v"));
+        fs::write(&source, &program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference does with the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let ((reads, prints), flags): (Reading, &[&str]) = if *simulator == "iverilog" {
+                (*icarus, &["-g2005", "-gspecify", "-s", "top"])
+            } else {
+                (
+                    *verilator,
+                    &[
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ],
+                )
+            };
+            let model = work.path().join(format!("case{index}.vvp"));
+            let (accepted, printed) = reference_stderr(simulator, flags, &source, &model);
+            let silent = !(reads && prints.is_empty()) || printed.is_empty();
+            if accepted != reads || !printed.contains(prints) || !silent {
+                failures.push(format!(
+                    "pulse control case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects it to {} \
+                     and to print `{prints}`; make the record again: {printed}",
+                    if reads { "read it" } else { "refuse it" },
                 ));
             }
         }
@@ -15412,6 +15692,109 @@ fn a_completed_argument_reads_the_local_parameters_of_its_function() {
              otherwise than docs/elaboration-coverage.md records; make the record again: \
              {outcome:?}"
         );
+    }
+}
+
+/// Both inputs are in scope when the body queries the second one's type
+/// (IEEE 1800-2017 §13.4, §20.6.2), even while completing the first.
+#[test]
+fn a_completed_argument_can_use_the_width_of_a_later_argument() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "later-argument-width");
+    let path = work.path().join("top.sv");
+    for (index, (module, inputs, completion, result, expected, icarus_rejects)) in [
+        (
+            "",
+            "input [3:0] a; input [7:0] b;",
+            "reg [3:0] a;",
+            "100*$bits(a) + N",
+            408,
+            false,
+        ),
+        (
+            "localparam int b = 3;",
+            "input a; input [7:0] b;",
+            "reg [N-1:0] a;",
+            "$bits(a)",
+            8,
+            true,
+        ),
+        (
+            "",
+            "input [3:0] a; input b;",
+            "reg [3:0] a; integer b;",
+            "100*$bits(a) + N",
+            432,
+            false,
+        ),
+        (
+            "",
+            "input a; input [$bits(a)-1:0] b;",
+            "integer a;",
+            "N",
+            32,
+            false,
+        ),
+        (
+            "localparam int W = 3;",
+            "input a; input [$bits(a)-1:0] b; localparam W = 8;",
+            "reg [W-1:0] a;",
+            "N",
+            8,
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "module top;\n  {module}\n  function automatic int f;\n    {inputs}\n    \
+             localparam N = $bits(b);\n    {completion}\n    f = {result};\n  endfunction\n  \
+             localparam int Q = f(1, 1);\n  initial $display(\"out=%0d\", Q);\nendmodule\n"
+        );
+        let parsed = Language::SystemVerilog.parse(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+        let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+        assert!(
+            !found.has_errors() && found.design.is_complete(),
+            "{}",
+            found.render()
+        );
+        let Some(Found::Object(q)) = found.design.find("top.Q") else {
+            panic!("missing top.Q");
+        };
+        let ObjKind::Param { value, .. } = &found.design.object(q).kind else {
+            panic!("top.Q is not a parameter");
+        };
+        assert_eq!(
+            value,
+            &Some(iapyx::design::Const::int(expected, 32, true)),
+            "{source}"
+        );
+
+        fs::write(&path, &source).expect("the source");
+        for (simulator, _, version) in &references {
+            let outcome = if *simulator == "iverilog" {
+                run_iverilog(&path, work.path(), index)
+            } else {
+                run_verilator(&path, work.path(), index)
+            };
+            if *simulator == "iverilog" && icarus_rejects {
+                assert!(
+                    outcome
+                        .as_ref()
+                        .is_err_and(|e| e.contains("vectored net declaration")),
+                    "{simulator} {version}: {outcome:?}"
+                );
+            } else {
+                let printed = outcome.unwrap_or_else(|err| panic!("{simulator} {version}: {err}"));
+                assert_eq!(
+                    lines(&printed),
+                    [format!("out={expected}")],
+                    "{simulator} {version}"
+                );
+            }
+        }
     }
 }
 
