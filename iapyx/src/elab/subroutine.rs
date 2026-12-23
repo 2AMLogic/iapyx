@@ -179,7 +179,6 @@ impl Elaborator<'_> {
     }
 
     fn declare_subroutine(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<PendingInitializers> {
-        self.refuse_body_ports_beside_a_list(node);
         self.refuse_verilog_2005_defaults(node);
         self.refuse_verilog_2005_initializers(node);
         // A diagnostic of the declaration waits until a call reaches the
@@ -216,17 +215,25 @@ impl Elaborator<'_> {
     /// parentheses is followed by block item declarations alone, and the
     /// one a port declaration belongs to has no parentheses (IEEE 1800-2017
     /// A.2.6, A.2.7). Icarus Verilog refuses it where Verilator adds the
-    /// port to the list. It is the program's error and not the call's, so
-    /// it is reported at once, whether or not a call reaches the
-    /// subroutine. The arguments are the ones the header lists.
-    fn refuse_body_ports_beside_a_list(&mut self, node: &SyntaxNode) {
+    /// port to the list. The grammar refuses it before anything is
+    /// elaborated, so the check reads each declaration a file writes, once:
+    /// in a generate branch the design does not take and in a definition no
+    /// instance reaches too, whether or not a call reaches the subroutine.
+    /// The arguments are the ones the header lists. A method of a class is
+    /// declared by the same productions, and a constructor by its own,
+    /// which takes no port declaration either (A.1.9).
+    pub(super) fn refuse_body_ports_beside_a_list(&mut self, node: &SyntaxNode) {
         if node.child_node(ARG_LIST).is_none() {
             return;
         }
-        let (what, clause) = if node.kind() == TASK_DECL {
-            ("task", "A.2.7")
-        } else {
-            ("function", "A.2.6")
+        let constructor = node
+            .child_node(NAME)
+            .and_then(|name| name.descendant_tokens().last())
+            .is_some_and(|token| token.kind() == KW_new);
+        let (what, clause) = match node.kind() {
+            TASK_DECL => ("task", "A.2.7"),
+            _ if constructor => ("function", "A.1.9"),
+            _ => ("function", "A.2.6"),
         };
         // One declaration can name several ports, `input a, b;`.
         for port in node

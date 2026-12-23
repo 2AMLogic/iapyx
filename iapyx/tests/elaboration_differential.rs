@@ -15909,7 +15909,7 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_i
     // the program is read as, and the error Verilator gives, `None` where
     // it reads the program.
     type Case<'a> = (&'a str, u32, &'a [Language], Option<&'a str>);
-    let cases: [Case<'_>; 12] = [
+    let cases: [Case<'_>; 17] = [
         (
             "  function [7:0] f(input [3:0] a);\n    input [7:0] b;\n    f = a;\n  endfunction\n  \
              initial r = f(3);\n",
@@ -15997,6 +15997,43 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_refused_as_icarus_refuses_i
              endfunction\n  localparam Q = f(3, 4);\n",
             4,
             sv,
+            None,
+        ),
+        // In a generate block, whether or not the design takes the branch.
+        (
+            "  generate if (0) begin : g\n  function f(input a);\n    input b;\n    f = a;\n  \
+             endfunction\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (1) begin : g\n  function f(input a);\n    input b;\n    f = a;\n  \
+             endfunction\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (0) begin : g\n  task t(input a);\n    input b;\n    ;\n  \
+             endtask\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        (
+            "  generate if (1) begin : g\n  task t(input a);\n    input b;\n    ;\n  \
+             endtask\n  end endgenerate\n",
+            5,
+            both,
+            None,
+        ),
+        // In a module no instance reaches.
+        (
+            "endmodule\nmodule leaf;\n  task t(input a);\n    input b;\n    ;\n  endtask\n\
+             endmodule\nmodule other;\n  generate if (0) begin : g leaf u(); end endgenerate\n",
+            6,
+            both,
             None,
         ),
     ];

@@ -32195,7 +32195,7 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration
             )
             .to_owned(),
             &[Language::SystemVerilog],
-            &[(8, 18, "`f` takes at most 0 arguments"), (4, 5, FUNCTION)],
+            &[(4, 5, FUNCTION), (8, 18, "`f` takes at most 0 arguments")],
         ),
         // One declaration of two ports, and a second declaration.
         (
@@ -32234,7 +32234,7 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration
         (
             format!("{F}  localparam Q = f(3, 4);\n"),
             both,
-            &[(7, 18, "`f` takes at most 1 argument"), (4, 5, FUNCTION)],
+            &[(4, 5, FUNCTION), (7, 18, "`f` takes at most 1 argument")],
         ),
         // A call in a process that gives the body port a value.
         (
@@ -32319,6 +32319,126 @@ fn a_port_declared_in_the_body_beside_a_port_list_is_reported_at_the_declaration
         "{}",
         found.render()
     );
+}
+
+/// Where a task or a function may declare its ports is a rule of the
+/// grammar, which applies to a declaration elaboration never reaches: in a
+/// generate branch the design does not take, in a loop that runs no
+/// iteration, in a definition no instance reaches, and in a class or a
+/// package. The declaration is reported once wherever it stands.
+#[test]
+fn a_port_declared_in_the_body_beside_a_port_list_is_reported_where_nothing_elaborates_it() {
+    let message = |what: &str, clause: &str| {
+        format!(
+            "a {what} whose header lists its ports in parentheses declares no port in its body \
+             (IEEE 1800-2017 {clause})"
+        )
+    };
+    // The syntax errors alone: a class and a package are not elaborated yet.
+    let syntax = |source: &str, language: Language| -> Vec<String> {
+        let found = match language {
+            Language::Verilog2005 => plain(source),
+            Language::SystemVerilog => systemverilog(source),
+        };
+        found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == Code::Syntax)
+            .map(|diagnostic| {
+                let position = found.design.position(diagnostic.loc.unwrap()).unwrap();
+                format!("{position}: {}", diagnostic.message)
+            })
+            .collect()
+    };
+    let both: &[Language] = &[Language::Verilog2005, Language::SystemVerilog];
+    let sv: &[Language] = &[Language::SystemVerilog];
+    const F: &str = "function f(input a);\n    input b;\n    f = a;\n  endfunction\n";
+    const T: &str = "task t(input a);\n    input b;\n    ;\n  endtask\n";
+    const NEW: &str = "function new(input a);\n    input b;\n    ;\n  endfunction\n";
+    // What stands before and after the declaration, and the languages the
+    // program is read as.
+    let around: [(&str, &str, &[Language]); 11] = [
+        (
+            "module top; generate if (0) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate if (1) begin : h end else begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; generate case (1) 0: begin : g\n  ",
+            "end endcase endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 0; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module top; genvar i; generate for (i = 0; i < 2; i = i + 1) begin : g\n  ",
+            "end endgenerate endmodule\n",
+            both,
+        ),
+        (
+            "module leaf;\n  ",
+            "endmodule\nmodule top; generate if (0) begin : g leaf u(); end endgenerate \
+             endmodule\n",
+            both,
+        ),
+        (
+            "interface i;\n  ",
+            "endinterface\nmodule top; endmodule\n",
+            sv,
+        ),
+        ("package p;\n  ", "endpackage\nmodule top; endmodule\n", sv),
+        ("", "module top; endmodule\n", sv),
+        ("module top; class c;\n  ", "endclass endmodule\n", sv),
+    ];
+    let mut cases = Vec::new();
+    for (before, after, languages) in around {
+        for (declaration, what, clause) in [(F, "function", "A.2.6"), (T, "task", "A.2.7")] {
+            cases.push((before, declaration, after, languages, message(what, clause)));
+        }
+    }
+    // A constructor has a production of its own.
+    cases.push((
+        "module top; class c;\n  ",
+        NEW,
+        "endclass endmodule\n",
+        sv,
+        message("function", "A.1.9"),
+    ));
+    for (before, declaration, after, languages, message) in &cases {
+        for language in *languages {
+            let source = format!("{before}{declaration}{after}");
+            let file = match language {
+                Language::Verilog2005 => "top.v",
+                Language::SystemVerilog => "top.sv",
+            };
+            // The body port is on the line after the header's.
+            let line = before.matches('\n').count() + 2;
+            assert_eq!(
+                syntax(&source, *language),
+                [format!("{file}:{line}:5: {message}")],
+                "{language:?}\n{source}"
+            );
+            let without = source.replacen("    input b;\n", "", 1);
+            assert_eq!(
+                syntax(&without, *language),
+                Vec::<String>::new(),
+                "{language:?}\n{without}"
+            );
+        }
+    }
 }
 
 /// An initializer of a variable a task or a function declares, `int c = 0`,

@@ -665,13 +665,18 @@ impl Elaborator<'_> {
     }
 
     /// Report external headers and check specparam placement in each
-    /// written body, including nested and uninstantiated declarations.
+    /// written body, including nested and uninstantiated declarations, and
+    /// check where each task and function declares its ports.
     fn check_design_declarations(&mut self, root: &SyntaxNode) {
         for node in root.descendants() {
             let (section, outside) = match node.kind() {
                 MODULE_DECL => (Section::Hierarchy, None),
                 INTERFACE_DECL => (Section::Interfaces, Some("an interface")),
                 PROGRAM_DECL => (Section::Programs, Some("a program")),
+                FUNCTION_DECL | TASK_DECL => {
+                    self.refuse_body_ports_beside_a_list(&node);
+                    continue;
+                }
                 _ => continue,
             };
             if let Some(keyword) = ast::extern_header_keyword(&node) {
