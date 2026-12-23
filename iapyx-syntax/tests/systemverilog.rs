@@ -3117,6 +3117,34 @@ fn let_ports_take_a_type_or_untyped_and_no_direction() {
         ports.iter().map(|port| port.name()).collect::<Vec<_>>(),
         [Some("a"), Some("b")]
     );
+    // So are `var` and `const ref`, and what follows the `let` is still read.
+    let direction = "a formal argument of a `let` has no direction";
+    let var = "a formal argument of a `let` is not declared with `var`";
+    for (formals, column, message) in [
+        ("var a", 17, var),
+        ("var int a", 17, var),
+        ("(* keep *) var a", 28, var),
+        ("a, var b", 20, var),
+        ("const ref a", 17, direction),
+        ("const ref int a", 17, direction),
+        ("(* keep *) const ref a", 28, direction),
+        ("ref var a", 17, direction),
+        ("input var int a", 17, direction),
+    ] {
+        let parsed = round_trip(&format!(
+            "module m; let f({formals}) = a; logic w; assign w = 1'b0; endmodule\n"
+        ));
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:1:{column}: error: {message}\n"),
+            "{formals}"
+        );
+        assert_eq!(
+            items(&parsed).iter().map(Item::kind).collect::<Vec<_>>(),
+            [LET_DECL, VAR_DECL, CONT_ASSIGN],
+            "{formals}"
+        );
+    }
 }
 
 #[test]
