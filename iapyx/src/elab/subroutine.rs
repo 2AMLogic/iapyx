@@ -585,33 +585,34 @@ impl Elaborator<'_> {
     /// its declaration elaborated them: a body declaration that completes
     /// one reads the parameters of the body (IEEE 1800 §13.3, §13.4).
     fn called_formals(&self, expr: ExprId, formals: &mut Vec<plan::Formals>) {
-        let found = self.design().expr(expr);
-        if let ExprKind::Call {
-            callee: Callee::Function(id),
-            ..
-        } = &found.kind
-        {
-            if let Some(node) = self.subroutine_nodes.get(id) {
-                if !formals.iter().any(|(known, _)| known == node) {
-                    let types = self
-                        .design()
-                        .subroutine(*id)
-                        .arguments
-                        .iter()
-                        .map(|argument| {
-                            let ty = self.design().object(argument.object).ty;
-                            (
-                                identifier_key(&argument.name).to_owned(),
-                                plan::data_type(self.design().r#type(ty)),
-                            )
-                        })
-                        .collect();
-                    formals.push((node.clone(), types));
-                }
+        let design = self.design();
+        for expr in design.walk_expr(expr) {
+            let ExprKind::Call {
+                callee: Callee::Function(id),
+                ..
+            } = expr.kind
+            else {
+                continue;
+            };
+            let Some(node) = self.subroutine_nodes.get(&id) else {
+                continue;
+            };
+            if formals.iter().any(|(known, _)| known == node) {
+                continue;
             }
-        }
-        for operand in found.operands() {
-            self.called_formals(operand, formals);
+            let types = design
+                .subroutine(id)
+                .arguments
+                .iter()
+                .map(|argument| {
+                    let ty = design.object(argument.object).ty;
+                    (
+                        identifier_key(&argument.name).to_owned(),
+                        plan::data_type(design.r#type(ty)),
+                    )
+                })
+                .collect();
+            formals.push((node.clone(), types));
         }
     }
 

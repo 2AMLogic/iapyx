@@ -3314,17 +3314,18 @@ fn instance_arrays_distinguish_scalars_from_one_bit_vectors() {
     let found = systemverilog(
         "module leaf(input a); endmodule
          module top;
-           wire x;
+           wire x, z;
            wire [0:0] v;
            wire [1:0] y;
            leaf bad[1:0](x[0]);
            leaf nested[1:0](y[x[0]]);
+           leaf two[1:0](x[0] ^ z[0]);
            leaf good[1:0](v[0]);
            buf g[1:0](y, {x, v[0]});
          endmodule",
     );
     let errors = problems(&found, Severity::Error);
-    assert_eq!(errors.len(), 2, "{}", found.render());
+    assert_eq!(errors.len(), 3, "{}", found.render());
     assert!(
         errors
             .iter()
@@ -10866,6 +10867,8 @@ fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
         "a !== b",
         "a != b",
         "a === b",
+        "a == b == r",
+        "a && r && b",
         "(r ? a : b) == a",
         "l[0] == l[1]",
         "l == l",
@@ -10881,9 +10884,12 @@ fn an_event_in_a_condition_of_a_timing_check_is_used_as_an_event_can_be() {
     for (condition, what) in [
         ("@a == 1", "`a` is a named event"),
         ("r == @a", "`a` is a named event"),
+        ("a == b == @a", "`a` is a named event"),
         ("@l == a", "`l` is an array of events"),
         ("@l", "`l` is an array of events"),
         ("@a + 1", "`a` is a named event"),
+        ("@a ^ r ^ b", "`a` is a named event"),
+        ("r ^ @b ^ a", "`b` is a named event"),
         ("~@a", "`a` is a named event"),
         ("@a < b", "`a` is a named event"),
         ("@a ==? b", "`a` is a named event"),
@@ -32788,6 +32794,79 @@ fn read_as_verilog_2005_a_function_called_as_a_statement_is_an_error() {
 }
 
 // ---- a long expression ------------------------------------------------------
+
+fn with_long_binary_chain(stack_mib: usize, check: impl FnOnce(&str) + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(stack_mib << 20)
+        .spawn(move || check(&format!("d{}", "^d".repeat(40_000))))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_long_binary_chain_in_a_timing_check_keeps_its_condition_and_text() {
+    with_long_binary_chain(1, |chain| {
+        let found = systemverilog(&format!(
+            "module top(input logic d, clk); specify \
+             $setup(d, posedge clk &&& ({chain}), 1); endspecify endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        let [check] = found.design.timing_checks() else {
+            panic!("expected one timing check");
+        };
+        let condition = check.reference.condition.expect("clock condition");
+        assert_eq!(found.design.expr_text(condition), chain.replace('^', " ^ "));
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_instance_array_actual_reports_the_connection() {
+    with_long_binary_chain(1, |chain| {
+        let found = systemverilog(&format!(
+            "module leaf(input a); endmodule \
+             module top(input d); leaf u[1:0](.a({chain})); endmodule"
+        ));
+        let [diagnostic] = &found.diagnostics[..] else {
+            panic!("expected one diagnostic");
+        };
+        assert_eq!(diagnostic.severity, Severity::Error);
+        assert!(diagnostic
+            .message
+            .contains("an actual of an instance array of another kind"));
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_assignment_or_initializer_reports_the_typing_limit() {
+    with_long_binary_chain(4, |chain| {
+        for assignment in ["logic q; initial q", "logic q"] {
+            let found = systemverilog(&format!(
+                "module top(input logic d); {assignment} = {chain}; endmodule"
+            ));
+            let [diagnostic] = &found.diagnostics[..] else {
+                panic!("expected one diagnostic for {assignment}");
+            };
+            assert_eq!(diagnostic.severity, Severity::Error);
+            assert_eq!(
+                diagnostic.message,
+                "the expression nests deeper than 200 levels"
+            );
+        }
+    });
+}
+
+#[test]
+fn a_long_binary_chain_in_an_uncalled_function_initializer_elaborates() {
+    with_long_binary_chain(4, |chain| {
+        let found = systemverilog(&format!(
+            "module top; function automatic logic f(input logic d); \
+             logic q = {chain}; return q; endfunction endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+    });
+}
 
 /// Operators of one precedence group to the left (IEEE 1364-2005 §5.1.2;
 /// IEEE 1800 §11.3.2), so a chain of them is a tree as deep as it is long.
