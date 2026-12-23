@@ -30859,6 +30859,48 @@ fn a_constant_call_checks_a_default_the_call_does_not_use() {
 }
 
 #[test]
+fn constant_calls_check_every_entry_of_a_pattern_default() {
+    for bit_one in ["1: 1'b1,", ""] {
+        for call in ["f(2'b01)", "0 && f(2'b01)", "f()", "0 && f()"] {
+            let read = |fallback: &str| {
+                systemverilog(&format!(
+                    "module top;\nint v;\n\
+                     function automatic int f(input logic [1:0] x = '{{0: 1'b0, {bit_one} default:\n\
+                     {fallback}}}); return x; endfunction\n\
+                     localparam int Q = {call};\nendmodule"
+                ))
+            };
+            for (fallback, position) in [("v", "4:1"), ("1 ? v : 0", "4:5")] {
+                let found = read(fallback);
+                assert!(
+                    has(
+                        &problems(&found, Severity::Error),
+                        &format!("top.sv:{position}: `v` is a variable")
+                    ),
+                    "{bit_one} default: {fallback}, {call}: {}",
+                    found.render()
+                );
+                assert_eq!(top_parameter(&found, "Q"), None);
+            }
+            // The unselected conditional arm may name a variable. With bit 1
+            // omitted, the selected zero supplies it when the call uses x's default.
+            let found = read("0 ? v : 0");
+            assert!(
+                found.diagnostics.is_empty(),
+                "{bit_one} {call}: {}",
+                found.render()
+            );
+            let expected = match call {
+                "f(2'b01)" => 1,
+                "f()" if !bit_one.is_empty() => 2,
+                _ => 0,
+            };
+            assert_eq!(top_parameter(&found, "Q"), Some(int_const(expected)));
+        }
+    }
+}
+
+#[test]
 fn an_unused_default_is_checked_in_each_parameterized_instance() {
     let found = systemverilog(
         "module child #(parameter int P = 0) ();

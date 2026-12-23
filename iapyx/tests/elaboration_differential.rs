@@ -14338,6 +14338,46 @@ fn a_constant_call_checks_a_default_it_does_not_use_as_the_references_do() {
     }
 }
 
+#[test]
+fn pattern_defaults_with_a_variable_fallback_against_the_references() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "pattern-port-default");
+    let path = work.path().join("top.sv");
+    let model = work.path().join("top.vvp");
+    for bit_one in ["1: 1'b1,", ""] {
+        for call in ["f(2'b01)", "0 && f(2'b01)"] {
+            let source = format!(
+                "module top; int v;\n\
+                 function automatic int f(input logic [1:0] x = '{{0: 1'b0, {bit_one} default: v}});\n\
+                 return x; endfunction\nlocalparam int Q = {call}; endmodule"
+            );
+            fs::write(&path, source).expect("write the pattern default");
+            for (simulator, _, version) in &references {
+                let flags = generate_syntax_flags(simulator, Language::SystemVerilog);
+                let (accepted, stderr) = reference_stderr(simulator, &flags, &path, &model);
+                let refusal = match *simulator {
+                    "iverilog" => Some("syntax error"),
+                    "verilator" if bit_one.is_empty() && call == "f(2'b01)" => {
+                        Some("Expecting expression to be constant")
+                    }
+                    _ => None,
+                };
+                assert_eq!(
+                    accepted,
+                    refusal.is_none(),
+                    "{simulator} {version}, {bit_one} {call}: {stderr}"
+                );
+                if let Some(message) = refusal {
+                    assert!(
+                        stderr.contains(message),
+                        "{simulator} {version}, {bit_one} {call}: {stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A call in a local initializer reads the default and the return range of
 /// a function a generate block declares in the block (IEEE 1800 §13.4.1,
 /// §13.5.3, §27.2): `K` is a parameter of the block, which the module does

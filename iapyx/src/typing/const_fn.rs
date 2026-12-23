@@ -1287,8 +1287,22 @@ impl<'a> Evaluator<'a> {
     }
 
     fn port_default(&mut self, node: &SyntaxNode, ty: &DataType, want: bool) -> Evaluated {
-        self.assignment_pattern(node, Some(ty), want)
-            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want))
+        let evaluated = self
+            .assignment_pattern(node, Some(ty), want)
+            .unwrap_or_else(|| self.value_of_node(node, Context::of_target(ty), want));
+        // A pattern can produce a value without reading every entry (§10.9).
+        // Its unused entries must still satisfy the constant-expression rules
+        // for a port default (§13.4.3), just as they do in a skipped call.
+        // A speculative fold inside that check only supplies operand values.
+        if want
+            && evaluated.value.is_some()
+            && !self.probing_constant
+            && node.descendant(SyntaxKind::ASSIGN_PATTERN).is_some()
+            && self.skipped_expression(node, Some(ty), &mut Vec::new()).ty == DataType::Error
+        {
+            return Self::poison();
+        }
+        evaluated
     }
 
     fn folding_skipped_predicates(&self) -> bool {
