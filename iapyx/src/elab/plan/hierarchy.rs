@@ -2022,6 +2022,11 @@ impl Builder {
                 }
             }
         };
+        if let Some(definition) = definition {
+            if design.definitions[definition].kind != DefinitionKind::Primitive {
+                self.refuse_primitive_parts(file, inst, &target);
+            }
+        }
         let overrides = inst
             .params()
             .map(|params| self.parse_overrides(scope, &params))
@@ -2036,6 +2041,32 @@ impl Builder {
             if !duplicates.contains(&instance.syntax().text_range()) {
                 self.instance_array(design, scope, &instance, &target);
             }
+        }
+    }
+
+    /// Reports the drive strength or the delay of an instance of `target`,
+    /// which is no primitive. The parser reads both for a primitive without
+    /// knowing what the name is, so a `#5` or a `#(1:2:3)` here is a
+    /// parameter value it did not read as one; dropping it would leave the
+    /// parameter at its default without a word.
+    fn refuse_primitive_parts(&mut self, file: usize, inst: &ast::Instantiation, target: &str) {
+        if let Some(strength) = inst.drive_strength() {
+            self.diagnostics.push(Diagnostic::error(
+                Code::Definition,
+                loc(file, strength.text_range()),
+                format!("`{target}` is not a primitive: its instance takes no drive strength"),
+            ));
+        } else if let Some(delay) = inst.delay() {
+            let parenthesized = delay
+                .syntax()
+                .children_with_tokens()
+                .any(|part| part.kind() == LPAREN);
+            let what = if parenthesized {
+                "a `min:typ:max` as a parameter value of an instance"
+            } else {
+                "a parameter value of an instance written without parentheses"
+            };
+            self.unsupported(delay.syntax(), file, Section::Hierarchy, what);
         }
     }
 

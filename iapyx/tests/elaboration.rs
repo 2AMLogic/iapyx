@@ -39359,3 +39359,32 @@ fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
             .unwrap();
     }
 }
+
+/// The parser reads a drive strength and a delay after any instantiated
+/// name, for a primitive (Annex A `udp_instantiation`). An instance of a
+/// module takes neither, and a `#5` or a `#(1:2:3)` there is a parameter
+/// value the parser did not read as one: elaboration reports each, rather
+/// than leaving the parameter at its default.
+#[test]
+fn a_delay_or_a_strength_on_a_module_instance_is_reported() {
+    const BARE: &str = "a parameter value of an instance written without parentheses \
+                        (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const RANGE: &str = "a `min:typ:max` as a parameter value of an instance \
+                         (IEEE 1364-2005 §12.1; IEEE 1800 clause 23) is not elaborated yet";
+    const STRENGTH: &str = "`sub` is not a primitive: its instance takes no drive strength";
+
+    for (written, message) in [
+        ("#5", BARE),
+        ("#(1:2:3)", RANGE),
+        ("(strong0, strong1)", STRENGTH),
+        ("(strong0, strong1) #(1)", STRENGTH),
+    ] {
+        let found = systemverilog(&format!(
+            "module sub #(parameter P = 1) (input a); endmodule\n\
+             module top;\n  wire a;\n  sub {written} u1 (a);\nendmodule\n"
+        ));
+        let errors = errors_of(&found);
+        assert_eq!(errors.len(), 1, "{written}: {}", found.render());
+        assert!(errors[0].ends_with(message), "{written}: {errors:?}");
+    }
+}
