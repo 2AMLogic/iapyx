@@ -283,6 +283,19 @@ pub(super) type BoundInstances = (ElementId, Vec<InstanceId>);
 /// into (IEEE 1800 §23.11).
 pub(super) type ReadAt = (crate::design::Loc, ScopeId);
 
+/// The name of the built-in package, and of its file in a diagnostic.
+const STD: &str = "std";
+
+/// The built-in package `std` as a file declares it. It declares no name:
+/// each is read by the third pass, `randomize` (§18.12) among them.
+const STD_SOURCE: &str = "package std;\nendpackage\n";
+
+/// Whether a file writes `name` as an identifier.
+fn writes_identifier(root: &SyntaxNode, name: &str) -> bool {
+    root.descendant_tokens()
+        .any(|token| token.kind() == IDENT && token.text() == name)
+}
+
 /// The instances a `bind` directive binds into, by the element they
 /// instantiate.
 pub(super) type Placed = Vec<BoundInstances>;
@@ -591,6 +604,21 @@ pub(crate) struct Builder {
     /// Whether this walk reported a nesting past the limit, so that it
     /// reports one once.
     pub(super) depth_reported: bool,
+    /// The scope of the loop variables of each `foreach` of a constraint
+    /// (IEEE 1800 §18.5.8.1), by where it is written and the scope it is
+    /// written in. The third pass declares it where it reads the loop, and
+    /// a later pass reads the same scope.
+    pub(super) constraint_loops: BTreeMap<ReadAt, ScopeId>,
+    /// Each call of the `randomize` built into every object, by where its
+    /// name is written (IEEE 1800 §18.11): the scope of the class of the
+    /// object, and whether the type of the object depends on a type
+    /// parameter, which reads the arguments in each specialization.
+    pub(super) randomized: BTreeMap<resolve::Use, resolve::Randomized>,
+    /// Each call of the scope randomize function, by where its name is
+    /// written (IEEE 1800 §18.12).
+    pub(super) scope_randomize: BTreeSet<resolve::Use>,
+    /// The built-in package `std` (IEEE 1800 §26.7), when a file names it.
+    pub(super) std: Option<ElementId>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -699,10 +727,15 @@ impl Builder {
             walk_depth: 0,
             walk_depth_limit: resolve::MAX_WALK_DEPTH,
             depth_reported: false,
+            constraint_loops: BTreeMap::new(),
+            randomized: BTreeMap::new(),
+            scope_randomize: BTreeSet::new(),
+            std: None,
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
         builder.declare_unit();
+        builder.declare_std();
         // A package is built before what imports it.
         // Elements appended while building (nested classes) are built where
         // they are declared; only the collected ones get a pass here.
@@ -753,7 +786,7 @@ impl Builder {
         }
     }
 
-    fn new_scope(
+    pub(super) fn new_scope(
         &mut self,
         kind: ScopeKind,
         name: Option<String>,
@@ -1021,6 +1054,36 @@ impl Builder {
             for item in root.child_nodes(MODULE_ITEM) {
                 self.declare_item(self.unit, file, Item::from_node(item));
             }
+        }
+    }
+
+    /// Declares the built-in package `std` (IEEE 1800 §26.7) when a file
+    /// names it, as a file after the others. It declares nothing: its
+    /// function `randomize` (§18.12) is read by the third pass. A package
+    /// of that name the files declare is the one `std::` reads.
+    fn declare_std(&mut self) {
+        if !self
+            .files
+            .iter()
+            .any(|file| writes_identifier(&file.parse.syntax(), "std"))
+        {
+            return;
+        }
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(STD_SOURCE);
+        let Some(node) = parse.syntax().child_node(PACKAGE_DECL) else {
+            return;
+        };
+        let file = self.files.len();
+        self.files.push(File {
+            name: STD.to_owned(),
+            parse,
+        });
+        let declared = self.packages.remove(STD);
+        let package = self.new_element(ElementKind::Package, STD, self.unit, node, file);
+        if let Some(declared) = declared {
+            self.packages.insert(STD.to_owned(), declared);
+        } else {
+            self.std = Some(package);
         }
     }
 

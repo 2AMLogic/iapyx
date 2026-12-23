@@ -479,8 +479,9 @@ impl Builder {
             let mut sites = Vec::new();
             let mut callees = Callees::default();
             let mut receivers = Vec::new();
+            let mut classes = Vec::new();
             self.used_specializations(member.scope, found, |instance, enclosing| {
-                let (value, bindings, problem) =
+                let (value, bindings, problem, class) =
                     self.dependent_member_resolution(&member, enclosing);
                 let resolved = value.as_ref().and_then(super::result_target);
                 let site = instance.map(|instance| Site {
@@ -492,6 +493,12 @@ impl Builder {
                 target = target.or(resolved);
                 if let Some(super::Cursor::Member(symbol)) = value {
                     callees.add(symbol, instance);
+                }
+                // The arguments of a `randomize` held at a type parameter
+                // name variables of the class each specialization gives it
+                // (§18.11).
+                if member.name == "randomize" {
+                    classes.extend(class);
                 }
                 if member.tail.is_some() {
                     receivers.push(ResultReceiver {
@@ -523,8 +530,21 @@ impl Builder {
             for problem in reported {
                 self.error(member.file, member.range, problem);
             }
-            if let Some(arguments) = member.arguments {
-                self.named_arguments(member.scope, member.file, &arguments, &callees);
+            if let Some(arguments) = &member.arguments {
+                if member.name == "randomize" {
+                    let text = format!("{}{}", member.text, super::compact(arguments));
+                    for class in classes {
+                        self.object_randomize_arguments(
+                            member.scope,
+                            member.file,
+                            arguments,
+                            class,
+                            &text,
+                            true,
+                        );
+                    }
+                }
+                self.named_arguments(member.scope, member.file, arguments, &callees);
             }
             if let Some(tail) = member.tail {
                 // The names a dotted path holds are read after the member
@@ -1210,11 +1230,18 @@ impl Builder {
     }
 
     /// Resolve the member and check its visibility in one used specialization.
+    /// The last element is the scope of the class the value is of in that
+    /// specialization, when it is one.
     fn dependent_member_resolution(
         &self,
         member: &DependentMember,
         enclosing: &ClassBindings,
-    ) -> (Option<super::Cursor>, ClassBindings, Option<String>) {
+    ) -> (
+        Option<super::Cursor>,
+        ClassBindings,
+        Option<String>,
+        Option<ScopeId>,
+    ) {
         let selected = member
             .qualifier
             .as_ref()
@@ -1224,6 +1251,9 @@ impl Builder {
             Some(ty) => self.cast_type_members(ty, receiver, member.selects.index_dimension),
             None => self.value_members(member.handle, receiver, member.selects.index_dimension),
         };
+        let class = ty
+            .scope
+            .filter(|&scope| self.scopes[scope].kind == ScopeKind::Class);
         // A range select of the bits of the value leaves a vector, which has
         // no member (§11.5.1), whatever the type parameters are given.
         if ty.bits_selected(&member.selects.ranges) {
@@ -1239,7 +1269,7 @@ impl Builder {
                     &member.text,
                 )
             };
-            return (None, Vec::new(), Some(problem));
+            return (None, Vec::new(), Some(problem), class);
         }
         match self.value_member(&ty, &member.name, member.call, member.selects.indices) {
             Ok(super::Cursor::Member(symbol)) => {
@@ -1258,13 +1288,14 @@ impl Builder {
                     &given,
                     enclosing,
                 );
-                (Some(super::Cursor::Member(symbol)), given, problem)
+                (Some(super::Cursor::Member(symbol)), given, problem, class)
             }
-            Ok(cursor) => (Some(cursor), Vec::new(), None),
+            Ok(cursor) => (Some(cursor), Vec::new(), None, class),
             Err(members) => (
                 None,
                 Vec::new(),
                 Some(self.missing_member(member, receiver, members)),
+                class,
             ),
         }
     }
