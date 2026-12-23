@@ -36005,7 +36005,9 @@ fn a_completed_argument_takes_the_width_its_instance_gives() {
 
 /// An argument whose completion cannot be read is reported at the cause,
 /// once, however many calls need it: a name nothing declares, and a
-/// function that calls itself to find the width of its own argument.
+/// function that calls itself to find the width of its own argument. That
+/// function reaches the call limit within 2 MiB, the stack Rust gives a
+/// thread; the main thread has more, which `--test-threads=1` would use.
 #[test]
 fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
     for (width, message) in [
@@ -36018,11 +36020,19 @@ fn an_argument_that_cannot_be_completed_is_reported_at_its_cause() {
             "top.sv:4:20: constant functions call one another deeper than 64 levels",
         ),
     ] {
-        let found = systemverilog(&format!(
-            "module top;\n  function automatic int f;\n    input [7:0] a;\n    \
-             localparam N = {width};\n    reg [N-1:0] a;\n    f = 1;\n  endfunction\n  \
-             localparam int Q = f(1);\n  localparam int R = f(1) + f(2);\nendmodule\n"
-        ));
-        assert_eq!(errors_of(&found), [message], "{width}: {}", found.render());
+        let check = move || {
+            let found = systemverilog(&format!(
+                "module top;\n  function automatic int f;\n    input [7:0] a;\n    \
+                 localparam N = {width};\n    reg [N-1:0] a;\n    f = 1;\n  endfunction\n  \
+                 localparam int Q = f(1);\n  localparam int R = f(1) + f(2);\nendmodule\n"
+            ));
+            assert_eq!(errors_of(&found), [message], "{width}: {}", found.render());
+        };
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

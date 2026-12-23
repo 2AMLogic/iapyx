@@ -124,6 +124,14 @@ impl ResolvedFormals {
     }
 }
 
+/// The arguments of one call by the ports they supply, before any is read.
+struct MatchedArguments {
+    ports: Vec<ast::TfPort>,
+    /// The argument written for each port, `None` where its default applies.
+    actuals: Vec<Option<ast::Arg>>,
+    port_types: Vec<Option<DataType>>,
+}
+
 /// The bindings of a function body.
 struct Frame<'a> {
     declaring_scope: FunctionScope<'a>,
@@ -1251,14 +1259,52 @@ impl<'a> Evaluator<'a> {
         node: &SyntaxNode,
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
-        let range = node.text_range();
+        let matched = self.match_arguments(function, name, args, node.text_range())?;
+        self.bind_matched(function, name, matched, node, want)
+    }
+
+    /// Match the actuals of a call to the ports, with the type of each port.
+    /// Reading the types can call the function again, so this stands apart
+    /// from [`Self::bind_matched`], whose large frame would otherwise stay on
+    /// the stack at each level of that recursion.
+    fn match_arguments(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        args: Option<&ast::ArgList>,
+        range: TextRange,
+    ) -> Option<MatchedArguments> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let actuals = validate::match_arguments(name, &ports, args, range)
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
         let lexical = FunctionScope::new(self.scope, function);
+        let port_types = self.port_types(function, &ports, lexical.resolver(), range)?;
+        Some(MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        })
+    }
+
+    /// Read the arguments [`Self::match_arguments`] placed, in the order of
+    /// the ports.
+    fn bind_matched(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        matched: MatchedArguments,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Option<BTreeMap<String, Binding>> {
+        let MatchedArguments {
+            ports,
+            actuals,
+            port_types,
+        } = matched;
+        let range = node.text_range();
+        let lexical = FunctionScope::new(self.scope, function);
         let declaring_scope = lexical.resolver();
-        let port_types = self.port_types(function, &ports, declaring_scope, range)?;
         if let Some(reads) = &self.skipped_reads {
             if let Some(last_default) = actuals.iter().rposition(Option::is_none) {
                 reads
@@ -1501,19 +1547,43 @@ impl<'a> Evaluator<'a> {
             Some(reads) => reads.borrow_mut().resolved_formals(),
             None => Rc::clone(&self.resolved_formals),
         };
-        let known = resolved
-            .borrow()
-            .get(function, self.initializer_calls.is_some())
-            .cloned();
-        if let Some(formals) = known {
-            self.collect_initializer_calls(formals.calls.as_deref().unwrap_or_default());
-            return Some(formals.types);
+        if let Some(types) = self.recall_port_types(&resolved, function) {
+            return Some(types);
         }
         // Collect the calls made here apart from those already known, to add
         // them again when a later initializer takes the types from memory.
         let errors = self.diags.error_count();
         let earlier = self.initializer_calls.map(RefCell::take);
         let types = formals::resolve(self, function, ports, declaring_scope, range);
+        self.remember_port_types(&resolved, function, types, earlier, errors)
+    }
+
+    /// The argument types of `function` if `resolved` has them, with the
+    /// calls that finding them made collected again.
+    fn recall_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+    ) -> Option<Vec<Option<DataType>>> {
+        let formals = resolved
+            .borrow()
+            .get(function, self.initializer_calls.is_some())
+            .cloned()?;
+        self.collect_initializer_calls(formals.calls.as_deref().unwrap_or_default());
+        Some(formals.types)
+    }
+
+    /// Keep the argument types just resolved for `function`, and return them.
+    /// `earlier` holds the calls collected before they were resolved, and
+    /// `errors` is the number of errors reported by then.
+    fn remember_port_types(
+        &self,
+        resolved: &RefCell<ResolvedFormals>,
+        function: &ast::FunctionDecl,
+        types: Option<Vec<Option<DataType>>>,
+        earlier: Option<Vec<ast::FunctionDecl>>,
+        errors: usize,
+    ) -> Option<Vec<Option<DataType>>> {
         let calls = self
             .initializer_calls
             .zip(earlier)
