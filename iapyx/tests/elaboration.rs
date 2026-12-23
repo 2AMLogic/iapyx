@@ -25361,6 +25361,35 @@ fn a_defparam_does_not_reach_a_parameter_of_a_block() {
     );
 }
 
+/// A `defparam` whose target starts at `$root` is of the standard (IEEE
+/// 1364-2005 §12.2.1; IEEE 1800 §23.10.2, A.9.3).
+/// The target is not resolved from the root of the instance tree yet: it
+/// is reported as not elaborated yet, not as an instance nothing declares,
+/// and the parameter keeps the value of its declaration.
+#[test]
+fn a_defparam_target_that_starts_at_root_is_reported_as_not_elaborated_yet() {
+    let found = systemverilog(concat!(
+        "module leaf; parameter P = 1; endmodule\n",
+        "module top; leaf u();\n",
+        "  defparam $root.top.u.P = 3;\n",
+        "  defparam $root.top.v.P = 4, u.P = 5;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:12: a defparam target that starts at `$root` (IEEE 1364-2005 §12.2; IEEE \
+             1800 §6.7, §6.20, §23.10) is not elaborated yet",
+            "top.sv:4:12: a defparam target that starts at `$root` (IEEE 1364-2005 §12.2; IEEE \
+             1800 §6.7, §6.20, §23.10) is not elaborated yet",
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+    assert_eq!(value_of(&found, "top.u.P"), Some(Const::int(5, 32, true)));
+}
+
 #[test]
 fn block_parameters_cannot_be_written_through_assignment_targets() {
     for kind in ["parameter", "localparam"] {
@@ -39486,6 +39515,196 @@ fn a_hierarchical_name_that_leads_nowhere_is_an_error_at_the_name() {
              §23.7)"
         ]
     );
+}
+
+/// The design a path from `$root` is written in: a module below `top`, and
+/// in `top` an instance `u` of it, beside a task and an event.
+fn root_path_design(items: &str) -> String {
+    format!(
+        concat!(
+            "module leaf; logic [3:0] x, y; wire [3:0] w; event e; integer i;\n",
+            "  task t; input integer a; endtask\n",
+            "endmodule\n",
+            "module top; wire [7:0] q; leaf u(); task b; endtask\n",
+            "{items}\n",
+            "endmodule\n",
+        ),
+        items = items,
+    )
+}
+
+/// A hierarchical name that starts at `$root` is read where one that starts
+/// with an identifier is the target of a write or the name of an event
+/// (IEEE 1800-2017 A.9.3 `hierarchical_identifier`, in the `variable_lvalue`
+/// of A.8.5, the `event_trigger` of A.6.5 and the clauses of a `for` header
+/// of A.6.8): each refers to the object of the top-level instance its path
+/// leads to. A task called and a block disabled through it are not read, as
+/// through any hierarchy.
+#[test]
+fn a_root_path_is_the_target_of_an_assignment_and_refers_to_its_object() {
+    let statements = [
+        "$root.top.u.x = 1;",
+        "$root.top.u.x <= 2;",
+        "force $root.top.u.x = 3;",
+        "release $root.top.u.x;",
+        "assign $root.top.u.x = 4;",
+        "deassign $root.top.u.x;",
+        "{$root.top.u.x, $root.top.u.y} = 8;",
+        "$root.top.u.x[2] = 1;",
+        "$root.top.u.x += 3;",
+        "$root.top.u.x++;",
+        "--$root.top.u.x;",
+        "-> $root.top.u.e;",
+        "->> $root.top.u.e;",
+        "for ($root.top.u.i = 0; $root.top.u.i < 2; $root.top.u.i++) ;",
+    ];
+    // An operator assignment and an increment are written as the
+    // assignments they stand for (IEEE 1800 §11.4.1), as without `$root`.
+    let lowered = [
+        "$root.top.u.x = 1;",
+        "$root.top.u.x <= 2;",
+        "force $root.top.u.x = 3;",
+        "release $root.top.u.x;",
+        "assign $root.top.u.x = 4;",
+        "deassign $root.top.u.x;",
+        "{$root.top.u.x, $root.top.u.y} = 8;",
+        "$root.top.u.x[2] = 1;",
+        "$root.top.u.x = $root.top.u.x + 3;",
+        "$root.top.u.x = $root.top.u.x + 1;",
+        "$root.top.u.x = $root.top.u.x - 1;",
+        "-> $root.top.u.e;",
+        "->> $root.top.u.e;",
+        "for ($root.top.u.i = 0; $root.top.u.i < 2; $root.top.u.i = $root.top.u.i + 1) ;",
+    ];
+    let items = format!(
+        "  assign $root.top.u.w = 1;\n  assign {{$root.top.u.x, $root.top.u.y}} = 8;\n  \
+         initial begin {} end",
+        statements.join(" ")
+    );
+    let found = systemverilog(&root_path_design(&items));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        found.design.stmt_text(body),
+        format!("begin {} end", lowered.join(" "))
+    );
+    let paths = |found: &Elaborated| -> Vec<String> {
+        (0..found.design.exprs().len() as u32)
+            .map(ExprId::from)
+            .filter_map(|id| {
+                let Ref(object) = expr(found, id).kind else {
+                    return None;
+                };
+                let text = found.design.expr_text(id);
+                text.starts_with("$root")
+                    .then(|| format!("{text} = {}", found.design.object_path(object)))
+            })
+            .collect()
+    };
+    let x = "$root.top.u.x = top.u.x";
+    // A compound assignment and an increment read the target once as the
+    // left-hand side and once as the value, and a `for` header reads its
+    // variable in its initialization, its condition and its step.
+    let mut wanted = vec![
+        "$root.top.u.w = top.u.w".to_string(),
+        "$root.top.u.x = top.u.x".to_string(),
+        "$root.top.u.y = top.u.y".to_string(),
+    ];
+    wanted.extend(std::iter::repeat_n(x.to_string(), 7));
+    wanted.push("$root.top.u.y = top.u.y".to_string());
+    wanted.extend(std::iter::repeat_n(x.to_string(), 7));
+    wanted.extend(
+        [
+            "$root.top.u.e = top.u.e",
+            "$root.top.u.e = top.u.e",
+            "$root.top.u.i = top.u.i",
+            "$root.top.u.i = top.u.i",
+            "$root.top.u.i = top.u.i",
+            "$root.top.u.i = top.u.i",
+        ]
+        .map(String::from),
+    );
+    assert_eq!(paths(&found), wanted);
+    for id in (0..found.design.exprs().len() as u32).map(ExprId::from) {
+        assert_ne!(expr(&found, id).kind, ExprKind::Unsupported);
+    }
+    // What a call through a hierarchy is, a call and a `disable` from
+    // `$root` are: not read, and reported as the same forms are without it.
+    for (statement, path) in [
+        ("$root.top.u.t(3);", "$root.top.u.t"),
+        ("$root.top.u.t;", "$root.top.u.t"),
+        ("disable $root.top.b;", ""),
+    ] {
+        let found = systemverilog(&root_path_design(&format!("  initial {statement}")));
+        assert!(!found.design.is_complete(), "{statement}");
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].contains("is not elaborated yet"),
+            "{statement}: {}",
+            errors[0]
+        );
+        if !path.is_empty() {
+            assert!(
+                errors[0].ends_with(&format!(
+                    "`{path}` ({}) is not elaborated yet",
+                    Section::TasksFunctions.citation()
+                )),
+                "{statement}: {}",
+                errors[0]
+            );
+        } else {
+            assert!(
+                errors[0].contains("a hierarchical reference in a disable"),
+                "{statement}: {}",
+                errors[0]
+            );
+        }
+    }
+    // Read as Verilog-2005, which has no `$root`, each is a syntax error.
+    for item in [
+        "assign $root.top.u.w = 1;",
+        "initial $root.top.u.x = 1;",
+        "initial force $root.top.u.x = 3;",
+        "initial -> $root.top.u.e;",
+    ] {
+        let program = root_path_design(&format!("  {item}"));
+        assert!(!Language::Verilog2005.parse(&program).is_ok(), "{item}");
+    }
+}
+
+/// A path from `$root` that leads nowhere is an error at the name that is
+/// not found, as a hierarchical name is (IEEE 1800-2017 §23.6), from a
+/// target of an assignment as from an expression.
+#[test]
+fn a_root_path_that_leads_nowhere_is_an_error_at_the_name() {
+    for (item, wanted) in [
+        (
+            "initial $root.top.u.nope = 1;",
+            "5:23: the module `leaf` declares no `nope`",
+        ),
+        (
+            "initial $root.top.nope = 1;",
+            "5:21: the module `top` declares no `nope`",
+        ),
+        (
+            "initial $root.nope.x = 1;",
+            "5:17: the design has no top-level module `nope`",
+        ),
+        (
+            "initial $root.top.u.x.nope = 1;",
+            "5:25: `x` is a variable of type `logic [3:0]` and has no member `nope` (IEEE 1800 \
+             §23.7)",
+        ),
+    ] {
+        let found = systemverilog(&root_path_design(&format!("  {item}")));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{wanted}")],
+            "{item}"
+        );
+    }
 }
 
 /// The bounds of a part-select, the width of an indexed one, a replication

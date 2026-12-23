@@ -326,7 +326,7 @@ use std::process::Command;
 
 use iapyx::design::{
     Callee, Code, Const, Construct, Design, Dim, Direction, Element, ExprKind, Found, InstanceId,
-    ObjKind, ObjectId, ProcessKind, Severity, StmtKind,
+    ObjKind, ObjectId, ProcessKind, Section, Severity, StmtKind,
 };
 use iapyx::elab::{elaborate, probe, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -22535,6 +22535,51 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
             Ok(()),
         ),
         (
+            "a path from `$root` as the target of each assignment and as the event of a trigger",
+            concat!(
+                "module top; reg [3:0] y; event e; leaf u();\n",
+                "  assign $root.top.u.x = 1;\n",
+                "  initial begin\n",
+                "    $root.top.u.x <= 2; force $root.top.u.x = 3; release $root.top.u.x;\n",
+                "    assign $root.top.u.x = 4; deassign $root.top.u.x; {$root.top.u.x, y} = 8;\n",
+                "    $root.top.u.x[2] = 1; $root.top.u.x += 3; $root.top.u.x++; --$root.top.u.x;\n",
+                "    -> $root.top.e; ->> $root.top.e;\n",
+                "  end\n",
+                "endmodule\n",
+            )
+            .to_owned(),
+            Vec::new(),
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "a task called and a block disabled from `$root`",
+            "module top; task b; endtask leaf u(); initial begin $root.top.b(); disable $root.top.b; end endmodule\n".to_owned(),
+            vec![
+                format!("2:53: a call of a function through a scope or a hierarchy, `$root.top.b` ({}) is not elaborated yet", Section::TasksFunctions.citation()),
+                format!("2:68: a hierarchical reference in a disable ({}) is not elaborated yet", Section::Names.citation()),
+            ],
+            Err("syntax error"),
+            Ok(()),
+        ),
+        (
+            "a path from `$root` in the initialization of a `for` header",
+            "module top; integer i; initial for ($root.top.i = 0; $root.top.i < 2; $root.top.i++) ; endmodule\n".to_owned(),
+            Vec::new(),
+            Err("syntax error"),
+            Err("syntax error, unexpected $root, expecting ';'"),
+        ),
+        (
+            "a path from `$root` as the target of a `defparam`",
+            "module top; leaf u(); defparam $root.top.u.P = 3; endmodule\n".to_owned(),
+            vec![format!(
+                "2:32: a defparam target that starts at `$root` ({}) is not elaborated yet",
+                Section::Parameters.citation()
+            )],
+            Err("syntax error"),
+            Err("syntax error, unexpected $root"),
+        ),
+        (
             "the genvar of a block of a loop",
             "module top; genvar i; for (i = 0; i < 2; i = i + 1) begin : g end reg [3:0] y; initial y = g[1].i; endmodule\n".to_owned(),
             Vec::new(),
@@ -22604,6 +22649,73 @@ fn hierarchical_names_the_references_refuse_or_read_apart_are_recorded() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A hierarchical name that starts at `$root` is the target of an
+/// assignment as one that starts with an identifier is (IEEE 1800-2017
+/// A.9.3 `hierarchical_identifier` in the `variable_lvalue` of A.8.5): a
+/// continuous assignment, a blocking and a nonblocking one, a `force`, a
+/// procedural `assign`, a `release`, a `deassign` and the event of a
+/// trigger. Verilator 5.054 writes the objects of the top-level instance
+/// the path leads to, and elaboration resolves each name to the same
+/// objects with the same values. Icarus Verilog 13.0 has no `$root` and
+/// refuses the program with a syntax error.
+#[test]
+fn root_paths_are_targets_of_assignments_as_verilator_writes_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "root-targets");
+    let program = concat!(
+        "module leaf;\n",
+        "  logic [3:0] a, b, c, d;\n",
+        "  wire [3:0] n;\n",
+        "  event e;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire [3:0] y;\n",
+        "  leaf u();\n",
+        "  assign $root.top.u.n = 1;\n",
+        "  assign y = $root.top.u.n;\n",
+        "  initial begin\n",
+        "    $root.top.u.a = 1;\n",
+        "    $root.top.u.b <= 2;\n",
+        "    force $root.top.u.c = 3;\n",
+        "    assign $root.top.u.d = 4;\n",
+        "    #1 $display(\"root %0d %0d %0d %0d\", $root.top.u.a, $root.top.u.b, $root.top.u.c, $root.top.u.d);\n",
+        "    release $root.top.u.c;\n",
+        "    deassign $root.top.u.d;\n",
+        "    -> $root.top.u.e;\n",
+        "    #1 $display(\"root done\");\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let parsed = Language::SystemVerilog.parse(program);
+    assert!(parsed.is_ok(), "{}", parsed.render("top.sv"));
+    let found = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let printed = displayed_values(&found);
+    assert_eq!(printed, ["root 1 2 3 4", "root done"]);
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let ran = if *simulator == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        };
+        if *simulator == "iverilog" {
+            let Err(refused) = ran else {
+                panic!("{simulator} {version} reads a program with `$root`")
+            };
+            assert!(
+                refused.contains("syntax error"),
+                "{simulator} {version}: {refused}"
+            );
+        } else {
+            let ran = ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}"));
+            assert_eq!(lines(&ran), printed, "{simulator} {version}");
+        }
+    }
 }
 
 /// "It is not possible to have two nested loop generate constructs that use
