@@ -32002,3 +32002,82 @@ fn subroutine_body_ports_report_conflicts_and_invalid_parameters_once() {
         }
     }
 }
+
+// ---- a long expression ------------------------------------------------------
+
+/// Operators of one precedence group to the left (IEEE 1364-2005 §5.1.2;
+/// IEEE 1800 §11.3.2), so a chain of them is a tree as deep as it is long.
+/// Lowering read it by recursion, some frames of the stack per operator, and
+/// overflowed the 8 MiB main thread on a chain of a few thousand.
+#[test]
+fn a_continuous_assignment_of_a_long_binary_chain_elaborates_on_a_small_stack() {
+    const OPERATORS: usize = 100_000;
+    let elaborated = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            let head = "module top(input d, output q); assign q = ";
+            let text = format!("{head}d{}; endmodule\n", "^d".repeat(OPERATORS));
+            let found = systemverilog(&text);
+            assert!(found.diagnostics.is_empty(), "{}", found.render());
+            assert!(found.design.is_complete());
+            let [(target, mut rest)] = assigns(&found, "top")[..] else {
+                panic!("one continuous assignment");
+            };
+            assert_eq!(refers(&found, target), "q");
+            // Each operator takes the chain before it on its left and one
+            // operand on its right, and ends where that operand does.
+            for operators in (1..=OPERATORS).rev() {
+                let chain = expr(&found, rest);
+                let Binary {
+                    op: BinaryOp::BitXor,
+                    lhs,
+                    rhs,
+                } = chain.kind
+                else {
+                    panic!("{operators} operators are left: {:?}", chain.kind);
+                };
+                let span = (chain.loc.start as usize, chain.loc.end as usize);
+                assert_eq!(span, (head.len(), head.len() + 1 + 2 * operators));
+                assert_eq!(refers(&found, rhs), "d");
+                rest = lhs;
+            }
+            assert_eq!(refers(&found, rest), "d");
+        })
+        .unwrap()
+        .join();
+    assert!(elaborated.is_ok(), "the chain did not elaborate");
+}
+
+/// A chain keeps the grouping it is written with, and what elaboration does
+/// not read in it is reported in the order it is written.
+#[test]
+fn a_binary_chain_keeps_its_grouping_and_reports_its_operands_in_order() {
+    let found = systemverilog(concat!(
+        "module top(input [3:0] a, b, c, output [3:0] q, r);\n",
+        "  assign q = a - b - (c - a - b) * c - a ** b ** c;\n",
+        "  assign r = u.x ^ a ^ u.y ^ (b ^ u.z) ^ c;\n",
+        "endmodule\n",
+    ));
+    let written: Vec<String> = assigns(&found, "top")
+        .into_iter()
+        .map(|(_, rhs)| found.design.expr_text(rhs))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            "a - b - (c - a - b) * c - a ** b ** c",
+            "<unsupported> ^ a ^ <unsupported> ^ (b ^ <unsupported>) ^ c",
+        ]
+    );
+    let places: Vec<String> = problems(&found, Severity::Error)
+        .iter()
+        .filter(|line| line.contains("a hierarchical reference"))
+        .map(|line| line.split(": ").next().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(
+        places,
+        ["top.sv:3:14", "top.sv:3:24", "top.sv:3:35"],
+        "{}",
+        found.render()
+    );
+}
