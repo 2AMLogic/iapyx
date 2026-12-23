@@ -892,6 +892,25 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; Derived d = new; initial $display(d.get()); endmodule\n",
         ),
     ),
+    // The arguments the header gives the base class are passed on by the
+    // constructor (§8.17). §8.11 does not list them among the places for
+    // `this`, and both references read `this` and `super` there.
+    (
+        "this_in_the_arguments_the_header_gives_the_base_class",
+        concat!(
+            "class B; function new(int a); endfunction endclass\n",
+            "class C extends B(this.x); int x; endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+    ),
+    (
+        "super_in_the_arguments_the_header_gives_the_base_class",
+        concat!(
+            "class B; int bx; function new(int a); endfunction endclass\n",
+            "class C extends B(super.bx); endclass\n",
+            "module top; C c = new; endmodule\n",
+        ),
+    ),
     // A member is read through `.` after an instance or a value (IEEE 1800
     // §23.6, §7.2): through a value of a typedef of a typedef, and through
     // an instance named as its module and as the top-level instance, which
@@ -10029,8 +10048,8 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
 }
 
 /// Where else in a class the methods built into every object are read, and
-/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §13.5.5,
-/// §18.5.12), each program with the verdict of each reference. Icarus
+/// how they are read without parentheses (IEEE 1800 §8.7, §8.11, §8.17,
+/// §13.5.5, §18.5.12), each program with the verdict of each reference. Icarus
 /// Verilog 13.0 has none of the methods and reads neither a constraint nor
 /// a covergroup, so it refuses every program. Verilator 5.054 agrees with
 /// the resolver on the initializer of a property, a constraint and a
@@ -10039,6 +10058,11 @@ fn builtin_methods_a_class_calls_on_its_own_object_match_the_references() {
 /// mode method in a constraint it stops on an internal fault. It reads a
 /// method without parentheses as a statement only, and `randomize` on a
 /// handle too, where §13.5.5 makes them optional in any call.
+///
+/// In the arguments the header gives the base class, Verilator 5.054 stops
+/// on an internal fault at `this.randomize()` and `super.randomize()`. That
+/// is a fault and not a refusal of `this` or `super`: it accepts
+/// `randomize()` by name there, and `get_randstate()` after both.
 #[test]
 fn builtin_methods_in_the_body_of_a_class_match_the_references() {
     struct Row {
@@ -10260,6 +10284,41 @@ fn builtin_methods_in_the_body_of_a_class_match_the_references() {
         .iter()
         .map(|row| row.ours.as_deref().into_iter().collect())
         .collect();
+    let fault = "Internal Error";
+    let headers = [
+        ("int", "randomize()", "", "No function named `randomize'"),
+        (
+            "int",
+            "this.randomize()",
+            fault,
+            "randomize is not a method of class C",
+        ),
+        (
+            "int",
+            "super.randomize()",
+            fault,
+            "randomize is not a method of class B",
+        ),
+        (
+            "string",
+            "this.get_randstate()",
+            "",
+            "get_randstate is not a method of class C",
+        ),
+        (
+            "string",
+            "super.get_randstate()",
+            "",
+            "get_randstate is not a method of class B",
+        ),
+    ]
+    .map(|(formal, argument, verilator, iverilog)| {
+        let name = format!("the arguments the header gives the base class: {argument}");
+        let program = format!(
+            "class B; function new({formal} a); endfunction endclass\nclass C extends B({argument}); endclass\nmodule top; C c = new; endmodule\n"
+        );
+        (name, program, verilator, iverilog)
+    });
     let mut typed: Vec<Typed<'_>> = rows
         .iter()
         .zip(&programs)
@@ -10279,17 +10338,17 @@ fn builtin_methods_in_the_body_of_a_class_match_the_references() {
         iverilog: "Unable to bind wire/reg/memory `get_randstate' in `top'",
         ours: &["`get_randstate` is not declared"],
     });
-    typed.push(Typed {
-        name: "the arguments the header gives the base class",
-        program: concat!(
-            "class B; function new(int a); endfunction endclass\n",
-            "class C extends B(randomize()); endclass\n",
-            "module top; C c = new; endmodule\n",
-        ),
-        verilator: "",
-        iverilog: "No function named `randomize'",
-        ours: &[],
-    });
+    typed.extend(
+        headers
+            .iter()
+            .map(|(name, program, verilator, iverilog)| Typed {
+                name,
+                program,
+                verilator,
+                iverilog,
+                ours: &[],
+            }),
+    );
     check_typed("builtin-methods-in-the-body-of-a-class", &typed);
 }
 
