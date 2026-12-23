@@ -9937,6 +9937,190 @@ fn an_attribute_instance_before_a_declaration_of_a_body_is_read_as_verilator_rea
     }
 }
 
+/// An argument of a task or a function that writes neither a direction nor
+/// a type takes both from the argument before it, and the first of a header
+/// is an `input` of type `logic` (IEEE 1800-2017 §13.3, §13.4). Each program
+/// prints a value that tells the type its argument has: what the references
+/// print, and the types elaboration gives the arguments. An attribute
+/// instance before the name is no part of the type (A.2.7): Verilator 5.054
+/// inherits past it, and Icarus Verilog 13.0 reports a syntax error at it.
+/// Icarus Verilog refuses a header without a direction under `-g2005`.
+#[test]
+fn an_argument_inherits_the_type_before_it_as_the_references_read_it() {
+    use Language::{SystemVerilog, Verilog2005};
+    struct Case {
+        name: &'static str,
+        program: &'static str,
+        /// The languages iapyx and Verilator read the program in.
+        languages: &'static [Language],
+        printed: &'static [&'static str],
+        /// The error of Icarus Verilog under `-g2005` and under `-g2012`,
+        /// or `None` where it prints the same.
+        icarus: [Option<&'static str>; 2],
+        arguments: &'static [(&'static str, &'static [&'static str])],
+    }
+    const REFUSED: Option<&str> = Some("syntax error");
+    let cases = [
+        Case {
+            name: "a name alone in a header and in a body",
+            program: concat!(
+                "module top;\n",
+                "  function [15:0] f(input [7:0] a, b); f = b; endfunction\n",
+                "  function [15:0] g; input [7:0] a, b; g = b; endfunction\n",
+                "  task t(input [7:0] a, b, output integer c, d); d = b; endtask\n",
+                "  integer x, y;\n",
+                "  initial begin t(1, 200, x, y); ",
+                "$display(\"%0d %0d %0d\", f(1, 200), g(1, 200), y); end\n",
+                "endmodule\n",
+            ),
+            languages: &[Verilog2005, SystemVerilog],
+            printed: &["200 200 200"],
+            icarus: [None, None],
+            arguments: &[
+                ("f", &["input logic [7:0]", "input logic [7:0]"]),
+                ("g", &["input logic [7:0]", "input logic [7:0]"]),
+                (
+                    "t",
+                    &[
+                        "input logic [7:0]",
+                        "input logic [7:0]",
+                        "output integer",
+                        "output integer",
+                    ],
+                ),
+            ],
+        },
+        Case {
+            name: "a name after an attribute instance in a header",
+            program: concat!(
+                "module top;\n",
+                "  function [15:0] f(input [7:0] a, (* keep *) b); f = b; endfunction\n",
+                "  initial $display(\"%0d\", f(1, 16'hffff));\n",
+                "endmodule\n",
+            ),
+            languages: &[Verilog2005, SystemVerilog],
+            printed: &["255"],
+            icarus: [REFUSED, REFUSED],
+            arguments: &[("f", &["input logic [7:0]", "input logic [7:0]"])],
+        },
+        Case {
+            name: "a name after an attribute instance for the types of IEEE 1800",
+            program: concat!(
+                "module top;\n",
+                "  task automatic t(output real a, (* keep *) b); a = 1; b = 2.5; endtask\n",
+                "  task automatic swap(ref int a, (* keep *) b);\n",
+                "    int c; c = a; a = b; b = c;\n",
+                "  endtask\n",
+                "  task automatic u; input byte a, (* keep *) b; $display(\"%0d\", b); endtask\n",
+                "  real x, y;\n",
+                "  int p, q;\n",
+                "  initial begin\n",
+                "    t(x, y); p = 300; q = -5; swap(p, q);\n",
+                "    $display(\"%0.1f %0d %0d\", y, p, q);\n",
+                "    u(1, 200);\n",
+                "  end\n",
+                "endmodule\n",
+            ),
+            languages: &[SystemVerilog],
+            printed: &["-56", "2.5 -5 300"],
+            icarus: [REFUSED, REFUSED],
+            arguments: &[
+                ("t", &["output real", "output real"]),
+                ("swap", &["ref int", "ref int"]),
+                ("u", &["input byte", "input byte"]),
+            ],
+        },
+        Case {
+            name: "a first argument that writes only its name",
+            program: concat!(
+                "module top;\n",
+                "  function automatic [15:0] f(a, b); f = {14'd0, a, b}; endfunction\n",
+                "  initial $display(\"%0d %0d\", f(3, 3), f(2, 1));\n",
+                "endmodule\n",
+            ),
+            languages: &[SystemVerilog],
+            printed: &["3 1"],
+            icarus: [Some("Missing task/function port direction"), None],
+            arguments: &[("f", &["input logic", "input logic"])],
+        },
+    ];
+    for case in &cases {
+        for language in case.languages {
+            let parsed = language.parse(case.program);
+            let found = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+            assert!(
+                found.diagnostics.is_empty(),
+                "{}: iapyx, {language:?}: {}",
+                case.name,
+                found.render()
+            );
+            for (subroutine, expected) in case.arguments {
+                let declared = found
+                    .design
+                    .subroutines()
+                    .iter()
+                    .find(|declared| declared.name == *subroutine)
+                    .expect("the subroutine");
+                let types: Vec<String> = declared
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        let object = found.design.object(argument.object);
+                        format!("{} {}", argument.direction, found.design.r#type(object.ty))
+                    })
+                    .collect();
+                assert_eq!(
+                    types, *expected,
+                    "{}: iapyx, {language:?}, `{subroutine}`",
+                    case.name
+                );
+            }
+        }
+    }
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "inherited-arguments");
+    for (index, case) in cases.iter().enumerate() {
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, case.program).expect("the source");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                for (generation, refused) in ["-g2005", "-g2012"].into_iter().zip(case.icarus) {
+                    let run = run_iverilog_as(generation, &source, work.path(), index);
+                    match (refused, run) {
+                        (None, Ok(printed)) => assert_eq!(
+                            lines(&printed),
+                            case.printed,
+                            "{}: iverilog {version} {generation}",
+                            case.name
+                        ),
+                        (Some(message), Err(error)) => assert!(
+                            error.starts_with("iverilog rejected the program")
+                                && error.contains(message),
+                            "{}: iverilog {version} {generation}: {error}",
+                            case.name
+                        ),
+                        (_, run) => {
+                            panic!("{}: iverilog {version} {generation}: {run:?}", case.name)
+                        }
+                    }
+                }
+            } else {
+                for language in case.languages {
+                    let named = (*language == Verilog2005).then_some("1364-2005");
+                    let printed = run_verilator_as(named, &source, work.path(), index)
+                        .unwrap_or_else(|error| panic!("{}: {error}", case.name));
+                    assert_eq!(
+                        lines(&printed),
+                        case.printed,
+                        "{}: verilator {version}, {language:?}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn explicitly_typed_block_parameters_querying_their_own_width() {
     let references = references();
