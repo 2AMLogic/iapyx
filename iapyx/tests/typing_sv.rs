@@ -19511,6 +19511,115 @@ fn a_block_name_is_declared_for_the_whole_of_its_scope_in_a_constant_function() 
     );
 }
 
+/// A header of a function reads the names the scope of its body declares as
+/// a statement of the body does. The name of a block is declared for the
+/// whole of the scope the block stands in, before the block as after it
+/// (IEEE 1800-2017 §3.13 f), §23.9), so the default of an argument, the
+/// range of an argument the header writes, the range of a port the body
+/// declares and the range of the type the function returns each read the
+/// block, and not a parameter of the module of the same name: the read is
+/// an error at the name, whether the call supplies the argument or takes
+/// the default, and through a `begin ... end` without a name as well. A
+/// function of the module that a block of the body is named after is not
+/// called through the name in a default either.
+/// Icarus Verilog 13.0 and Verilator 5.054 refuse each program, the range
+/// of the return type alone excepted, which Icarus Verilog 13.0 reads. A
+/// block nested in a named block is a name of that block, so the header
+/// reads the parameter of the module, and the name of a type is read as a
+/// type where a block of the body has the name, as Verilator 5.054 reads
+/// it where Icarus Verilog 13.0 reports a syntax error.
+#[test]
+fn a_header_of_a_constant_function_reads_the_name_of_a_block_of_its_body_as_the_body_does() {
+    const BLOCK: &str = "`W` names a block, not a value";
+    const NAMED: &str = "begin : W r = 1; end";
+    const UNNAMED: &str = "begin begin : W r = 1; end end";
+    for (header, body, call, site) in [
+        (
+            "function automatic int f(input int k = W);",
+            NAMED,
+            "f()",
+            "W)",
+        ),
+        (
+            "function automatic int f(input int k = W);",
+            NAMED,
+            "f(3)",
+            "W)",
+        ),
+        (
+            "function automatic int f(input logic [W-1:0] n);",
+            NAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+        (
+            "function automatic int f; input logic [W-1:0] n;",
+            NAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+        (
+            "function automatic logic [W-1:0] f(input int n);",
+            NAMED,
+            "f(1)",
+            "W-1:0] f",
+        ),
+        (
+            "function automatic int f(input logic [W-1:0] n);",
+            UNNAMED,
+            "f(1)",
+            "W-1:0] n",
+        ),
+    ] {
+        let (_, diagnostics, source) = scope_reporting(&format!(
+            "localparam int W = 9; {header} int r; {body} return 0; \
+             endfunction localparam int R = {call};"
+        ));
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.messages());
+        };
+        assert_eq!(error.message, BLOCK, "{source}");
+        let at = source.find(site).expect("the site");
+        assert_eq!(error.range.as_usize(), (at, at + 1), "{source}");
+    }
+    // A function of the module that a block of the body is named after is
+    // not called through the name in a default either.
+    let (_, diagnostics, source) = scope_reporting(
+        "function automatic int G(input int k); return k; endfunction \
+         function automatic int f(input int k = G(4)); int r; begin : G r = 1; end return k; \
+         endfunction localparam int R = f();",
+    );
+    let [error] = diagnostics.errors() else {
+        panic!("{source}: {:?}", diagnostics.messages());
+    };
+    assert_eq!(
+        error.message,
+        "`G` names a declaration that is not a function"
+    );
+    let at = source.find("G(4)").expect("the call");
+    assert_eq!(error.range.as_usize(), (at, at + 1));
+    // A block nested in a named block is a name of that block: the default
+    // and the ranges of the header read the parameter of the module.
+    let scope = scope_of_sv(
+        "localparam int W = 9; \
+         function automatic int f(input logic [W-1:0] n, input int k = W); int r; \
+         begin : a begin : W r = 1; end end return $bits(n) + k; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(0)").to_i128(), Some(18));
+    let scope = scope_of_sv(
+        "localparam int W = 9; \
+         function automatic logic [W-1:0] f(input logic [W-1:0] n); int r; \
+         begin : a begin : W r = 1; end end return n; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "$bits(f(1))").to_i128(), Some(9));
+    // The name of a type is read as a type where a block of the body has it.
+    let scope = scope_of_sv(
+        "typedef logic [3:0] T; function automatic T f(input T n); int r; \
+         begin : T r = 1; end return n; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "f(4'h9)").to_i128(), Some(9));
+}
+
 /// A port the body of a function declares when the header lists its ports in
 /// parentheses is no argument of the function, and an empty list is a list
 /// (IEEE 1800-2017 A.2.6). A constant call that fits the header's list has
