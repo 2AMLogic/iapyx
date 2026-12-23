@@ -12,6 +12,69 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-23
 
+- **PR #991**: fix(names): resolve upward names written in a class body
+- **PR #998**: test: pin a void operand the references read apart in a type query
+- **PR #1004**: fix: compare type references by case equality and in a case
+- **PR #994**: fix(names): resolve `g[1].i` for a genvar declared outside the loop header
+- **PR #1002**: fix: report extern prototypes that nothing outside the class completes
+- **PR #990**: fix(elab): read an operator whose left operand is a string literal
+- **PR #999**: fix: report an unnamed block declaration wherever it is written
+- **PR #992**: fix(names): read an inline constraint's names in the object's class first
+- **PR #940**: feat(elab): resolve hierarchical references in expressions
+- **PR #987**: fix: read statement labels and plain blocks alike in constant functions
+- **PR #967**: fix(typing): read body declarations that wait for a completed argument
+- **PR #970**: fix(names): continue an upward name search past a partial match
+- **PR #974**: fix: decide in one place whether a port inherits the type before it
+- **PR #984**: fix: refuse an output or inout actual that cannot be written
+- **PR #981**: test(names): probe `this` in the arguments a class gives its base
+- **PR #965**: fix: compare a case by one rule in generate constructs and functions
+- **PR #951**: fix(syntax): read a bare delay as a number or a name
+- **PR #975**: feat: declare the classes of the built-in package std in name resolution
+- **PR #963**: fix(typing): resolve the argument types of a constant function once
+- **PR #936**: fix: report Verilog-2005 defaults and initializers where written
+- **PR #971**: fix: name a genvar or later argument in a constant function's default
+- **PR #973**: fix: read no time unit after a number with an exponent
+- **PR #968**: fix: read an external constraint block in the scope of its class
+- **PR #938**: fix(elab): read a body variable or a later port for a port type
+- **PR #955**: fix(names): read built-in object methods where a class has an object
+- **PR #956**: fix(elab): refuse a task called as a statement of a function
+- **PR #960**: fix(elab): print the unary operand of a unary operator in parentheses
+- **PR #937**: fix(syntax): read a null generate block in Verilog-2005
+- **PR #925**: refactor(elab): check specparam placement once, in one walk
+- **PR #947**: fix(elab): print an infinite real or time literal as a literal again
+- **Issue #983** (closed): names: a hierarchical name in a class body is not searched upward through the enclosing instances
+- **Issue #950** (closed): docs: record the void-operand disagreement where only the type is read (concatenation, conditional, cast)
+- **Issue #988** (closed): typing: `case (type(T))` and `type(a) === type(b)` are refused, and IEEE 1800-2017 §6.23 permits both
+- **Issue #944** (closed): Name resolution: a loop generate block declares its genvar as a localparam, g[1].i
+- **Issue #964** (closed): Name resolution: report an extern method or constraint with no body outside its class, and a static that only one of a constraint's two declarations has
+- **Issue #1010** (closed): Record the name-keyed limit of refused extern-prototype reports in the coverage document
+- **Issue #943** (closed): Elaborate an operator whose left operand is a string literal
+- **Issue #976** (closed): elaboration: a Verilog-2005 declaration in a block without a name is accepted in a generate branch the design does not take
+- **Issue #954** (closed): Name resolution: search an inline constraint's names in the class of the object being randomized
+- **Issue #979** (closed): Decide in one place which statement opens a scope: a constant function refuses `disable x` for `x: for (...)` and misses a label inside a plain `begin ... end`
+- **Issue #977** (closed): names: an upward start that is not chosen leaves entries behind, which add a wrong error
+- **Issue #932** (closed): A constant call refuses a body variable that reads an argument completed below it
+- **Issue #941** (closed): Name resolution: continue the upward search past a scope that does not hold the rest of the path
+- **Issue #952** (closed): Decide in one place whether a port inherits the type before it: a Verilog-2005 header `f(input [7:0] a, b)` gives `b` one bit
+- **Issue #980** (closed): elab: a parameter as the actual of an output or inout argument is accepted
+- **Issue #972** (closed): Name resolution: decide whether `this` is read in the arguments a class header gives its base class (§8.11, §8.17)
+- **Issue #934** (closed): Compare the selector and items of a `case` in one place: a generate case ignores their common width and sign, and a constant function refuses reals
+- **Issue #929** (closed): The parser reads an expression as a bare delay: it refuses `q <= #D -x;` and accepts `#r + b r = 1;`
+- **Issue #962** (closed): Name resolution: declare the classes of the built-in package std: mailbox, semaphore and process
+- **Issue #945** (closed): elab: each nested constant function call that completes its arguments multiplies elaboration time by five
+- **Issue #926** (closed): elaboration: a Verilog-2005 default argument or initializer in a subroutine is accepted in a generate branch the design does not take
+- **Issue #949** (closed): elaboration: a default argument naming a genvar or a later formal is refused as an unknown name
+- **Issue #953** (closed): The lexer accepts a time literal with an exponent, `1e3ns`, which both references refuse
+- **Issue #961** (closed): Name resolution: read an external constraint block, constraint C::k { ... }, in its class
+- **Issue #910** (closed): A port type cannot read an argument completed through a variable of the body
+- **Issue #948** (closed): Built-in object methods after `this` are accepted where the class has no object, and the three readers disagree on a parenless read
+- **Issue #935** (closed): Elaboration: report a task called as a statement in the body of a function
+- **Issue #481** (closed): Retire the elaborator's second constant-expression evaluator in favour of the typing Evaluator
+- **Issue #946** (closed): A unary operator over a unary expression prints as `q = - -1;`, which Icarus Verilog refuses
+- **Issue #927** (closed): parser: a null generate block (`default: ;`, `if (1) ;`) is refused when read as Verilog-2005
+- **Issue #969** (closed): Test: pin the Verilog-2005 null generate block directly in a module body
+- **Issue #915** (closed): [loom:hermit] Check where a specparam or a specify block stands once, in one walk of the syntax: lowering repeats a report the definition already made
+- **Issue #930** (closed): An infinite real constant prints as `inf`, which both references read as an identifier
 - **PR #939**: fix(syntax): read a generate construct outside a region in Verilog-2005
 - **PR #918**: fix(elab): report a system task called where an expression is read
 - **PR #842**: fix: check a default a constant call does not use
