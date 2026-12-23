@@ -8358,9 +8358,10 @@ fn unknown_bits_beside_a_string_in_a_case_match_as_icarus_matches_them() {
 
 /// No comparison reads a string beside a real, and the types of all the
 /// expressions of a `case` determine how it compares them, so iapyx reports
-/// the pair wherever the two stand, in both forms. Verilator 5.054 stops with
-/// an internal error on each program. Icarus Verilog 13.0 looks no further
-/// than the item that matches, and accepts them.
+/// the pair wherever the two stand, in both forms, as an error of the
+/// program in the same words. Verilator 5.054 stops with an internal error
+/// on each program. Icarus Verilog 13.0 looks no further than the item that
+/// matches, and accepts them.
 #[test]
 fn a_string_beside_a_real_in_a_case_is_reported_where_verilator_stops() {
     let references = references();
@@ -8372,12 +8373,12 @@ fn a_string_beside_a_real_in_a_case_is_reported_where_verilator_stops() {
             (
                 generated_case(0, selector, items),
                 "top.g0_1",
-                "comparing different types in a generate case",
+                "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
             ),
             (
                 called_case(0, "case", selector, items),
                 "top f0=1",
-                "an arm of a `case` beside a string shall be a string or an integral value",
+                "an arm of a `case` beside a string shall be a string or an integral value, and this is a real",
             ),
         ] {
             let program = format!("module top;\n{CASE_CONSTANTS}\n{case}endmodule\n");
@@ -8393,6 +8394,89 @@ fn a_string_beside_a_real_in_a_case_is_reported_where_verilator_stops() {
                     assert!(error.contains("Internal Error"), "{program}: {error}");
                 }
             }
+        }
+    }
+}
+
+/// An unpacked array, a call of a `void` function and a type parameter are
+/// no values a `case` compares (IEEE 1800-2017 §12.5, §13.4, §6.20.3), and
+/// iapyx refuses each as the selector and as an item of a generate `case`,
+/// in the words the same `case` of a constant function is refused in.
+/// Neither reference elaborates one: Icarus Verilog 13.0 does not read an
+/// unpacked array parameter at all, and reports the other two at the call or
+/// at the name; Verilator 5.054 reports the type of the operand, and stops
+/// with an internal fault on the call.
+#[test]
+fn uncompared_expressions_of_a_generate_case_are_refused_as_the_references_refuse_them() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "case-uncompared");
+    let source = work.path().join("top.sv");
+    for (declarations, selector, item, reported, icarus, verilator) in [
+        (
+            "localparam int L[2] = '{1, 2};",
+            "L",
+            "1",
+            "the selector of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+            "sorry: unpacked array parameters are not supported yet.",
+            "Operator GENCASE expects a numeric Case",
+        ),
+        (
+            "localparam int L[2] = '{1, 2};",
+            "1",
+            "L",
+            "an arm of a `case` shall be integral, a real or a string, and this is a int $ [0:1]",
+            "sorry: unpacked array parameters are not supported yet.",
+            "Operator GENCASE expects a numeric Case",
+        ),
+        (
+            "function automatic void v(); endfunction",
+            "v()",
+            "1",
+            "the selector of a `case` shall be integral, a real or a string, and this is a void",
+            "error: void function `v` can not be called in an expression.",
+            "Cannot call a task/void-function as a function: 'v'",
+        ),
+        (
+            "function automatic void v(); endfunction",
+            "1",
+            "v()",
+            "an arm of a `case` shall be integral, a real or a string, and this is a void",
+            "error: void function `v` can not be called in an expression.",
+            "Cannot call a task/void-function as a function: 'v'",
+        ),
+        (
+            "parameter type T = int;",
+            "T",
+            "1",
+            "`int` is a type, not a value",
+            "error: Type names are not valid expressions here.",
+            "Data type used where a non-data type is expected: 'T'",
+        ),
+        (
+            "parameter type T = int;",
+            "1",
+            "T",
+            "`int` is a type, not a value",
+            "error: Type names are not valid expressions here.",
+            "Data type used where a non-data type is expected: 'T'",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n  {declarations}\n  {}\nendmodule\n",
+            generated_case(0, selector, &[item, "2"])
+        );
+        let error = ours(&program, Language::SystemVerilog).unwrap_err();
+        assert!(error.contains(reported), "{program}: {error}");
+        fs::write(&source, &program).unwrap();
+        for (simulator, _, _) in &references {
+            let error = if *simulator == "iverilog" {
+                run_iverilog(&source, work.path(), 0)
+            } else {
+                run_verilator(&source, work.path(), 0)
+            }
+            .unwrap_err();
+            let expected = if *simulator == "iverilog" { icarus } else { verilator };
+            assert!(error.contains(expected), "{simulator}: {program}: {error}");
         }
     }
 }
