@@ -1,15 +1,17 @@
 //! Resolve the argument types of a constant function before binding actual values.
-//! A non-ANSI direction and its completing declaration can be separated by
-//! local declarations that query the types of other arguments.
+//! The ports and the declarations of a non-ANSI body are read in source order,
+//! each with what the body declares above it (IEEE 1364-2005 clause 10, IEEE
+//! 1800-2017 §13.3). A direction and its completing declaration can be
+//! separated by declarations that query the types of other arguments.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::text::TextRange;
+use iapyx_syntax::text::{TextRange, TextSize};
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::Sign;
 
-use super::{unread, validate, BoundArguments, Evaluator, Frame, FrameMode, Local};
+use super::{unread, validate, Evaluator, Frame, FrameMode, Local, SignatureNames, SignatureScope};
 use crate::typing::data_type::DataType;
 use crate::typing::declaration::{declares_enum, enum_member_names, name_range};
 use crate::typing::diagnostics::Diagnostics;
@@ -23,19 +25,15 @@ pub(super) fn resolve(
     range: TextRange,
 ) -> Option<Vec<Option<DataType>>> {
     let mut signature = FormalTypes::new(function, ports);
-    signature.read_ready(evaluator, declaring_scope)?;
+    let mut frame = Frame::declarations(evaluator.scope, function, FrameMode::Signature);
+    // The ports of a header stand above the whole body.
+    signature.read_ready(evaluator, declaring_scope, &mut frame)?;
     if signature.unresolved() {
         // A body parameter used in a completion can itself call this
         // function. Charge the same depth as a constant call.
-        let depth = evaluator.spendings.calls.get();
-        if depth >= evaluator.options.max_call_depth {
-            let _ = evaluator.call_too_deep(range);
-            return None;
-        }
-        evaluator.spendings.calls.set(depth + 1);
-        let result = signature.read_body(evaluator, function, declaring_scope);
-        evaluator.spendings.calls.set(depth);
-        result?;
+        evaluator.one_call_deep(range, |evaluator| {
+            signature.read_body(evaluator, function, declaring_scope, &mut frame)
+        })?;
     }
     Some(
         signature
@@ -54,6 +52,9 @@ struct Formal<'a> {
     completion: Option<(ast::VarDecl, ast::DeclItem)>,
     body_type: Option<DataType>,
     ty: Option<DataType>,
+    /// Whether the frame of the body holds the argument, and then whether
+    /// it holds the final type.
+    bound: Option<bool>,
 }
 
 impl Formal<'_> {
@@ -104,6 +105,15 @@ struct FormalTypes<'a> {
     formals: Vec<Formal<'a>>,
     by_name: BTreeMap<&'a str, usize>,
     header: Option<SyntaxNode>,
+    /// Where the body first declares each name of the frame.
+    declared: BTreeMap<String, TextSize>,
+    /// The end of the last port declaration read from the body.
+    reached: TextSize,
+    /// The names of the body whose declarations wait to be read.
+    held: HashSet<String>,
+    /// The bindings of the frame where the walk stands, while a waiting
+    /// declaration is read again among those of its own place.
+    live: Option<Bindings>,
 }
 
 impl<'a> FormalTypes<'a> {
@@ -116,6 +126,7 @@ impl<'a> FormalTypes<'a> {
                 completion: None,
                 body_type: None,
                 ty: None,
+                bound: None,
             })
             .collect();
         let by_name: BTreeMap<_, _> = ports
@@ -138,6 +149,10 @@ impl<'a> FormalTypes<'a> {
             formals,
             by_name,
             header: function.syntax().child_node(SyntaxKind::ARG_LIST),
+            declared: BTreeMap::new(),
+            reached: TextSize::default(),
+            held: HashSet::new(),
+            live: None,
         }
     }
 
@@ -147,19 +162,26 @@ impl<'a> FormalTypes<'a> {
             .any(|f| f.port.name().is_some() && f.ty.is_none())
     }
 
-    /// Read every direction whose earlier arguments have their final types.
-    /// A port written after a pending one can already be in scope when a
-    /// declaration of the body needs it (IEEE 1800-2017 §13.4).
+    /// Read every direction the walk of the body has reached whose earlier
+    /// arguments have their final types. A port written after a pending one
+    /// can already be in scope when a declaration of the body needs it (IEEE
+    /// 1800-2017 §13.4). A port that waited still reads the names declared
+    /// above it alone, whatever the walk has bound since.
     fn read_ready(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         declaring: &dyn Resolver,
+        frame: &mut Frame<'_>,
     ) -> Option<()> {
         let mut earlier = BTreeMap::new();
         let mut pending = HashSet::new();
         let mut previous = Some((DataType::logic(), true));
         for formal in &mut self.formals {
             let port = formal.port;
+            let start = port.syntax().text_range().start;
+            if self.header.is_none() && start >= self.reached {
+                break;
+            }
             let Some(name) = port.name().map(identifier_key) else {
                 continue;
             };
@@ -167,19 +189,34 @@ impl<'a> FormalTypes<'a> {
                 .syntax()
                 .child_node(SyntaxKind::DECL_ITEM)
                 .and_then(ast::DeclItem::cast);
-            let scope = BoundArguments {
+            let names = if self.header.is_some() {
+                SignatureNames::Arguments(&earlier)
+            } else {
+                SignatureNames::Body {
+                    locals: frame.bindings.get_mut(),
+                    above: Some((&self.declared, start)),
+                    unread: None,
+                }
+            };
+            let scope = SignatureScope {
                 parent: declaring,
-                bound: &earlier,
+                names,
                 values: None,
-                constant_call: true,
+                // An argument gives its type alone. The frame of the body
+                // holds no value but those of its parameters.
+                constant_call: self.header.is_some(),
                 default: None,
             };
             let mut signature = evaluator.in_scope(&scope);
             if formal.base.is_none() {
-                if !pending.is_empty()
-                    && type_names(port.syntax(), item.as_ref())
-                        .any(|name| pending.contains(identifier_key(&name)))
-                {
+                // A name of a declaration that waits, above the port, is
+                // waited for like an argument.
+                if type_names(port.syntax(), item.as_ref()).any(|name| {
+                    let key = identifier_key(&name);
+                    pending.contains(key)
+                        || self.held.contains(key)
+                            && self.declared.get(key).is_some_and(|at| *at < start)
+                }) {
                     previous = None;
                 } else if let Some(base) = signature.port_base_type(port) {
                     previous = Some(base);
@@ -191,26 +228,68 @@ impl<'a> FormalTypes<'a> {
             if formal.ty.is_none() {
                 formal.finish(&mut signature, self.header.as_ref(), item.as_ref())?;
             }
-            match &formal.ty {
-                Some(DataType::Error) => return None,
-                Some(ty) => {
-                    earlier.insert(name.to_owned(), Binding::variable(ty.clone()));
-                }
-                None => {
-                    pending.insert(name);
-                }
+            if formal.ty == Some(DataType::Error) {
+                return None;
+            }
+            if formal.bound != Some(formal.ty.is_some()) {
+                formal.bound = Some(formal.ty.is_some());
+                frame.bind_argument_type(name, formal.ty.as_ref());
+                self.declared.entry(name.to_owned()).or_insert(start);
+            }
+            if let Some(ty) = &formal.ty {
+                earlier.insert(name.to_owned(), Binding::variable(ty.clone()));
+            } else {
+                pending.insert(name);
             }
         }
         Some(())
     }
 
+    /// Whether the type of each port is known where the port stands: no
+    /// declaration of the body completes it, and its type names no argument
+    /// that waits for one.
+    fn known_at_port(&self) -> Vec<bool> {
+        let mut waiting = HashSet::new();
+        let mut base_known = true;
+        self.formals
+            .iter()
+            .map(|formal| {
+                let port = formal.port.syntax();
+                let item = port
+                    .child_node(SyntaxKind::DECL_ITEM)
+                    .and_then(ast::DeclItem::cast);
+                let names_waiting = type_names(port, item.as_ref())
+                    .any(|name| waiting.contains(identifier_key(&name)));
+                // A comma continuation inherits the type before it.
+                base_known = !names_waiting && (base_known || formal.port.direction().is_some());
+                let known = base_known && formal.completion.is_none();
+                if let Some(name) = formal.port.name().filter(|_| !known) {
+                    waiting.insert(identifier_key(name));
+                }
+                known
+            })
+            .collect()
+    }
+
+    /// Reads the ports that can be read now and gives each argument that has
+    /// its type to the frame. The ports are read where the walk stands, also
+    /// while a waiting declaration is read again among the bindings of its
+    /// own place.
     fn update_body_arguments(
         &mut self,
         evaluator: &mut Evaluator<'_>,
         declaring: &dyn Resolver,
         frame: &mut Frame<'_>,
     ) -> Option<()> {
-        self.read_ready(evaluator, declaring)?;
+        match self.live.take() {
+            Some(live) => {
+                let place = frame.install(live);
+                let read = self.read_ready(evaluator, declaring, frame);
+                self.live = Some(frame.install(place));
+                read?;
+            }
+            None => self.read_ready(evaluator, declaring, frame)?,
+        }
         for (name, &i) in &self.by_name {
             if let Some(ty) = &self.formals[i].ty {
                 if frame.declared(name) == Some(DataType::Error) {
@@ -225,6 +304,7 @@ impl<'a> FormalTypes<'a> {
     /// their types have the same meaning as at the written declaration.
     /// A type that needs another unfinished port stays at the declaration.
     fn completion_schedule(&self, items: &[SyntaxNode]) -> BTreeMap<usize, Vec<usize>> {
+        let known = self.known_at_port();
         let mut declared = HashMap::new();
         let mut after_enum_range = 0;
         let mut schedule = BTreeMap::<usize, Vec<usize>>::new();
@@ -250,11 +330,7 @@ impl<'a> FormalTypes<'a> {
                 let mut after = 0;
                 for name in type_names(decl.syntax(), Some(&var)) {
                     let key = identifier_key(&name);
-                    if self
-                        .by_name
-                        .get(key)
-                        .is_some_and(|&i| self.formals[i].ty.is_none())
-                    {
+                    if self.by_name.get(key).is_some_and(|&i| !known[i]) {
                         after = position + 1;
                         break;
                     }
@@ -283,8 +359,8 @@ impl<'a> FormalTypes<'a> {
         evaluator: &mut Evaluator<'_>,
         function: &ast::FunctionDecl,
         declaring: &dyn Resolver,
+        frame: &mut Frame<'_>,
     ) -> Option<()> {
-        let mut frame = Frame::declarations(evaluator.scope, function);
         let items: Vec<_> = function.items().collect();
         let mut ahead = self.completion_schedule(&items);
         let mut waiting = Vec::new();
@@ -292,23 +368,21 @@ impl<'a> FormalTypes<'a> {
             if let Some(indices) = ahead.remove(&position) {
                 for index in indices {
                     let pending = Pending::Completion(index);
-                    match self.read_declaration(evaluator, declaring, &mut frame, &pending) {
+                    match self.read_declaration(evaluator, declaring, frame, &pending) {
                         Read::Done => {}
                         Read::Failed => return None,
-                        Read::Unread => self.wait(&mut frame, &mut waiting, pending),
+                        Read::Unread => self.wait(frame, &mut waiting, pending),
                     }
                 }
-                if self.settled(evaluator, declaring, &mut frame, &mut waiting)? {
+                if self.settled(evaluator, declaring, frame, &mut waiting)? {
                     return Some(());
                 }
             }
-            for port in item
-                .child_nodes(SyntaxKind::TF_PORT)
-                .filter_map(ast::TfPort::cast)
-            {
-                if let Some(name) = port.name().map(identifier_key) {
-                    let ty = self.formals[*self.by_name.get(name)?].ty.as_ref();
-                    frame.bind_argument_type(name, ty);
+            let start = item.text_range().start;
+            if item.child_node(SyntaxKind::TF_PORT).is_some() {
+                self.reached = item.text_range().end;
+                if self.settled(evaluator, declaring, frame, &mut waiting)? {
+                    return Some(());
                 }
             }
             let pending = match ast::Item::from_node(item) {
@@ -320,14 +394,23 @@ impl<'a> FormalTypes<'a> {
                 ast::Item::Var(decl) => Pending::Variable(decl),
                 _ => continue,
             };
-            match self.read_declaration(evaluator, declaring, &mut frame, &pending) {
+            frame.shadowed.push(Vec::new());
+            let read = self.read_declaration(evaluator, declaring, frame, &pending);
+            let waits = read == Read::Unread;
+            if waits {
+                self.wait(frame, &mut waiting, pending);
+            }
+            for (name, _) in frame.shadowed.pop().unwrap_or_default() {
+                self.declared.entry(name).or_insert(start);
+            }
+            match read {
                 Read::Done => {
-                    if self.settled(evaluator, declaring, &mut frame, &mut waiting)? {
+                    if self.settled(evaluator, declaring, frame, &mut waiting)? {
                         return Some(());
                     }
                 }
                 Read::Failed => return None,
-                Read::Unread => self.wait(&mut frame, &mut waiting, pending),
+                Read::Unread => {}
             }
         }
         if !self.unresolved() {
@@ -383,9 +466,9 @@ impl<'a> FormalTypes<'a> {
         pending: &Pending,
         scope: BTreeMap<String, Local>,
     ) -> Read {
-        let live = frame.install(scope);
+        self.live = Some(frame.install(scope));
         let read = self.read_declaration(evaluator, declaring, frame, pending);
-        let scope = frame.install(live);
+        let scope = frame.install(self.live.take().unwrap_or_default());
         if read == Read::Done {
             frame.keep_bound(&scope);
         }
@@ -446,7 +529,7 @@ impl<'a> FormalTypes<'a> {
 
     /// Binds the names a waiting declaration declares as unread, at its
     /// place, and keeps the bindings of that place to read it again among.
-    fn wait(&self, frame: &mut Frame<'_>, waiting: &mut Vec<Waiting>, pending: Pending) {
+    fn wait(&mut self, frame: &mut Frame<'_>, waiting: &mut Vec<Waiting>, pending: Pending) {
         let names: Vec<String> = match &pending {
             Pending::Completion(index) => self.formals[*index]
                 .port
@@ -477,6 +560,7 @@ impl<'a> FormalTypes<'a> {
             };
             frame.bind(name, local);
         }
+        self.held.extend(names.iter().cloned());
         waiting.push(Waiting {
             pending,
             declares: names,
@@ -509,6 +593,9 @@ impl<'a> FormalTypes<'a> {
                 match read {
                     Read::Done => {
                         record.done = true;
+                        for name in &record.declares {
+                            self.held.remove(name);
+                        }
                         progress = true;
                     }
                     Read::Failed => return None,
@@ -519,7 +606,8 @@ impl<'a> FormalTypes<'a> {
         Some(())
     }
 
-    /// [`Self::settle`], then whether every argument has its type.
+    /// [`Self::settle`] and read the ports, until neither gives the other
+    /// more to read, then whether every argument has its type.
     fn settled(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -527,8 +615,18 @@ impl<'a> FormalTypes<'a> {
         frame: &mut Frame<'_>,
         waiting: &mut [Waiting],
     ) -> Option<bool> {
-        self.settle(evaluator, declaring, frame, waiting)?;
-        Some(!self.unresolved())
+        loop {
+            self.settle(evaluator, declaring, frame, waiting)?;
+            let typed = self.typed();
+            self.update_body_arguments(evaluator, declaring, frame)?;
+            if self.typed() == typed {
+                return Some(!self.unresolved());
+            }
+        }
+    }
+
+    fn typed(&self) -> usize {
+        self.formals.iter().filter(|f| f.ty.is_some()).count()
     }
 
     /// The name of an argument not complete whose completing declaration
