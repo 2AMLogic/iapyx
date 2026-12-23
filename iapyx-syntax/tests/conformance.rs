@@ -87,8 +87,10 @@ use oracle_strip_comments::strip_comments;
 /// (...)` it reads the same way, as an instance of a primitive `assert`
 /// with a bare delay. This parser now reads that too, so those files are
 /// among the files required to parse. The grammar does not derive them: a
-/// `udp_instance` has at least two terminals, which this parser does not
-/// count (#1013).
+/// `udp_instance` has at least two terminals. This parser counts them only
+/// where the instantiation carries a drive strength, which a module
+/// instance cannot have; a bare `#` may be a module's parameter value, so
+/// `assert #0 (...)` is not counted (#1013).
 const MISREAD: [(&str, &str); 7] = [
     (
         "chapter-7/arrays/associative/integral.sv",
