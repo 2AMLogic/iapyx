@@ -1478,6 +1478,11 @@ impl<'s> Parser<'s> {
             KW_function => self.function_decl(),
             KW_task => self.task_decl(),
             KW_generate => self.generate_region(GenerateContext::Module),
+            // The generate constructs need no region around them (IEEE
+            // 1364-2005 §12.4, A.1.4; IEEE 1800 §27.3, A.1.4).
+            KW_if => self.generate_if(GenerateContext::Module),
+            kind if kind.is_case_keyword() => self.generate_case(GenerateContext::Module),
+            KW_for => self.generate_for(GenerateContext::Module),
             KW_specify => self.specify_block(),
             kind if kind.is_gate_type() => self.gate_instantiation(),
             IDENT | ESCAPED_IDENT if self.at_typed_declaration() => self.typed_decl(),

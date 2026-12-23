@@ -1020,6 +1020,115 @@ endmodule";
     assert_eq!(parse.syntax().descendant(MACRO_ARGS).unwrap().text(), "(x)");
 }
 
+/// `text` in the body of a module of Verilog-2005, directly and inside a
+/// generate region. The keywords of the region stand on lines the direct
+/// form leaves empty, so a position is the same in both.
+fn directly_and_in_a_region(text: &str) -> [String; 2] {
+    [["", ""], ["generate", "endgenerate"]].map(|[open, close]| {
+        format!("module m;\n  genvar i, j;\n{open}\n{text}\n{close}\n  wire last;\nendmodule\n")
+    })
+}
+
+#[test]
+fn a_generate_construct_directly_in_a_body_of_verilog_2005_is_read_as_in_a_region() {
+    // IEEE 1364-2005 A.1.4: `module_or_generate_item` derives the loop and
+    // the conditional generate constructs, each after its attribute
+    // instances, and §12.4 makes the region around them optional.
+    for (text, kind) in [
+        ("  if (1) begin : g wire w; end", GENERATE_IF),
+        (
+            "  if (1) begin wire w; end else begin : h wire v; end",
+            GENERATE_IF,
+        ),
+        (
+            "  if (0) wire w; else if (1) wire v; else wire u;",
+            GENERATE_IF,
+        ),
+        ("  (* keep *) if (1) begin : g wire w; end", GENERATE_IF),
+        ("  case (1) 1: begin : g wire w; end endcase", GENERATE_CASE),
+        (
+            "  case (1) 0, 2: wire w; default: wire v; endcase",
+            GENERATE_CASE,
+        ),
+        ("  (* keep *) case (1) 1: wire w; endcase", GENERATE_CASE),
+        (
+            "  for (i = 0; i < 2; i = i + 1) begin : g wire w; end",
+            GENERATE_FOR,
+        ),
+        ("  for (i = 0; i < 2; i = i + 1) wire w;", GENERATE_FOR),
+        (
+            concat!(
+                "  (* keep *) for (i = 0; i < 2; i = i + 1) begin : g\n",
+                "    for (j = 0; j < 2; j = j + 1) begin : h\n",
+                "      if (i == j) begin : s wire w; end\n",
+                "    end\n",
+                "  end",
+            ),
+            GENERATE_FOR,
+        ),
+    ] {
+        let [direct, region] = directly_and_in_a_region(text).map(|source| {
+            let parse = ok(&source);
+            assert_eq!(
+                parse.syntax().text(),
+                source,
+                "the tree does not round-trip"
+            );
+            parse
+        });
+        let module = ast::ModuleDecl::cast(direct.syntax().child_node(MODULE_DECL).unwrap());
+        let items: Vec<SyntaxKind> = module.unwrap().items().map(|item| item.kind()).collect();
+        assert_eq!(items, [GENVAR_DECL, kind, NET_DECL], "{text}");
+        let [direct, region] = [direct, region].map(|parse| -> Vec<(SyntaxKind, String)> {
+            parse
+                .syntax()
+                .descendant(kind)
+                .unwrap()
+                .descendants()
+                .map(|node| (node.kind(), node.text().to_string()))
+                .collect()
+        });
+        assert_eq!(direct, region, "{text}");
+    }
+}
+
+#[test]
+fn what_a_generate_region_of_verilog_2005_refuses_is_refused_directly_in_a_body() {
+    // A.4.2 takes `case` alone, one item for a branch and one plain
+    // assignment for the step.
+    for (text, column, message) in [
+        (
+            "  casez (1) 1: wire w; default: wire v; endcase",
+            3,
+            "expected `case`, found `casez`",
+        ),
+        (
+            "  casex (1) 1: wire w; endcase",
+            3,
+            "expected `case`, found `casex`",
+        ),
+        ("  if (1) last = 1;", 15, "expected a name"),
+        (
+            "  for (i = 0; i < 2; i++) wire w;",
+            23,
+            "expected `=`, found `+`",
+        ),
+    ] {
+        for source in directly_and_in_a_region(text) {
+            let parse = parse(&source);
+            assert_eq!(
+                parse.render("test.v"),
+                format!("test.v:4:{column}: error: {message}\n"),
+                "{source}"
+            );
+            assert_eq!(parse.syntax().text(), source);
+            let module = parse.syntax().child_node(MODULE_DECL).unwrap();
+            let module = ast::ModuleDecl::cast(module).unwrap();
+            assert_eq!(module.items().last().unwrap().kind(), NET_DECL, "{source}");
+        }
+    }
+}
+
 #[test]
 fn expressions_follow_the_precedence_of_the_standard() {
     let source = "module m; assign a = b ? c + d * e : f ** g ** h && i | j ^ k & l == m < n << o[3:0] >>> p, q = {r, {2{s}}}, t = -(u[1]), v = $signed(w) % x[base+:4]; endmodule";
