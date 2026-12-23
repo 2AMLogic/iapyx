@@ -513,6 +513,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - A loop generate label requires an index on descent.
 - The genvar in the loop header is visible in the header and body, including single-item bodies.
 - Each block of a loop generate construct declares an implicit localparam of the name of its loop index, which a hierarchical name reads, `g[1].i`, for a genvar declared in the loop header and for one declared before the loop: from the module, from a block of a nested loop, upward from a child instance and in two loops over one genvar (§27.4).
+- A loop generate construct nested in the block of another over the same genvar is reported at its index, as "it is not possible to have two nested loop generate constructs that use the same genvar" (§27.4): the generate blocks and the conditionals between the two loops do not end the nesting, a loop whose header declares a genvar of its own is another genvar, and the rule is read from the source, a loop of no iteration and a branch no condition selects included; elaboration refusing the loop around makes the resolver say as well that its active scopes cannot be determined.
 - The references disagree there, and the resolver follows the standard: Icarus Verilog 13.0 accepts each of those programs and Verilator 5.054 refuses the name. See the loop index probes below.
 - A block that declares its loop index by name declares it twice, and the declaration of the block is reported in both forms of the loop. Icarus Verilog 13.0 accepts both programs and Verilator 5.054 refuses each for a reason of its own.
 - Conditional alternatives may share a label, including directly nested conditional branches.
@@ -534,6 +535,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `declare_generate`
 - `declare_generate_item`
 - `loop_scope`
+- `enclosing_loop`
 
 **Tests**
 
@@ -546,6 +548,7 @@ table, under a heading that names the row: `Rules`, `What is not resolved`,
 - `tests/name_resolution.rs::nested_loops_over_genvars_declared_before_them_read_each_index_in_its_block`
 - `tests/name_resolution.rs::a_child_reads_the_loop_index_of_its_block_upward`
 - `tests/name_resolution.rs::two_loops_over_one_genvar_declare_their_own_index`
+- `tests/name_resolution.rs::nested_loop_generate_constructs_over_one_genvar_are_reported`
 - `tests/name_resolution.rs::a_loop_block_over_a_genvar_declared_before_it_refuses_what_it_does_not_declare`
 - `tests/name_resolution.rs::a_block_declaring_its_loop_index_by_name_is_reported_in_both_forms_of_the_loop`
 - `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`
@@ -2482,8 +2485,11 @@ top`). The first five probes are the ones the references disagree on, and
 the resolver follows the standard. `iapyx/tests/name_resolution_differential.rs`
 runs every program: the first five in
 `a_loop_index_read_through_a_hierarchical_name_matches_icarus_and_the_standard`,
-the next three among the programs both references refuse, and the last two
-in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
+the next three and the three nested loops both references refuse among the
+programs both references refuse, the loops of no iteration in
+`a_nested_loop_over_one_genvar_in_a_loop_of_no_iteration_is_refused_as_verilator_refuses_it`,
+the accepted loops among the programs both references accept, and the last
+two in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_disagree`.
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
@@ -2495,6 +2501,10 @@ in `a_block_declaring_its_loop_index_by_name_is_reported_where_the_references_di
 | The nested loops above, then `g[1].h[0].i` | Reject. The inner block declares `j` alone. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
 | The first loop, then `g[1].nope` | Reject. The block declares nothing of that name. | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'nope' in dotted variable/method` |
 | The first loop, then `g[5].i` | Reject. The index selects no block (§23.6, §27.4). | Reject, `Unable to bind wire/reg/memory` | Reject, `Can't find definition of 'i' in dotted variable/method` |
+| The first loop around a second one over the same `genvar i`, `for (i = 0; i < 2; i = i + 1) begin : h reg q; end` | Reject at the index of the nested loop. "It is not possible to have two nested loop generate constructs that use the same genvar": the index is an implicit localparam inside the block of the loop around (§27.4). | Reject at the nested loop, ``generate "loop" variable 'i' is not a genvar in this scope.``, once per iteration of the loop around | Reject at the loop around, `Unsupported: Can't unroll generate for; genvar assigned *inside* loop`, then `For loop doesn't have genvar index, or is malformed` |
+| The same, with `if (1) begin : c` between the two loops, and the same without the block `g` around the nested loop | Reject. A conditional between the two loops and a single item of the loop around do not end the nesting (§27.4). | Reject, the same message | Reject, the same two messages |
+| The first loop running no iteration, `i < 0`, and the loop around declaring its genvar, `for (genvar i = 0; i < 0; i = i + 1) begin : g` | Reject. The nesting is a property of the source (§27.4). | Accept: the loop around runs no iteration | Reject, the same two messages |
+| The nested loop declaring a genvar of its own, `for (genvar i = 0; i < 2; i = i + 1) begin : h reg q; end`, in a loop over `genvar i` and in `for (genvar i = 0; ...) begin : g`; two loops side by side over `genvar i`; two nested loops over `genvar i, j` | Accept. A loop whose header declares a genvar of its own uses another one, and two loops that are not nested do not share one (§27.4). | Accept | Accept |
 | The first loop, its block declaring `reg i;` | Reject. The block declares `i` twice: its implicit localparam and the `reg`. | Accept | Reject, `Non-genvar used in generate for: 'i'`, then `Unrolling generate loop took too long` |
 | The second loop, its block declaring `reg i;` | Reject, the same. | Accept | Reject, `Duplicate declaration of signal: 'i'`, then `Verilator internal fault` |
 
@@ -2503,6 +2513,11 @@ being the standard's. In the last it reports the duplicate and then ends in
 an internal fault, with exit status 139 on Linux x86-64. In the one before
 it reads the `i` of the loop header as the `reg` of the block. Icarus
 Verilog 13.0 accepts both.
+
+Of the nested loops over one genvar, the resolver reports each at its index
+and, as elaboration refuses the loop around, that the active generate scopes
+of that loop cannot be determined. Measured on 2026-12-23 with the pinned
+releases.
 
 The resolver judges no target of an assignment, so it accepts a loop index
 written as one, `initial g[1].i = 0;`, in either form of the loop, as it
