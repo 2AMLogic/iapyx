@@ -623,7 +623,7 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - An index of a string value, `S[i]` of a string parameter or `v[i]` of a string variable, reads a byte, the ASCII code at the index, as `getc` gives it (Table 6-9): the type `byte`, signed, the value of a constant and the type alone of a variable, and 0 outside the string.
 - A range or a part select of a string is an error at the select.
 - A string literal alone is still the unsigned constant it stands for.
-- A value of the string type gives `$bits` 8 for each of its characters (§20.6), and `inside` and a `case` in a constant function compare it by `==` (§11.4.13, §12.5).
+- A value of the string type gives `$bits` 8 for each of its characters (§20.6), and `inside` and a `case` in a constant function compare it by its characters (§11.4.13, §12.5).
 - For a string member, the integral selector's arithmetic uses its own width before conversion to a string.
 - Verilator 5.054 widens that arithmetic to 64 bits for `inside`, so the result can differ from its own `==` and `case`.
 - Indexed assignments in a constant function write the converted byte to the selected character (§6.16.2)
@@ -1618,8 +1618,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base;
 - an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, over a dynamic array or a queue the body runs once for each element the array holds when the loop starts, and not at all over an empty one, and so do the loops over a dynamic array, a queue or the keys of an associative array in a later dimension, at the element the loop variables before them select when each loop starts, for as many levels as the array has and under a fixed-size, a dynamic, a queue or an associative dimension alike, a loop over a dimension that follows an empty loop variable being reported as unsupported at its loop variable;
 - a loop variable is an `int` of its loop alone, or of the index type of an associative array, and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second, a loop variable that hides the receiver name is an error at that variable, receiver subscripts see the implicit loop variables, and the header is checked even in an untaken statement or call;
-- a `case` whose selector, or one of the expressions of an arm, is of the string type compares the selector with each of them in order by `==`, by their characters as a string and an integral value compare, and runs the first arm that matches;
-- every arm is typed before the selector is read, and `casez` and `casex` read as `case`, a string having no don't-care bit (§12.5, §6.16);
+- a `case`, a `casez` and a `casex` compare the selector with the expressions of the arms in order and run the first arm that matches: integral expressions at the width of the longest, and as unsigned when one is unsigned; as reals when a real is among them, an integral expression read on its own (§12.5);
+- beside a string each expression is read on its own, a string and an integral value compare by their characters and two integral values by their bits as unsigned values, and an `x` or a `z` bit equals no bit of a string (§12.5, §6.16);
+- `casez` and `casex` pass over the bits that are do-not-cares to them in each integral expression, beside a string too (§12.5.1);
+- every arm is typed before the selector is read, and a real beside a string, or an unpacked array, is an error at it;
 - a `case ... inside` compares the selector with each arm as `inside` compares a member of its list, a value by the wildcard equality and a range `[low:high]` by its two bounds, the integral operands at the width and signedness they share, and runs the first arm the selector is inside;
 - an arm whose comparison is unknown is not one it is inside, the arms after the one that runs are typed and not read, and the selector shall be integral or a string (§12.5.2, §11.4.13);
 - a call of a function as a statement, `f(x);`, `void'(f(x));` or `f;`, runs the function as a call read for a value does, with each argument read in the type of its port, and does without the value it gives;
@@ -1643,8 +1645,8 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `foreach_keys`
 - `foreach_selected`
 - `foreach_dimensions`
-- `string_case`
-- `strings_equal`
+- `case`
+- `matches`
 - `case_inside`
 - `inside_members`
 - `call_statement`
@@ -1677,6 +1679,10 @@ table, under a heading that names the row: `Rules`, `What is not done`,
 - `tests/typing_differential.rs::foreach_over_nested_associative_arrays_match_verilator_at_runtime`
 - `tests/typing_sv.rs::a_case_selects_by_a_string_in_a_constant_function`
 - `tests/typing_sv.rs::a_string_case_reports_the_arm_that_cannot_compare`
+- `tests/typing_sv.rs::a_case_with_dont_cares_passes_over_the_bits_of_each_integral_expression`
+- `tests/elaboration.rs::a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function`
+- `tests/elaboration_differential.rs::a_case_of_reals_in_a_constant_function_matches_both_references`
+- `tests/elaboration_differential.rs::unknown_bits_beside_a_string_in_a_case_match_as_icarus_matches_them`
 - `tests/typing_sv.rs::case_rejects_a_type_name_before_selecting_an_arm`
 - `tests/typing_sv.rs::a_case_inside_compares_each_arm_as_inside_does`
 - `tests/typing_sv.rs::a_case_inside_reports_what_cannot_compare`
@@ -3660,10 +3666,13 @@ Verilator 5.054 widens the arithmetic to 64 bits for `inside`, giving
 
 A `case` of a constant function whose selector, or one of the expressions
 of an arm, is of the string type compares the selector with each of them
-in order and runs the first arm that matches (§12.5, §13.4), by `==` as
-`inside` compares; with no arm that matches and no `default`, the statement
-after the `case` runs. `casez` and `casex` read as `case`, a string having
-no bit to treat as a don't-care. A `case ... inside` beside a string is
+in order and runs the first arm that matches (§12.5, §13.4), by their
+characters as `inside` compares; with no arm that matches and no `default`,
+the statement after the `case` runs. An `x` or a `z` bit of an integral
+expression equals no bit of a string, where `inside` reads it as 0; `casez`
+and `casex` pass over the bits that are do-not-cares to them (§12.5.1).
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+records where the references part. A `case ... inside` beside a string is
 read as the next section records. A pattern-matching case (§12.6.1) is
 reported as unsupported at the `matches` keyword.
 

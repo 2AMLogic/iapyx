@@ -4074,6 +4074,147 @@ fn a_generate_case_selects_by_a_real_selector() {
     }
 }
 
+/// A `case` selects one arm as a generate construct and in a constant
+/// function (IEEE 1800-2017 §12.5, §27.5). The selector and every item are
+/// read at the width of the widest of them, all as unsigned when one is
+/// unsigned; with a real among them they compare as reals; and beside a
+/// string an integral value compares by its characters. A bit that is `x`
+/// or `z` equals no bit of a string. Each program is the expressions of one
+/// `case` and the number of the item it selects, 0 for the default.
+#[test]
+fn a_case_selects_one_arm_as_a_generate_construct_and_in_a_constant_function() {
+    for (selector, items, selected) in [
+        // The carry of the sum is kept in the eight bits of the item.
+        ("A + B", &["8'h10"][..], 1),
+        ("8'h10", &["A + B"], 1),
+        ("A + B", &["5'h10", "4'h0"], 1),
+        ("~A", &["8'hF0", "8'h00"], 1),
+        ("-B", &["8'hFF", "8'h0F"], 1),
+        ("A << 1", &["8'h1E", "4'hE"], 1),
+        ("'1", &["8'hFF"], 1),
+        ("8'hFF", &["'1"], 1),
+        // One unsigned expression makes each of them unsigned.
+        ("SN", &["8'shFF", "8'h00"], 0),
+        ("SN", &["8'shFF", "8'sh00"], 1),
+        ("SN", &["-1", "4'hF"], 2),
+        ("SN >>> 1", &["8'shFF", "8'h0F"], 0),
+        ("SN >>> 1", &["8'shFF"], 1),
+        ("X", &["8'h05", "16'h00x5"], 2),
+        // A real makes each comparison one of reals.
+        ("R", &["5.0"], 1),
+        ("R", &["4", "5"], 2),
+        ("H", &["5 / 2", "2.5"], 2),
+        ("5", &["R"], 1),
+        ("S8", &["8'hFD", "-3.0"], 2),
+        ("A + B", &["16.0", "0.0"], 2),
+        ("R", &["X"], 1),
+        ("0.0 / 0.0", &["0.0 / 0.0"], 0),
+        ("65.0", &["\"A\""], 1),
+        // A string compares by its characters, and two integral values
+        // beside one as the unsigned values they are.
+        ("S", &["16'h4142"], 1),
+        ("24'h410042", &["16'h4142", "S"], 2),
+        ("SB", &["16'hxx42", "8'h42"], 2),
+        ("16'hxx42", &["SB"], 0),
+        ("16'hzz42", &["S", "16'hzz42"], 2),
+        ("16'h0042", &["8'h42", "S"], 1),
+        ("SN", &["8'shFF", "S"], 0),
+    ] {
+        let generated: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: begin : arm{index} wire w; end\n"))
+            .collect();
+        let returned: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: return {index};\n"))
+            .collect();
+        let program = format!(
+            "module top;
+               localparam [3:0] A = 4'hF, B = 4'h1;
+               localparam signed [3:0] SN = -1;
+               localparam signed [7:0] S8 = -3;
+               localparam [7:0] X = 8'hx5;
+               localparam real R = 5.0, H = 2.5;
+               localparam string S = \"AB\", SB = \"B\";
+               case ({selector})
+                 {generated}
+                 default: begin : arm0 wire w; end
+               endcase
+               function automatic int f();
+                 case ({selector})
+                   {returned}
+                   default: return 0;
+                 endcase
+               endfunction
+               localparam int F = f();
+             endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}: {}",
+            found.render()
+        );
+        assert!(
+            found.design.find(&format!("top.arm{selected}.w")).is_some(),
+            "the generate construct selects another arm: {program}"
+        );
+        assert_eq!(
+            top_parameter(&found, "F"),
+            Some(Const::int(selected, 32, true)),
+            "the constant function selects another arm: {program}"
+        );
+    }
+}
+
+/// No comparison reads a string beside a real, or an unpacked array, so a
+/// generate `case` that holds such an expression is reported at it whichever
+/// arm would be selected: the types of all the expressions determine the
+/// comparison (IEEE 1800-2017 §12.5, §27.5).
+#[test]
+fn a_generate_case_reports_an_expression_no_comparison_reads_before_selecting_an_arm() {
+    for (selector, items, at) in [
+        ("S", &["\"AB\"", "1.5"][..], "1.5"),
+        ("S", &["1.5", "\"AB\""], "1.5"),
+        ("R", &["5.0", "S"], "R"),
+        ("1", &["1", "L"], "L"),
+        ("L", &["1"], "L"),
+    ] {
+        let arms: String = (1..)
+            .zip(items)
+            .map(|(index, item)| format!("{item}: begin : arm{index} wire w; end\n"))
+            .collect();
+        let program = format!(
+            "module top;
+               localparam string S = \"AB\";
+               localparam real R = 5.0;
+               localparam int L[2] = '{{1, 2}};
+               case ({selector})
+                 {arms}
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&program);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{program}: {}", found.render());
+        };
+        assert!(
+            diagnostic
+                .message
+                .contains("comparing different types in a generate case"),
+            "{program}: {}",
+            found.render()
+        );
+        let loc = diagnostic.loc.expect("a place");
+        assert_eq!(
+            &program[loc.start as usize..loc.end as usize],
+            at,
+            "{program}"
+        );
+        assert!(found.design.find("top.arm1").is_none(), "{program}");
+    }
+}
+
 /// A type parameter, an unpacked array parameter and a `string` parameter
 /// are read into the design: the type parameter names the type of the
 /// declarations that use it, the array holds its elements in order, and the
@@ -31930,6 +32071,131 @@ fn a_call_that_does_not_fit_its_subroutine_is_an_error_at_the_call() {
         found.render()
     );
     assert!(found.design.is_complete());
+}
+
+/// An actual of an output or an inout argument is written when the call
+/// returns (IEEE 1364-2005 §10.2.2; IEEE 1800 §13.5), so a name that cannot
+/// be written is refused there as an assignment to it is: one error, at the
+/// name, for a task and for a function, by position and by name, in a
+/// select and in a concatenation. A name an index reads is not written, and
+/// an input argument writes nothing.
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_as_an_assignment_to_it_is() {
+    const DECLARATIONS: &str = concat!(
+        "  reg [7:0] y; int arr [2]; genvar g;\n",
+        "  parameter P = 2; localparam Q = 3; localparam [7:0] W = 5;\n",
+        "  specparam D = 4;\n",
+        "  task o(output [7:0] v); v = 1; endtask\n",
+        "  task io(inout [7:0] v); v = v + 1; endtask\n",
+        "  task i(input [7:0] v); y = v; endtask\n",
+        "  task oi(output int v); v = 1; endtask\n",
+        "  function void f(output [7:0] v); v = 1; endfunction\n",
+        "  function int fi(output [7:0] v); v = 1; return 1; endfunction\n",
+    );
+    // The statement, the name refused in it and what the name is.
+    for (statement, name, kind) in [
+        ("o(P);", "P", "parameter"),
+        ("o(Q);", "Q", "localparam"),
+        ("io(P);", "P", "parameter"),
+        ("io(Q);", "Q", "localparam"),
+        ("f(Q);", "Q", "localparam"),
+        ("y = fi(Q);", "Q", "localparam"),
+        ("o(.v(Q));", "Q", "localparam"),
+        ("o(W[0]);", "W", "localparam"),
+        ("o(W[3:0]);", "W", "localparam"),
+        ("o({y[3:0], W[3:0]});", "W", "localparam"),
+        // Wrong in both ways, and one error.
+        ("o({W[3:0], 4'd1});", "W", "localparam"),
+        ("o(D);", "D", "specparam"),
+        ("io(D);", "D", "specparam"),
+        (
+            "foreach (arr[j]) oi(j);",
+            "j",
+            "loop variable of a `foreach`",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        let column = statement.rfind(name).unwrap() + 5;
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:12:{column}: `{name}` is a {kind} and cannot be written"
+            )],
+            "{statement}\n{}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Assignment, "{statement}");
+    }
+    // Inside its generate loop a genvar is a localparam (IEEE 1800 §27.4).
+    let found = systemverilog(&format!(
+        "module top;\n{DECLARATIONS}  for (g = 0; g < 2; g++) begin : b\n    initial o(g);\n  end\nendmodule\n"
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:12:15: `g` is a localparam and cannot be written"],
+        "{}",
+        found.render()
+    );
+    // Nothing here writes a name that cannot be written.
+    for statement in [
+        "o(y[Q]);",
+        "io(y[Q +: 1]);",
+        "foreach (arr[j]) oi(arr[j]);",
+        "i(P);",
+        "i(Q);",
+        "i(W[3:0]);",
+        "i(D);",
+        "foreach (arr[j]) i(j);",
+    ] {
+        let program = format!(
+            "module top;\n{DECLARATIONS}  initial begin\n    {statement}\n  end\nendmodule\n"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error).is_empty(),
+            "{statement}\n{}",
+            found.render()
+        );
+    }
+}
+
+/// The same in Verilog-2005, where the body of the task declares its ports
+/// (IEEE 1364-2005 §10.2.1).
+#[test]
+fn an_actual_that_cannot_be_written_is_refused_in_verilog_2005() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [7:0] y;\n",
+        "  parameter P = 2;\n",
+        "  localparam Q = 3;\n",
+        "  task o; output [7:0] v; v = 1; endtask\n",
+        "  task io; inout [7:0] v; v = v + 1; endtask\n",
+        "  task i; input [7:0] v; y = v; endtask\n",
+        "  initial begin\n",
+        "    o(P);\n",
+        "    o(Q);\n",
+        "    io(P);\n",
+        "    io(Q);\n",
+        "    o(y[Q]);\n",
+        "    i(P);\n",
+        "    i(Q);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:9:7: `P` is a parameter and cannot be written",
+            "top.v:10:7: `Q` is a localparam and cannot be written",
+            "top.v:11:8: `P` is a parameter and cannot be written",
+            "top.v:12:8: `Q` is a localparam and cannot be written",
+        ],
+        "{}",
+        found.render()
+    );
 }
 
 /// A system task is a statement and returns no value (IEEE 1364-2005
