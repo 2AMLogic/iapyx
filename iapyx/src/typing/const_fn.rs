@@ -239,6 +239,10 @@ impl Resolver for Locals<'_> {
 /// value (`constant_call`): `$bits(a)` is read, and `a + 1` is refused at
 /// the name. A call read for its type alone, or lowered to run, reads the
 /// default with what it bound.
+///
+/// The type of a port is read in the same scope (`port_types`), above the
+/// arguments declared before it and with their types alone, whatever the
+/// call, so a port type and a default value agree on what a name is.
 struct BoundArguments<'a> {
     parent: &'a dyn Resolver,
     bound: &'a BTreeMap<String, Binding>,
@@ -1047,7 +1051,14 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The type of each port, by position: `None` for a port with no name.
-    /// `range` is where a call of the function stands, or the function.
+    /// The type of a port can name an argument declared before it, as a
+    /// default value can: the formals are declared in the scope of the
+    /// function (IEEE 1800-2017 §13.4). `$bits(a)` reads the type of the
+    /// argument (§20.6.2); its value is no operand of the constant
+    /// expression a range bound is (§6.9.1, §11.2.1), so none is bound. A
+    /// port the body completes takes the type of that declaration, read
+    /// where the body declares it. `range` is where a call of the function
+    /// stands, or the function.
     fn port_types(
         &mut self,
         function: &ast::FunctionDecl,
@@ -1087,155 +1098,151 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        // A port with no type of its own has the type of the port before it,
-        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut bases = Vec::with_capacity(ports.len());
+        let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
+        // The items of the body not read for a completing declaration yet.
+        let mut items = function.items().collect::<Vec<_>>().into_iter();
+        // The frame binds each port as the loop reads its type, and what
+        // the body declares before a declaration that completes a port.
+        let mut frame = Frame::declarations(self.scope, function);
+        let mut types = Vec::with_capacity(ports.len());
+        let mut earlier = BTreeMap::new();
         let mut previous = DataType::logic();
         let mut implicit = true;
         for port in ports {
-            if port.name().is_none() {
-                bases.push(None);
+            let Some(port_name) = port.name() else {
+                types.push(None);
                 continue;
-            }
-            let mut signature = self.in_scope(declaring_scope);
+            };
+            let scope = BoundArguments {
+                parent: declaring_scope,
+                bound: &earlier,
+                constant_call: true,
+            };
+            let mut signature = self.in_scope(&scope);
+            // Inherit the base type only. Each ANSI declarator supplies its
+            // own unpacked dimensions. A separate body declaration already
+            // includes the dimensions of its declarator.
             if let Some(base) = signature.port_base_type(port) {
                 (previous, implicit) = base;
             }
-            bases.push(Some((previous.clone(), implicit)));
-        }
-        // Each port is a variable of a frame of the function, typed as its
-        // own declaration types it. Inherit the base type only: each ANSI
-        // declarator supplies its own unpacked dimensions. A port the body
-        // completes keeps the base type until the declaration that completes
-        // it is read.
-        let header = function.syntax().child_node(SyntaxKind::ARG_LIST);
-        let mut frame = Frame::declarations(self.scope, function);
-        let mut completing = BTreeMap::new();
-        for (port, base) in ports.iter().zip(&bases) {
-            let (Some(port_name), Some((previous, implicit))) = (port.name(), base) else {
-                continue;
-            };
             let item = port
                 .syntax()
                 .child_node(SyntaxKind::DECL_ITEM)
                 .and_then(ast::DeclItem::cast);
             let key = identifier_key(port_name);
-            let ty = if declared.contains_key(key) {
+            let port_type = if let Some((decl, variable)) = declared.get(key) {
                 let in_header = header
                     .as_ref()
                     .is_some_and(|h| h.text_range().contains(port.syntax().text_range().start));
                 let array_port = item
                     .as_ref()
                     .is_some_and(|i| i.unpacked_dimensions().next().is_some());
-                completing.insert(
-                    key.to_owned(),
-                    (previous.clone(), *implicit && !in_header && !array_port),
-                );
-                previous.clone()
+                self.complete_port(
+                    &mut frame,
+                    &mut items,
+                    range,
+                    &previous,
+                    implicit && !in_header && !array_port,
+                    (decl, variable),
+                )?
             } else if let Some(item) = item {
-                self.in_scope(declaring_scope)
-                    .with_dimensions(previous, &item)
+                signature.with_dimensions(&previous, &item)
             } else {
                 previous.clone()
             };
-            if ty == DataType::Error {
+            if port_type == DataType::Error {
                 return None;
             }
+            earlier.insert(key.to_owned(), Binding::variable(port_type.clone()));
             frame.bind(
                 port_name,
-                Local::Variable(Binding::Value { ty, value: None }, None),
+                Local::Variable(
+                    Binding::Value {
+                        ty: port_type.clone(),
+                        value: None,
+                    },
+                    None,
+                ),
             );
+            types.push(Some(port_type));
         }
-        if !completing.is_empty() {
-            // A parameter read before a completing declaration may call a
-            // constant function, this one included, so reading the
-            // declarations is one call deep.
-            if self.spendings.calls.get() >= self.options.max_call_depth {
-                let _ = self.call_too_deep(range);
-                return None;
-            }
-            self.spendings.calls.set(self.spendings.calls.get() + 1);
-            let walked = self.complete_ports(&mut frame, function, &declared, &completing);
-            self.spendings.calls.set(self.spendings.calls.get() - 1);
-            walked?;
-        }
-        let bindings = frame.bindings.borrow();
-        Some(
-            ports
-                .iter()
-                .map(|port| {
-                    port.name().and_then(|name| {
-                        bindings
-                            .get(identifier_key(name))
-                            .and_then(|local| local.binding().ty().cloned())
-                    })
-                })
-                .collect(),
-        )
+        Some(types)
     }
 
-    /// Read, where the body declares it, the declaration that completes each
-    /// port: after the parameters, typedefs and variables before it, which a
-    /// frame of a call binds as it reads them. The port then has the type of
-    /// the two declarations together, or the later one is a duplicate.
-    fn complete_ports(
+    /// Read, where the body declares it, the declaration that completes a
+    /// port: the arguments before it are bound, and the parameters, typedefs
+    /// and variables the body declares before it are bound as a frame of a
+    /// call binds them. The port then has the type of the two declarations
+    /// together, or the later one is a duplicate. `items` is what of the body
+    /// no completing declaration has read yet: a declaration that completes a
+    /// later port is, until the port reaches it, a variable of its own type.
+    fn complete_port(
         &mut self,
         frame: &mut Frame<'_>,
-        function: &ast::FunctionDecl,
-        declared: &BTreeMap<String, (ast::VarDecl, ast::DeclItem)>,
-        completing: &BTreeMap<String, (DataType, bool)>,
-    ) -> Option<()> {
-        let mut pending = completing.len();
-        for item in function.items() {
-            if pending == 0 {
-                break;
-            }
-            let decl = match ast::Item::from_node(item) {
-                ast::Item::Var(decl) => decl,
+        items: &mut impl Iterator<Item = SyntaxNode>,
+        range: TextRange,
+        port: &DataType,
+        can_complete: bool,
+        completion: (&ast::VarDecl, &ast::DeclItem),
+    ) -> Option<DataType> {
+        // The declarations before the completing one are read as a call
+        // reads them, and a parameter initializer among them may call a
+        // constant function, this one included: one call deep.
+        if self.spendings.calls.get() >= self.options.max_call_depth {
+            let _ = self.call_too_deep(range);
+            return None;
+        }
+        self.spendings.calls.set(self.spendings.calls.get() + 1);
+        let completed = self.read_completion(frame, items, port, can_complete, completion);
+        self.spendings.calls.set(self.spendings.calls.get() - 1);
+        completed
+    }
+
+    fn read_completion(
+        &mut self,
+        frame: &mut Frame<'_>,
+        items: &mut impl Iterator<Item = SyntaxNode>,
+        port: &DataType,
+        can_complete: bool,
+        completion: (&ast::VarDecl, &ast::DeclItem),
+    ) -> Option<DataType> {
+        let (decl, variable) = completion;
+        let end = decl.syntax().text_range().start;
+        while let Some(item) = items.next().filter(|item| item.text_range().end <= end) {
+            match ast::Item::from_node(item) {
                 ast::Item::Param(decl) => {
                     frame
                         .declare_parameters(self, &decl, FrameMode::CheckConstant)
                         .ok()?;
-                    continue;
                 }
                 ast::Item::Typedef(decl) => {
                     frame.declare_typedef(self, &decl).ok()?;
-                    continue;
+                }
+                ast::Item::Var(decl) => {
+                    let ty = frame.variable_type(self, &decl)?;
+                    for variable in decl.names() {
+                        let Some(name) = variable.name() else {
+                            continue;
+                        };
+                        let item_type = frame.declarator_type(self, name, &ty, &variable);
+                        frame.bind(
+                            name,
+                            Local::Variable(
+                                Binding::Value {
+                                    ty: item_type,
+                                    value: None,
+                                },
+                                None,
+                            ),
+                        );
+                    }
                 }
                 _ => continue,
-            };
-            let ty = frame.variable_type(self, &decl)?;
-            for variable in decl.names() {
-                let Some(name) = variable.name() else {
-                    continue;
-                };
-                let key = identifier_key(name);
-                let completion = declared
-                    .get(key)
-                    .filter(|(declaration, _)| declaration.syntax() == decl.syntax())
-                    .and_then(|_| completing.get(key));
-                let item_type = match completion {
-                    Some((port, can_complete)) => {
-                        pending -= 1;
-                        frame.read_declarations(self, |inner| {
-                            inner.complete_port_type(port, *can_complete, &decl, &variable)
-                        })?
-                    }
-                    None => frame.declarator_type(self, name, &ty, &variable),
-                };
-                frame.bind(
-                    name,
-                    Local::Variable(
-                        Binding::Value {
-                            ty: item_type,
-                            value: None,
-                        },
-                        None,
-                    ),
-                );
             }
         }
-        Some(())
+        frame.read_declarations(self, |inner| {
+            inner.complete_port_type(port, can_complete, decl, variable)
+        })
     }
 
     /// Combine the two parts of a non-ANSI input. A complete port or a

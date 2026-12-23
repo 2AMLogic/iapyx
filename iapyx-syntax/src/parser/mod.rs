@@ -2135,17 +2135,7 @@ impl<'s> Parser<'s> {
             return;
         }
         self.tf_items();
-        while !self.at_any(&[KW_endfunction, EOF]) {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endfunction]);
         self.expect(KW_endfunction);
         if self.is_sv() {
             self.end_label();
@@ -2175,17 +2165,7 @@ impl<'s> Parser<'s> {
             return;
         }
         self.tf_items();
-        while !self.at_any(&[KW_endtask, EOF]) {
-            let before = self.raw();
-            self.begin_item();
-            self.statement();
-            self.recover_stmts();
-            if self.raw() == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
-        }
+        self.block_statements(&[KW_endtask]);
         self.expect(KW_endtask);
         if self.is_sv() {
             self.end_label();
@@ -3536,8 +3516,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Statements until one of the `ends` keywords, or `join`, `join_any`
-    /// and `join_none` (§9.8.2).
+    /// The statements of a list, up to one of the tokens of `ends`, which
+    /// the caller reads: the body of a block, a function, a task, a
+    /// `randsequence` production or a clocking statement. No statement
+    /// starts with a keyword that opens a description, so a list that
+    /// lacks its closer ends at the next one, not at the end of the file.
     fn block_statements(&mut self, ends: &[SyntaxKind]) {
         while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
             let before = self.raw();

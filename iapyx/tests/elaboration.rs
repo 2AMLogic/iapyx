@@ -30285,6 +30285,338 @@ fn an_initializer_call_checks_its_actual_against_the_completed_argument() {
     );
 }
 
+/// The type of a port reads the type of an argument declared before it, in
+/// a packed or an unpacked dimension: the formals are declared in the scope
+/// of the subroutine (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` reads
+/// the type of `a` and not its value (§20.6.2). A constant call evaluates
+/// with that type, and the design holds it for a function or a task a
+/// process calls.
+#[test]
+fn a_port_type_reads_the_type_of_an_argument_before_it() {
+    let ansi = "input int a, input logic [$bits(a)-1:0] b = '1";
+    let chained = "input int a, input logic [$bits(a)-1:0] b = '1, \
+                   input logic [2*$bits(b)-1:0] c = '1";
+    let inherited = "input int a, input logic [$bits(a)-1:0] b = '1, c = '1";
+    let selected = "input logic [7:0] a, input logic [$bits(a[3:0])-1:0] b = '1";
+    let escaped = "input int \\a+b , input logic [$bits(\\a+b )-1:0] b = '1";
+    let unpacked = "input int a, input byte b [$bits(a)/16]";
+    for (ports, queried, width, types) in [
+        (ansi, "b", 32, &["int", "logic [31:0]"][..]),
+        (chained, "c", 64, &["int", "logic [31:0]", "logic [63:0]"]),
+        (inherited, "c", 32, &["int", "logic [31:0]", "logic [31:0]"]),
+        (selected, "b", 4, &["logic [7:0]", "logic [3:0]"]),
+        (escaped, "b", 32, &["int", "logic [31:0]"]),
+        (unpacked, "b", 16, &["int", "byte [0:1]"]),
+    ] {
+        let array = ports == unpacked;
+        let call = if array { "f(4, z)" } else { "f(4)" };
+        // An array is no operand of a constant call here, so its port is
+        // read where the call runs alone.
+        let constant = if array {
+            String::new()
+        } else {
+            format!("localparam int Q = {call};")
+        };
+        let found = systemverilog(&format!(
+            "module top;\n  byte z [2];\n  function automatic int f({ports});\n    \
+             return $bits({queried});\n  endfunction\n  {constant}\n  \
+             task automatic t(); int x; x = {call}; $display(\"%0d\", x); endtask\n  \
+             initial t();\nendmodule\n"
+        ));
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        if !array {
+            assert_eq!(
+                parameter_value(&found, "top.Q"),
+                int_const(width),
+                "{ports}"
+            );
+        }
+        assert_eq!(argument_types(&found, "f"), types, "{ports}");
+    }
+
+    let found = systemverilog(
+        "module top;\n  task automatic t(input int a, input logic [$bits(a)-1:0] b = 0);\n    \
+         $display(\"%0d\", b);\n  endtask\n  initial t(4);\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(argument_types(&found, "t"), ["int", "logic [31:0]"]);
+}
+
+/// The ports of a non-ANSI declaration read the arguments before them too,
+/// each with the type the body gives it: `input a; integer a;` declares an
+/// integer (IEEE 1800-2017 §13.3, §13.4), and `$bits(a)` between the two
+/// is 32. A completing declaration that names something else the body
+/// declares cannot be read ahead of it, and the port that needs it is
+/// reported rather than given the width of the port declaration alone.
+#[test]
+fn a_non_ansi_port_type_reads_the_completed_type_of_an_argument_before_it() {
+    let read = |ports: &str, constant: &str| {
+        systemverilog(&format!(
+            "module top;\n  localparam int N = 4;\n  function automatic int f;\n    {ports}\n    \
+             return $bits(b);\n  endfunction\n  {constant}\n  \
+             task automatic t(); int x; x = f(4, 1); $display(\"%0d\", x); endtask\n  \
+             initial t();\nendmodule\n"
+        ))
+    };
+    for (ports, width, types) in [
+        (
+            "input int a; input logic [$bits(a)-1:0] b;",
+            32,
+            ["int", "logic [31:0]"],
+        ),
+        (
+            "input int a; input [$bits(a)-1:0] b;",
+            32,
+            ["int", "logic [31:0]"],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; integer a;",
+            32,
+            ["integer", "logic [31:0]"],
+        ),
+        (
+            "input a; input [$bits(a)-1:0] b; reg [2*N-1:0] a;",
+            8,
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; reg [7:0] a;",
+            8,
+            ["logic [7:0]", "logic [7:0]"],
+        ),
+    ] {
+        let found = read(ports, "localparam int Q = f(4, 1);");
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        assert_eq!(
+            parameter_value(&found, "top.Q"),
+            int_const(width),
+            "{ports}"
+        );
+        assert_eq!(argument_types(&found, "f"), types, "{ports}");
+    }
+
+    // `N` is the body's here, and the module's `N` would give another width.
+    let found = read(
+        "input a; input [$bits(a)-1:0] b; localparam N = 2; reg [N-1:0] a;",
+        "",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:4:27: a port type that names an argument whose later declaration reads a name \
+             of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not elaborated yet"
+                .to_owned()
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A port type waits for the declarations of the body only where it needs
+/// one. An argument no declaration completes has its type already, and one
+/// written with a range keeps that range, as the declaration that completes
+/// it writes the same one (IEEE 1800-2017 §13.3, §13.4). A type query in an
+/// operand the expression does not evaluate is an `int` whatever its
+/// argument is (§11.3.5, §11.4.11, §20.6.2).
+#[test]
+fn a_non_ansi_port_type_waits_only_for_a_type_it_needs() {
+    let read = |body: &str| {
+        let arguments = vec!["1"; body.matches("input ").count()].join(", ");
+        systemverilog(&format!(
+            "module top;\n  localparam int a = 0;\n  function automatic int f;\n    {body}\n    \
+             f = $bits(b);\n  endfunction\n  initial $display(\"%0d\", f({arguments}));\n\
+             endmodule\n"
+        ))
+    };
+    let byte = "logic [7:0]";
+    let nibble = "logic [3:0]";
+    for (body, types) in [
+        // `x` is not declared again, so `a` can be read ahead.
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte][..],
+        ),
+        (
+            "input [7:0] x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a;",
+            &[byte, byte, byte],
+        ),
+        // `x` is completed before `a` is, in either order.
+        (
+            "input x; input a; input [$bits(a)-1:0] b; integer x; reg [$bits(x)-1:0] a;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; integer x;",
+            &["integer", "logic [31:0]", "logic [31:0]"],
+        ),
+        // The range is written, whatever the later declaration reads.
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, byte],
+        ),
+        (
+            "input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; reg signed [N-1:0] a;",
+            &["signed logic [7:0]", byte],
+        ),
+        (
+            "input [7:0] x; input [7:0] a; input [$bits(a)-1:0] b; localparam N = 8; \
+             reg [$bits(x)-1:0] a; reg [N-1:0] x;",
+            &[byte, byte, byte],
+        ),
+        // The operand that names `a` is not evaluated.
+        (
+            "input [7:0] a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 ? $size(a) : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(0 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+        (
+            "input a; input [(1 || $bits(a)) + 2:0] b; localparam N = 8; reg [N-1:0] a;",
+            &[byte, nibble],
+        ),
+    ] {
+        let found = read(body);
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(argument_types(&found, "f"), types, "{body}");
+    }
+
+    // Each of these needs the type of `a`, at the column given. The arm a
+    // condition does not select still gives the expression its width.
+    for (body, column) in [
+        (
+            "input a; input [(0 ? 4 : $bits(a))-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            36,
+        ),
+        (
+            "input a; input [($bits(a) > 1 ? 8 : 4)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            28,
+        ),
+        (
+            "input a; input [(1 && $bits(a)) + 3:0] b; localparam N = 8; reg [N-1:0] a;",
+            33,
+        ),
+        (
+            "input a; input [(1 ? 4 : a)-1:0] b; localparam N = 8; reg [N-1:0] a;",
+            30,
+        ),
+        (
+            "input x; input a; input [$bits(a)-1:0] b; reg [$bits(x)-1:0] a; reg [$bits(a)-1:0] x;",
+            36,
+        ),
+    ] {
+        let found = read(body);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:4:{column}: a port type that names an argument whose later declaration \
+                 reads a name of the body (IEEE 1364-2005 clause 10; IEEE 1800 clause 13) is not \
+                 elaborated yet"
+            )],
+            "{body}: {}",
+            found.render()
+        );
+    }
+}
+
+/// A port type that reads the *value* of an argument before it is refused,
+/// whatever the call: a range bound is a constant expression (IEEE
+/// 1800-2017 §6.9.1), and an argument is a variable of the subroutine,
+/// none of the operands §11.2.1 gives one. The diagnostic says so at the
+/// name, where the scope was said not to know it.
+#[test]
+fn a_port_type_does_not_read_the_value_of_an_argument_before_it() {
+    let variable = |position: &str| {
+        format!(
+            "top.sv:{position}: `a` is a variable: a constant expression may only read \
+             parameters, localparams, specparams, genvars and the members of enums"
+        )
+    };
+    let ansi = "function automatic int f(input int a, input logic [a-1:0] b = 0); return b; \
+                endfunction";
+    let body = "function automatic int f; input int a; input logic [a-1:0] b; return b; \
+                endfunction";
+    let selected = "function automatic int f(input logic [7:0] a, input logic [a[3:0]:0] b = 0); \
+                    return b; endfunction";
+    let task = "task automatic f(input int a, input logic [a-1:0] b = 0); $display(b); endtask";
+    let constant = |call: &str| format!("localparam int Q = {call};");
+    let running = |call: &str| {
+        format!("task automatic t(); int x; x = {call}; $display(x); endtask initial t();")
+    };
+    for (subroutine, user, position) in [
+        (ansi, constant("f(4)"), "2:54"),
+        (ansi, constant("f(4, 1)"), "2:54"),
+        (ansi, running("f(4)"), "2:54"),
+        (ansi, running("f(4, 1)"), "2:54"),
+        (body, constant("f(4, 1)"), "2:55"),
+        (body, running("f(4, 1)"), "2:55"),
+        (selected, constant("f(4)"), "2:62"),
+        (selected, running("f(4)"), "2:62"),
+        (task, "initial f(4);".to_owned(), "2:46"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  {subroutine}\n  {user}\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [variable(position)],
+            "{subroutine}, {user}: {}",
+            found.render()
+        );
+    }
+}
+
+/// Where the declaring scope also knows the name, a port type reads the
+/// same declaration the default value of the port does, in a constant call
+/// and in one that runs. Which one it is, `docs/elaboration-coverage.md`
+/// records.
+#[test]
+fn a_port_type_reads_the_name_its_default_value_reads() {
+    let found = systemverilog(
+        "module top;\n  localparam byte a = 0;\n  \
+         function automatic int f(input int a, input logic [$bits(a)-1:0] b = '1,\n                           \
+         input int c = $bits(a));\n    return $bits(b) == c;\n  endfunction\n  \
+         localparam int Q = f(4);\n  \
+         task automatic t(); int x; x = f(4); $display(\"%0d\", x); endtask\n  \
+         initial t();\nendmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter_value(&found, "top.Q"), int_const(1));
+    // Where the call runs, the default is lowered in the scope of the
+    // subroutine, so it names the argument, and so does the port type.
+    assert_eq!(argument_types(&found, "f"), ["int", "logic [31:0]", "int"]);
+}
+
+/// The value a parameter holds.
+fn parameter_value(found: &Elaborated, path: &str) -> Const {
+    match &found.design.object(object(found, path)).kind {
+        ObjKind::Param {
+            value: Some(value), ..
+        } => value.clone(),
+        other => panic!("{path} is {other:?}"),
+    }
+}
+
+/// The type of each argument of a subroutine, in order.
+fn argument_types(found: &Elaborated, name: &str) -> Vec<String> {
+    let design = &found.design;
+    let (subroutine, _) = subroutine(found, name);
+    subroutine
+        .arguments
+        .iter()
+        .map(|argument| design.r#type(design.object(argument.object).ty).to_string())
+        .collect()
+}
+
 /// A call that leaves an argument out reads a name of its default that
 /// the declaring scope does not know among the arguments bound before it,
 /// as lowering does: `b = a + 1` names the argument `a` (IEEE 1800-2017
